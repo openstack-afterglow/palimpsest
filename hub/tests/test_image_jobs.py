@@ -837,27 +837,30 @@ async def test_deadline_during_completion_rolls_back_partial_registrations(image
     job, headers = await claim(h)
     await stage(h, job, headers, a)
     await stage(h, job, headers, b)
-    actual_run = publications.run_blocking
-    future = datetime.now(UTC) + timedelta(hours=2)
-    verified_second = []
+    inspect_file, now = h.store.inspect_file, service.now
+    expected = [digest(a), digest(b)]
+    future = now() + timedelta(hours=2)
+    inspected = set()
 
-    async def slow_verification(function, *args, **kwargs):
-        result = await actual_run(function, *args, **kwargs)
-        if function == h.store.inspect_file and args[0] == h.store.blob_path(digest(b)):
-            verified_second.append(True)
-            monkeypatch.setattr(service, "now", lambda: future)
-        return result
+    def inspect_output(source, *, max_bytes):
+        verified = inspect_file(source, max_bytes=max_bytes)
+        inspected.add(verified.blob_digest)
+        return verified
 
-    monkeypatch.setattr(publications, "run_blocking", slow_verification)
+    # Observe the actual hash, whether it is dispatched directly or inside a verifier.
+    monkeypatch.setattr(h.store, "inspect_file", inspect_output)
+    monkeypatch.setattr(service, "now", lambda: future if expected[-1] in inspected else now())
     response = await h.client.post(path(job) + "/complete", json=descriptor(a, b), headers=headers)
-    assert verified_second == [True]
+    assert inspected == set(expected)
     assert response.status_code == 409
+    assert response.json()["detail"] == "image attempt deadline expired"
     async with h.factory() as session:
         assert (await session.scalars(select(PalimpsestHubLayer))).all() == []
         from palimpsest_hub.image_models import PalimpsestHubLayerNode, PalimpsestHubPublishedImage
 
         assert (await session.scalars(select(PalimpsestHubLayerNode))).all() == []
         assert (await session.scalars(select(PalimpsestHubPublishedImage))).all() == []
+        assert (await session.scalars(select(ImageOrigin))).all() == []
     status = await h.client.get(path(job), headers=headers)
     assert status.json()["status"] == "error" and status.json()["output_digests"] == []
     assert (await h.client.post("/v1/image-worker/claim", headers=claim_headers())).status_code == 204
