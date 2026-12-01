@@ -234,7 +234,10 @@
     try {
       const body = { name: value("migration-name"), visibility: value("migration-visibility"), ...riskBody("migration-register", selected) };
       return mutate("migration-register", `/base-migrations/${selected.report_id}/register`, body, () => selectedReport === selected, (image) => {
-        message("migration-register-message", "A new immutable publication was registered. No instance was started.");
+        selectedReport = null;
+        riskControl("migration-register", false);
+        $("migration-register").hidden = true;
+        message("migration-register-message", "A new immutable publication was registered. No instance was started. Check the structure again to register another.");
         const receipt = $("migration-receipt");
         receipt.replaceChildren(node("h4", "Registered migration"), node("p", `${image.name} · ${image.id} · ${image.manifest_digest}`, "migration-summary"));
         Hub.showMigrationPublication(receipt, image.migration);

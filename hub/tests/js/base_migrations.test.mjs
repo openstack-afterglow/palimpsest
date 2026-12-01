@@ -203,6 +203,9 @@ test("check pins all three publications; inherited risk needs a fresh registrati
   } }]);
   assert.equal(page.get("migration-register-ack").checked, false);
   const receipt = page.get("migration-receipt");
+  assert.equal(page.get("migration-register").hidden, true);
+  await page.fire("migration-register-form");
+  assert.equal(page.mutations().length, 1);
   assert.ok(receipt.text.includes(`${imageId} · ${manifestDigest}`));
   assert.ok(receipt.text.includes(`${pins.existing_image_id} · ${pins.existing_image_manifest_digest}`));
   await button(receipt, "Read original playbook").dispatch("click");
