@@ -33,7 +33,7 @@ The converter SHALL refuse `devcontainer_unsupported` for any decoded `${` seque
 
 ### Requirement: The converter admits a closed and explicit subset
 
-A versioned pure converter SHALL map only `name`, the modern `build.dockerfile` and `build.context` pair or legacy `dockerFile` and `context` pair, literal `build.args` and `build.target`, `workspaceFolder`, `containerUser`, `remoteUser`, `containerEnv`, `remoteEnv` and policy-enabled `forwardPorts` under the design's field, precedence and size rules. It SHALL return a deterministic typed plan or bounded structured refusals, not a partial executable plan. A valid `$schema` annotation and empty `customizations` are the only ignored fields and SHALL produce notices. All other fields, unsupported values and competing explicit native build inputs SHALL cause clear refusals consistently across CLI, SDK, API and dashboard. No import SHALL execute or accept lifecycle hooks, Features, Docker CLI/API or Compose behavior, image-label metadata, arbitrary mounts, privilege or network overrides, secret inputs, or browser IDE settings.
+A versioned pure converter SHALL map only `name`, the modern `build.dockerfile` and `build.context` pair or legacy `dockerFile` and `context` pair, literal `build.args` and `build.target`, `workspaceFolder`, `containerUser`, `remoteUser`, `containerEnv`, `remoteEnv` and an empty `forwardPorts` array under the design's field, precedence and size rules; port forwarding policy is off in this lane, so a well-formed non-empty `forwardPorts` is refused with `devcontainer_policy_denied` after malformed values are refused with `devcontainer_invalid`. It SHALL return a deterministic typed plan or bounded structured refusals, not a partial executable plan. A valid `$schema` annotation and empty `customizations` are the only ignored fields and SHALL produce notices. All other fields, unsupported values and competing explicit native build inputs SHALL cause clear refusals consistently across CLI, SDK, API and dashboard. No import SHALL execute or accept lifecycle hooks, Features, Docker CLI/API or Compose behavior, image-label metadata, arbitrary mounts, privilege or network overrides, secret inputs, or browser IDE settings.
 
 #### Scenario: Literal values project separately onto build and dev settings
 
@@ -80,7 +80,7 @@ The worker SHALL reject the presence of `devcontainer.metadata` in the final ver
 
 ### Requirement: A managed profile creates only an explicit development VM
 
-The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publication/profile binding and the normal scoped CPU VM, key, network, image-integrity and quota checks before create. It SHALL refuse service/production and alternate selectors that bypass the binding. It SHALL keep supported settings out of the carrier and trusted bootstrap environment. Managed SSH and owner-authorized console sessions SHALL authenticate and enter the verified workspace overlay at the accepted cwd with the non-root session identity and scoped environment. If enabled, forwards SHALL require explicit user activation through verified SSH and bind only the approved client-loopback TCP ports. Stop/resume SHALL retain and reuse the same instance-private upper and sealed settings without rerunning conversion; no external volume or older VM is imported.
+The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publication/profile binding and the normal scoped CPU VM, key, network, image-integrity and quota checks before create. It SHALL refuse service/production and alternate selectors that bypass the binding. It SHALL keep supported settings out of the carrier and trusted bootstrap environment. Managed SSH and owner-authorized console sessions SHALL authenticate and enter the verified workspace overlay at the accepted cwd with the non-root session identity and scoped environment. No port forwards are established in this lane. Stop/resume SHALL retain and reuse the same instance-private upper and sealed settings without rerunning conversion; no external volume or older VM is imported.
 
 #### Scenario: Developer access reaches the new workspace
 
@@ -89,11 +89,11 @@ The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publicatio
 - **THEN** the session runs inside the exact workload root with the selected cwd, effective non-root user and session-only overrides
 - **AND** a provider running state, carrier login or console log alone is not successful developer access.
 
-#### Scenario: Forwarding cannot expose a service implicitly
+#### Scenario: A port request cannot expose a service
 
-- **WHEN** a config requests a supported port and the port policy permits it
-- **THEN** the request changes no provider rule or public listener
-- **AND** only explicit authorized session activation can establish that exact client-loopback forward; a conflict fails instead of widening or remapping it.
+- **WHEN** a config supplies a well-formed non-empty `forwardPorts` array
+- **THEN** the converter returns `devcontainer_policy_denied` and changes no provider rule or public listener
+- **AND** a malformed value returns `devcontainer_invalid` first, and an empty array is accepted as requesting no forwards.
 
 #### Scenario: Stop and resume preserve private work
 
@@ -106,9 +106,9 @@ The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publicatio
 
 The change SHALL document the supported subset, VM-vs-container differences, precedence, trust and retention boundaries, limits and actionable examples of actual refusals. Source/unit checks SHALL NOT count as live build-to-VM, login or preservation evidence. Live qualification SHALL require separate scoped owner approval and the roadmap GATE.
 
-M52-02 and its GATE SHALL remain open until the selectable-volume requirement is qualified under an approved exact-owner contract or an owner-approved roadmap amendment under a new ID records its disposition and applicable evidence. An instance-private upper is not selectable-volume evidence.
+The selectable-volume requirement of M52-02 is transferred to roadmap item M52-05 by an owner-approved amendment recorded on 2026-11-30; this change delivers only the instance-private upper, which is not selectable-volume evidence. The M5.2 stage gate and the final roadmap SHALL still require M52-05.
 
-Live qualification SHALL include the dashboard journey on the owner-designated surface and SHALL NOT change the separate M4-15 dashboard requirement.
+Live qualification SHALL include the dashboard journey on the deployed Afterglow dashboard; Hub `/app` and API documentation SHALL NOT qualify it, and it SHALL NOT change the separate M4-15 dashboard requirement.
 
 #### Scenario: Source checks pass but no live approval exists
 
