@@ -4437,9 +4437,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "83760d8690dea0a9033cf32428a3e399184e89d98290108f47f7529dcbe8c0f1",
-  "reviewed_at": "2026-12-01T19:45:34Z",
-  "summary": "Reviewed M5.1/M5.5 SquashFS reader v3 index-tail rules, directory-merge refinement (known xattrs both sides), exact replay admission and symlink/gitlink Git tree acceptance after smoke, fuzz and security re-verification."
+  "source_sha256": "5a7050a39c897e04b8c29cdaf02c9e80203b9307e171cda34b68c1bd695d76ed",
+  "reviewed_at": "2026-12-01T19:52:26Z",
+  "summary": "Dashboard migration register form hides after a successful registration; re-verified smokes recorded with exact SHAs."
 }
 ```
 <!-- architecture-review:end -->
