@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import os
 import shutil
@@ -20,6 +21,17 @@ _NO_ID = 0xFFFFFFFF
 _NO_TABLE = 0xFFFFFFFFFFFFFFFF
 _RAW_DATA = 1 << 24
 _EMPTY_XATTRS = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+
+# mksquashfs zstd image of one empty file carrying user.a=1, with bytes_used overstated.
+_XATTR_INDEX_WRONG_LENGTH = (
+    "H4sIAAAAAAACA8soLixmYoABCIuNQZDBgYGRgQXItoDKfIbSa6H0ZSidAKUnQOnlUPo/FOgxaGzV/6sQocvIoNTEyvMhkrlq8f/"
+    "wUGfNVK7pwSzc/8s5FvqxKmzg753wt2HbDdco0QaYWxiR3JTG0oBsOFcDSDoRpMJQAEUDBxBvRTPgIMMoGAWjYBSMglEwCkbBKBg"
+    "Fo2AUjIJRMMIBABFfH6gAEAAA"
+)
+
+
+def bad_xattr_index_image():
+    return gzip.decompress(base64.b64decode(_XATTR_INDEX_WRONG_LENGTH))
 
 
 def _digest(raw: bytes) -> str:
@@ -104,12 +116,14 @@ class _Image:
         self.attrs += data
         return index
 
-    def finish(self, root_ref: int) -> Path:
+    def finish(self, root_ref: int, *, id_count: int = 3) -> Path:
         image = bytearray(96) + self.data
 
-        def table(data: bytes | bytearray) -> int:
+        def table(data: bytes | bytearray, pointers: list[int] | None = None) -> int:
             offset = len(image)
             for position in range(0, len(data), 8192):
+                if pointers is not None:
+                    pointers.append(len(image))
                 block = bytes(data[position : position + 8192])
                 image.extend(_metadata(block, self.compressor, compress=self.compress_metadata))
             return offset
@@ -120,15 +134,18 @@ class _Image:
         frag_index = len(image)
         if self.frags:
             image += struct.pack("<Q", fragment_records)
-        ids = table(struct.pack("<III", 0, 503, 720))
+        id_pointers = []
+        table(struct.pack("<III", 0, 503, 720) + bytes(4 * (id_count - 3)), id_pointers)
         id_index = len(image)
-        image += struct.pack("<Q", ids)
+        image += struct.pack(f"<{len(id_pointers)}Q", *id_pointers)
         xattr_index = _NO_TABLE
         if self.attrs:
             start = table(self.attrs)
-            attr_ids = table(self.attr_ids)
+            xattr_pointers = []
+            table(self.attr_ids, xattr_pointers)
             xattr_index = len(image)
-            image += struct.pack("<QIIQ", start, len(self.attr_ids) // 16, 0, attr_ids)
+            image += struct.pack("<QII", start, len(self.attr_ids) // 16, 0)
+            image += struct.pack(f"<{len(xattr_pointers)}Q", *xattr_pointers)
         image[:96] = struct.pack(
             "<5I6H8Q",
             0x73717368,
@@ -139,7 +156,7 @@ class _Image:
             self.compressor,
             12,
             0,
-            3,
+            id_count,
             4,
             0,
             root_ref,
@@ -427,6 +444,62 @@ def test_reject_unsupported_compression_and_truncated_superblock(tmp_path):
     path.write_bytes(b"hsqs")
     with pytest.raises(squashfs.InspectionError, match="outside its table or payload"):
         squashfs.inspect_layer(path)
+
+
+def test_real_xattr_index_must_end_at_bytes_used(tmp_path):
+    invalid = bad_xattr_index_image()
+    path = tmp_path / "xattr-index-length.sqfs"
+    path.write_bytes(invalid)
+    with pytest.raises(squashfs.InspectionError, match="index table length"):
+        squashfs.inspect_root(path)
+    image = bytearray(invalid)
+    struct.pack_into("<Q", image, 40, 235)
+    path.write_bytes(image)
+    assert squashfs.inspect_layer(path).complete
+
+
+@pytest.mark.parametrize("with_xattrs", [False, True])
+def test_id_index_must_end_at_the_next_table(tmp_path, with_xattrs):
+    maker = _Image(tmp_path / "id-index-length.sqfs", compress_metadata=False)
+    if with_xattrs:
+        maker.xattrs([(0, b"a", b"1")])
+    root, _, _ = maker.directory([])
+    path = maker.finish(root)
+    assert squashfs.inspect_root(path)[1:3] == (0, 0)
+    image = bytearray(path.read_bytes())
+    if with_xattrs:
+        (xattr_table,) = struct.unpack_from("<Q", image, 56)
+        (xattr_start,) = struct.unpack_from("<Q", image, xattr_table)
+        struct.pack_into("<Q", image, xattr_table, xattr_start + 1)
+    else:
+        struct.pack_into("<Q", image, 40, len(image) + 1)
+        image.append(0)
+    path.write_bytes(image)
+    with pytest.raises(squashfs.InspectionError, match="index table length"):
+        squashfs.inspect_root(path)
+
+
+@pytest.mark.parametrize("table", ["id", "xattr"])
+@pytest.mark.parametrize("violation", ["repeated", "decreasing", "gap", "table-start"])
+def test_every_index_pointer_must_fit_the_metadata_sequence(tmp_path, table, violation):
+    maker = _Image(tmp_path / "index-pointers.sqfs", compress_metadata=False)
+    if table == "xattr":
+        for _ in range(1025):
+            maker.xattrs([(0, b"a", b"1")])
+    root, _, _ = maker.directory([])
+    path = maker.finish(root, id_count=4097 if table == "id" else 3)
+    assert squashfs.inspect_layer(path).complete
+
+    image = bytearray(path.read_bytes())
+    (start,) = struct.unpack_from("<Q", image, 48 if table == "id" else 56)
+    index = start if table == "id" else start + 16
+    _, previous, last = struct.unpack_from("<QQQ", image, index)
+    assert last - previous == 8194
+    bad = {"repeated": previous, "decreasing": previous - 1, "gap": last + 1, "table-start": start}
+    struct.pack_into("<Q", image, index + 16, bad[violation])
+    path.write_bytes(image)
+    with pytest.raises(squashfs.InspectionError, match="index pointer"):
+        squashfs.inspect_root(path)
 
 
 def test_mksquashfs_metadata_crosses_blocks(tmp_path):

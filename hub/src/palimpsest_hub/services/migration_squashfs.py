@@ -23,7 +23,7 @@ from pathlib import Path
 import zstandard
 from palimpsest_local.base_migration import Entry, MigrationInputError, report_digest
 
-READER_VERSION = "palimpsest.squashfs-layer-listing.v1"
+READER_VERSION = "palimpsest.squashfs-layer-listing.v2"
 
 _SUPER = struct.Struct("<5I6H8Q")
 _MAGIC = 0x73717368
@@ -40,9 +40,10 @@ _MAX_SECONDS = 30
 _MAX_READ_BYTES = 2 << 30
 _MAX_EXPANDED_BYTES = 2 << 30
 _MAX_CONTENT_BYTES = 2 << 30
-_MAX_ENTRIES = 250_000
+_MAX_ENTRIES = 250_000  # Secondary cap; the listing budget is normally exhausted first.
 _MAX_ROOT_NAMES = 250_000  # Root admission must rule out a legacy opaque marker.
 _MAX_PATH_BYTES = 4096
+# Charged per visited path at 256 + 4 * UTF-8 bytes (about 116,000 paths at 8 bytes each).
 _MAX_LIST_BYTES = 32 << 20
 _MAX_DEPTH = 64
 _MAX_XATTRS_PER_INODE = 1024
@@ -195,11 +196,12 @@ class _Reader:
             if not id_table < xattr_table < used or flags & (1 << 9):
                 raise InspectionError("invalid SquashFS xattr table")
             xattr_start, count, _ = struct.unpack("<QII", self.read(xattr_table, 16, used))
-            self.xattr_index = self.index(xattr_table + 16, count, 16, xattr_start, used)
+            self.xattr_index = self.index(xattr_table, count, 16, xattr_start, used, exact=True, header_size=16)
             if not id_table < xattr_start < self.xattr_index.data_start < xattr_table:
                 raise InspectionError("invalid SquashFS xattr boundaries")
             self.xattr_start = after_ids = xattr_start
-        self.ids = self.index(id_table, ids, 4, self.directory_table, after_ids)
+        # With xattrs, the ID index ends at the xattr metadata, not at the later xattr header.
+        self.ids = self.index(id_table, ids, 4, self.directory_table, after_ids, exact=True)
         boundary = self.ids.data_start
         if bool(flags & (1 << 7)) != (export_table != _NO_TABLE):
             raise InspectionError("invalid SquashFS export table")
@@ -280,13 +282,32 @@ class _Reader:
             self._blocks.popitem(last=False)
         return value
 
-    def index(self, start: int, count: int, width: int, lower: int, upper: int) -> _Index:
-        blocks = (count * width + _META_BYTES - 1) // _META_BYTES
-        if not count or not lower <= start or start + blocks * 8 > upper:
-            raise InspectionError("invalid SquashFS index table")
-        (first,) = struct.unpack("<Q", self.read(start, 8, upper))
-        if not lower <= first < start:
+    def index(
+        self,
+        table_start: int,
+        count: int,
+        width: int,
+        lower: int,
+        upper: int,
+        *,
+        exact: bool = False,
+        header_size: int = 0,
+    ) -> _Index:
+        start = table_start + header_size
+        size = ((count * width + _META_BYTES - 1) // _META_BYTES) * 8
+        end = start + size
+        if not count or not lower <= table_start or end > upper or (exact and end != upper):
+            raise InspectionError("invalid SquashFS index table length")
+        (first,) = struct.unpack("<Q", self.read(start, 8, end))
+        if not lower <= first < table_start:
             raise InspectionError("invalid SquashFS index pointer")
+        previous = first
+        for offset in range(start + 8, end, _META_BYTES):
+            raw = self.read(offset, min(_META_BYTES, end - offset), end)
+            for (pointer,) in struct.iter_unpack("<Q", raw):
+                if not 0 < pointer - previous <= _META_BYTES + 2 or pointer >= table_start:
+                    raise InspectionError("invalid SquashFS index pointer")
+                previous = pointer
         return _Index(start, first, count, width)
 
     def indexed(self, table: _Index, index: int, layout: str) -> tuple:

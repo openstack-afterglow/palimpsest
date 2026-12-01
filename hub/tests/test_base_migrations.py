@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_image_jobs import HUMAN, digest, publication_manifest, publish_manifest, upload_publication_payload
 from test_image_jobs import images as images_fixture  # noqa: F401 — imported pytest fixture
-from test_migration_squashfs import _Image
+from test_migration_squashfs import _Image, bad_xattr_index_image
 
 from palimpsest_hub.api import base_migrations as api
 from palimpsest_hub.api import hub as hub_api
@@ -374,6 +374,32 @@ async def test_managed_only_membership_does_not_authorize_payload_reuse(migratio
     assert (await upload_publication_payload(migration, payload)).status_code == 200
     independent = await publish_manifest(migration, publication_manifest(payload), visibility="internal")
     assert independent.status_code == 201, independent.text
+
+
+async def test_invalid_squashfs_index_is_a_hard_root_refusal(migration, tmp_path):
+    inputs, _ = await candidates(migration, tmp_path)
+    invalid = await publish(migration, "invalid-index", bad_xattr_index_image())
+    response = await check(migration, (*inputs[:2], invalid))
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "Invalid stored SquashFS structure or root metadata"
+
+
+async def test_reader_revision_requires_fresh_preview_but_preserves_registered_report(migration, tmp_path, monkeypatch):
+    inputs, _ = await candidates(migration, tmp_path)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(migration_inspection, "READER_VERSION", "palimpsest.squashfs-layer-listing.v1:worker-v1")
+        previous = await check(migration, inputs)
+        assert previous.status_code == 200, previous.text
+        previous = previous.json()
+        published = await register(migration, previous)
+        assert published.status_code == 201, published.text
+
+    url = f"/v1/base-migrations/{previous['id']}"
+    assert (await migration.client.get(url, headers=HUMAN)).json() == previous
+    assert (await register(migration, previous)).status_code == 409
+    current = await check(migration, inputs)
+    assert current.status_code == 200, current.text
+    assert current.json()["id"] != previous["id"]
 
 
 async def test_root_admission_and_unclassified_managed_record_fail_closed(migration, tmp_path):

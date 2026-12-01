@@ -45,6 +45,7 @@ from palimpsest_hub.services.worker_leases import run_blocking, sql_mutex
 _ROLES = ("existing_image", "old_base", "new_base")
 _VERDICTS = ("clean", "conflict", "incomplete")
 _POLICY = "amd64-openstack-ubuntu-lts-v1"
+_PREVIOUS_READER = "palimpsest.squashfs-layer-listing.v1:worker-v1"
 _CHECK_TTL = timedelta(minutes=30)
 _BODY_LIMIT = migration_inspection.MAX_OUTPUT + 64 * 1024
 # These are separate from publication and VM quotas, and apply across API replicas.
@@ -105,12 +106,15 @@ def _marker(seal):
     }
 
 
-def _valid_seal(seal):
+def _valid_seal(seal, *, registered=False):
     try:
         report = seal["report"]
         return (
             seal["policy"] == _POLICY
-            and seal["reader"] == migration_inspection.READER_VERSION
+            and (
+                seal["reader"] == migration_inspection.READER_VERSION
+                or (registered and seal["reader"] == _PREVIOUS_READER)
+            )
             and len(seal["pins"]) == len(_ROLES)
             and len(seal["storage_bindings"]) == len(_ROLES)
             and report["schema"] == structure.SCHEMA
@@ -149,7 +153,7 @@ async def _binding(session, image):
         not marked
         or record is None
         or record.manifest_digest != image.manifest_digest
-        or not _valid_seal(record.seal)
+        or not _valid_seal(record.seal, registered=True)
         or metadata["migration"] != _marker(record.seal)
         or {"id": origin.base_id, "digest": origin.base_digest} != record.seal["pins"][2]
     ):
@@ -324,8 +328,8 @@ async def _resolve_inputs(session, actor, pins):
     return rows, images, pair, {"old_base": old_layers, "new_base": new["layers"], "kept": kept}, inherited
 
 
-def _project(check_id, seal):
-    if not _valid_seal(seal):
+def _project(check_id, seal, *, registered=False):
+    if not _valid_seal(seal, registered=registered):
         raise _changed()
     effective = seal["report"]["effective_risk_verdict"]
     return {
@@ -523,7 +527,7 @@ async def get_report(factory, actor, check_id):
         else:
             seal = (await _preview(session, actor, check_id)).seal
         await _read_rows(session, actor, seal["pins"])
-        return _project(check_id, seal)
+        return _project(check_id, seal, registered=record is not None)
 
 
 def _build_combination(images, specs, seal):

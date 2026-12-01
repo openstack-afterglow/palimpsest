@@ -24,6 +24,12 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## SquashFS index validation follow-up
+
+- `services/migration_squashfs.py` checks the exact end of the ID and xattr index arrays and walks all index pointers in bounded reads. It refuses out-of-order pointers, gaps over 8,194 bytes, and pointers that reach the index or xattr header. The ID index ends at `bytes_used` without xattrs, or at the xattr metadata stream before its header. `services/base_migrations.py` requires a fresh reader-v2 preview for new registration; already-registered reader-v1 reports and exact replay remain readable. Previously registered images were not retrospectively validated.
+- `test_migration_squashfs.py` covers the one-file mksquashfs fixture with excess `bytes_used`, exact ID index lengths, and multiple pointers with inclusive gap bounds. `test_base_migrations.py` asserts the 422 root refusal and preview cutover. Local verification: SquashFS reader (39, including real mksquashfs 4.7.5 fixture), base migrations (30), layer compositions (16); Ruff lint and format on four files and the test lane manifest passed. No kernel mount or deployed Hub was run.
+- The 32 MiB listing budget is unchanged. At eight UTF-8 bytes per path it runs out after roughly 116,000 entries, before the independent 250,000-entry ceiling; longer paths reduce coverage. Migration reports incomplete evidence; composition refuses an incomplete listing. Root-only admission has separate bounds.
+
 ## Hub security re-review follow-up
 
 - `services/git_context.py` rejects both `[!` and `[^` bracket forms and backslash escapes rather than applying a different ignore rule than Docker. The install guide, CLI usage, devcontainer guide and architecture now say Git disallows all symlinks and submodule entries before checkout; supported internal symlinks in prepared context uploads are unaffected.
