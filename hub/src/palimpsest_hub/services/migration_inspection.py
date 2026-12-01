@@ -5,10 +5,12 @@ import os
 import resource
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
 from palimpsest_local import base_migration as structure
+from palimpsest_local import layer_composition as composition
 
 from palimpsest_hub.services.migration_squashfs import READER_VERSION as SQUASHFS_VERSION
 from palimpsest_hub.services.migration_squashfs import InspectionError, inspect_layer, inspect_root
@@ -35,7 +37,68 @@ def _limit():
         resource.setrlimit(resource.RLIMIT_AS, (_MAX_MEMORY, _MAX_MEMORY))
 
 
+def composition_report(spec, listings=None):
+    def base_identity(item):
+        return composition.BaseIdentity(
+            **{**item, "audience": composition.Audience(**item["audience"])},
+        )
+
+    base = base_identity(spec["base"])
+    records = {
+        digest: composition.LayerRecord(
+            **{**record, "audience": composition.Audience(**record["audience"]), "base": base_identity(record["base"])}
+        )
+        for digest, record in spec["records"].items()
+    }
+    for digest, entries in (listings or {}).items():
+        records[digest] = replace(records[digest], listing=entries, lister_available=True)
+    report = composition.check(
+        base,
+        spec["ordered"],
+        records,
+        set(records) | {base.digest},
+        source_audiences=[composition.Audience(**item) for item in spec["audiences"]],
+    )
+    digest = report.digest
+    return {
+        "report": json.loads(report.canonical_json()),
+        "report_digest": digest,
+        "acknowledgement_digest": (
+            composition.acknowledgement_digest(report.ordered_digests, digest)
+            if report.verdict == "acknowledgement-required"
+            else None
+        ),
+    }
+
+
+def _composition_worker(scratch, mode, spec):
+    if mode == "composition-root":
+        roots = {
+            digest: inspect_root(scratch / digest[7:])
+            for digest in dict.fromkeys((*spec["base_layers"], *spec["ordered"]))
+        }
+        top = roots[spec["base_layers"][-1]]
+        if any(roots[digest] != top for digest in spec["ordered"]):
+            raise InspectionRefused("Composition layer root metadata differs from the effective base root")
+        return {"root_admitted": True}
+    listings = {}
+    entries = 0
+    for digest in dict.fromkeys(spec["ordered"]):
+        if digest not in spec["records"]:
+            continue
+        result = inspect_layer(scratch / digest[7:])
+        entries += len(result.entries)
+        if entries > _MAX_OCCURRENCE_ENTRIES:
+            break
+        if result.complete:
+            listings[digest] = result.entries
+    return composition_report(spec, listings)
+
+
 def _worker(scratch, mode, specs):
+    if mode in ("composition-root", "composition-entries"):
+        return _composition_worker(scratch, mode, specs)
+
     def payload(item):
         return scratch / item["digest"][7:]
 
@@ -141,6 +204,12 @@ def _run(scratch, specs, mode, deadline):
             return json.loads(output.read(MAX_OUTPUT + 1))
         except (ValueError, RecursionError):
             return None
+
+
+def inspect_composition(scratch, spec, deadline):
+    if _run(scratch, spec, "composition-root", min(deadline, monotonic() + 15)) != {"root_admitted": True}:
+        raise InspectionRefused("Required composition root evidence is unavailable")
+    return _run(scratch, spec, "composition-entries", deadline)
 
 
 def inspect_payloads(scratch, specs, deadline):

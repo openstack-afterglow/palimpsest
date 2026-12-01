@@ -425,6 +425,8 @@ def check(
     ordered_digests: Sequence[str],
     store: Mapping[str, LayerRecord],
     readable_digests: Set[str],
+    *,
+    source_audiences: Sequence[Audience] = (),
 ) -> CompositionReport:
     """Evaluate trusted store records and a caller's explicit read grants.
 
@@ -451,6 +453,9 @@ def check(
         if base.audience is None or not audience.include(base.audience):
             findings.add("refusal", "base-visibility-undeclared")
             audience.complete = False
+    for source in source_audiences:
+        if not audience.include(source):
+            findings.add("refusal", "visibility-undeclared")
     positions: dict[str, int] = {}
     for index, digest in enumerate(ordered):
         positions.setdefault(digest, index)

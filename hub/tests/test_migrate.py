@@ -11,7 +11,7 @@ from palimpsest_hub.git_models import GitContext, GitCredential, GitLink
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob, PalimpsestHubImageQuotaTier
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migrate import MigrationError, migrate
-from palimpsest_hub.migration_models import MIGRATION_TABLES, ORIGIN_TABLE
+from palimpsest_hub.migration_models import COMPOSITION_TABLES, MIGRATION_TABLES, ORIGIN_TABLE
 from palimpsest_hub.models import (
     Base,
     PalimpsestHubBuild,
@@ -334,7 +334,7 @@ async def test_migrate_copies_source_closure_rows_or_rejects_incoherent_ones(tmp
         async with source.begin() as connection:
             await connection.run_sync(
                 lambda sync: Base.metadata.drop_all(
-                    sync, tables=[Base.metadata.tables[name] for name in MIGRATION_TABLES]
+                    sync, tables=[Base.metadata.tables[name] for name in MIGRATION_TABLES | COMPOSITION_TABLES]
                 )
             )
             await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), [image])

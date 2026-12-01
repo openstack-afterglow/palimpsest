@@ -296,12 +296,14 @@ Compatibility is reported per stage, and a stage that nothing evaluated is `unve
 | Stage | What it covers | Evidence in the product today |
 |---|---|---|
 | `structure` | parent chain, digests, artifact kinds, base binding, declared architecture | recorded metadata (`layer impact`): `failed` for another kind or architecture or a replacement that descends from the replaced layer; `unverified` when a base or chain cannot be compared |
-| `filesystem` | path collisions, overwrites, whiteouts and opaque directories between a base and kept layers | the base-migration structure check exists as a pure comparison; nothing produces its input yet, so real plans report `unverified` |
+| `filesystem` | path collisions, overwrites, whiteouts and opaque directories | Local `layer impact` has no stored listing. Hub base migrations compare kept layers to bases; Hub compositions compare the selected layers to one another using verified stored listings. |
 | `distribution_abi` | distribution release, libc and library ABI, package dependencies | none; always `unverified` |
 | `kernel_device` | guest kernel, drivers, devices, GPU | none; always `unverified` |
 | `smoke_test` | an actual run of the combination | none recorded; always `unverified` |
 
 There is no overall "compatible" result. A passed stage does not establish the stages after it. Layers are ordered changesets: a later layer may overwrite or delete paths of an earlier one, so overlapping paths are reported by the filesystem stage as findings to acknowledge, not forbidden. Existing VMs and writable data are never updated or migrated by any of this.
+
+Managed composition requires a recorded shared amd64 Ubuntu base and complete selected layer ancestry. It refuses incompatible declarations, ancestor-after-descendant order, protected identity restoration, and unverified listings. Filesystem findings do not grant any authority, and package-state acknowledgement accepts overwrite or deletion, not a package database merge. The publication and operator-native start or resume each require their own explicit decision. [Composition workflow](cli/workflows.md#compose-a-published-oci-root-with-selected-layers)
 
 ---
 

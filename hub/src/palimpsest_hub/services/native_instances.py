@@ -307,9 +307,10 @@ def _retained_candidate(row, run):
 
 
 async def _projection_for_actor(factory, row, actor, *, resume_request_id=None):
-    migration = None
-    snapshot = row.spec_json["published"].get("migration")
-    if snapshot is not None:
+    published = row.spec_json["published"]
+    snapshots = {key: published[key] for key in ("migration", "composition") if key in published}
+    authorized = {}
+    if snapshots:
         from palimpsest_hub.services.published_images import resolve_image
 
         # Native instance ownership does not confer continuing access to the
@@ -320,12 +321,12 @@ async def _projection_for_actor(factory, row, actor, *, resume_request_id=None):
             if error.status_code not in (403, 404, 409):
                 raise
         else:
-            if fresh["manifest_digest"] == row.manifest_digest and fresh.get("migration") == snapshot:
-                migration = snapshot
-    return projection(row, migration=migration, resume_request_id=resume_request_id)
+            if fresh["manifest_digest"] == row.manifest_digest:
+                authorized = {key: value for key, value in snapshots.items() if fresh.get(key) == value}
+    return projection(row, **authorized, resume_request_id=resume_request_id)
 
 
-def projection(row, *, migration=None, resume_request_id=None):
+def projection(row, *, migration=None, composition=None, resume_request_id=None):
     run = _journal(row.journal_json).get("run") or {}
     result = _result_projection(run.get("verified_result"))
     response = {
@@ -349,10 +350,11 @@ def projection(row, *, migration=None, resume_request_id=None):
         "updated_at": row.updated_at,
         "semantics": "bounded-command-then-idle-pid1; not long-lived readiness or attestation",
     }
-    if migration is not None:
-        response["migration"] = migration
-    elif row.spec_json["published"].get("migration") is not None:
-        response["resume_eligible"] = False
+    for key, summary in (("migration", migration), ("composition", composition)):
+        if summary is not None:
+            response[key] = summary
+        elif row.spec_json["published"].get(key) is not None:
+            response["resume_eligible"] = False
     if resume_request_id is not None:
         response["resume_request_id"] = resume_request_id
     return response
@@ -877,7 +879,7 @@ async def _run(factory, actor, conn, profile, row, settings, deleting=False, *, 
             await fresh_instance_controller(actor, conn, row)
         else:
             current = await fresh_writer(actor, conn)
-            if "migration_launch" in spec:
+            if "migration_launch" in spec or "composition" in spec["published"]:
                 await verify_selected(current)
 
     def check_actor():
@@ -1068,9 +1070,10 @@ async def _admit_source(factory, store, settings, actor, conn, profile, request,
 
 async def _admit_launch(session, store, actor, published, request, *, action, instance_id, prepared):
     from palimpsest_hub.services.base_migrations import admit_launch
+    from palimpsest_hub.services.layer_compositions import admit_launch as admit_composition
 
     decision = await admit_launch(
-        session, store, actor, published, request, action=action, instance_id=instance_id, prepared=prepared
+        session, store, actor, published, request, action=action, instance_id=instance_id, prepared=prepared[0]
     )
     summary = published.get("migration")
     if (decision is None and summary is not None) or (
@@ -1079,11 +1082,15 @@ async def _admit_launch(session, store, actor, published, request, *, action, in
         raise HTTPException(409, "Native migration report binding changed; HOLD")
     if request.get("restart_policy") == "unless-stopped":
         raise HTTPException(409, "Native execution does not support automatic workload restart")
+    await admit_composition(
+        session, store, actor, published, request, action=action, instance_id=instance_id, prepared=prepared[1]
+    )
     return decision
 
 
 async def create(factory, store, settings, actor, conn, request, *, background=None):
     from palimpsest_hub.services.base_migrations import prepare_launch
+    from palimpsest_hub.services.layer_compositions import prepare_launch as prepare_composition
 
     project, user = package_target_project_id(actor), actor["user_id"]
     _scope(actor, conn, {"project_id": project, "user_id": user})
@@ -1094,7 +1101,10 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
             return await _projection_for_actor(factory, existing, actor)
     profile = _profile(settings, request["profile"])
     published, approval_digest = await _admit_source(factory, store, settings, actor, conn, profile, request)
-    prepared = await prepare_launch(factory, store, actor, published)
+    prepared = (
+        await prepare_launch(factory, store, actor, published),
+        await prepare_composition(factory, store, actor, published),
+    )
     environment = _environment(profile)
     async with sql_mutex(factory, _ADMISSION_MUTEX) as session:
         existing = await _create_replay(session, project, user, request_id, fingerprint)
@@ -1146,12 +1156,13 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
         session.expunge(row)
     if background is not None:
         _schedule(background, factory, settings, actor, profile, row)
-        return projection(row, migration=published.get("migration"))
+        return projection(row, migration=published.get("migration"), composition=published.get("composition"))
     return await _run(factory, actor, conn, profile, row, settings)
 
 
 async def resume(factory, store, settings, actor, conn, identity, request, *, background=None):
     from palimpsest_hub.services.base_migrations import prepare_launch
+    from palimpsest_hub.services.layer_compositions import prepare_launch as prepare_composition
 
     request_id, fingerprint = request["request_id"], _digest(request)
     async with factory() as session:
@@ -1176,7 +1187,10 @@ async def resume(factory, store, settings, actor, conn, identity, request, *, ba
         or published["manifest_digest"] != row.manifest_digest
     ):
         raise HTTPException(409, "Native retained publication or original grant changed; HOLD")
-    prepared = await prepare_launch(factory, store, actor, published)
+    prepared = (
+        await prepare_launch(factory, store, actor, published),
+        await prepare_composition(factory, store, actor, published),
+    )
     async with sql_mutex(factory, _ADMISSION_MUTEX) as session:
         current = await _owned(session, identity, actor)
         if await _resume_replay(session, current, request_id, fingerprint) is not None:
@@ -1216,7 +1230,12 @@ async def resume(factory, store, settings, actor, conn, identity, request, *, ba
         session.expunge(intent)
     if background is not None:
         _schedule(background, factory, settings, actor, profile, current, resume_intent=intent)
-        return projection(current, migration=published.get("migration"), resume_request_id=request_id)
+        return projection(
+            current,
+            migration=published.get("migration"),
+            composition=published.get("composition"),
+            resume_request_id=request_id,
+        )
     result = await _run(factory, actor, conn, profile, current, settings, resume_intent=intent)
     return {**result, "resume_request_id": request_id}
 

@@ -3751,6 +3751,12 @@ def test_cli_instance_lifecycle_completion_candidates():
     assert completion.resolve_candidates(parser, ["instance", "create", "--lifecycle", ""]) == ["dev", "service"]
     assert completion.resolve_candidates(parser, ["instance", "create", "--restart", ""]) == ["no", "unless-stopped"]
     assert set(completion.resolve_candidates(parser, ["image", "migrate", ""])) >= {"check", "register", "report"}
+    assert set(completion.resolve_candidates(parser, ["image", "compose", ""])) >= {"check", "create"}
+    assert "--layer" in completion.resolve_candidates(parser, ["image", "compose", "check", "--"])
+    for operation in ("native-create", "native-resume"):
+        assert "--composition-acknowledgement-digest" in completion.resolve_candidates(
+            parser, ["instance", operation, "--"]
+        )
 
 
 _MIGRATION_ACK = "--yes-i-understand-the-risk"
@@ -3798,6 +3804,181 @@ _NATIVE_CREATE = [
     '["/bin/app", "--serve"]',
 ]
 _NATIVE_RESUME = ["instance", "native-resume", _INSTANCE_ID]
+
+_COMPOSITION_ACK_FLAG = "--composition-acknowledgement-digest"
+_COMPOSITION_REPORT_DIGEST = "sha256:" + "e" * 64
+_COMPOSITION_ACK_DIGEST = "sha256:" + "f" * 64
+_COMPOSITION_BASE = {"id": _INSTANCE_IMAGE, "digest": "sha256:" + "a" * 64}
+_COMPOSITION_LAYERS = [
+    {"id": _INSTANCE_VOLUME, "digest": "sha256:" + "b" * 64, "layer_digest": "sha256:" + "d" * 64},
+    {"id": _INSTANCE_NETWORK, "digest": "sha256:" + "c" * 64, "layer_digest": "sha256:" + "b" * 64},
+]
+_COMPOSITION_BASE_ARGS = [
+    "--base-id",
+    _COMPOSITION_BASE["id"],
+    "--base-manifest-digest",
+    _COMPOSITION_BASE["digest"],
+]
+_COMPOSITION_INPUT_ARGS = [
+    *_COMPOSITION_BASE_ARGS,
+    *(arg for layer in _COMPOSITION_LAYERS for arg in ("--layer", layer["id"], layer["digest"], layer["layer_digest"])),
+]
+_COMPOSITION_CREATE_ARGS = [
+    "image",
+    "compose",
+    "create",
+    *_COMPOSITION_INPUT_ARGS,
+    "--name",
+    "composed",
+    "--report-digest",
+    _COMPOSITION_REPORT_DIGEST,
+]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "acknowledgement"),
+    [("clean", None), ("refused", None), ("acknowledgement-required", _COMPOSITION_ACK_DIGEST)],
+)
+def test_cli_composition_check_posts_ordered_pins_and_preserves_report(monkeypatch, capsys, verdict, acknowledgement):
+    observed = []
+    report = {
+        "verdict": verdict,
+        "ordered_digests": [layer["layer_digest"] for layer in _COMPOSITION_LAYERS],
+        "stages": {"smoke_test": "unverified"},
+        "findings": [{"code": "path-conflict", "path": "etc/example"}] if acknowledgement else [],
+    }
+    response = {
+        "report": report,
+        "report_digest": _COMPOSITION_REPORT_DIGEST,
+        "acknowledgement_digest": acknowledgement,
+    }
+
+    def request(self, method, path, body):
+        observed.append((self._project_id, method, path, body))
+        return response
+
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    monkeypatch.setattr("palimpsest_local.cloud_cli.hub_credentials", lambda name: ("cloud-token", "p" * 32))
+    prefix = ["--url", "https://hub.example", "--cloud", "mycloud"]
+    assert cli.main([*prefix, "image", "compose", "check", *_COMPOSITION_INPUT_ARGS]) == 0
+    assert observed == [
+        ("p" * 32, "POST", "/layer-compositions/check", {"base": _COMPOSITION_BASE, "layers": _COMPOSITION_LAYERS}),
+    ]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert f"Composition verdict: {verdict}" in captured.err
+    assert f"Report digest: {_COMPOSITION_REPORT_DIGEST}" in captured.err
+    assert "does not verify ABI, kernel/device, or runtime compatibility" in captured.err
+    if acknowledgement is None:
+        assert "Acknowledgement digest:" not in captured.err
+    else:
+        assert f"Acknowledgement digest: {acknowledgement}" in captured.err
+
+
+@pytest.mark.parametrize("acknowledgement", [None, _COMPOSITION_ACK_DIGEST])
+def test_cli_composition_create_posts_only_explicit_review_binding(monkeypatch, capsys, acknowledgement):
+    observed = []
+    response = {
+        "id": _INSTANCE_ID,
+        "manifest_digest": "sha256:" + "0" * 64,
+        "visibility": "internal",
+        "composition": {
+            "verdict": "clean" if acknowledgement is None else "acknowledgement-required",
+            "ordered_digests": [layer["layer_digest"] for layer in _COMPOSITION_LAYERS],
+            "report_digest": _COMPOSITION_REPORT_DIGEST,
+            "acknowledgement_digest": acknowledgement,
+        },
+    }
+
+    def request(self, method, path, body):
+        observed.append((method, path, body))
+        return response
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    argv = [*_COMPOSITION_CREATE_ARGS, "--request-id", _REQUEST_ID]
+    expected = {
+        "base": _COMPOSITION_BASE,
+        "layers": _COMPOSITION_LAYERS,
+        "name": "composed",
+        "report_digest": _COMPOSITION_REPORT_DIGEST,
+        "request_id": _REQUEST_ID,
+    }
+    if acknowledgement is not None:
+        argv.extend(("--acknowledgement-digest", acknowledgement))
+        expected["acknowledgement_digest"] = acknowledgement
+    assert cli.main(argv) == 0
+    assert observed == [("POST", "/layer-compositions", expected)]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert f"Request ID: {_REQUEST_ID}" in captured.err
+    assert f"New publication: {_INSTANCE_ID} ({response['manifest_digest']})" in captured.err
+
+
+def test_cli_composition_create_refusal_does_not_preview_or_retry_with_consent(monkeypatch, capsys):
+    calls = []
+
+    def request(self, method, path, body):
+        calls.append((method, path, body))
+        raise cli.HubError("HTTP 409: composition acknowledgement is required")
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert cli.main(_COMPOSITION_CREATE_ARGS) == 1
+    [(method, path, body)] = calls
+    assert (method, path) == ("POST", "/layer-compositions")
+    assert "acknowledgement_digest" not in body
+    assert uuid.UUID(body["request_id"]).version == 4
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert f"Request ID: {body['request_id']}" in captured.err
+    assert "composition acknowledgement is required" in captured.err
+
+
+def test_cli_composition_create_preserves_publication_when_summary_is_missing(monkeypatch, capsys):
+    response = {"id": _INSTANCE_ID, "manifest_digest": "sha256:" + "0" * 64}
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path, body: response)
+    assert cli.main(_COMPOSITION_CREATE_ARGS) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert "Hub composition response omitted required evidence" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("argv", "exit_code"),
+    [
+        (["image", "compose", "check", *_COMPOSITION_BASE_ARGS], 2),
+        (["image", "compose", "check", *_COMPOSITION_INPUT_ARGS[:-1]], 2),
+        (["image", "compose", "check", *_COMPOSITION_INPUT_ARGS[:-1], "not-a-digest"], 1),
+        (_COMPOSITION_CREATE_ARGS[:-2], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--acknowledgement-digest", "not-a-digest"], 1),
+        ([*_COMPOSITION_CREATE_ARGS, "--ack", _COMPOSITION_ACK_DIGEST], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--yes"], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--visibility", "public"], 2),
+        ([*_NATIVE_CREATE, _COMPOSITION_ACK_FLAG, "not-a-digest"], 1),
+        ([*_NATIVE_RESUME, "--acknowledgement-digest", _COMPOSITION_ACK_DIGEST], 2),
+        ([*_instance_create_argv(), _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST], 2),
+        (["instance", "resume", _INSTANCE_ID, _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST], 2),
+    ],
+)
+def test_cli_composition_invalid_inputs_fail_before_hub(monkeypatch, argv, exit_code):
+    monkeypatch.setattr(
+        cli, "hub_client", lambda *_: pytest.fail("invalid composition arguments reached Hub credentials")
+    )
+    assert cli.main(argv) == exit_code
+
+
+@pytest.mark.parametrize("argv", [_NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_native_composition_acknowledgement_never_substitutes_for_migration(monkeypatch, argv):
+    observed = []
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path, body: observed.append(body) or {})
+    assert cli.main([*argv, _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST]) == 0
+    [request] = observed
+    assert request["composition_acknowledgement_digest"] == _COMPOSITION_ACK_DIGEST
+    assert "report_digest" not in request
+    assert "acknowledge_compatibility_risk" not in request
 
 
 def _migration_details(**overrides):
@@ -3936,13 +4117,22 @@ def test_cli_native_create_and_resume_post_exact_operator_bound_requests(monkeyp
     monkeypatch.setattr("palimpsest_local.cloud_cli.hub_credentials", lambda name: ("cloud-token", "p" * 32))
     monkeypatch.delenv("PALIMPSEST_TOKEN", raising=False)
     prefix = ["--url", "https://hub.example", "--cloud", "mycloud"]
-    risk = ["--request-id", _REQUEST_ID, "--report-digest", _MIGRATION_DIGEST, _MIGRATION_ACK]
+    risk = [
+        "--request-id",
+        _REQUEST_ID,
+        "--report-digest",
+        _MIGRATION_DIGEST,
+        _MIGRATION_ACK,
+        _COMPOSITION_ACK_FLAG,
+        _COMPOSITION_ACK_DIGEST,
+    ]
     assert cli.main([*prefix, *_NATIVE_CREATE, *risk, "--phase", "gpu", "--no-keep", "--restart-policy", "no"]) == 0
     assert cli.main([*prefix, *_NATIVE_RESUME, *risk, "--restart-policy", "no"]) == 0
     binding = {
         "request_id": _REQUEST_ID,
         "report_digest": _MIGRATION_DIGEST,
         "acknowledge_compatibility_risk": True,
+        "composition_acknowledgement_digest": _COMPOSITION_ACK_DIGEST,
         "restart_policy": "no",
     }
     assert received == [
@@ -3993,6 +4183,7 @@ def test_cli_migration_operations_generate_new_request_ids_without_implicit_ackn
         assert uuid.UUID(request_id).version == 4
         assert f"Request ID: {request_id}" in captured.err
     assert all("acknowledge_compatibility_risk" not in body for body in received)
+    assert all("composition_acknowledgement_digest" not in body for body in received)
     if argv == _NATIVE_RESUME:
         assert all(set(body) == {"request_id"} for body in received)
 

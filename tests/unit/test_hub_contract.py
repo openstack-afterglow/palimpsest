@@ -283,6 +283,61 @@ class _Response:
         return False
 
 
+@pytest.mark.parametrize(
+    ("operation", "suffix"),
+    [("check_layer_composition", "/check"), ("create_layer_composition", "")],
+)
+def test_layer_composition_sdk_posts_exact_ordered_request(monkeypatch, operation, suffix):
+    client = HubClient("https://hub.example", "original-token")
+    pins = {
+        "base": {"id": "11111111-1111-4111-8111-111111111111", "digest": "sha256:" + "a" * 64},
+        "layers": [
+            {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "digest": "sha256:" + "b" * 64,
+                "layer_digest": "sha256:" + "e" * 64,
+            },
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "digest": "sha256:" + "c" * 64,
+                "layer_digest": "sha256:" + "d" * 64,
+            },
+        ],
+    }
+    report_digest = "sha256:" + "f" * 64
+    acknowledgement_digest = "sha256:" + "0" * 64
+    response = {
+        "report": {"verdict": "acknowledgement-required"},
+        "report_digest": report_digest,
+        "acknowledgement_digest": acknowledgement_digest,
+    }
+    if not suffix:
+        pins.update(
+            request_id="44444444-4444-4444-8444-444444444444",
+            name="composed",
+            report_digest=report_digest,
+            acknowledgement_digest=acknowledgement_digest,
+        )
+        response = {
+            "id": "55555555-5555-4555-8555-555555555555",
+            "composition": {
+                "verdict": "acknowledgement-required",
+                "ordered_digests": [layer["layer_digest"] for layer in pins["layers"]],
+                "report_digest": report_digest,
+                "acknowledgement_digest": acknowledgement_digest,
+            },
+        }
+    calls = []
+
+    def opened(request, *, timeout):
+        calls.append((request.get_method(), request.full_url, json.loads(request.data)))
+        return _Response(response)
+
+    monkeypatch.setattr(client._opener, "open", opened)
+    assert getattr(client, operation)(pins) == response
+    assert calls == [("POST", "https://hub.example/v1/layer-compositions" + suffix, pins)]
+
+
 def _http_conflict(offset: int) -> HTTPError:
     headers = Message()
     headers["Upload-Offset"] = str(offset)

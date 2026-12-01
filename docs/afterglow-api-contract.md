@@ -117,6 +117,19 @@ Creation also requires name, boot `image_id`, flavor/network IDs, `boot_gib` and
 arrays use argv, not shell text. The console gets provider choices through
 `/instance-options`; its truncated choices are not a full provider inventory.
 
+### Layer composition
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/layer-compositions/check` | Read-only structural and filesystem assessment of an ordered selection. |
+| POST | `/v1/layer-compositions` | Register a new immutable publication from that exact selection and report. |
+
+Both operations accept `base: {id, digest}` and `layers: [{id, digest, layer_digest}, …]` in bottom-to-top order. `id` is a publication UUID, `digest` its full manifest digest, and `layer_digest` a stored SquashFS payload digest in that publication. Check returns `report`, `report_digest`, and nullable `acknowledgement_digest`. Findings carry `severity` and stable `code`, with exact paths and entry kinds when relevant. Treat only `clean` or explicitly acknowledged `acknowledgement-required` as eligible for creation. Malformed, inaccessible, or clearly invalid stored inputs may return a non-2xx error instead of a report.
+
+Create also requires `request_id`, `name`, and `report_digest`. Send `acknowledgement_digest` only with explicit consent to the displayed order and report. The API rechecks both and determines visibility itself. Success returns a published-image projection; its authorized `composition` summary includes the exact selectors, ordered digests, verdict, and acknowledgement binding. The destination must already hold every verified lower: a valid report does not promise that publication can cross storage namespaces or pass current quota.
+
+Use the separately approved native instance lane, not `/v1/instances`, to start or resume a composition. The optional `composition_acknowledgement_digest` field of native create and resume is required for every fresh risky start or resume. It is not a migration acknowledgement and must not be sent automatically when known to the client. Syntax or hard refusal can return 422, unavailable source authority 404, and stale report, missing acknowledgement, or missing destination payload 409. This is not a deployment or guest compatibility claim.
+
 ## Instance state and allowed progression
 
 `status` is the Hub state, not Nova `provider_status`. `provider_phase`,

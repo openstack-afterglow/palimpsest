@@ -27,11 +27,17 @@ class NativeLaunchIntent(BaseModel):
     request_id: UUID
     report_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
     acknowledge_compatibility_risk: bool = Field(default=False, strict=True)
+    composition_acknowledgement_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
     restart_policy: Literal["no", "unless-stopped"] | None = None
 
     def request_body(self):
         # Preserve the pre-migration create fingerprint when new controls are omitted.
-        optional = {"report_digest", "acknowledge_compatibility_risk", "restart_policy"}
+        optional = {
+            "report_digest",
+            "acknowledge_compatibility_risk",
+            "restart_policy",
+            "composition_acknowledgement_digest",
+        }
         return self.model_dump(mode="json", exclude=optional - self.model_fields_set)
 
 

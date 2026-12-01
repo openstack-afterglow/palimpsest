@@ -150,9 +150,9 @@ async def _binding(session, image):
     if origin.kind != "migration":
         if (
             record is not None
-            or origin.kind not in ("ordinary", "legacy", "extension")
+            or origin.kind not in ("ordinary", "legacy", "extension", "composition")
             or (marked and origin.kind != "legacy")
-            or (origin.kind == "extension") != bool(origin.base_id and origin.base_digest)
+            or (origin.kind in ("extension", "composition")) != bool(origin.base_id and origin.base_digest)
         ):
             raise _changed()
         return None
@@ -273,6 +273,11 @@ def _checks():
 async def _resolve_inputs(session, actor, pins):
     rows = await _read_rows(session, actor, pins)
     images = [await published_images.image_value(session, row, internal=True) for row in rows]
+    if any(
+        isinstance(metadata := image["manifest"]["source"].get("metadata"), dict) and "composition" in metadata
+        for image in images
+    ):
+        raise HTTPException(422, "Managed compositions cannot be migrated")
     current, old, new = [image["manifest"] for image in images]
     if any(item["mode"] != "oci-root" for item in (current, old, new)):
         raise HTTPException(422, "Migration requires three oci-root images")

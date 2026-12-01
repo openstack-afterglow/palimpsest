@@ -203,6 +203,18 @@ button.danger:hover { background: #fff1ef; }
   #base-migrations .facts > *, .migration-summary .facts > * { grid-column: 1; }
   #base-migrations .facts dd, .migration-summary .facts dd { margin-block-end: .75rem; }
 }
+.composition-summary, .composition-findings { overflow-wrap: anywhere; }
+.composition-summary .facts { grid-template-columns: minmax(0, 12rem) minmax(0, 1fr); margin: 1rem 0; }
+.composition-findings li, #composition-order li { margin-block-end: 1rem; }
+#composition-order .actions { margin-block-start: .25rem; }
+#composition-order [aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+#layer-compositions .form-grid > * { min-width: 0; }
+#layer-compositions select, #composition-name { font-size: 1rem; }
+@media (max-width: 720px) {
+  .composition-summary .facts { grid-template-columns: 1fr; gap: .25rem; }
+  .composition-summary .facts > * { grid-column: 1; }
+  .composition-summary .facts dd { margin-block-end: .75rem; }
+}
 #instance-list .row-main { flex: 1; overflow-wrap: anywhere; }
 #instance-list details { margin-top: 12px; font-size: 13px; }
 #instance-list summary { cursor: pointer; padding: 8px 0; }

@@ -210,7 +210,7 @@ async def create_schema() -> None:
         instance_models,
         native_models,
     )
-    from palimpsest_hub.migration_models import MIGRATION_TABLES, ORIGIN_TABLE
+    from palimpsest_hub.migration_models import COMPOSITION_TABLES, MIGRATION_TABLES, ORIGIN_TABLE
     from palimpsest_hub.models import Base
 
     async with _engine.begin() as connection:
@@ -223,6 +223,15 @@ async def create_schema() -> None:
         origin = Base.metadata.tables[ORIGIN_TABLE]
         if feature_tables and (ORIGIN_TABLE not in feature_tables or published_images not in existing_tables):
             raise RuntimeError("Incomplete migration schema; recover the drained-writer backup")
+        composition_tables = existing_tables & COMPOSITION_TABLES
+        if (
+            composition_tables
+            and composition_tables != COMPOSITION_TABLES
+            or not composition_tables
+            and ORIGIN_TABLE in feature_tables
+            and await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} WHERE kind = 'composition' LIMIT 1"))
+        ):
+            raise RuntimeError("Incomplete composition schema; recover the drained-writer backup")
         seed_origins = not feature_tables or (
             feature_tables == {ORIGIN_TABLE}
             and not await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} LIMIT 1"))
@@ -248,7 +257,11 @@ async def create_schema() -> None:
                 await connection.run_sync(
                     lambda sync: Base.metadata.create_all(
                         sync,
-                        tables=[table for table in Base.metadata.tables.values() if table.name not in MIGRATION_TABLES],
+                        tables=[
+                            table
+                            for table in Base.metadata.tables.values()
+                            if table.name not in MIGRATION_TABLES | COMPOSITION_TABLES
+                        ],
                     )
                 )
             if ORIGIN_TABLE not in feature_tables:

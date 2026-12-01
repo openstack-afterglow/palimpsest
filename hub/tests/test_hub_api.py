@@ -2114,6 +2114,7 @@ def test_app_assets_http_allowlist_includes_package_console_without_arbitrary_fi
         "hub-playbooks.js",
         "hub-image-jobs.js",
         "hub-base-migrations.js",
+        "hub-layer-compositions.js",
     )
     for asset in (*public_assets, "private.js"):
         (tmp_path / asset).write_text("fixture asset", encoding="utf-8")

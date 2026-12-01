@@ -10,6 +10,7 @@ import stat
 import tempfile
 from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -117,6 +118,10 @@ async def image_reuse_policies(session, row, actor, visibility, *, digest=None):
     if not image_readable(row, actor):
         return None
     await image_value(session, row, internal=True)
+    metadata = row.manifest_json.get("source", {}).get("metadata")
+    if isinstance(metadata, dict) and "composition" in metadata:
+        # Reusing a managed result would strip its provenance and native launch gate.
+        return None
     memberships = (
         await session.scalars(
             select(PalimpsestHubImageMembership).where(PalimpsestHubImageMembership.image_id == row.id)
@@ -500,6 +505,58 @@ def storage_destination(store):
     return destination, {"kind": "manila", "share_id": share, "export": export, "root": "blobs/sha256"}
 
 
+def _registration_destination(store, actor, visibility, *, create=True):
+    destination, binding = storage_destination(store)
+    if binding["kind"] != "manila":
+        return destination, binding
+    try:
+        from palimpsest_hub.services.ceph_scoped_store import scoped_destination
+
+        settings = get_settings()
+        scoped = scoped_destination(
+            (destination, binding),
+            actor,
+            visibility,
+            fs_name=getattr(settings, "palimpsest_hub_publication_manila_fs_name", ""),
+            data_pool=getattr(settings, "palimpsest_hub_publication_manila_data_pool", ""),
+            **({"create": False} if not create else {}),
+        )
+    except BaseException:
+        destination.close()
+        raise
+    return scoped, scoped.binding
+
+
+def _composition_layout(actor, manifest, visibility, binding):
+    return {
+        "manifest": manifest,
+        "storage_binding": binding,
+        "created_by": actor["user_id"],
+        "project_id": actor["project_id"],
+        "visibility": visibility,
+    }
+
+
+def prepare_composition_destination(store, actor, manifest, visibility):
+    """Hash existing destination lowers before acquisition of the global SQL mutex."""
+    from palimpsest_hub.services.migration_payloads import pin_launch_payloads
+
+    try:
+        destination, binding = _registration_destination(store, actor, visibility, create=False)
+    except (HubStoreError, OSError, ValueError):
+        raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
+    try:
+        layout = _composition_layout(actor, manifest, visibility, binding)
+        return binding, pin_launch_payloads(store, layout, deadline=monotonic() + 60)
+    except HTTPException as error:
+        if error.status_code != 409:
+            raise
+        raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
+    finally:
+        if hasattr(destination, "close"):
+            destination.close()
+
+
 def _publish_pinned(source, destination, verified):
     """All namespace mutations are relative to qualified, pinned directories."""
     destination.check_identity()
@@ -698,8 +755,10 @@ async def image_value(session, row, *, internal=False, actor=None):
             raise HTTPException(status_code=409, detail="published image graph is incomplete")
         nodes.append(serialize_node(node))
     from palimpsest_hub.services.base_migrations import migration_summary
+    from palimpsest_hub.services.layer_compositions import summary as composition_summary
 
     migration = await migration_summary(session, row, actor)
+    composition = await composition_summary(session, row, actor)
     return {
         "id": row.id,
         "name": row.name,
@@ -713,6 +772,7 @@ async def image_value(session, row, *, internal=False, actor=None):
         "source_closure": await stored_source_closure(session, row.id),
         "created_at": row.created_at.isoformat(),
         **({"migration": migration} if migration is not None else {}),
+        **({"composition": composition} if composition is not None else {}),
         **({"created_by": row.created_by} if internal or (actor and actor.get("user_id") == row.created_by) else {}),
     }
 
@@ -741,6 +801,7 @@ async def register_image(
     source_closure=None,
     source_base=None,
     managed=False,
+    composition_destination=None,
     verified_sources=None,
     admit=None,
 ):
@@ -751,11 +812,31 @@ async def register_image(
     identity = manifest_digest(manifest)
     source_metadata = manifest["source"].get("metadata")
     marked = isinstance(source_metadata, dict) and "migration" in source_metadata
+    composed = isinstance(source_metadata, dict) and "composition" in source_metadata
     if managed and (not marked or source_base is None or verified_sources is None or admit is None):
         raise RuntimeError("Managed registration requires verified source, marker and admission")
-    kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
+    composition = composition_destination is not None
+    if composition and (not composed or marked or source_base is None or require_staged or source_closure):
+        raise RuntimeError("Composition registration requires a server-owned marker and exact base")
+    if composed and not composition:
+        raise HTTPException(422, "Image composition metadata is server-owned")
+    if composition:
+        kind = "composition"
+    else:
+        kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
     closure = normalize_source_closure(source_closure, manifest)
     project = actor["project_id"]
+    if composition:
+        from palimpsest_hub.services.migration_payloads import recheck_launch_payloads
+
+        binding, stamps = composition_destination
+        layout = _composition_layout(actor, manifest, visibility, binding)
+        try:
+            await run_blocking(recheck_launch_payloads, store, layout, stamps)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+            raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
     existing = await session.scalar(
         select(PalimpsestHubPublishedImage)
         .where(
@@ -771,6 +852,7 @@ async def register_image(
             or existing.manifest_digest != identity
             or existing.name != name
             or (image_id is not None and existing.id != image_id)
+            or (composition and existing.storage_binding_json != binding)
         ):
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
         if await stored_source_closure(session, existing.id) != (closure or []):
@@ -778,7 +860,7 @@ async def register_image(
         origin = await session.get(ImageOrigin, existing.id)
         if origin is None or origin.manifest_digest != identity:
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
-        legacy_replay = origin.kind == "legacy" and not managed
+        legacy_replay = origin.kind == "legacy" and not managed and not composition
         if not legacy_replay and (
             origin.kind != kind or (origin.base_id, origin.base_digest) != (source_base or (None, None))
         ):
@@ -792,31 +874,14 @@ async def register_image(
         admit()
     if closure:
         await verify_source_closure(session, store, actor, manifest, closure)
-    opened = []
-
-    def open_destination():
-        destination, binding = storage_destination(store)
-        opened.append(destination)
-        if binding["kind"] == "manila":
-            from palimpsest_hub.services.ceph_scoped_store import scoped_destination
-
-            settings = get_settings()
-            destination = scoped_destination(
-                (destination, binding),
-                actor,
-                visibility,
-                fs_name=getattr(settings, "palimpsest_hub_publication_manila_fs_name", ""),
-                data_pool=getattr(settings, "palimpsest_hub_publication_manila_data_pool", ""),
-            )
-            opened[:] = [destination]
-            binding = destination.binding
-        return destination, binding
+    destination = None
 
     try:
-        try:
-            destination, binding = await run_blocking(open_destination)
-        except (HubStoreError, OSError, ValueError):
-            raise HTTPException(status_code=503, detail="publication namespace isolation is not verified") from None
+        if not composition:
+            try:
+                destination, binding = await run_blocking(_registration_destination, store, actor, visibility)
+            except (HubStoreError, OSError, ValueError):
+                raise HTTPException(status_code=503, detail="publication namespace isolation is not verified") from None
         row = await _register_payloads(
             session,
             store,
@@ -832,6 +897,7 @@ async def register_image(
             inherited_policies=inherited_policies or {},
             closure=closure,
             verified_sources=verified_sources,
+            composition=composition,
         )
         base_id, base_digest = source_base or (None, None)
         session.add(
@@ -846,9 +912,8 @@ async def register_image(
         await session.flush()
         return row
     finally:
-        for destination in opened:
-            if hasattr(destination, "close"):
-                destination.close()
+        if hasattr(destination, "close"):
+            destination.close()
 
 
 async def _register_payloads(
@@ -867,6 +932,7 @@ async def _register_payloads(
     inherited_policies,
     closure,
     verified_sources,
+    composition,
 ):
     from palimpsest_hub.api.hub import _visible_filter
 
@@ -879,6 +945,18 @@ async def _register_payloads(
     for item in {item["digest"]: item for item in manifest["layers"]}.values():
         digest, size = item["digest"], item["size_bytes"]
         reuse_policies[digest] = []
+        if composition:
+            physical = await session.scalar(
+                select(PalimpsestHubLayer).where(PalimpsestHubLayer.blob_digest == digest).with_for_update()
+            )
+            if (
+                physical is None
+                or physical.size_bytes != size
+                or physical.kind not in ("squashfs", "image-payload")
+                or physical.media_type != MEDIA_TYPE_LAYER_SQUASHFS
+            ):
+                raise HTTPException(409, detail="composition payload registration is incomplete")
+            continue
         if require_staged:
             stage = await session.get(
                 PalimpsestHubPublicationPayload,

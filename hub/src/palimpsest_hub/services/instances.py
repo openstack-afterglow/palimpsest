@@ -110,6 +110,9 @@ async def _published_layers(session, spec, actor):
     if row is None or not image_readable(row, actor):
         raise HTTPException(404, "Published instance image not found")
     published = await image_value(session, row, internal=True)
+    metadata = published["manifest"]["source"].get("metadata")
+    if isinstance(metadata, dict) and "composition" in metadata:
+        raise HTTPException(422, "Managed compositions require the native instance lane")
     if (
         spec.get("published_manifest_digest") not in (None, published["manifest_digest"])
         or [layer["digest"] for layer in published["manifest"]["layers"]] != spec["layer_digests"]

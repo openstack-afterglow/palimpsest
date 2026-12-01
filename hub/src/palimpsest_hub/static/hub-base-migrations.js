@@ -12,13 +12,14 @@
   const pins = ["existing_image", "old_base", "new_base"].flatMap((role) => [`${role}_id`, `${role}_manifest_digest`]);
   const allowed = (capability) => identity()?.capabilities[capability] === true;
   const actions = ["migration-register", "native-create", "native-resume"];
+  const consentControls = (prefix) => prefix === "migration-register" ? [prefix] : [prefix, `${prefix}-composition`];
   const pending = new Map();
   let selectedReport = null, launchImage = null, resumeInstance = null;
   let reportVersion = 0, imageVersion = 0, instanceVersion = 0;
 
-  function clearConfirmations(except = "") {
-    for (const prefix of actions) {
-      if (prefix !== except) $(`${prefix}-ack`).checked = false;
+  function clearConfirmations(keep = []) {
+    for (const prefix of actions.flatMap(consentControls)) {
+      if (!keep.includes(prefix)) $(`${prefix}-ack`).checked = false;
     }
   }
   function riskControl(prefix, required) {
@@ -29,9 +30,11 @@
     $(`${prefix}-risk`).hidden = !required;
   }
   for (const prefix of actions) {
-    const form = $(`${prefix}-form`), checkbox = $(`${prefix}-ack`);
-    form.addEventListener("focusin", () => clearConfirmations(prefix));
-    form.addEventListener("input", (event) => clearConfirmations(event.target === checkbox ? prefix : ""));
+    const form = $(`${prefix}-form`), controls = consentControls(prefix);
+    form.addEventListener("focusin", () => clearConfirmations(controls));
+    form.addEventListener("input", (event) => {
+      clearConfirmations(controls.some((name) => event.target === $(`${name}-ack`)) ? controls : []);
+    });
   }
   window.addEventListener("pageshow", () => clearConfirmations());
   Hub.clearMigrationConfirmations = clearConfirmations;
@@ -50,6 +53,18 @@
       throw new Error("Use this action’s compatibility risk checkbox before submitting.");
     }
     return { report_digest: summary.report_digest, ...(required ? { acknowledge_compatibility_risk: true } : {}) };
+  }
+  function admitsComposition(summary) {
+    return Hub.validCompositionSummary(summary) && summary.verdict !== "refused";
+  }
+  function compositionRiskBody(prefix, summary) {
+    if (!summary) return {};
+    if (!admitsComposition(summary)) throw new Error("This selection has no admissible composition report binding.");
+    if (summary.verdict !== "acknowledgement-required") return {};
+    if (!$(`${prefix}-composition-ack`).checked) {
+      throw new Error("Use this action’s composition risk checkbox before submitting.");
+    }
+    return { composition_acknowledgement_digest: summary.acknowledgement_digest };
   }
 
   function facts(host, pairs) {
@@ -223,7 +238,7 @@
         const receipt = $("migration-receipt");
         receipt.replaceChildren(node("h4", "Registered migration"), node("p", `${image.name} · ${image.id} · ${image.manifest_digest}`, "migration-summary"));
         Hub.showMigrationPublication(receipt, image.migration);
-        receipt.append(action("Review operator-native launch", () => Hub.selectMigrationImage(image.id)));
+        receipt.append(action("Review operator-native launch", () => Hub.selectNativeImage(image.id)));
         receipt.hidden = false;
       });
     } catch (error) { report(connection(), "migration-register-message", error); }
@@ -234,6 +249,7 @@
     launchImage = null;
     clearConfirmations();
     riskControl("native-create", false);
+    riskControl("native-create-composition", false);
     $("native-create-form").hidden = true;
     $("native-image-summary").hidden = true;
     $("native-image-summary").replaceChildren();
@@ -248,26 +264,29 @@
       if (!uuid.test(id)) throw new Error("Enter a published image UUID.");
       const image = await json(`/published-images/${encodeURIComponent(id)}`); check();
       if (attempt !== imageVersion) return;
-      if (image.id !== id || !digest.test(image.manifest_digest) || !validRisk(image.migration)) {
-        throw new Error("This publication is not a managed migration with a valid report binding.");
+      if (image.id !== id || !digest.test(image.manifest_digest) || (!image.migration && !image.composition)
+        || (image.migration && !validRisk(image.migration)) || (image.composition && !admitsComposition(image.composition))) {
+        throw new Error("This publication is not a managed migration or composition with a valid report binding.");
       }
       const summary = $("native-image-summary");
       summary.append(node("p", `${image.name} · ${image.id} · ${image.manifest_digest}`, "migration-summary"));
-      Hub.showMigrationPublication(summary, image.migration);
+      if (image.migration) Hub.showMigrationPublication(summary, image.migration);
+      if (image.composition) Hub.showCompositionPublication(summary, image.composition);
       summary.hidden = false;
       if (image.manifest.mode !== "oci-root" || image.manifest.platform !== "linux/amd64") {
-        return message("native-create-message", "Operator-native migration launch requires linux/amd64 OCI-root.");
+        return message("native-create-message", "Operator-native launch requires linux/amd64 OCI-root.");
       }
       if (!allowed("upload")) return message("native-create-message", "Creating a native VM requires project write authority and a current operator grant.");
       launchImage = image;
       $("native-create-form").hidden = false;
-      riskControl("native-create", image.migration.requires_risk_acknowledgement);
+      riskControl("native-create", image.migration?.requires_risk_acknowledgement === true);
+      riskControl("native-create-composition", image.composition?.verdict === "acknowledgement-required");
       message("native-create-message", "");
     } catch (error) {
       if (attempt === imageVersion) report(version, "native-create-message", error);
     }
   }
-  Hub.selectMigrationImage = (id) => {
+  Hub.selectNativeImage = (id) => {
     $("native-image-id").value = id;
     $("native-migration").scrollIntoView({ block: "nearest" });
     return loadLaunch(id);
@@ -287,7 +306,8 @@
       const body = {
         image_id: image.id, name: value("native-create-name"), profile: value("native-create-profile"),
         phase: value("native-create-phase"), timeout: Number(value("native-create-timeout")),
-        command, keep: $("native-create-keep").checked === true, restart_policy: "no", ...riskBody("native-create", image.migration),
+        command, keep: $("native-create-keep").checked === true, restart_policy: "no",
+        ...riskBody("native-create", image.migration), ...compositionRiskBody("native-create", image.composition),
       };
       return mutate("native-create", "/native-instances", body, () => launchImage === image, async (result) => {
         message("native-create-message", `Native VM ${result.name} accepted (${result.id}). Refresh its status below; acceptance does not prove compatibility.`);
@@ -300,6 +320,7 @@
     resumeInstance = null;
     clearConfirmations();
     riskControl("native-resume", false);
+    riskControl("native-resume-composition", false);
     $("native-resume-form").hidden = true;
     $("native-resume-summary").replaceChildren();
     message("native-resume-target", "");
@@ -311,12 +332,17 @@
     if (row.migration && !validRisk(row.migration)) {
       return message("native-resume-message", "This instance has no valid migration report binding.");
     }
+    if (row.composition && !admitsComposition(row.composition)) {
+      return message("native-resume-message", "This instance has no admissible composition report binding.");
+    }
     resumeInstance = row;
     message("native-resume-target", `${row.name} · instance ${row.id} · image ${row.image_id} · manifest ${row.manifest_digest}`);
     if (row.migration) Hub.showMigrationPublication($("native-resume-summary"), row.migration);
+    if (row.composition) Hub.showCompositionPublication($("native-resume-summary"), row.composition);
     $("native-resume-form").action = `/v1/native-instances/${encodeURIComponent(row.id)}/resume`;
     $("native-resume-form").hidden = false;
     riskControl("native-resume", row.migration?.requires_risk_acknowledgement === true);
+    riskControl("native-resume-composition", row.composition?.verdict === "acknowledgement-required");
     $("native-resume-form").scrollIntoView({ block: "nearest" });
   }
   async function listNative() {
@@ -348,7 +374,7 @@
     const row = resumeInstance;
     if (!row || !allowed("upload")) return;
     try {
-      const body = riskBody("native-resume", row.migration);
+      const body = { ...riskBody("native-resume", row.migration), ...compositionRiskBody("native-resume", row.composition) };
       return mutate("native-resume", `/native-instances/${encodeURIComponent(row.id)}/resume`, body, () => resumeInstance === row, async () => {
         const refreshing = listNative();
         message("native-resume-message", `Resume accepted for ${row.name} (${row.id}). Refresh its status to check the outcome.`);

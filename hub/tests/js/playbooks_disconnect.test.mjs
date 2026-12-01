@@ -138,7 +138,27 @@ test("a managed publication never reaches ordinary instance creation even with a
   }] });
   const reviewed = [];
   page.Hub.showMigrationPublication = (_host, summary) => assert.equal(summary, migration);
-  page.Hub.selectMigrationImage = (id) => reviewed.push(id);
+  page.Hub.selectNativeImage = (id) => reviewed.push(id);
+  await page.connect();
+  const line = page.get("playbook-list").children[0];
+  assert.match(line.children[0].children[2].textContent, /operator-native only/);
+  await line.children[1].children[0].dispatch("click");
+  assert.equal(page.get("launch-form").hidden, true);
+  await page.submit();
+  assert.deepEqual(page.requests, []);
+  await page.get("playbook-migration").children[0].dispatch("click");
+  assert.deepEqual(reviewed, ["job-1"]);
+});
+
+test("a composition playbook is routed to native launch, never ordinary creation", async () => {
+  const composition = { verdict: "acknowledgement-required" }, output = `sha256:${"a".repeat(64)}`;
+  const page = dashboard({ published: [{
+    id: "job-1", name: "Composition", visibility: "private", manifest_digest: `sha256:${"b".repeat(64)}`,
+    manifest: { platform: "linux/amd64", layers: [{ digest: output, size_bytes: 4096 }] }, composition,
+  }] });
+  const reviewed = [];
+  page.Hub.showCompositionPublication = (_host, summary) => assert.equal(summary, composition);
+  page.Hub.selectNativeImage = (id) => reviewed.push(id);
   await page.connect();
   const line = page.get("playbook-list").children[0];
   assert.match(line.children[0].children[2].textContent, /operator-native only/);

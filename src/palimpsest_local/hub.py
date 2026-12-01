@@ -496,6 +496,14 @@ class HubClient:
     def get_published_image(self, image_id: str) -> dict:
         return self._json_request("GET", "/published-images/" + urllib.parse.quote(image_id, safe=""))
 
+    def check_layer_composition(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Check exact publication and payload pins in caller order without publishing."""
+        return self._json_request("POST", "/layer-compositions/check", request)
+
+    def create_layer_composition(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Publish from exact reviewed pins without inferring acknowledgement or retrying."""
+        return self._json_request("POST", "/layer-compositions", request)
+
     def check_base_migration(self, request: dict[str, Any]) -> dict[str, Any]:
         """Check exact published inputs and store the structure report without registering an image."""
         return self._json_request("POST", "/base-migrations/check", request)

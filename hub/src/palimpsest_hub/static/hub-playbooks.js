@@ -29,6 +29,7 @@
     return {
       id: image.id, name: image.name, visibility: image.visibility, project: image.project_id, created: image.created_at,
       manifestDigest: image.manifest_digest, migration: image.migration || null,
+      composition: image.composition || null,
       platform: manifest.platform || null, os: [manifest.os_family, manifest.os_version].filter(Boolean).join(" "),
       base: manifest.base_image_digest || null, layers: manifest.layers.map((layer) => ({ digest: layer.digest, size: layer.size_bytes })),
       source: manifest.source || null, runtime: manifest.runtime || null, closure: image.source_closure || [], job,
@@ -57,6 +58,7 @@
   // Why the Hub would refuse to start this playbook for the caller; empty when it can be requested.
   function refusal(playbook) {
     if (playbook.migration) return "Managed migrations use the operator-native lane, never ordinary VM creation.";
+    if (playbook.composition) return "Layer compositions use the operator-native lane, never ordinary VM creation.";
     if (!identity()?.capabilities.upload) return "Creating a VM needs write authority in this project.";
     if (!playbook.job || playbook.job.status !== "complete") return "The Hub starts only images built by your own image job in this project. Pull this one with the client to run it elsewhere.";
     if (!same(playbook.job.output_digests || [], playbook.layers.map((layer) => layer.digest))) return "The image job's recorded layers differ from this playbook's layers.";
@@ -115,11 +117,10 @@
     $("launch-form").hidden = !!reason;
     const migration = $("playbook-migration");
     migration.replaceChildren();
-    if (playbook.migration) {
-      window.Hub.showMigrationPublication?.(migration, playbook.migration);
-      if (identity()?.capabilities.upload && window.Hub.selectMigrationImage) {
-        migration.append(action("Review operator-native launch", () => window.Hub.selectMigrationImage(playbook.id)));
-      }
+    if (playbook.migration) window.Hub.showMigrationPublication?.(migration, playbook.migration);
+    if (playbook.composition) window.Hub.showCompositionPublication?.(migration, playbook.composition);
+    if ((playbook.migration || playbook.composition) && identity()?.capabilities.upload && window.Hub.selectNativeImage) {
+      migration.append(action("Review operator-native launch", () => window.Hub.selectNativeImage(playbook.id)));
     }
     message("launch-reason", reason || "You built this playbook in this project, so you can create a VM from it.");
     if (changed) message("launch-message", "");
@@ -187,7 +188,7 @@
       for (const playbook of playbooks) {
         const line = node("div", "", "row"), left = node("div", "", "row-main"), buttons = node("div", "", "row-actions");
         left.append(node("strong", playbook.name), node("span", playbook.visibility, "status"));
-        const lane = playbook.migration ? "operator-native only" : refusal(playbook) ? "view only" : "can create a VM";
+        const lane = playbook.migration || playbook.composition ? "operator-native only" : refusal(playbook) ? "view only" : "can create a VM";
         left.append(node("div", `${playbook.platform || "architecture not recorded"} · ${playbook.layers.length} layers · ${lane}`, "meta"));
         left.append(node("code", playbook.id));
         buttons.append(action("Select", () => { showPlaybook(playbook); $("playbook-detail").scrollIntoView({ block: "nearest" }); }));
