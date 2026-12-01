@@ -63,11 +63,11 @@ def tar_bytes(files):
     return result.getvalue()
 
 
-def image_archive(marker=b"first image"):
+def image_archive(marker=b"first image", *, architecture="amd64", claimed_arch=None):
     layer = tar_bytes([("marker", marker)])
     config = encoded(
         {
-            "architecture": "amd64",
+            "architecture": architecture,
             "os": "linux",
             "rootfs": {"type": "layers", "diff_ids": [digest(layer)]},
             "config": {"Cmd": ["/bin/sh"]},
@@ -84,9 +84,11 @@ def image_archive(marker=b"first image"):
         }
     )
     blobs[digest(root)] = root
-    index = encoded(
-        {"schemaVersion": 2, "manifests": [{"digest": digest(root), "size": len(root), "mediaType": MANIFEST}]}
-    )
+    root_descriptor = {"digest": digest(root), "size": len(root), "mediaType": MANIFEST}
+    if claimed_arch is not None:
+        root_descriptor["platform"] = {"os": "linux", "architecture": claimed_arch}
+        root_descriptor["annotations"] = {"org.opencontainers.image.ref.name": "v1"}
+    index = encoded({"schemaVersion": 2, "manifests": [root_descriptor]})
     archive = tar_bytes(
         [
             ("oci-layout", encoded({"imageLayoutVersion": "1.0.0"})),
@@ -812,6 +814,42 @@ async def test_same_root_repush_retains_immutable_archive_and_acknowledges_curre
     ).json()
     assert metadata["pushed_by"] == "f" * 64 and metadata["archive_digest"] == digest(archive)
     assert not hub.store.exists(digest(repacked))
+
+
+@pytest.mark.asyncio
+async def test_platform_claims_and_immutable_selection_across_single_platform_retag(hub):
+    namespace, _, credential = await key(hub)
+    amd, amd_body, _ = image_archive(claimed_arch="amd64")
+    arm, arm_body, _ = image_archive(architecture="arm64", claimed_arch="arm64")
+    false_arm, false_arm_body, _ = image_archive(architecture="arm64", claimed_arch="amd64")
+    prefix = f"/v1/projects/{namespace}"
+    tag_parts = {"package": "test", "tag": "v1"}
+    amd_platform = [{"os": "linux", "architecture": "amd64"}]
+    arm_platform = [{"os": "linux", "architecture": "arm64"}]
+
+    first, _, _ = await publish(hub, namespace, credential, amd, amd_body)
+    assert first.status_code == 201 and first.json()["platforms"] == amd_platform
+    refused, _, _ = await publish(
+        hub, namespace, credential, false_arm, {**false_arm_body, "expected_tag_digest": amd_body["root_digest"]}
+    )
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["code"] == "CONTENT_INVALID"
+    unchanged = await hub.client.get(f"{prefix}/resolve", params=tag_parts, headers=credential)
+    assert unchanged.status_code == 200 and unchanged.json()["digest"] == amd_body["root_digest"]
+
+    second, _, _ = await publish(
+        hub, namespace, credential, arm, {**arm_body, "expected_tag_digest": amd_body["root_digest"]}
+    )
+    assert second.status_code == 201 and second.json()["platforms"] == arm_platform
+    selected = await hub.client.get(f"{prefix}/resolve", params=tag_parts, headers=credential)
+    assert selected.status_code == 200 and selected.json()["digest"] == arm_body["root_digest"]
+    assert selected.json()["platforms"] == arm_platform
+    for payload, body, platform in [(amd, amd_body, amd_platform), (arm, arm_body, arm_platform)]:
+        version = f"{prefix}/versions/{body['root_digest']}"
+        metadata = await hub.client.get(version, params={"package": "test"}, headers=credential)
+        assert metadata.status_code == 200 and metadata.json()["platforms"] == platform
+        response = await hub.client.get(f"{version}/download", params={"package": "test"}, headers=credential)
+        assert response.status_code == 200 and response.content == payload
 
 
 @pytest.mark.asyncio

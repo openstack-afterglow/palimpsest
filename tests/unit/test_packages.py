@@ -332,6 +332,32 @@ def test_index_platform_contradicting_config_is_rejected(tmp_path):
             pass
 
 
+@pytest.mark.parametrize("declared_arch", ["amd64", "arm64"])
+def test_buildkit_layout_root_platform_is_checked_on_explicit_manifest_selection(tmp_path, declared_arch):
+    layout = tmp_path / "layout"
+    _new_layout(layout)
+    arm = _image(layout, "arm64")
+    _set_roots(
+        layout,
+        [
+            {
+                **arm,
+                "platform": {"os": "linux", "architecture": declared_arch, "variant": "v8"},
+                "annotations": {"org.opencontainers.image.ref.name": "example"},
+            }
+        ],
+    )
+    archive = tmp_path / "buildkit.oci.tar"
+    _archive(layout, archive)
+    if declared_arch == "amd64":
+        with pytest.raises(ArtifactValidationError, match="disagrees"):
+            with snapshot_package(archive, manifest=arm["digest"]):
+                pytest.fail("accepted a contradictory platform claim on the selected root")
+    else:
+        with snapshot_package(archive, manifest=arm["digest"]) as snapshot:
+            assert snapshot.platforms == ({"os": "linux", "architecture": "arm64", "variant": "v8"},)
+
+
 def test_runtime_bundle_resolves_ancestor_configs_from_other_roots(tmp_path):
     layout = tmp_path / "layout"
     _new_layout(layout)

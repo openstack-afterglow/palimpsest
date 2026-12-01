@@ -24,6 +24,60 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## M53-03 native package architecture binding — 2026-12-01
+
+Source: `feat/m53-publish` working tree on `a67434f`. Product CLI and
+`palimpsest_hub.main:app` ran over authenticated HTTPS on `127.0.0.1:62883`.
+Uvicorn used its ordinary app lifespan with fresh SQLite and filesystem CAS;
+the real Keystone SDK addressed a synthetic loopback identity server. Namespace
+registration and scoped-key issuance returned HTTP 201. Health returned 200.
+The ARM image was a hand-made OCI fixture with ARM config and no executable.
+No Docker, builder, cloud, deployed Hub, or VM ran. The scratch state and TLS
+keys were removed after the check. The original AMD archive was read-only.
+
+Command notation: `P` is `127.0.0.1:62883/p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/amd64-compile`.
+`AMD` is `sha256:fd4facf710668b096cbe679aa713b2cb239ea0e63cef7473481d3d81ff656604`;
+`ARM` is `sha256:4e8299a24b8300838363a8c8ab78a49ead6ac8b7e3ac211696b6f5f25a444048`.
+`S` is the run's disposable `/private/tmp/m53-publish-kh2usrch` directory.
+The CLI executable was `/Users/pieroot/code/palimpsest/.venv/bin/palimpsest`
+with `PYTHONPATH` pointing at the worktree's `src`.
+
+| Action (expand variables as above) | Observed result |
+| --- | --- |
+| `push $P:example --input /private/tmp/m53/amd64-compile.oci.tar --manifest $AMD`; `GET /resolve?package=amd64-compile&tag=example` | CLI 0; upload start/append/finalize HTTP 201/204/201; resolve 200, ETag and root equal to AMD, `linux/amd64`. |
+| `pull $P:example --output $S/amd64-by-tag.oci.tar` | CLI 0; 4,951,040 bytes, byte-for-byte identical, archive SHA-256 `f154622e7f52902060f2c0d60dd532275c119210dedf29fc27d07c3a936340bd`. |
+| `push $P:example --input $S/arm64.oci.tar --manifest $AMD` | CLI 1: selected root not declared in the layout. |
+| `push $P:example --input $S/arm-claimed-amd64.oci.tar --manifest $ARM`; then submit that same archive directly through `POST` / `PATCH` / `PUT` on the package upload route using the current AMD CAS precondition | CLI 1: `index platform disagrees with image config`; Hub 201/204/422 `CONTENT_INVALID`. Original tag still resolved to AMD. |
+| `push $P:arm64-fixture --input $S/arm64.oci.tar --manifest $ARM` | CLI 0, `linux/arm64`; `:example` remained AMD. |
+| `push $P:example --input $S/arm64.oci.tar --manifest $ARM`; `pull $P:example --output $S/arm64-by-tag.oci.tar` | CLI 0 for both; explicit retag resolved to ARM, `linux/arm64`. Original ARM fixture matched all 20,480 bytes; archive SHA-256 `c847ee9891fdfe64072822a53b6a365968d5d958cea64b5f597d8882060d4d86`. |
+| `pull $P@$AMD --output $S/amd64-by-pin.oci.tar` after retag | CLI 0, same 4,951,040 original AMD bytes and archive SHA-256. |
+| `push $P:example --input $S/arm64.oci.tar --manifest $ARM --platform linux/amd64`; `pull $P:example --output $S/wrong-platform.oci.tar --platform linux/amd64` | Both CLI 1: native transfers reject `--platform` instead of silently selecting/filtering. No pull file. |
+| `LocalArchiveSource(path, digest).snapshot_acquisition(..., platform=...)` on both pinned pulled manifests, requesting each opposite platform | Both refused: `OCI layout root platform must target exactly` the requested platform. No launch attempted. |
+| `push $P:two-roots --input $S/two-roots.oci.tar --manifest $AMD`; `run $P:two-roots --name m53-pin --manifest $ARM` | CLI 0 and AMD platform on push; run CLI 1: `--manifest cannot override the root of a native package reference` before dispatch. The local retained archive contains both roots. |
+| `image import $S/arm64-base.raw --disk-format raw --arch aarch64`; `build examples/amd64-compile --frontend dockerfile --offline --network none --platform linux/amd64 --tag m53-refusal --runtime-base $BASE --runtime-tag m53-refusal-runtime --output $S/not-built.oci.tar` | Import CLI 0; build CLI 1: AMD requires `x86_64`, base is `aarch64`. No BuildKit invocation or output file. |
+| `run $BASE --name m53-arch-refusal --layer $LAYER` | CLI 1: layer architecture differs from base image, before backend dispatch. Metadata-only local fixture: `$BASE=sha256:982dbaa3f6cefc6a3000b0e25106bb01ddae902a6d2bd795bd5c8d552232a705`, `$LAYER=sha256:bfec6ac4c116fcd9a85e46ab085fc50d9449afadfb63fc41062a0e7dbb671587`. |
+
+Decision: a tag is a mutable compare-and-set alias, even if its spelling
+contains `amd64`. Same-name/tag pushes do not merge images or select by host
+architecture. Use the verified platform receipt and immutable digest for stable
+selection, or deliberately publish one true multi-platform index. The Hub
+already checked selected descriptor/config consistency. Client fixes apply that
+check to top-level descriptors and stop `run --manifest` from replacing a
+native reference's bound root. The CLI reports a missing host journal in the
+scrubbed environment; HTTP, subprocess and byte assertions supplied evidence.
+
+Checks: root `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
+/Users/pieroot/code/palimpsest/.venv/bin/pytest -q -p no:cacheprovider TARGET`,
+one process per target: `tests/unit/test_packages.py` 110 passed,
+`tests/unit/test_cli_registry.py` 75 passed, and
+`tests/unit/test_cli_contract.py::test_buildkit_runtime_base_arch_mismatch_fails_before_build`
+1 passed. Hub `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
+/Users/pieroot/code/palimpsest/hub/.venv/bin/python -m pytest -q -p no:cacheprovider
+tests/test_packages.py` 76 passed. Ruff `check --no-cache` and
+`format --no-cache --check` passed on the five changed Python files.
+`scripts/check_architecture.py` returned stale snapshot (1); no stamp was
+allowed for this slice. No release, deployed-Hub check or M53-04 execution.
+
 ## Goal iterations 15–23: design IDs and pure cores — 2026-11-30 (Goal 76/110)
 
 - **Evidence SHA:** branch `docs/goal-resume-20261123-r2`; commits on the branch (all pushed): `fa972c26b2` spec.md (base `deaf4f2`), `b9bcda968b` spec.md correction, `b447029fc9` local pure cores, `59c3f25755` hub pure cores, `58d23c9166` `examples/amd64-compile`; PR #140 text `626e6c335b` on `design/m52-devcontainer`. The pushed Iteration 23 entry's "behavior-preserving" `oci_capture.py` wording is corrected by `b9bcda968b` (the edit was reverted to HEAD because `oci_capture.py` is a named M3 revert-condition file).

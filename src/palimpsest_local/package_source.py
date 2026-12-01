@@ -953,7 +953,7 @@ def snapshot_package(
             raise ArtifactValidationError("package archive exceeds its byte limit")
         graph = _Graph(layout, limits)
         root = graph.select_root(manifest)
-        graph.visit(root)
+        graph.visit(root, constraint=_platform_constraint(root["platform"]) if "platform" in root else None)
         if len(graph.package_types) != 1:
             raise ArtifactValidationError("package graph mixes OCI image and runtime-bundle content")
         os.chmod(archive, 0o400)

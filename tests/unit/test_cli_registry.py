@@ -758,3 +758,46 @@ def test_native_reference_roundtrip_rejects_identity_changes_and_shared_files(tm
     path.chmod(0o644)
     with pytest.raises(ArtifactValidationError):
         read_package_reference(roots, reference)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_native_run_cannot_replace_retained_package_root(tmp_path, monkeypatch, capsys, override):
+    import hashlib
+
+    from palimpsest_local.errors import PalimpsestError
+    from palimpsest_local.package_reference import LocalPackageReference, write_package_reference
+
+    roots = cli.init_roots()
+    profile = _native_profile()
+    amd = "sha256:" + "a" * 64
+    arm = "sha256:" + "b" * 64
+    source = tmp_path / "multi-root.oci.tar"
+    payload = b"retained archive"
+    source.write_bytes(payload)
+    ref = f"{profile.endpoint}/{profile.namespace}/test@{amd}"
+    write_package_reference(
+        roots,
+        LocalPackageReference(
+            reference=ref,
+            authority=profile.endpoint,
+            api_base=profile.api_base,
+            namespace=profile.namespace,
+            package="test",
+            archive=str(source),
+            archive_digest="sha256:" + hashlib.sha256(payload).hexdigest(),
+            archive_size_bytes=len(payload),
+            root_digest=amd,
+            package_type="oci-image",
+            project_id="1" * 32,
+            published_digest=amd,
+        ),
+    )
+
+    def inspect_intake(path, *, manifest_digest, **_):
+        assert not override, "a different manifest reached run intake"
+        assert (path, manifest_digest) == (source, amd)
+        raise PalimpsestError("intake reached")
+
+    monkeypatch.setattr(cli, "resolve_local_oci_run_request", inspect_intake)
+    assert cli.main(["run", ref, "--name", "test", "--manifest", arm if override else amd]) == 1
+    assert ("--manifest cannot override" if override else "intake reached") in capsys.readouterr().err

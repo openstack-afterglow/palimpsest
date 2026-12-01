@@ -2,6 +2,14 @@
 
 All notable changes to Palimpsest Local are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Reject native package archives whose selected root descriptor contradicts
+  the image configuration's platform. Reject a `run --manifest` override
+  that would change the root of a retained native package reference.
+
 ## [0.3.32] - 2026-11-18 (UTC; prepared)
 
 Prepared patch source for console lifecycle/build controls, the Afterglow API contract, per-subject image-quota overrides and destruction-only carrier-ctime RM; not published, deployed or live-verified. Run the new API image's `palimpsest-hub-bootstrap` offline before the new app starts so `palimpsest_hub_image_quota_overrides` exists; app-only rollback ignores overrides, but must never drop their additive history table.

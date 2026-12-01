@@ -4027,11 +4027,19 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 raise PalimpsestError(
                     "OCI-root run networking accepts --network nat, --network host-only, or --network none"
                 )
-            manifest_to_use = getattr(args, "manifest", None) or resolved_source.manifest_digest
+            explicit_manifest = getattr(args, "manifest", None)
+            manifest_to_use = (
+                require_digest(explicit_manifest) if explicit_manifest else resolved_source.manifest_digest
+            )
+            if (
+                resolved_source.source_type == "package-reference"
+                and manifest_to_use != resolved_source.manifest_digest
+            ):
+                raise PalimpsestError("--manifest cannot override the root of a native package reference")
             request = resolve_local_oci_run_request(
                 source,
                 name=args.name,
-                manifest_digest=require_digest(manifest_to_use) if manifest_to_use is not None else None,
+                manifest_digest=manifest_to_use,
                 user_override=OCIUserSpec.from_override_value(args.user) if args.user is not None else None,
                 command_override=getattr(args, "command_override", None),
                 detached=args.detach,

@@ -3059,6 +3059,16 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-01 M5.3 native-package review: `package_source.snapshot_package`
+passes the selected top-level OCI descriptor platform to the same graph walk
+as nested descriptor constraints, matching the Hub's archive validator.
+`cli.run` preserves the digest bound by a retained native package reference
+and refuses a different `--manifest` before dispatch. Direct archive paths
+still allow deliberate root selection. The Hub's package version stores the
+verified platform list; the mutable tag still has one CAS target, not a
+per-platform mapping. These changes do not affect runtime backend gates,
+package SQL/schema or the original archive bytes.
+
 2026-11-18 release0.3.32 preparation review: checked matching client/Hub
 manifests and module versions, the exact Hub client dependency, native-generated
 root/Hub locks, Kolla image defaults and current installation pins against the
