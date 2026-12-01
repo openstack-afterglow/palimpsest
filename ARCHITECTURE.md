@@ -4437,9 +4437,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "5a7050a39c897e04b8c29cdaf02c9e80203b9307e171cda34b68c1bd695d76ed",
-  "reviewed_at": "2026-12-01T19:52:26Z",
-  "summary": "Dashboard migration register form hides after a successful registration; re-verified smokes recorded with exact SHAs."
+  "source_sha256": "429ed1638f3283fbc524c98fae979f3f0890ed06251e09e3edfa36e2963ad884",
+  "reviewed_at": "2026-12-01T20:24:32Z",
+  "summary": "Owner approved the M5.5 rule (ii) directory-merge refinement; experimental OCI VM test double carries source_type like ResolvedRunSource."
 }
 ```
 <!-- architecture-review:end -->
