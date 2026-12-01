@@ -80,7 +80,7 @@ The worker SHALL reject the presence of `devcontainer.metadata` in the final ver
 
 ### Requirement: A managed profile creates only an explicit development VM
 
-The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publication/profile binding and the normal scoped CPU VM, key, network, image-integrity and quota checks before create. It SHALL refuse service/production and alternate selectors that bypass the binding. It SHALL keep supported settings out of the carrier and trusted bootstrap environment. Managed SSH and owner-authorized console sessions SHALL authenticate and enter the verified workspace overlay at the accepted cwd with the non-root session identity and scoped environment. No port forwards are established in this lane. Stop/resume SHALL retain and reuse the same instance-private upper and sealed settings without rerunning conversion; no external volume or older VM is imported.
+The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publication/profile binding and the normal scoped CPU VM, key, network, image-integrity and quota checks before create. It SHALL refuse service/production and alternate selectors that bypass the binding. It SHALL keep supported settings out of the carrier and trusted bootstrap environment. Managed SSH and owner-authorized console sessions SHALL authenticate and enter the verified workspace overlay at the accepted cwd with the non-root session identity and scoped environment. Managed SSH and console sessions SHALL refuse client-requested local, remote and dynamic TCP forwarding in this lane. Stop/resume SHALL retain and reuse the same instance-private upper and sealed settings without rerunning conversion; no external volume or older VM is imported.
 
 #### Scenario: Developer access reaches the new workspace
 
@@ -93,7 +93,13 @@ The Hub SHALL require explicit `lifecycle=dev`, the exact managed job/publicatio
 
 - **WHEN** a config supplies a well-formed non-empty `forwardPorts` array
 - **THEN** the converter returns `devcontainer_policy_denied` and changes no provider rule or public listener
-- **AND** a malformed value returns `devcontainer_invalid` first, and an empty array is accepted as requesting no forwards.
+- **AND** a malformed value returns `devcontainer_invalid` and no `devcontainer_policy_denied`, and an empty array is accepted as requesting no forwards.
+
+#### Scenario: A managed SSH session cannot forward a guest port
+
+- **GIVEN** a ready managed dev VM
+- **WHEN** the owner's managed SSH session requests `-L`, `-R` or `-D` TCP forwarding
+- **THEN** the broker refuses the channel and no guest port is reachable from the client through the requested forward.
 
 #### Scenario: Stop and resume preserve private work
 

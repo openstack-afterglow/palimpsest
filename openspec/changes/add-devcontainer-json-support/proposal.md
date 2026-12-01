@@ -23,3 +23,5 @@ None.
 ## Impact
 
 Future implementation touches Git staging, image job/publish admission, the instance guest runner and access path, and the CLI/SDK/API/dashboard callers. This change is design only under `spec.md:19`; M4/M5.1 remain prerequisites to implementation and qualification. It grants no build, resource, release, deployment or live test authorization. No Docker CLI/API compatibility, Docker-equivalent behavior, or browser IDE is implied.
+
+M52-03 qualification depends on the deployed Afterglow dashboard driving the same Hub import/launch, connection and diagnostic contract. Adding or identifying that surface and mapping its source requires separate cross-repo authorization.
