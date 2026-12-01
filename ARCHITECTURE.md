@@ -3127,6 +3127,22 @@ bounded SquashFS reader, risk admission at native launch, CLI and dashboard
 surfaces. See the M5.1 section above and the dated handoff for verification
 scope. No architecture stamp, mixed-version rollout, or live qualification.
 
+2026-11-23 Kolla precondition fix / 0.3.33 candidate: reviewed the Palimpsest
+database preconditions against Kolla's MariaDB shard defaults and
+`proxysql-config` user renderer. The role selects `root_shard_<id>` when
+ProxySQL is enabled, retains `database_user` otherwise, and defaults a service
+ProxySQL user from existing secret variables and shard ID. Database and user
+creation are skipped when `use_preconfigured_databases` is enabled, preserving
+external database ownership and avoiding administrative grants. Keystone reader
+modules pass `openstack_auth_cloud | default(omit)`, supplying the named profile
+on Kolla 2026.1 and preserving 2025.2's full auth mapping. The root CLI
+`__version__`, release tag guard and package smoke now stay aligned with the
+distribution metadata. `no_log`, TLS validation and reader-only role scope
+remain unchanged. No Hub schema/API/runtime behavior changes. Release, operator
+installation and live readiness remain separate until exact receipts are
+recorded in the handoff.
+
+
 2026-11-18 release0.3.32 preparation review: checked matching client/Hub
 manifests and module versions, the exact Hub client dependency, native-generated
 root/Hub locks, Kolla image defaults and current installation pins against the
