@@ -21,6 +21,14 @@ from palimpsest_hub import git_models, image_key_models, image_models, instance_
 from palimpsest_hub.config import validate_keystone_id
 from palimpsest_hub.image_key_models import IMAGE_ACTIONS, MAX_EXPIRY_DAYS
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY
+from palimpsest_hub.migration_models import (
+    ATTEMPT_TABLE,
+    AUDIT_TABLE,
+    CHECK_TABLE,
+    MIGRATION_TABLES,
+    ORIGIN_TABLE,
+    RECORD_TABLE,
+)
 from palimpsest_hub.services.image_quota import LIMIT_FIELDS, MAX_BIGINT, SUBJECT_KINDS, TIERS, VISIBILITIES, scope_of
 from palimpsest_hub.services.published_images import normalize_source_closure
 
@@ -44,7 +52,13 @@ _TABLES = (
     "palimpsest_hub_image_quota_policies",
     "palimpsest_hub_image_quota_tiers",
     "palimpsest_hub_image_quota_overrides",
+    ORIGIN_TABLE,
+    CHECK_TABLE,
+    ATTEMPT_TABLE,
+    RECORD_TABLE,
+    AUDIT_TABLE,
     "palimpsest_native_instances",
+    "palimpsest_native_resume_requests",
     "palimpsest_hub_instances",
     "palimpsest_hub_instance_lifecycle",
     "palimpsest_runtime_blob_references",
@@ -382,6 +396,9 @@ async def migrate(
             present_quota = source_names & _QUOTA_TABLES
             if present_quota and present_quota != _QUOTA_TABLES:
                 raise MigrationError("source image quota schema is incomplete")
+            present_migrations = source_names & MIGRATION_TABLES
+            if present_migrations and present_migrations != MIGRATION_TABLES:
+                raise MigrationError("source base-migration schema is incomplete")
             published: dict[str, dict] = {}
             for table_name in _TABLES:
                 destination_table = await _reflect(destination, table_name)
@@ -391,26 +408,40 @@ async def migrate(
                 try:
                     source_table = await _reflect(source, table_name)
                 except NoSuchTableError:
-                    if table_name not in {
-                        "palimpsest_hub_layer_access",
-                        "palimpsest_hub_builds",
-                        "palimpsest_worker_claims",
-                        "palimpsest_image_export_delegations",
-                        "palimpsest_hub_build_contexts",
-                        "palimpsest_hub_git_links",
-                        "palimpsest_hub_git_contexts",
-                        "palimpsest_hub_image_jobs",
-                        "palimpsest_hub_publication_payloads",
-                        "palimpsest_hub_layer_nodes",
-                        "palimpsest_hub_published_images",
-                        "palimpsest_hub_image_memberships",
-                        "palimpsest_native_instances",
-                        "palimpsest_hub_instances",
-                        "palimpsest_hub_instance_lifecycle",
-                        "palimpsest_runtime_blob_references",
-                        _IMAGE_KEYS,
-                        _SOURCE_BLOBS,
-                    } and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX)):
+                    if table_name == ORIGIN_TABLE:
+                        legacy = [
+                            {"image_id": identity, "manifest_digest": row["manifest_digest"], "kind": "legacy"}
+                            for identity, row in published.items()
+                        ]
+                        copied[table_name] = len(legacy)
+                        planned.append((destination_table, legacy))
+                        continue
+                    if (
+                        table_name
+                        not in {
+                            "palimpsest_hub_layer_access",
+                            "palimpsest_hub_builds",
+                            "palimpsest_worker_claims",
+                            "palimpsest_image_export_delegations",
+                            "palimpsest_hub_build_contexts",
+                            "palimpsest_hub_git_links",
+                            "palimpsest_hub_git_contexts",
+                            "palimpsest_hub_image_jobs",
+                            "palimpsest_hub_publication_payloads",
+                            "palimpsest_hub_layer_nodes",
+                            "palimpsest_hub_published_images",
+                            "palimpsest_hub_image_memberships",
+                            "palimpsest_native_instances",
+                            "palimpsest_native_resume_requests",
+                            "palimpsest_hub_instances",
+                            "palimpsest_hub_instance_lifecycle",
+                            "palimpsest_runtime_blob_references",
+                            _IMAGE_KEYS,
+                            _SOURCE_BLOBS,
+                        }
+                        and table_name not in MIGRATION_TABLES
+                        and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX))
+                    ):
                         raise
                     copied[table_name] = 0
                     continue
@@ -431,6 +462,19 @@ async def migrate(
                     _validate_quota_rows(table_name, rows, source_table)
                 if table_name == "palimpsest_hub_published_images":
                     published = {row["id"]: row for row in rows}
+                if table_name == ORIGIN_TABLE and {row["image_id"]: row["manifest_digest"] for row in rows} != {
+                    identity: row["manifest_digest"] for identity, row in published.items()
+                }:
+                    raise MigrationError("source image origin classifications are incomplete or inconsistent")
+                if table_name in {CHECK_TABLE, RECORD_TABLE}:
+                    for row in rows:
+                        for field in ("seal", "slots") if table_name == RECORD_TABLE else ("seal",):
+                            if isinstance(row[field], str) and isinstance(destination_table.c[field].type, JSON):
+                                row[field] = json.loads(row[field])
+                            elif not isinstance(row[field], str) and not isinstance(
+                                destination_table.c[field].type, JSON
+                            ):
+                                row[field] = json.dumps(row[field])
                 if table_name == _SOURCE_BLOBS:
                     _validate_source_blob_rows(rows, published)
                 if table_name == _OVERRIDES:

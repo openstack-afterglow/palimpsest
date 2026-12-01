@@ -24,17 +24,23 @@
   }
   function lines(id) { return $(id).value.split("\n").map((line) => line.replace(/\r$/, "")).filter((line) => line.length); }
 
+  function publishedPlaybook(image, job) {
+    const manifest = image.manifest;
+    return {
+      id: image.id, name: image.name, visibility: image.visibility, project: image.project_id, created: image.created_at,
+      manifestDigest: image.manifest_digest, migration: image.migration || null,
+      platform: manifest.platform || null, os: [manifest.os_family, manifest.os_version].filter(Boolean).join(" "),
+      base: manifest.base_image_digest || null, layers: manifest.layers.map((layer) => ({ digest: layer.digest, size: layer.size_bytes })),
+      source: manifest.source || null, runtime: manifest.runtime || null, closure: image.source_closure || [], job,
+    };
+  }
+
   function merge(images, jobs) {
     const mine = new Map(jobs.map((job) => [job.id, job]));
     const result = images.map((image) => {
-      const manifest = image.manifest, job = mine.get(image.id) || null;
+      const job = mine.get(image.id) || null;
       mine.delete(image.id);
-      return {
-        id: image.id, name: image.name, visibility: image.visibility, project: image.project_id, created: image.created_at,
-        platform: manifest.platform || null, os: [manifest.os_family, manifest.os_version].filter(Boolean).join(" "),
-        base: manifest.base_image_digest || null, layers: manifest.layers.map((layer) => ({ digest: layer.digest, size: layer.size_bytes })),
-        source: manifest.source || null, runtime: manifest.runtime || null, closure: image.source_closure || [], job,
-      };
+      return publishedPlaybook(image, job);
     });
     // A completed job from before images were published has no image row; its ordered output is the stack.
     for (const job of mine.values()) {
@@ -50,6 +56,7 @@
 
   // Why the Hub would refuse to start this playbook for the caller; empty when it can be requested.
   function refusal(playbook) {
+    if (playbook.migration) return "Managed migrations use the operator-native lane, never ordinary VM creation.";
     if (!identity()?.capabilities.upload) return "Creating a VM needs write authority in this project.";
     if (!playbook.job || playbook.job.status !== "complete") return "The Hub starts only images built by your own image job in this project. Pull this one with the client to run it elsewhere.";
     if (!same(playbook.job.output_digests || [], playbook.layers.map((layer) => layer.digest))) return "The image job's recorded layers differ from this playbook's layers.";
@@ -77,15 +84,19 @@
 
   function showPlaybook(playbook) {
     // The same playbook shown again (a list refresh) keeps the form and its request ID: a retry after a lost reply must not become a second VM.
-    const changed = !selected || selected.id !== playbook.id;
+    const changed = !selected || selected.id !== playbook.id || selected.manifestDigest !== playbook.manifestDigest;
     selected = playbook;
-    if (changed) pending = null;
+    if (changed) {
+      pending = null;
+      window.Hub.clearMigrationConfirmations?.();
+    }
     const facts = $("playbook-facts"), layers = $("playbook-layers"), reason = refusal(playbook);
     const total = playbook.layers.every((layer) => typeof layer.size === "number") ? playbook.layers.reduce((sum, layer) => sum + layer.size, 0) : null;
     const command = [...(playbook.runtime?.entrypoint || []), ...(playbook.runtime?.cmd || [])];
     $("playbook-title").textContent = playbook.name;
     facts.replaceChildren(); layers.replaceChildren();
     fact(facts, "Identifier", playbook.id);
+    if (playbook.manifestDigest) fact(facts, "Published manifest digest", playbook.manifestDigest);
     fact(facts, "Audience", audiences[playbook.visibility] || playbook.visibility);
     fact(facts, "Owning project", playbook.project || "Not recorded");
     fact(facts, "Architecture", playbook.platform ? `${playbook.platform} (${architectures[playbook.platform] || "unknown"})` : "Not recorded for this image job; the Hub starts its output as x86_64");
@@ -102,6 +113,14 @@
     }
     $("playbook-detail").hidden = false;
     $("launch-form").hidden = !!reason;
+    const migration = $("playbook-migration");
+    migration.replaceChildren();
+    if (playbook.migration) {
+      window.Hub.showMigrationPublication?.(migration, playbook.migration);
+      if (identity()?.capabilities.upload && window.Hub.selectMigrationImage) {
+        migration.append(action("Review operator-native launch", () => window.Hub.selectMigrationImage(playbook.id)));
+      }
+    }
     message("launch-reason", reason || "You built this playbook in this project, so you can create a VM from it.");
     if (changed) message("launch-message", "");
     if (!reason) loadChoices();
@@ -168,7 +187,8 @@
       for (const playbook of playbooks) {
         const line = node("div", "", "row"), left = node("div", "", "row-main"), buttons = node("div", "", "row-actions");
         left.append(node("strong", playbook.name), node("span", playbook.visibility, "status"));
-        left.append(node("div", `${playbook.platform || "architecture not recorded"} · ${playbook.layers.length} layers · ${refusal(playbook) ? "view only" : "can create a VM"}`, "meta"));
+        const lane = playbook.migration ? "operator-native only" : refusal(playbook) ? "view only" : "can create a VM";
+        left.append(node("div", `${playbook.platform || "architecture not recorded"} · ${playbook.layers.length} layers · ${lane}`, "meta"));
         left.append(node("code", playbook.id));
         buttons.append(action("Select", () => { showPlaybook(playbook); $("playbook-detail").scrollIntoView({ block: "nearest" }); }));
         line.append(left, buttons); container.append(line);
@@ -371,6 +391,13 @@
     showPlaybook(playbook);
     $("playbook-detail").scrollIntoView({ block: "nearest" });
   };
+  window.Hub.inspectPublication = async (id) => {
+    const check = guard(connection());
+    const publication = await json(`/published-images/${encodeURIComponent(id)}`); check();
+    const job = playbooks.find((playbook) => playbook.id === publication.id)?.job || null;
+    showPlaybook(publishedPlaybook(publication, job));
+    $("playbook-detail").scrollIntoView({ block: "nearest" });
+  };
   window.Hub.onConnect.push(() => Promise.all([listPlaybooks(), listInstances()]));
   window.Hub.onDisconnect.push(() => {
     window.clearTimeout(timer);
@@ -380,6 +407,7 @@
     retryTimers.clear();
     quietRounds = 0; lastSeen = "";
     $("playbook-list").replaceChildren(); $("instance-list").replaceChildren(); $("playbook-detail").hidden = true;
+    $("playbook-migration").replaceChildren();
     $("launch-submit").disabled = false;
     for (const id of ["playbook-message", "launch-message", "launch-reason", "instance-message"]) message(id, "");
   });

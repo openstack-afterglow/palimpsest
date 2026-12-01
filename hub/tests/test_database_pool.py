@@ -1435,3 +1435,100 @@ async def test_bootstrap_adds_missing_execution_tables_without_changing_existing
         assert repeated_tables == after_tables
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cutover",
+    [
+        "unstarted",
+        "empty-origin",
+        "partial-seeded",
+        "partial-unclassified",
+        "partial-nonlegacy",
+        "complete-unclassified",
+    ],
+)
+async def test_migration_origin_bootstrap_is_one_time_and_preserves_legacy_bytes(tmp_path, monkeypatch, cutover):
+    from uuid import uuid4
+
+    from sqlalchemy import inspect
+
+    from palimpsest_hub import database
+    from palimpsest_hub.image_models import PalimpsestHubPublishedImage
+    from palimpsest_hub.migration_models import CHECK_TABLE, MIGRATION_TABLES, ORIGIN_TABLE
+    from palimpsest_hub.models import Base
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'migration-origin.db'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    legacy_id, request_id = str(uuid4()), str(uuid4())
+    manifest = {"source": {"kind": "local", "metadata": {"migration": {"caller_label": True}}}}
+    data = {
+        "id": legacy_id,
+        "request_id": request_id,
+        "name": "legacy",
+        "project_id": "project",
+        "visibility": "private",
+        "manifest_digest": "sha256:" + "1" * 64,
+        "leaf_id": "sha256:" + "2" * 64,
+        "manifest_json": manifest,
+        "storage_binding_json": {"kind": "local"},
+    }
+    image = PalimpsestHubPublishedImage.__table__
+    feature_tables = {
+        "unstarted": set(),
+        "empty-origin": {ORIGIN_TABLE},
+        "partial-seeded": {ORIGIN_TABLE, CHECK_TABLE},
+        "partial-unclassified": {ORIGIN_TABLE, CHECK_TABLE},
+        "partial-nonlegacy": {ORIGIN_TABLE, CHECK_TABLE},
+        "complete-unclassified": MIGRATION_TABLES,
+    }[cutover]
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                lambda sync: Base.metadata.create_all(
+                    sync,
+                    tables=[
+                        table
+                        for table in Base.metadata.sorted_tables
+                        if table.name not in MIGRATION_TABLES or table.name in feature_tables
+                    ],
+                )
+            )
+            await connection.execute(image.insert(), data)
+            if cutover in {"partial-seeded", "partial-nonlegacy"}:
+                await connection.execute(
+                    Base.metadata.tables[ORIGIN_TABLE].insert(),
+                    {
+                        "image_id": legacy_id,
+                        "manifest_digest": data["manifest_digest"],
+                        "kind": "ordinary" if cutover == "partial-nonlegacy" else "legacy",
+                    },
+                )
+        if cutover == "partial-nonlegacy":
+            with pytest.raises(RuntimeError, match="Incomplete migration schema"):
+                await database.create_schema()
+            return
+        if cutover in {"partial-unclassified", "complete-unclassified"}:
+            with pytest.raises(RuntimeError, match="Unclassified publication after migration cutover"):
+                await database.create_schema()
+            async with engine.connect() as connection:
+                names = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+                assert names & MIGRATION_TABLES == feature_tables
+                assert await connection.scalar(text(f"SELECT COUNT(*) FROM {ORIGIN_TABLE}")) == 0
+            return
+        await database.create_schema()
+        await database.create_schema()
+        async with engine.begin() as connection:
+            names = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+            assert names >= MIGRATION_TABLES
+            legacy = (
+                await connection.execute(text(f"SELECT image_id, manifest_digest, kind FROM {ORIGIN_TABLE}"))
+            ).one()
+            assert tuple(legacy) == (legacy_id, data["manifest_digest"], "legacy")
+            assert await connection.scalar(image.select().with_only_columns(image.c.manifest_json)) == manifest
+            await connection.execute(image.insert(), {**data, "id": str(uuid4()), "request_id": str(uuid4())})
+        with pytest.raises(RuntimeError, match="Unclassified publication after migration cutover"):
+            await database.create_schema()
+    finally:
+        await engine.dispose()

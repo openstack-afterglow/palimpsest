@@ -25,6 +25,7 @@ from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from palimpsest_hub.api.base_migrations import router as base_migration_router
 from palimpsest_hub.api.builds import router as build_router
 from palimpsest_hub.api.catalog import router as catalog_router
 from palimpsest_hub.api.git_links import router as git_router
@@ -124,6 +125,7 @@ app.include_router(image_job_router, prefix="/v1", tags=["image-jobs"])
 app.include_router(git_router, prefix="/v1", tags=["git"])
 app.include_router(instance_router, prefix="/v1", tags=["instances"])
 app.include_router(published_image_router, prefix="/v1", tags=["published-images"])
+app.include_router(base_migration_router, prefix="/v1", tags=["base-migrations"])
 app.include_router(native_instance_router, prefix="/v1", tags=["native-instances"])
 app.include_router(image_admin_router, prefix="/v1", tags=["image-quota"])
 app.include_router(image_key_router, prefix="/v1", tags=["image-keys"])
@@ -148,6 +150,7 @@ def _execution_path(request: Request) -> bool:
         "/v1/instances",
         "/v1/instance-bootstrap",
         "/v1/published-images",
+        "/v1/base-migrations",
         "/v1/layer-nodes",
         "/v1/native-instances",
         "/v1/admin/image-quota",
@@ -285,7 +288,14 @@ async def hub_console() -> FileResponse:
 
 @app.get("/app/{asset}", include_in_schema=False)
 async def hub_console_asset(asset: str) -> FileResponse:
-    if asset not in {"hub.css", "hub.js", "hub-packages.js", "hub-playbooks.js", "hub-image-jobs.js"}:
+    if asset not in {
+        "hub.css",
+        "hub.js",
+        "hub-packages.js",
+        "hub-playbooks.js",
+        "hub-image-jobs.js",
+        "hub-base-migrations.js",
+    }:
         raise HTTPException(status_code=404)
     return FileResponse(_APP_FILES / asset, headers=_APP_HEADERS)
 

@@ -11,6 +11,7 @@ from palimpsest_hub.git_models import GitContext, GitCredential, GitLink
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob, PalimpsestHubImageQuotaTier
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migrate import MigrationError, migrate
+from palimpsest_hub.migration_models import MIGRATION_TABLES, ORIGIN_TABLE
 from palimpsest_hub.models import (
     Base,
     PalimpsestHubBuild,
@@ -331,6 +332,11 @@ async def test_migrate_copies_source_closure_rows_or_rejects_incoherent_ones(tmp
     source = create_async_engine(source_url)
     try:
         async with source.begin() as connection:
+            await connection.run_sync(
+                lambda sync: Base.metadata.drop_all(
+                    sync, tables=[Base.metadata.tables[name] for name in MIGRATION_TABLES]
+                )
+            )
             await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), [image])
             await connection.execute(Base.metadata.tables["palimpsest_hub_image_source_blobs"].insert(), blobs)
     finally:
@@ -346,6 +352,10 @@ async def test_migrate_copies_source_closure_rows_or_rejects_incoherent_ones(tmp
         copied = await migrate(source_url, destination_url)
         assert copied["palimpsest_hub_image_source_blobs"] == 3
         async with destination.connect() as connection:
+            origin = (
+                await connection.execute(text(f"SELECT image_id, manifest_digest, kind FROM {ORIGIN_TABLE}"))
+            ).one()
+            assert tuple(origin) == (image_id, image["manifest_digest"], "legacy")
             rows = (
                 await connection.execute(
                     text("SELECT role, blob_digest, size_bytes FROM palimpsest_hub_image_source_blobs ORDER BY role")

@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **185 command paths**, **498 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **191 command paths**, **527 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -905,10 +905,74 @@ usage: palimpsest benchmark status [-h] --root ROOT job_id
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest image [-h] {git-build,git-job,git-connect,git-disconnect,git-link,git-resolve,git-unlink,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
+usage: palimpsest image [-h] {migrate,git-build,git-job,git-connect,git-disconnect,git-link,git-resolve,git-unlink,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
 ```
 
-Subcommands: `git-build`, `git-job`, `git-connect`, `git-disconnect`, `git-link`, `git-resolve`, `git-unlink`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
+Subcommands: `migrate`, `git-build`, `git-job`, `git-connect`, `git-disconnect`, `git-link`, `git-resolve`, `git-unlink`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
+
+### `palimpsest image migrate`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image migrate [-h] {check,report,register} ...
+```
+
+Subcommands: `check`, `report`, `register`.
+
+### `palimpsest image migrate check`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image migrate check [-h] --existing-image-id EXISTING_IMAGE_ID --existing-image-manifest-digest EXISTING_IMAGE_MANIFEST_DIGEST --old-base-id OLD_BASE_ID --old-base-manifest-digest OLD_BASE_MANIFEST_DIGEST --new-base-id NEW_BASE_ID --new-base-manifest-digest NEW_BASE_MANIFEST_DIGEST
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--existing-image-id` | string | required | published existing image UUID |
+| `--existing-image-manifest-digest` | string | required | exact published existing image manifest SHA-256 |
+| `--old-base-id` | string | required | published old base UUID |
+| `--old-base-manifest-digest` | string | required | exact published old base manifest SHA-256 |
+| `--new-base-id` | string | required | published new base UUID |
+| `--new-base-manifest-digest` | string | required | exact published new base manifest SHA-256 |
+
+### `palimpsest image migrate report`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image migrate report [-h] report_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `report_id` | string | required | Hub migration report UUID |
+
+### `palimpsest image migrate register`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image migrate register [-h] --name NAME [--visibility {private,internal,public}] --report-digest REPORT_DIGEST [--request-id REQUEST_ID] [--yes-i-understand-the-risk] report_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `report_id` | string | required | Hub migration report UUID |
+| `--name` | string | required | name of the new published image |
+| `--visibility` | one of: `private`, `internal`, `public` | `None` | Hub audience |
+| `--report-digest` | string | required | exact reviewed migration report SHA-256 |
+| `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
+| `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
 
 ### `palimpsest image git-build`
 
@@ -1377,10 +1441,52 @@ usage: palimpsest admin image-quota history [-h] [--limit LIMIT] [--offset OFFSE
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest instance [-h] {ls,status,create,advance,stop,resume,renew,connection,rm} ...
+usage: palimpsest instance [-h] {native-create,native-resume,ls,status,create,advance,stop,resume,renew,connection,rm} ...
 ```
 
-Subcommands: `ls`, `status`, `create`, `advance`, `stop`, `resume`, `renew`, `connection`, `rm`.
+Subcommands: `native-create`, `native-resume`, `ls`, `status`, `create`, `advance`, `stop`, `resume`, `renew`, `connection`, `rm`.
+
+### `palimpsest instance native-create`
+
+[Behavior, restrictions, and examples](usage.md#hub-instances).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest instance native-create [-h] --name NAME --image-id IMAGE_ID --profile PROFILE [--phase {cpu,gpu}] --timeout TIMEOUT --command-json COMMAND_JSON [--keep | --no-keep] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk]
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--name` | string | required | native instance name |
+| `--image-id` | string | required | published Hub image UUID |
+| `--profile` | string | required | exact operator-approved native profile |
+| `--phase` | one of: `cpu`, `gpu` | `None` | native execution phase (Hub default: cpu) |
+| `--timeout` | int | required | workload timeout in seconds (1-3600) |
+| `--command-json` | string | required | JSON array of strings: native workload argv |
+| `--keep`, `--no-keep` | flag | `None` | retain the instance if operator-approved (Hub default) |
+| `--restart-policy` | one of: `no`, `unless-stopped` | `None` | operator-native execution supports only no |
+| `--report-digest` | string | `None` | exact reviewed migration report SHA-256 |
+| `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
+| `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
+
+### `palimpsest instance native-resume`
+
+[Behavior, restrictions, and examples](usage.md#hub-instances).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest instance native-resume [-h] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk] instance_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | string | required | Hub native instance UUID |
+| `--restart-policy` | one of: `no`, `unless-stopped` | `None` | operator-native execution supports only no |
+| `--report-digest` | string | `None` | exact reviewed migration report SHA-256 |
+| `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
+| `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
 
 ### `palimpsest instance ls`
 

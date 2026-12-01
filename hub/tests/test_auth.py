@@ -635,6 +635,7 @@ def test_admin_assignment_elsewhere_never_changes_current_project_ceiling(keysto
     assert owner["package_actions"] == {
         "packages:inventory",
         "packages:read",
+        "images:migration_read",
         "cache:read",
         "keys:list",
         "keys:revoke_own",
@@ -761,7 +762,14 @@ async def test_canonical_project_roles_require_current_native_implication(keysto
 
 @pytest.mark.asyncio
 async def test_current_assignment_and_issued_token_authority_intersect(keystone_http):
-    reads = {"packages:inventory", "packages:read", "cache:read", "keys:list", "keys:revoke_own"}
+    reads = {
+        "packages:inventory",
+        "packages:read",
+        "images:migration_read",
+        "cache:read",
+        "keys:list",
+        "keys:revoke_own",
+    }
     keystone_http["token_roles"] = ["reader"]
     original = validate_token(ORIGINAL_SUBJECT)
     assert (await get_package_member_info(original))["package_actions"] == reads
@@ -2479,9 +2487,27 @@ def test_policy_defaults_and_packaged_sample_enforce_native_tiers(tmp_path, monk
     get_settings.cache_clear()
     expected = set()
     if role != "palimpsest_admin":
-        expected.update({"packages:inventory", "packages:read", "cache:read", "keys:list", "keys:revoke_own"})
+        expected.update(
+            {
+                "packages:inventory",
+                "packages:read",
+                "images:migration_read",
+                "cache:read",
+                "keys:list",
+                "keys:revoke_own",
+            }
+        )
     if role in {"member", "manager", "admin"}:
-        expected.update({"packages:write", "cache:write", "packages:manage_own", "keys:issue", "keys:revoke"})
+        expected.update(
+            {
+                "packages:write",
+                "images:migration_register",
+                "cache:write",
+                "packages:manage_own",
+                "keys:issue",
+                "keys:revoke",
+            }
+        )
     if role in {"manager", "admin"}:
         expected.update({"packages:delete", "packages:manage"})
     assert policy.allowed_actions({role}, PROJECT_A, FEDERATED_OWNER) == expected
@@ -3076,12 +3102,21 @@ async def test_policy_allow_cannot_uplift_native_role_ceiling(native_http, tmp_p
     token = {"X-Auth-Token": ORIGINAL_SUBJECT}
     projection = await h.client.get("/v1/policy/capabilities", headers=token)
     expected = (
-        {"packages:inventory", "packages:read", "cache:read", "keys:list", "keys:revoke_own"}
+        {"packages:inventory", "packages:read", "images:migration_read", "cache:read", "keys:list", "keys:revoke_own"}
         if role in {"reader", "member"}
         else set()
     )
     if role == "member":
-        expected.update({"packages:write", "cache:write", "packages:manage_own", "keys:issue", "keys:revoke"})
+        expected.update(
+            {
+                "packages:write",
+                "images:migration_register",
+                "cache:write",
+                "packages:manage_own",
+                "keys:issue",
+                "keys:revoke",
+            }
+        )
     assert projection.status_code == 200 and set(projection.json()["actions"]) == expected
     assert (await h.client.post("/v1/uploads", headers=token, json={})).status_code == (
         200 if role == "member" else 403

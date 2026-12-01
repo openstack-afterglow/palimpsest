@@ -740,6 +740,52 @@ def test_linked_git_sdk_uses_hub_routes_without_handling_github_tokens(monkeypat
 
 
 @pytest.mark.parametrize(
+    ("method", "verb", "path", "args"),
+    [
+        ("check_base_migration", "POST", "/base-migrations/check", ({"existing_image_id": "original"},)),
+        ("get_base_migration_report", "GET", "/base-migrations/report%2Fid", ("report/id",)),
+        (
+            "register_base_migration",
+            "POST",
+            "/base-migrations/report%2Fid/register",
+            ("report/id", {"request_id": "registration", "acknowledge_compatibility_risk": True}),
+        ),
+        ("create_native_instance", "POST", "/native-instances", ({"request_id": "create"},)),
+        (
+            "resume_native_instance",
+            "POST",
+            "/native-instances/native%2Fid/resume",
+            ("native/id", {"request_id": "resume", "acknowledge_compatibility_risk": True}),
+        ),
+    ],
+)
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_migration_sdk_uses_exact_routes_without_automatic_replay(monkeypatch, method, verb, path, args, lost_response):
+    client = HubClient("https://hub.example", "project-token")
+    sent = []
+
+    def opened(request, timeout):
+        sent.append(request)
+        if lost_response:
+            raise HubError("uncertain response")
+        return _Response({"id": "result"})
+
+    monkeypatch.setattr(client._opener, "open", opened)
+    if lost_response:
+        with pytest.raises(HubError, match="uncertain response"):
+            getattr(client, method)(*args)
+    else:
+        assert getattr(client, method)(*args) == {"id": "result"}
+    (request,) = sent
+    assert request.method == verb
+    assert request.full_url == f"https://hub.example/v1{path}"
+    if verb == "POST":
+        assert json.loads(request.data) == args[-1]
+    else:
+        assert request.data is None
+
+
+@pytest.mark.parametrize(
     ("method", "verb", "suffix", "kwargs"),
     [
         ("set_image_quota_override", "PUT", "", {"max_images": 3, "max_chain_bytes": None, "max_source_bytes": 0}),

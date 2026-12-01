@@ -8,6 +8,8 @@ All notable changes to Palimpsest Local are documented here.
 
 - Link a personally owned GitHub repository to a Hub project using a read-only GitHub App device grant. CLI and dashboard submit full-SHA builds and show private provenance; GitHub retains push, clone, source deletion, and recovery.
 - Enforce a 10 GiB per-project cap on managed Git build contexts. The Hub worker releases terminal job and unused upload references after 30 days and collects bytes only when all durable CAS references are gone.
+- Check Ubuntu base migrations against exact published amd64 SquashFS payloads. Register a separate immutable result without changing the original, and keep the original runtime configuration. The authenticated Hub API, CLI and dashboard show structural-only findings, package-state conflicts and incomplete evidence.
+- Require dedicated compatibility-risk acknowledgement for non-clean managed registration and each fresh operator-native create or resume. Generic confirmation cannot substitute, automatic restart is unavailable for non-clean results, and ordinary publication/instance lanes retain their existing authority.
 
 ### Fixed
 

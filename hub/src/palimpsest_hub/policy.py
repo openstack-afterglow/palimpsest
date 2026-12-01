@@ -22,6 +22,8 @@ _CHECKS = {
     "packages:inventory": _READ,
     "packages:read": _READ,
     "packages:write": _WRITE,
+    "images:migration_read": _READ,
+    "images:migration_register": _WRITE,
     "cache:read": _READ,
     "cache:write": _WRITE,
     "keys:issue": _WRITE,
@@ -36,8 +38,12 @@ _CHECKS = {
 ACTIONS = tuple(sorted(_CHECKS))
 KEY_ACTIONS = frozenset({"packages:inventory", "packages:read", "packages:write", "cache:read", "cache:write"})
 SYSTEM_ACTIONS = frozenset({"system:manage"})
-READ_ACTIONS = frozenset({"packages:inventory", "packages:read", "cache:read", "keys:list", "keys:revoke_own"})
-WRITE_ACTIONS = frozenset({"packages:write", "cache:write", "packages:manage_own", "keys:issue", "keys:revoke"})
+READ_ACTIONS = frozenset(
+    {"packages:inventory", "packages:read", "images:migration_read", "cache:read", "keys:list", "keys:revoke_own"}
+)
+WRITE_ACTIONS = frozenset(
+    {"packages:write", "images:migration_register", "cache:write", "packages:manage_own", "keys:issue", "keys:revoke"}
+)
 MANAGE_ACTIONS = frozenset({"packages:delete", "packages:manage"})
 PROJECT_READ_ROLES = frozenset({"reader", "member", "manager", "admin"})
 PROJECT_WRITE_ROLES = frozenset({"member", "manager", "admin"})

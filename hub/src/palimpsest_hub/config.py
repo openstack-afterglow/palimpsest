@@ -230,6 +230,7 @@ class Settings(DatabaseSettings):
     palimpsest_hub_local_path: str
     palimpsest_hub_max_blob_bytes: int = Field(default=107374182400, ge=1)
     palimpsest_hub_max_bundle_expanded_bytes: int = Field(default=107374182400, ge=1)
+    palimpsest_hub_migration_max_input_bytes: int = Field(default=16 * 1024**3, ge=1, le=100 * 1024**3)
     # Staged-but-unregistered publication payloads: per user and project aggregate bytes and idle lifetime.
     palimpsest_hub_staged_max_bytes: int = Field(default=200 * 1024**3, ge=1)
     palimpsest_hub_staged_ttl_seconds: int = Field(default=24 * 3600, ge=60)

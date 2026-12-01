@@ -210,13 +210,58 @@ async def create_schema() -> None:
         instance_models,
         native_models,
     )
+    from palimpsest_hub.migration_models import MIGRATION_TABLES, ORIGIN_TABLE
     from palimpsest_hub.models import Base
 
     async with _engine.begin() as connection:
         if connection.dialect.name == "sqlite":
             # pysqlite/aiosqlite legacy transaction mode does not BEGIN for DDL.
             await connection.execute(text("BEGIN IMMEDIATE"))
+        existing_tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        feature_tables = existing_tables & MIGRATION_TABLES
+        published_images = "palimpsest_hub_published_images"
+        origin = Base.metadata.tables[ORIGIN_TABLE]
+        if feature_tables and (ORIGIN_TABLE not in feature_tables or published_images not in existing_tables):
+            raise RuntimeError("Incomplete migration schema; recover the drained-writer backup")
+        seed_origins = not feature_tables or (
+            feature_tables == {ORIGIN_TABLE}
+            and not await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} LIMIT 1"))
+        )
+        if not seed_origins and await connection.scalar(
+            text(
+                f"SELECT 1 FROM {published_images} p LEFT JOIN {ORIGIN_TABLE} o ON p.id = o.image_id "
+                "WHERE o.image_id IS NULL OR p.manifest_digest <> o.manifest_digest LIMIT 1"
+            )
+        ):
+            raise RuntimeError("Unclassified publication after migration cutover; explicit recovery required")
+        if feature_tables and feature_tables != MIGRATION_TABLES:
+            # Only legacy classifications and empty ledgers can precede
+            # completion of the drained-writer cutover.
+            if await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} WHERE kind <> 'legacy' LIMIT 1")):
+                raise RuntimeError("Incomplete migration schema; recover the drained-writer backup")
+            for name in sorted(feature_tables - {ORIGIN_TABLE}):
+                if await connection.scalar(text(f"SELECT 1 FROM {name} LIMIT 1")):
+                    raise RuntimeError("Incomplete migration schema; recover the drained-writer backup")
         await connection.run_sync(_image_schema_upgrade)
+        if seed_origins:
+            if published_images not in existing_tables:
+                await connection.run_sync(
+                    lambda sync: Base.metadata.create_all(
+                        sync,
+                        tables=[table for table in Base.metadata.tables.values() if table.name not in MIGRATION_TABLES],
+                    )
+                )
+            if ORIGIN_TABLE not in feature_tables:
+                # On MariaDB, tables are committed by DDL. Create the origin
+                # table alone so a crash before seeding it is distinguishable.
+                await connection.run_sync(origin.create)
+            await connection.execute(
+                text(
+                    f"INSERT INTO {ORIGIN_TABLE} (image_id, manifest_digest, kind) "
+                    f"SELECT id, manifest_digest, 'legacy' FROM {published_images}"
+                )
+            )
+        # The next MariaDB DDL commits the seed before creating any remaining ledger.
         await connection.run_sync(Base.metadata.create_all)
         # create_all creates new tables but intentionally does not evolve existing ones.
         # Bootstrap runs with every API/worker stopped; never backfill a live owner.

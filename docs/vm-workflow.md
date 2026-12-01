@@ -549,6 +549,21 @@ The `0.3.11` source pairs `palimpsest-client` and `palimpsest-hub`.
 Publication and native execution are separate API operations; installing the
 client does not prepare a worker, mount storage or allocate a VM.
 
+### Managed base-migration API and cutover
+
+1. `POST /v1/base-migrations/check` takes the exact `existing_image`, `old_base` and `new_base` pins: each `<role>_id` is a publication UUID and each `<role>_manifest_digest` is the published SHA-256. `GET /v1/base-migrations/{id}` reads its sealed report under current access to all three publications.
+2. `POST /v1/base-migrations/{id}/register` takes `request_id`, `name`, `report_digest`, optional `visibility` (default `private`), and optional strict boolean `acknowledge_compatibility_risk`. Only `true` acknowledges compatibility risk. A preview expires after 30 minutes. Successful registration retains the full report. Exact authenticated replay with the same request UUID and body returns the original result, not a second image.
+3. Use `POST /v1/native-instances` for an operator-authorized launch, and `POST /v1/native-instances/{instance_id}/resume` for an eligible retained native instance. Non-clean results require a fresh exact `report_digest` and dedicated acknowledgement. The original-caller grant, ownership, platform, storage and quota checks still apply. The native lane does not cold-boot an uncertain or stopped one-shot root as a resume.
+   Retention leaves the VM active. An operator must suspend that exact Nova server out of band within the original grant and allocation deadline. The `resume_eligible` response marks a candidate; provider `SUSPENDED` state is checked at admission.
+   Operator-native execution supports only `restart_policy: "no"`, including clean migrations and ordinary native images. Omission uses its existing no-restart behavior.
+
+`images:migration_read` and `images:migration_register` complement existing package inventory/read/write policy. Image keys cannot inspect with publish-only authority. All outputs show structural-only limits, comparison/effective verdicts, and package-state conflicts, restricted by report audience. The old publication remains independently readable and usable. Review the authenticated report before deciding whether to reuse the new combination.
+
+The inspection input ceiling is the smaller of `PALIMPSEST_HUB_MIGRATION_MAX_INPUT_BYTES` (default 16 GiB) and the existing Hub blob limit. SQL limits permit four concurrent inspections deployment-wide, two per project and one per subject. Rate and cache limits are independent from image publication and runtime quotas. Capacity responses return `429` with `Retry-After`, not an acknowledgeable verdict.
+
+Before deploying, drain API/worker writers, take a restorable SQL/CAS/config backup, and run offline Hub bootstrap. It adds server-only origin, preview/inspection, committed proof, audit and native-resume intent tables. A legacy marker is inert; an unclassified row after cutover is refused. Never expose a managed image to older consumers without the gate. If rolling back writers, disable publication unless an exact pre-rollback inventory, isolation and audited re-enrollment are established. Do not drop origin/proof/audit tables or reclassify a managed row to recover a missing proof.
+Bootstrap creates and seeds origins before dependent migration ledgers. A crash before seeding leaves an origin-only schema that offline bootstrap can recognize and resume. Partial ledgers can finish only with all existing publications classified as legacy and no activity in those ledgers.
+
 ### One parent, many children
 
 The Hub stores physical payload identity separately from logical layer identity.
