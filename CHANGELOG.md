@@ -2,6 +2,11 @@
 
 All notable changes to Palimpsest Local are documented here.
 
+## Unreleased
+
+- Link a personally owned GitHub repository to a Hub project using a read-only GitHub App device grant. CLI and dashboard submit full-SHA builds and show private provenance; GitHub retains push, clone, source deletion, and recovery.
+- Enforce a 10 GiB per-project cap on managed Git build contexts. The Hub worker releases terminal job and unused upload references after 30 days and collects bytes only when all durable CAS references are gone.
+
 ## [0.3.32] - 2026-11-18 (UTC; prepared)
 
 Prepared patch source for console lifecycle/build controls, the Afterglow API contract, per-subject image-quota overrides and destruction-only carrier-ctime RM; not published, deployed or live-verified. Run the new API image's `palimpsest-hub-bootstrap` offline before the new app starts so `palimpsest_hub_image_quota_overrides` exists; app-only rollback ignores overrides, but must never drop their additive history table.

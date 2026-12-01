@@ -17,6 +17,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.image_models import PalimpsestHubImageJob
 from palimpsest_hub.models import exact_identity
 from palimpsest_hub.rate_limit import limiter
+from palimpsest_hub.services import git_links
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services.digest import normalize_digest
 from palimpsest_hub.services.git_source import GitBuildRequest
@@ -220,6 +221,7 @@ class GitDockerfileBuildRequest(GitBuildRequest):
     os_version: str = Field(min_length=1, max_length=128)
     metadata: dict = Field(default_factory=dict)
     visibility: Literal["private", "internal", "public"] = "private"
+    registered: bool = Field(default=False, strict=True)
 
 
 @router.post(
@@ -231,7 +233,7 @@ class GitDockerfileBuildRequest(GitBuildRequest):
 @limiter.limit("6/hour")
 async def git_dockerfile_build(request: Request, token_info: dict = Depends(_legacy_writer)):
     req = await bounded_json(request, GitDockerfileBuildRequest, 64 * 1024)
-    return service.serialize_job(await service.admit_git_dockerfile(req, token_info))
+    return service.serialize_job(await service.admit_git_dockerfile(req, token_info), include_linked_git=True)
 
 
 @router.get("/image-jobs", operation_id="list_image_jobs")
@@ -261,7 +263,16 @@ async def get_job(job_id: UUID, token_info: dict = Depends(_legacy_inventory)):
             or row.created_by != token_info["user_id"]
         ):
             raise HTTPException(status_code=404, detail="image job not found")
+    git = service.linked_git_provenance(row)
+    if git is None:
         return service.serialize_job(row)
+    try:
+        link, _ = await git_links.linked_source(token_info, git["repo_url"], revision=git["revision"])
+    except HTTPException as exc:
+        if exc.status_code not in (403, 404, 503):
+            raise
+        return service.serialize_job(row)
+    return service.serialize_job(row, include_linked_git=link.repository_id == git["repository_id"])
 
 
 @router.post(

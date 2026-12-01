@@ -892,6 +892,7 @@ version = "0.3.32"
 source = { editable = "." }
 dependencies = [
     { name = "asyncmy" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "openstacksdk" },
     { name = "oslo-config" },
@@ -924,6 +925,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", marker = "extra == 'dev'", specifier = ">=0.22.0" },
     { name = "asyncmy", specifier = ">=0.2.13" },
+    { name = "cryptography", specifier = ">=50.0.0" },
     { name = "fastapi", specifier = "==0.133.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.28.1" },
     { name = "openstacksdk", specifier = "==3.3.0" },

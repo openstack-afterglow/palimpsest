@@ -36,14 +36,21 @@ from palimpsest_hub.auth import (
     validate_token,
 )
 from palimpsest_hub.config import configured_image_source_policy, get_settings
+from palimpsest_hub.git_models import GitContext
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY, PalimpsestHubBuildContext, PalimpsestHubImageJob
 from palimpsest_hub.models import exact_identity
-from palimpsest_hub.services import claim_recovery
+from palimpsest_hub.services import claim_recovery, git_links
 from palimpsest_hub.services.blob_references import retain_blob
 from palimpsest_hub.services.digest import compute_config_digest
 from palimpsest_hub.services.git_context import ContextError
+from palimpsest_hub.services.git_context_retention import RetainedContext, fits_project_retention_cap
 from palimpsest_hub.services.git_source import GitSourceError
-from palimpsest_hub.services.git_staging import GitStagingUnavailable, stage_git_context
+from palimpsest_hub.services.git_staging import (
+    GitStagingUnavailable,
+    PreparedGitContext,
+    prepare_git_context,
+    stage_git_context,
+)
 from palimpsest_hub.services.hub_store import HubStoreError
 from palimpsest_hub.services.published_images import IMAGE_MUTEX
 from palimpsest_hub.services.worker_leases import sql_mutex
@@ -76,6 +83,13 @@ def iso(value):
     return value.replace(tzinfo=UTC).isoformat() if value is not None else None
 
 
+def linked_git_provenance(row):
+    if row.kind != "dockerfile":
+        return None
+    git = (row.request_json or {}).get("git")
+    return git if isinstance(git, dict) and "repository_id" in git else None
+
+
 def _git_provenance(row):
     """The commit a Git-built job was built from; None for every other job."""
     if row.kind != "dockerfile":
@@ -86,7 +100,7 @@ def _git_provenance(row):
     return {key: git.get(key) for key in ("repo_url", "revision", "context_subdir", "dockerfile_path")}
 
 
-def serialize_job(row, *, worker=False):
+def serialize_job(row, *, worker=False, include_linked_git=False):
     result = row.result_json if row.status == "complete" else None
     # Pre-publication-era completed jobs are historical execution receipts, not
     # catalog images. Do not manufacture a reusable image ID for those rows.
@@ -107,6 +121,7 @@ def serialize_job(row, *, worker=False):
                 ],
             },
         }
+    linked_git = not worker and linked_git_provenance(row) is not None
     value = {
         "id": row.id,
         "name": row.name,
@@ -117,13 +132,17 @@ def serialize_job(row, *, worker=False):
         "request_digest": row.request_digest,
         "output_digests": row.output_digests,
         "published_image_id": published_image_id,
-        "git": None if worker else _git_provenance(row),
+        "git": None if worker or (linked_git and not include_linked_git) else _git_provenance(row),
         "result": result,
         "error_code": row.error_code,
         "created_at": iso(row.created_at),
         "started_at": iso(row.started_at),
         "completed_at": iso(row.completed_at),
     }
+    if linked_git:
+        value["registered_git"] = True
+        if value["git"] is not None:
+            value["git"]["context_digest"] = row.request_json["context_digest"]
     if worker:
         value["publication"] = {
             "version": 1,
@@ -324,7 +343,7 @@ def _preflight(kind, payload):
     return settings, configured_image_source_policy(settings)
 
 
-async def admit(kind, payload, token_info):
+async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None = None):
     settings, policy = _preflight(kind, payload)
     if kind == "registry":
         payload = {**payload, "reference": normalize_registry_reference(payload["reference"])}
@@ -339,7 +358,7 @@ async def admit(kind, payload, token_info):
     store = _store_or_503()
     async with (
         _locked_blobs(store, [context_digest] if context_digest else []),
-        sql_mutex(_factory_or_503(), "build-api:image:project:" + project) as session,
+        sql_mutex(_factory_or_503(), git_links.project_mutex(project)) as session,
     ):
         existing = await session.scalar(
             select(PalimpsestHubImageJob).where(
@@ -364,7 +383,23 @@ async def admit(kind, payload, token_info):
         payload = admit_sources(kind, payload, policy, settings.palimpsest_hub_registry_hosts)
         payload = {**payload, "source_policy": policy.to_dict(), "source_policy_digest": policy.digest}
         fingerprint = compute_config_digest({"kind": kind, **payload})
-        if context_digest:
+        if managed is not None:
+            git = payload["git"]
+            link = await git_links.find_link(session, project, git["repo_url"])
+            if link is None or link.repository_id != git["repository_id"]:
+                raise HTTPException(status_code=404, detail="GitHub repository link not found")
+            retained = await session.execute(
+                select(GitContext.digest, GitContext.size_bytes)
+                .where(exact_identity(GitContext.project_id, project), GitContext.released_at.is_(None))
+                .distinct()
+            )
+            size = managed.context.size_bytes
+            if not fits_project_retention_cap(
+                RetainedContext(project, context_digest, size),
+                (RetainedContext(project, digest, length) for digest, length in retained),
+            ):
+                raise HTTPException(status_code=413, detail="project retained Git contexts exceed quota")
+        elif context_digest:
             context = await session.get(
                 PalimpsestHubBuildContext,
                 {"project_id": project, "digest": context_digest, "created_by": token_info["user_id"]},
@@ -404,8 +439,20 @@ async def admit(kind, payload, token_info):
             created_at=now(),
         )
         session.add(row)
+        if managed is not None:
+            session.add(
+                GitContext(
+                    id=row.id, project_id=project, created_by=row.created_by, digest=context_digest, size_bytes=size
+                )
+            )
+            await retain_blob(session, context_digest, "git-context", row.id)
         if context_digest:
             await retain_blob(session, context_digest, "image-job", row.id)
+        if managed is not None:
+            # Validate and flush SQL before publishing bytes. An uncertain commit
+            # must leave the blob intact; an older attempt could still own it.
+            await session.flush()
+            await _run_blocking(store.publish_verified, managed.source, managed.verified)
         await session.commit()
         return row
 
@@ -542,7 +589,7 @@ async def register_context_blob(store, token_info, project, digest, size, *, cre
     """Record ownership of a verified context blob; discard it again if registration never committed."""
     commit_started = False
     try:
-        async with sql_mutex(_factory_or_503(), "build-api:image:project:" + project) as session:
+        async with sql_mutex(_factory_or_503(), git_links.project_mutex(project)) as session:
             context = await session.get(
                 PalimpsestHubBuildContext,
                 {"project_id": project, "digest": digest, "created_by": token_info["user_id"]},
@@ -582,7 +629,7 @@ async def upload_context(request, token_info, digest, size):
     return {"digest": digest, "size_bytes": size}
 
 
-async def _git_receipt_replay(req, token_info, project):
+async def _git_receipt_replay(req, token_info, project, *, repository_id=None):
     """Return the job already admitted for this request_id, or refuse a reused id; None if new.
 
     Runs before any fetch, so an identical retry costs no network or DNS work.
@@ -602,12 +649,14 @@ async def _git_receipt_replay(req, token_info, project):
         existing.kind == "dockerfile"
         and existing.created_by == token_info["user_id"]
         and git.get("repo_url") == req.repo_url
+        and git.get("repository_id") == repository_id
         and git.get("revision") == req.revision
         and git.get("context_subdir") == req.context_subdir
         and git.get("dockerfile_path") == req.dockerfile_path
         and stored.get("name") == req.name
         and stored.get("os_family") == req.os_family
         and stored.get("os_version") == req.os_version
+        and stored.get("metadata", {}) == req.metadata
         and stored.get("visibility") == req.visibility
     )
     if not same:
@@ -615,38 +664,16 @@ async def _git_receipt_replay(req, token_info, project):
     return existing
 
 
-async def admit_git_dockerfile(req, token_info):
-    """Stage a pinned Git checkout as an owned context, then admit a Dockerfile job for it."""
-    _, policy = _preflight("dockerfile", {"os_family": req.os_family, "os_version": req.os_version})
-    # Git fetch cannot be replayed from a receipt without a context digest, so refuse here, before
-    # any network effect, when the operator has no source policy (fail closed).
-    require_configured_policy(policy)
-    store = _store_or_503()
-    project = package_target_project_id(token_info)
-    replayed = await _git_receipt_replay(req, token_info, project)
-    if replayed is not None:
-        return replayed
-    async with _locked_file(store, lambda: store.acquire_package_lock("image-context:" + project, blocking=False)):
-        try:
-            staged = await stage_git_context(
-                req,
-                allowed_hosts=get_settings().palimpsest_hub_git_allowed_hosts,
-                store=store,
-                max_context_bytes=get_settings().palimpsest_hub_max_context_bytes,
-                max_members=get_settings().palimpsest_hub_max_context_members,
-                max_expanded_bytes=get_settings().palimpsest_hub_max_context_expanded_bytes,
-            )
-        except GitStagingUnavailable:
-            raise HTTPException(status_code=503, detail="git builds are not enabled on this Hub") from None
-        except GitSourceError as exc:
-            raise HTTPException(status_code=422, detail=f"git source rejected: {exc.code}") from None
-        except ContextError as exc:
-            raise HTTPException(status_code=422, detail=f"build context rejected: {exc}") from None
-        except HubStoreError:
-            raise HTTPException(status_code=422, detail="build context exceeds the byte limit") from None
-        async with _locked_blob(store, staged.blob_digest):
-            await register_context_blob(store, token_info, project, staged.blob_digest, staged.size_bytes, created=True)
-    payload = {
+def _git_payload(req, staged, *, repository_id=None):
+    git = {
+        "repo_url": req.repo_url,
+        "revision": staged.revision,
+        "context_subdir": req.context_subdir,
+        "dockerfile_path": req.dockerfile_path,
+    }
+    if repository_id is not None:
+        git["repository_id"] = repository_id
+    return {
         "request_id": str(req.request_id),
         "name": req.name,
         "dockerfile": staged.dockerfile_text,
@@ -656,14 +683,64 @@ async def admit_git_dockerfile(req, token_info):
         "os_version": req.os_version,
         "metadata": req.metadata,
         "visibility": req.visibility,
-        "git": {
-            "repo_url": req.repo_url,
-            "revision": staged.revision,
-            "context_subdir": req.context_subdir,
-            "dockerfile_path": req.dockerfile_path,
-        },
+        "git": git,
     }
-    return await admit("dockerfile", payload, token_info)
+
+
+async def admit_git_dockerfile(req, token_info):
+    """Stage a pinned Git checkout as an owned context, then admit a Dockerfile job for it."""
+    settings, policy = _preflight("dockerfile", {"os_family": req.os_family, "os_version": req.os_version})
+    # Git fetch cannot be replayed from a receipt without a context digest, so refuse here, before
+    # any network effect, when the operator has no source policy (fail closed).
+    require_configured_policy(policy)
+    if req.credential_ref is not None:
+        raise HTTPException(status_code=422, detail="caller-supplied credential_ref is not accepted")
+    store = _store_or_503()
+    project = package_target_project_id(token_info)
+    options = {
+        "allowed_hosts": settings.palimpsest_hub_git_allowed_hosts,
+        "store": store,
+        "max_context_bytes": settings.palimpsest_hub_max_context_bytes,
+        "max_members": settings.palimpsest_hub_max_context_members,
+        "max_expanded_bytes": settings.palimpsest_hub_max_context_expanded_bytes,
+    }
+    async with _locked_file(store, lambda: store.acquire_package_lock("image-context:" + project, blocking=False)):
+        repository_id = None
+        token = None
+        if req.registered:
+            if "github.com" not in options["allowed_hosts"]:
+                raise HTTPException(status_code=503, detail="linked GitHub builds are not enabled on this Hub")
+            req = req.model_copy(update={"repo_url": git_links.canonical_repository(req.repo_url)})
+            link, token = await git_links.linked_source(token_info, req.repo_url, revision=req.revision)
+            repository_id = link.repository_id
+        replayed = await _git_receipt_replay(req, token_info, project, repository_id=repository_id)
+        if replayed is not None:
+            return replayed
+        try:
+            if token is not None:
+                async with prepare_git_context(req, **options, github_user_token=token.value) as prepared:
+                    return await admit(
+                        "dockerfile",
+                        _git_payload(req, prepared.context, repository_id=repository_id),
+                        token_info,
+                        managed=prepared,
+                    )
+
+            async def register(staged, created):
+                await register_context_blob(
+                    store, token_info, project, staged.blob_digest, staged.size_bytes, created=created
+                )
+
+            staged = await stage_git_context(req, **options, register=register)
+        except GitStagingUnavailable:
+            raise HTTPException(status_code=503, detail="git builds are not enabled on this Hub") from None
+        except GitSourceError as exc:
+            raise HTTPException(status_code=422, detail=f"git source rejected: {exc.code}") from None
+        except ContextError as exc:
+            raise HTTPException(status_code=422, detail=f"build context rejected: {exc}") from None
+        except HubStoreError:
+            raise HTTPException(status_code=422, detail="build context exceeds the byte limit") from None
+    return await admit("dockerfile", _git_payload(req, staged), token_info)
 
 
 @asynccontextmanager
@@ -701,6 +778,17 @@ async def owned(session, job_id, lease, *, live=False):
 async def context_for(session, job):
     if not job.context_digest:
         return None
+    if linked_git_provenance(job):
+        context = await session.get(GitContext, job.id)
+        if (
+            context is None
+            or context.released_at is not None
+            or context.project_id != job.project_id
+            or context.created_by != job.created_by
+            or context.digest != job.context_digest
+        ):
+            raise HTTPException(status_code=409, detail="build context unavailable")
+        return {"digest": context.digest, "size_bytes": context.size_bytes}
     context = await session.get(
         PalimpsestHubBuildContext,
         {"project_id": job.project_id, "digest": job.context_digest, "created_by": job.created_by},
@@ -764,6 +852,7 @@ async def claim(channel: str, sequence: int, *, recover: bool = False):
                     key: value
                     for key, value in job.request_json.items()
                     if key not in ("request_id", "name", "platform", "source_policy", "source_policy_digest")
+                    and not (key == "git" and linked_git_provenance(job))
                 },
                 "context": context,
                 "source_policy": policy.to_dict(),

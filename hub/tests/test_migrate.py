@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from palimpsest_hub.git_models import GitContext, GitCredential, GitLink
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob, PalimpsestHubImageQuotaTier
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migrate import MigrationError, migrate
@@ -777,6 +778,66 @@ async def test_migrate_preserves_real_image_instance_and_runtime_reference_rows(
             assert instance["boot_volume_id"] == "00000000-0000-4000-8000-000000000006"
         async with async_sessionmaker(destination)() as session:
             assert await runtime_blob_referenced(session, digest)
+    finally:
+        await source.dispose()
+        await destination.dispose()
+
+
+async def test_migrate_copies_linked_git_state_but_not_credential_ciphertext(tmp_path):
+    source_url = f"sqlite+aiosqlite:///{tmp_path / 'git-source.sqlite'}"
+    destination_url = f"sqlite+aiosqlite:///{tmp_path / 'git-destination.sqlite'}"
+    source = create_async_engine(source_url)
+    destination = create_async_engine(destination_url)
+    project, user, digest = "a" * 32, "b" * 32, "sha256:" + "c" * 64
+    job_id = "00000000-0000-4000-8000-000000000001"
+    repo_url = "https://github.com/owner/source"
+    link, context, credential = GitLink.__table__, GitContext.__table__, GitCredential.__table__
+    jobs, refs = PalimpsestHubImageJob.__table__, RuntimeBlobReference.__table__
+    try:
+        await create_database(source_url, with_rows=False)
+        await create_database(destination_url, with_rows=False)
+        async with source.begin() as conn:
+            await conn.execute(
+                link.insert().values(
+                    id="00000000-0000-4000-8000-000000000002",
+                    project_id=project,
+                    created_by=user,
+                    repo_url=repo_url,
+                    repository_id=17,
+                )
+            )
+            await conn.execute(
+                jobs.insert().values(
+                    id=job_id,
+                    project_id=project,
+                    created_by=user,
+                    request_id="00000000-0000-4000-8000-000000000003",
+                    kind="dockerfile",
+                    name="linked-image",
+                    request_digest="sha256:" + "d" * 64,
+                    context_digest=digest,
+                    request_json={"git": {"repository_id": 17, "repo_url": repo_url, "revision": "a" * 40}},
+                )
+            )
+            await conn.execute(
+                context.insert().values(
+                    id=job_id,
+                    project_id=project,
+                    created_by=user,
+                    digest=digest,
+                    size_bytes=1234,
+                )
+            )
+            for kind in ("image-job", "git-context"):
+                await conn.execute(refs.insert().values(resource_id=job_id, resource_kind=kind, digest=digest))
+            await conn.execute(credential.insert().values(user_id=user, provider="github", token=b"fixture-ciphertext"))
+        counts = await migrate(source_url, destination_url)
+        assert counts[link.name] == counts[context.name] == counts[jobs.name] == 1
+        assert counts[refs.name] == 2 and credential.name not in counts
+        async with source.connect() as original, destination.connect() as migrated:
+            for table in (link, context, jobs, refs):
+                assert (await original.execute(select(table))).all() == (await migrated.execute(select(table))).all()
+            assert (await migrated.execute(select(credential))).all() == []
     finally:
         await source.dispose()
         await destination.dispose()

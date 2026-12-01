@@ -718,6 +718,27 @@ def test_build_git_posts_the_pinned_request_to_the_git_builds_contract(monkeypat
     assert sent == [("POST", "/git-builds", request)]
 
 
+def test_linked_git_sdk_uses_hub_routes_without_handling_github_tokens(monkeypatch):
+    client = HubClient("https://hub.invalid", "original-hub-token")
+    sent = []
+    monkeypatch.setattr(client, "_json_request", lambda *args: sent.append(args) or {})
+    url = "https://github.com/o/r"
+    client.github_device_authorization()
+    client.github_device_authorization("challenge")
+    client.link_github_repository(url)
+    client.resolve_github_repository(url)
+    client.unlink_github_repository("link")
+    client.forget_github_credential()
+    assert sent == [
+        ("POST", "/git-credentials/device"),
+        ("POST", "/git-credentials/device/challenge/poll"),
+        ("POST", "/git-repositories", {"repo_url": url}),
+        ("POST", "/git-repositories/resolve", {"repo_url": url}),
+        ("DELETE", "/git-repositories/link"),
+        ("DELETE", "/git-credentials"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("method", "verb", "suffix", "kwargs"),
     [

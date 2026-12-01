@@ -1,13 +1,12 @@
-"""Git build-source admission and bounded fetch for the build worker.
+"""Git build-source admission and bounded fetch into Hub scratch storage.
 
-The API only validates and records a pinned request; the isolated worker performs the
-fetch. Validation is pure (injected resolver) so it can be tested without a network:
-https only, no userinfo, a 40-hex revision, an operator host allow-list (default deny),
-every resolved address public, and the first resolved address pinned for the connection.
+HTTPS only, no userinfo, a 40-hex revision, an operator host allow-list (default
+deny), and public DNS answers with the first address pinned for the connection.
 """
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import os
 import re
@@ -19,6 +18,8 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from palimpsest_hub.services.git_provider_auth import repository_parts
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
@@ -157,6 +158,7 @@ def fetch(
     allow_schemes: str = "https",
     max_bytes: int = MAX_BYTES,
     max_files: int = MAX_FILES,
+    github_user_token: str | None = None,
 ) -> Path:
     """Fetch exactly `source.revision` with redirects off, connecting to the pinned address.
 
@@ -175,6 +177,21 @@ def fetch(
         "GIT_ALLOW_PROTOCOL": allow_schemes,
         "GIT_LFS_SKIP_SMUDGE": "1",
     }
+    fetch_env = env
+    url = source.url
+    if github_user_token is not None:
+        if source.host != "github.com" or source.port != 443 or repository_parts(url) is None:
+            raise GitSourceError("credential", "GitHub credentials require the exact canonical repository")
+        url += ".git"
+        encoded = base64.b64encode(f"x-access-token:{github_user_token}".encode("ascii")).decode("ascii")
+        # Scope the header to this HTTPS repository. Do not pass it on argv, set
+        # it in the checkout config or make it available to checkout subprocesses.
+        fetch_env = {
+            **env,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{url}.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {encoded}",
+        }
     resolve = f"{source.host}:{source.port}:{source.address}"
     cfg = [
         "-c",
@@ -188,7 +205,7 @@ def fetch(
     ]
     try:
         _git(["init", "-q"], dest, env, runner)
-        _git([*cfg, "fetch", "-q", "--depth=1", "--no-tags", source.url, source.revision], dest, env, runner)
+        _git([*cfg, "fetch", "-q", "--depth=1", "--no-tags", url, source.revision], dest, fetch_env, runner)
         _git(["checkout", "-q", "--detach", "FETCH_HEAD"], dest, env, runner)
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=dest, env=env, check=True, capture_output=True, text=True

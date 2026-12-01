@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **180 command paths**, **493 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **185 command paths**, **498 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -905,10 +905,10 @@ usage: palimpsest benchmark status [-h] --root ROOT job_id
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest image [-h] {git-build,git-job,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
+usage: palimpsest image [-h] {git-build,git-job,git-connect,git-disconnect,git-link,git-resolve,git-unlink,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
 ```
 
-Subcommands: `git-build`, `git-job`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
+Subcommands: `git-build`, `git-job`, `git-connect`, `git-disconnect`, `git-link`, `git-resolve`, `git-unlink`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
 
 ### `palimpsest image git-build`
 
@@ -917,12 +917,13 @@ Subcommands: `git-build`, `git-job`, `ls`, `check`, `pull`, `verify`, `import`, 
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest image git-build [-h] --repo-url REPO_URL --revision REVISION [--dockerfile-path DOCKERFILE_PATH] [--context-subdir CONTEXT_SUBDIR] --request-id REQUEST_ID --name NAME --os-family OS_FAMILY --os-version OS_VERSION [--visibility {private,internal,public}]
+usage: palimpsest image git-build [-h] --repo-url REPO_URL [--registered] --revision REVISION [--dockerfile-path DOCKERFILE_PATH] [--context-subdir CONTEXT_SUBDIR] --request-id REQUEST_ID --name NAME --os-family OS_FAMILY --os-version OS_VERSION [--visibility {private,internal,public}]
 ```
 
 | Argument | Value | Parser default | Description |
 | --- | --- | --- | --- |
 | `--repo-url` | string | required | https Git URL on an allow-listed host |
+| `--registered` | flag | `False` | use a project-linked GitHub repository |
 | `--revision` | string | required | full 40-character commit SHA |
 | `--dockerfile-path` | string | `'Dockerfile'` | Dockerfile path in the checkout |
 | `--context-subdir` | string | `'.'` | build context directory in the checkout |
@@ -945,6 +946,72 @@ usage: palimpsest image git-job [-h] job_id
 | Argument | Value | Parser default | Description |
 | --- | --- | --- | --- |
 | `job_id` | string | required | Hub image job id |
+
+### `palimpsest image git-connect`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image git-connect [-h] [--request-id REQUEST_ID]
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--request-id` | UUID | `None` | poll this device authorization after approving it |
+
+### `palimpsest image git-disconnect`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image git-disconnect [-h]
+```
+
+### `palimpsest image git-link`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image git-link [-h] repo_url
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `repo_url` | string | required | canonical HTTPS GitHub repository URL without .git |
+
+### `palimpsest image git-resolve`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image git-resolve [-h] repo_url
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `repo_url` | string | required | canonical HTTPS GitHub repository URL without .git |
+
+### `palimpsest image git-unlink`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image git-unlink [-h] link_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `link_id` | UUID | required | GitHub repository link ID |
 
 ### `palimpsest image ls`
 

@@ -379,6 +379,11 @@ _CLOUD_CONSUMERS = frozenset(
         ("image", "push"),
         ("image", "git-build"),
         ("image", "git-job"),
+        ("image", "git-connect"),
+        ("image", "git-disconnect"),
+        ("image", "git-link"),
+        ("image", "git-resolve"),
+        ("image", "git-unlink"),
         ("layer", "ls"),
         ("layer", "check"),
         ("layer", "pull"),
@@ -977,10 +982,11 @@ def build_parser() -> argparse.ArgumentParser:
     image_git_build = image_commands.add_parser(
         "git-build",
         help="submit a pinned Git checkout for a server-side Dockerfile build (Hub POST /git-builds)",
-        description="Build a Dockerfile from a pinned Git commit on the Hub. Only allow-listed hosts are used; "
-        "private-Git credentials are not supported yet.",
+        description="Build a Dockerfile from a pinned Git commit on the Hub. Linked GitHub repositories require "
+        "current access on both the Hub and GitHub.",
     )
     image_git_build.add_argument("--repo-url", required=True, help="https Git URL on an allow-listed host")
+    image_git_build.add_argument("--registered", action="store_true", help="use a project-linked GitHub repository")
     image_git_build.add_argument("--revision", required=True, help="full 40-character commit SHA")
     image_git_build.add_argument("--dockerfile-path", default="Dockerfile", help="Dockerfile path in the checkout")
     image_git_build.add_argument("--context-subdir", default=".", help="build context directory in the checkout")
@@ -995,6 +1001,19 @@ def build_parser() -> argparse.ArgumentParser:
         "git-job", help="show a Hub image job, including the commit a Git build used"
     )
     image_git_job.add_argument("job_id", help="Hub image job id")
+    git_connect = image_commands.add_parser("git-connect", help="start or poll a GitHub App device authorization")
+    git_connect.add_argument("--request-id", type=uuid.UUID, help="poll this device authorization after approving it")
+    image_commands.add_parser("git-disconnect", help="forget your Hub-stored GitHub credential")
+    for operation, help_text in (
+        ("git-link", "link a GitHub repository you own to this Hub project"),
+        ("git-resolve", "check access to a linked GitHub repository and show its native clone URL"),
+    ):
+        command = image_commands.add_parser(operation, help=help_text)
+        command.add_argument("repo_url", help="canonical HTTPS GitHub repository URL without .git")
+    git_unlink = image_commands.add_parser(
+        "git-unlink", help="remove a GitHub link you created without deleting source"
+    )
+    git_unlink.add_argument("link_id", type=uuid.UUID, help="GitHub repository link ID")
     image_ls = image_commands.add_parser(
         "ls",
         help="list boot images available from Hub (not local inventory)",
@@ -3453,12 +3472,25 @@ def dispatch_args(args: argparse.Namespace) -> int:
                     "os_family": args.os_family,
                     "os_version": args.os_version,
                     "visibility": args.visibility,
+                    **({"registered": True} if args.registered else {}),
                 }
             )
             print(json.dumps(job, indent=2))
         elif img_op == "git-job":
             client = hub_client(args.url, args.hub_cloud)
             print(json.dumps(client.get_image_job(args.job_id), indent=2))
+        elif img_op == "git-connect":
+            client = hub_client(args.url, args.hub_cloud)
+            request_id = str(args.request_id) if args.request_id is not None else None
+            print(json.dumps(client.github_device_authorization(request_id), indent=2))
+        elif img_op == "git-disconnect":
+            hub_client(args.url, args.hub_cloud).forget_github_credential()
+        elif img_op in {"git-link", "git-resolve"}:
+            client = hub_client(args.url, args.hub_cloud)
+            handler = client.link_github_repository if img_op == "git-link" else client.resolve_github_repository
+            print(json.dumps(handler(args.repo_url), indent=2))
+        elif img_op == "git-unlink":
+            hub_client(args.url, args.hub_cloud).unlink_github_repository(str(args.link_id))
         elif img_op == "pull":
             norm_digest = require_digest(args.digest)
             client = hub_client(args.url, args.hub_cloud)

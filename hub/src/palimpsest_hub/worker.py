@@ -13,6 +13,7 @@ from contextlib import suppress
 from palimpsest_hub.config import get_settings
 from palimpsest_hub.database import close_db, init_db
 from palimpsest_hub.logging import configure_logging, failure_fields
+from palimpsest_hub.services.git_context_expiry import run_git_context_expiry
 from palimpsest_hub.services.image_exports import (
     process_one_image_export,
     run_delegation_cleanup,
@@ -74,6 +75,7 @@ async def main() -> None:
 
     last_maint = 0.0
     maint_interval = 3600.0  # Run maintenance once per hour
+    last_git_expiry = -maint_interval
     last_delegation_cleanup = 0.0
     delegation_cleanup_interval = 60.0  # Retired requester Trusts are deleted promptly and retried durably
 
@@ -101,6 +103,12 @@ async def main() -> None:
                     last_maint = now
                 except Exception as exc:
                     logger.warning("Export maintenance failed %s", failure_fields(exc))
+            if now - last_git_expiry >= maint_interval:
+                try:
+                    await run_git_context_expiry()
+                except Exception as exc:
+                    logger.warning("Git context expiry failed %s", failure_fields(exc))
+                last_git_expiry = now
 
             if not processed and not stop_event.is_set():
                 with suppress(TimeoutError):

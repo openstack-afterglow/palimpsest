@@ -56,7 +56,7 @@
               <label class="wide">Full commit SHA (required)<input id="image-job-revision" name="revision" required pattern="[0-9a-fA-F]{40}" maxlength="40" spellcheck="false"></label>
               <label>Context directory (required)<input id="image-job-context" name="context_subdir" required value="." maxlength="1024" spellcheck="false"></label>
               <label>Dockerfile path (required)<input id="image-job-path" name="dockerfile_path" required value="Dockerfile" maxlength="1024" spellcheck="false"></label>
-              <label class="wide">Credential reference <span class="hint">Currently unsupported: the server refuses any supplied reference. Private Git authentication is not implemented. Leave empty; never enter a token or password.</span><input id="image-job-credential" name="credential_ref" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}" maxlength="128" autocomplete="off"></label>
+              <label class="wide">Linked GitHub repository <input id="image-job-registered" name="registered" type="checkbox" value="true"></label>
             </fieldset>
             <fieldset id="image-job-registry-fields" class="wide form-grid" hidden disabled>
               <legend>Registry source</legend>
@@ -70,6 +70,22 @@
             <div class="wide actions"><button type="submit" id="image-job-submit">Submit image job</button><span class="hint">Submission is explicit. Only status reads repeat automatically.</span></div>
           </form>
           <p id="image-job-message" role="status"></p>
+          <h3 id="git-link-heading">Linked GitHub source</h3>
+          <p id="git-link-help" class="hint">Connect your GitHub account, then link a repository you own. Push and clone directly on GitHub. Image audience does not affect source access.</p>
+          <div class="actions">
+            <button type="button" class="secondary" id="git-link-start">Start GitHub authorization</button>
+            <a href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">Open GitHub device verification</a>
+            <button type="button" class="secondary" id="git-link-poll" disabled>Check authorization</button>
+            <button type="button" class="secondary" id="git-link-disconnect">Forget stored credential</button>
+          </div>
+          <form id="git-link-form" class="form-grid" method="post" action="/v1/git-repositories" aria-labelledby="git-link-heading" aria-describedby="git-link-help">
+            <label class="wide">Repository HTTPS URL (required)<input id="git-link-repository" name="repo_url" type="url" required maxlength="192" autocapitalize="none" spellcheck="false" placeholder="https://github.com/owner/repository"></label>
+            <div class="wide actions">
+              <button type="submit" id="git-link-submit">Link repository</button>
+              <button type="button" class="secondary" id="git-link-resolve">Check link access</button>
+            </div>
+          </form>
+          <p id="git-link-message" role="status"></p>
           <div class="list-heading"><h3>Your image jobs (newest 100)</h3><button type="button" class="secondary" id="refresh-image-jobs">Refresh jobs</button></div>
           <div id="image-job-list" class="rows" aria-live="polite"></div>
         </div>

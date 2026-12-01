@@ -3140,6 +3140,36 @@ def test_cli_dispatch_image_git_build_posts_the_exact_pinned_request(monkeypatch
     assert '"job-1"' in capsys.readouterr().out
 
 
+def test_cli_build_can_select_registered_github_repository(monkeypatch, capsys):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    monkeypatch.setattr(cli.HubClient, "build_git", lambda _, request: sent.append(request) or {"id": "linked-job"})
+    assert cli.main([*_git_build_argv(**{"--repo-url": "https://github.com/o/r"}), "--registered"]) == 0
+    assert sent[0]["registered"] is True and sent[0]["revision"] == _GIT_SHA
+    assert "linked-job" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("operation", "args", "method", "expected"),
+    [
+        ("git-connect", [], "github_device_authorization", (None,)),
+        ("git-connect", ["--request-id", _REQUEST_ID], "github_device_authorization", (_REQUEST_ID,)),
+        ("git-disconnect", [], "forget_github_credential", ()),
+        ("git-link", ["https://github.com/o/r"], "link_github_repository", ("https://github.com/o/r",)),
+        ("git-resolve", ["https://github.com/o/r"], "resolve_github_repository", ("https://github.com/o/r",)),
+        ("git-unlink", [_REQUEST_ID], "unlink_github_repository", (_REQUEST_ID,)),
+    ],
+)
+def test_cli_linked_git_operations_dispatch_through_hub_client(monkeypatch, operation, args, method, expected):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    monkeypatch.setattr(cli.HubClient, method, lambda self, *value: sent.append(value) or {})
+    assert cli.main(["image", operation, *args]) == 0
+    assert sent == [expected]
+
+
 def test_cli_image_git_build_refuses_a_non_uuid_request_id_before_any_hub_call(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
     monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
