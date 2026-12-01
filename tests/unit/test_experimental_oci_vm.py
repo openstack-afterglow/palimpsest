@@ -310,6 +310,7 @@ def test_canonical_cli_force_mapping_returns_workload_status_not_detach_success(
             is_oci=True,
             target=request.source,
             manifest_digest=None,
+            source_type="local",
         ),
     )
     seen = []
