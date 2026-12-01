@@ -802,6 +802,7 @@ async def register_image(
     source_base=None,
     managed=False,
     composition_destination=None,
+    managed_devcontainer=False,
     verified_sources=None,
     admit=None,
 ):
@@ -820,7 +821,11 @@ async def register_image(
         raise RuntimeError("Composition registration requires a server-owned marker and exact base")
     if composed and not composition:
         raise HTTPException(422, "Image composition metadata is server-owned")
-    if composition:
+    if managed_devcontainer:
+        if composition or managed or marked or source_base is not None or visibility != "private" or image_id is None:
+            raise RuntimeError("Managed devcontainer publication requires an exact private image job")
+        kind = "devcontainer"
+    elif composition:
         kind = "composition"
     else:
         kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
@@ -860,7 +865,7 @@ async def register_image(
         origin = await session.get(ImageOrigin, existing.id)
         if origin is None or origin.manifest_digest != identity:
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
-        legacy_replay = origin.kind == "legacy" and not managed and not composition
+        legacy_replay = origin.kind == "legacy" and not managed and not composition and not managed_devcontainer
         if not legacy_replay and (
             origin.kind != kind or (origin.base_id, origin.base_digest) != (source_base or (None, None))
         ):

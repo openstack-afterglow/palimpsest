@@ -22,6 +22,7 @@ from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import PalimpsestWorkerLease, exact_identity
 from palimpsest_hub.services import preflight
 from palimpsest_hub.services.blob_references import retain_blob
+from palimpsest_hub.services.devcontainer_binding import guard_runtime, is_managed
 from palimpsest_hub.services.hub_store import MEDIA_TYPE_LAYER_SQUASHFS
 from palimpsest_hub.services.instance_bootstrap import render_bootstrap
 from palimpsest_hub.services.instance_cluster_runtime import (
@@ -147,6 +148,8 @@ async def payload_authority(actor, conn, session=None, spec=None):
     await _legacy_download(current)
     if session is not None:
         published = await _published_layers(session, spec, current)
+        if published is not None:
+            await guard_runtime(session, published["id"], published["manifest_digest"], current)
         for digest in dict.fromkeys(
             [*spec["layer_digests"], *([spec["base_image_digest"]] if spec["base_image_digest"] else [])]
         ):
@@ -422,6 +425,9 @@ async def snapshot(session, req, actor, store):
                 )
             ).all()
             matches = [item for item in jobs if item.output_digests == digests]
+            ordinary = [item for item in matches if not is_managed(item)]
+            if ordinary:
+                matches = ordinary
             if matches:
                 job = matches[0]
                 if any(item.result_json != job.result_json for item in matches[1:]):
@@ -440,6 +446,15 @@ async def snapshot(session, req, actor, store):
             published_manifest_digest=manifest_digest(job.result_json["manifest"]),
         )
     published = await _published_layers(session, binding_spec, actor)
+    if job is not None or published is not None:
+        await guard_runtime(
+            session,
+            published["id"] if published is not None else job.id,
+            published["manifest_digest"] if published is not None else None,
+            actor,
+            request=req,
+            job=job,
+        )
     previous = None
     layers = []
     base_digest = None

@@ -235,18 +235,20 @@ class HubClient:
 
     def _wrap_http_error(self, exc: urllib.error.HTTPError, method: str, path: str) -> HubError:
         try:
-            detail = exc.read(4096).decode("utf-8", errors="replace")
+            detail = exc.read(16 * 1024).decode("utf-8", errors="replace")
         except OSError:
             detail = ""
-        error = HubError(self._redact(f"{method} {path} failed (HTTP {exc.code}): {detail[:300]}"))
-        error.http_status = exc.code
-        # Structured server detail (for example quota codes) for callers that map
-        # errors without re-parsing the redacted message text.
         try:
             parsed = json.loads(detail)
         except (ValueError, RecursionError):
             parsed = None
-        error.detail = parsed.get("detail") if isinstance(parsed, dict) else None
+        structured = parsed.get("detail") if isinstance(parsed, dict) else None
+        message = detail[:300]
+        if isinstance(structured, dict) and str(structured.get("code", "")).startswith("devcontainer_"):
+            message = json.dumps(structured, ensure_ascii=True)
+        error = HubError(self._redact(f"{method} {path} failed (HTTP {exc.code}): {message}"))
+        error.http_status = exc.code
+        error.detail = structured
         retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
         error.retry_after = int(retry_after) if isinstance(retry_after, str) and retry_after.isdigit() else None
         return error
@@ -690,7 +692,7 @@ class HubClient:
         return self._json_request("POST", "/dockerfile-builds", request)
 
     def build_git(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Submit a pinned Git checkout (URL, full commit SHA, Dockerfile and context paths) for a server-side build."""
+        """Build a pinned Git Dockerfile or explicitly import a devcontainer config on the Hub."""
         return self._json_request("POST", "/git-builds", request)
 
     def github_device_authorization(self, request_id: str | None = None) -> dict[str, Any]:

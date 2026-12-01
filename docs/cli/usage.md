@@ -84,6 +84,8 @@ Only the GitHub repository owner can link it. A Hub project writer with matching
 
 The dashboard offers authorization, linking, build submission, and private provenance under **Build a playbook** and **Linked GitHub source**. Select the linked repository, enter the full SHA, and explicitly submit. Select **Show Git provenance** on the resulting job. Unlinking is CLI-only: `palimpsest image git-unlink "$LINK_ID"` removes the caller's project link but does not touch source or images. `git-disconnect` forgets the Hub's stored credential; revoke the App authorization in GitHub to invalidate the GitHub grant itself.
 
+Use `palimpsest image git-build --devcontainer` to explicitly import a config from an exact commit instead of supplying native build paths. See the [devcontainer example and refusal messages](../devcontainer.md). Managed import publishes private images only and currently does not offer a VM launch.
+
 `layer pack DIRECTORY --tag TAG` produces a local SquashFS layer with the fixed zstd recipe. `layer push VALUE` accepts a local tag/digest and optionally supplies Hub chain metadata; `--parent`, `--base-image`, and `--ubuntu-base` describe that chain. `layer ls` has the same 1–200 `--limit` restriction. `bundle pull` exports a Hub chain as an OCI image-layout directory and can include its base image. `bundle verify` verifies an extracted bundle directory.
 
 ```sh

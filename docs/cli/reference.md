@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **194 command paths**, **539 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **194 command paths**, **541 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1029,7 +1029,7 @@ usage: palimpsest image compose create [-h] --base-id BASE_ID --base-manifest-di
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest image git-build [-h] --repo-url REPO_URL [--registered] --revision REVISION [--dockerfile-path DOCKERFILE_PATH] [--context-subdir CONTEXT_SUBDIR] --request-id REQUEST_ID --name NAME --os-family OS_FAMILY --os-version OS_VERSION [--visibility {private,internal,public}]
+usage: palimpsest image git-build [-h] --repo-url REPO_URL [--registered] --revision REVISION [--dockerfile-path DOCKERFILE_PATH] [--context-subdir CONTEXT_SUBDIR] [--devcontainer] [--devcontainer-path DEVCONTAINER_PATH] --request-id REQUEST_ID --name NAME --os-family OS_FAMILY --os-version OS_VERSION [--visibility {private,internal,public}]
 ```
 
 | Argument | Value | Parser default | Description |
@@ -1037,8 +1037,10 @@ usage: palimpsest image git-build [-h] --repo-url REPO_URL [--registered] --revi
 | `--repo-url` | string | required | https Git URL on an allow-listed host |
 | `--registered` | flag | `False` | use a project-linked GitHub repository |
 | `--revision` | string | required | full 40-character commit SHA |
-| `--dockerfile-path` | string | `'Dockerfile'` | Dockerfile path in the checkout |
-| `--context-subdir` | string | `'.'` | build context directory in the checkout |
+| `--dockerfile-path` | string | `None` | Dockerfile path in checkout (default: Dockerfile) |
+| `--context-subdir` | string | `None` | context directory in checkout (default: .) |
+| `--devcontainer` | flag | `False` | import devcontainer.json from the pinned commit |
+| `--devcontainer-path` | string | `None` | select one supported config path; requires --devcontainer |
 | `--request-id` | string | required | UUID; retrying the same request replays its job |
 | `--name` | string | required | image name (lowercase, digits, . + -) |
 | `--os-family` | string | required | operating-system family declared for the image |

@@ -1071,8 +1071,14 @@ def build_parser() -> argparse.ArgumentParser:
     image_git_build.add_argument("--repo-url", required=True, help="https Git URL on an allow-listed host")
     image_git_build.add_argument("--registered", action="store_true", help="use a project-linked GitHub repository")
     image_git_build.add_argument("--revision", required=True, help="full 40-character commit SHA")
-    image_git_build.add_argument("--dockerfile-path", default="Dockerfile", help="Dockerfile path in the checkout")
-    image_git_build.add_argument("--context-subdir", default=".", help="build context directory in the checkout")
+    image_git_build.add_argument("--dockerfile-path", help="Dockerfile path in checkout (default: Dockerfile)")
+    image_git_build.add_argument("--context-subdir", help="context directory in checkout (default: .)")
+    image_git_build.add_argument(
+        "--devcontainer", action="store_true", help="import devcontainer.json from the pinned commit"
+    )
+    image_git_build.add_argument(
+        "--devcontainer-path", help="select one supported config path; requires --devcontainer"
+    )
     image_git_build.add_argument("--request-id", required=True, help="UUID; retrying the same request replays its job")
     image_git_build.add_argument("--name", required=True, help="image name (lowercase, digits, . + -)")
     image_git_build.add_argument("--os-family", required=True, help="operating-system family declared for the image")
@@ -3779,8 +3785,18 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 {
                     "repo_url": args.repo_url,
                     "revision": args.revision,
-                    "dockerfile_path": args.dockerfile_path,
-                    "context_subdir": args.context_subdir,
+                    **(
+                        {"dockerfile_path": args.dockerfile_path if args.dockerfile_path is not None else "Dockerfile"}
+                        if args.dockerfile_path is not None or not args.devcontainer
+                        else {}
+                    ),
+                    **(
+                        {"context_subdir": args.context_subdir if args.context_subdir is not None else "."}
+                        if args.context_subdir is not None or not args.devcontainer
+                        else {}
+                    ),
+                    **({"source_mode": "devcontainer"} if args.devcontainer else {}),
+                    **({"devcontainer_path": args.devcontainer_path} if args.devcontainer_path is not None else {}),
                     "request_id": request_id,
                     "name": args.name,
                     "os_family": args.os_family,
@@ -3790,9 +3806,14 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 }
             )
             print(json.dumps(job, indent=2))
+            if job.get("status") == "error" and job.get("devcontainer") is not None:
+                return 1
         elif img_op == "git-job":
             client = hub_client(args.url, args.hub_cloud)
-            print(json.dumps(client.get_image_job(args.job_id), indent=2))
+            job = client.get_image_job(args.job_id)
+            print(json.dumps(job, indent=2))
+            if job.get("status") == "error" and job.get("devcontainer") is not None:
+                return 1
         elif img_op == "git-connect":
             client = hub_client(args.url, args.hub_cloud)
             request_id = str(args.request_id) if args.request_id is not None else None

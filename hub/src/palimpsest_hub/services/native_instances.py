@@ -1030,6 +1030,10 @@ async def _admit_source(factory, store, settings, actor, conn, profile, request,
     if request["keep"] and approval.get("allow_retained") is not True:
         raise HTTPException(409, "Native retained instance requires explicit allow_retained operator approval")
     published = await resolve_image(factory, request["image_id"], actor)
+    from palimpsest_hub.services.devcontainer_binding import guard_runtime
+
+    async with factory() as session:
+        await guard_runtime(session, published["id"], published["manifest_digest"], actor)
     try:
         _approval_source(profile, approval, request["phase"], published["manifest_digest"])
     except CloudEnvError:

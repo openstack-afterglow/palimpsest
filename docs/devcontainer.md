@@ -1,0 +1,65 @@
+# Import a pinned Dev Container Dockerfile on Hub
+
+This opt-in path builds a private `linux/amd64` image job from an allow-listed HTTPS Git repository at an exact 40-character commit. It is not Dev Containers compatibility, Docker orchestration, a local checkout, a workspace sync, or a production launch mode. A completed import publishes an image; it does not allocate or start a VM.
+
+## Example
+
+The files in [`examples/devcontainer-dockerfile`](../examples/devcontainer-dockerfile/) form a fixture for the **root of a separate repository**. They are not discoverable as a devcontainer inside the Palimpsest repository. The example creates a non-root account and `/workspace`, copies in `hello.txt`, and declares its own workload command in the Dockerfile. The repository's `excluded-sentinel.txt` should not enter the build tar. The example does not run unless you deliberately submit an authorized build to a configured Hub. Set `REPO_URL`, `COMMIT`, and `REQUEST_ID` to your allowed fixture repository, exact commit SHA, and request UUID:
+
+```sh
+palimpsest image git-build --devcontainer --repo-url "$REPO_URL" \
+  --revision "$COMMIT" --request-id "$REQUEST_ID" \
+  --name baked-dev-workspace --os-family alpine --os-version 3.22
+palimpsest image git-job "$JOB_ID"
+```
+
+`JOB_ID` is the UUID from the first receipt. Add `--registered` only for an already linked GitHub repository accessible to your GitHub identity. To select a config, add `--devcontainer-path .devcontainer/devcontainer.json`. Otherwise the Hub tries `.devcontainer/devcontainer.json`, `.devcontainer.json`, then an unambiguous `.devcontainer/<one-level-name>/devcontainer.json`. Selection is case-exact. No overlay or fallback after an invalid candidate. `--dockerfile-path` and `--context-subdir` are prohibited in import mode, even if they equal their ordinary defaults. Reuse the same request UUID only for the same descriptor and principal.
+
+## Supported settings
+
+| Field | Contract |
+| --- | --- |
+| `name` | Private profile display label, 1–128 UTF-8 bytes; not the image, VM or account name. |
+| `build.dockerfile`, `build.context`, `build.args`, `build.target` | Dockerfile and context paths resolve separately from the config directory. Context defaults to `.` there. A leading `${localWorkspaceFolder}` denotes the pinned checkout root, never the host. Literal string args (maximum 64, excluding `BUILDKIT_*`) and a literal target reach the existing worker. Legacy `dockerFile`/`context` are allowed instead of the modern path pair, not in combination. |
+| `workspaceFolder` | Canonical absolute work directory outside protected runtime paths. Omit to use OCI `WORKDIR`; empty or `/` in the OCI config selects `/workspace`. The future guest runtime must verify a real, existing searchable directory. The Dockerfile must deliberately create and populate it. |
+| `containerUser`, `remoteUser` | Existing non-root account name or nonzero decimal UID, no group override. Workload defaults to OCI `USER`; root or missing OCI `USER` needs an explicit non-root override. Session defaults to the effective workload user. Guest checks must verify unique accounts and nonzero primary GIDs. No account mutation or sudo. |
+| `containerEnv`, `remoteEnv` | Literal, non-secret environment maps (maximum 64 entries each). Runtime defaults, then permitted OCI env, then `containerEnv` apply to workload and readiness. `remoteEnv` overlays that map for managed sessions only; null removes a permitted key from sessions. |
+| `forwardPorts` | Omit or set `[]`. No forwarding is allowed in this lane. |
+| `$schema`, `customizations` | A valid absolute schema URI and `{}` respectively are ignored with notices. No URI fetch or extensions. |
+
+Config env names must match `[A-Za-z_][A-Za-z0-9_]*`. Managed projection limits names to 128 bytes and refuses malformed entries or duplicate OCI names. Config may not set or remove `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `ENV`, `BASH_ENV`, `PYTHONPATH`, `PYTHONHOME`, or names beginning `PALIMPSEST_`, `LD_`, `DYLD_`, or `SSH_`. These names are filtered from OCI env **except** verified image `PATH`, which reaches workload and session. The combined effective environment is capped at 16 KiB, subject to tighter boot limits when a runtime qualifies. Ordinary builds and instance env validation keep their existing behavior. Explicit native command/readiness args are not devcontainer settings; OCI argv remains the workload default. The profile does not inject a keepalive or run a login shell probe.
+
+The parser accepts strict UTF-8 JSON with line/block comments, not a BOM, duplicate keys, trailing commas or non-JSON numbers. Limits: 64 KiB input, depth 16, 1,024 values plus keys, 128 members per container, 128 bytes per key, 4,096 bytes per string. No substitutions anywhere in accepted settings except the leading build-path token. Selected files must be regular files on real checkout directories. Paths cannot escape through parents or links.
+
+## Ignore and custody boundaries
+
+The Hub validates config before packing. It applies the selected Dockerfile's `.dockerignore` sibling if present, otherwise the context-root `.dockerignore`, plus context-root `.plmignore`. The two files share the 64 KiB rule-byte input budget and the Git packer's rule, matching-work, member and archive limits. They use the Hub's bounded Git ignore grammar; `!` and `**` are refused. `.git`, recognized config candidates and the context-root `.dockerignore` are not in the tar. The original config, env overrides and annotation values do not reach the worker or publication. A guest `/.plmignore` for commit/capture is separate and is not installed from these source rules. No capture is introduced here.
+
+Linked and unlinked imports share the managed Git context retention policy. The Hub releases a job's context references after 30 days in a terminal state. It only deletes the context bytes once no other durable reference needs them. Expiry does not delete the job receipt or published image.
+
+The worker checks the exact verified **final image config**. Presence of `devcontainer.metadata` fails the accepted job with `status: "error"` and `error_code: "devcontainer_image_metadata"`, even for an empty value or one inherited from the base. This can consume a build without publishing anything. Choose a compatible unlabeled base. This is a terminal job receipt, not the initial admission HTTP response; authenticated job reads return HTTP 200 and `git-job` exits nonzero for the managed failure.
+
+## Actual refusal examples
+
+[`examples/devcontainer-unsupported`](../examples/devcontainer-unsupported/) contains a source fixture rejected before queueing. Diagnostics use JSON Pointers and positions when available and omit untrusted names and values. The response has up to 32 ordered diagnostics plus a `truncated` flag.
+
+| Input | Result |
+| --- | --- |
+| `postCreateCommand: []`, `features: {}`, `mounts: []` | HTTP 422 `devcontainer_policy_denied`: `Field is denied in the managed CPU development lane`. All hooks, Features and mounts are denied even when empty. |
+| `forwardPorts: [8080]` | HTTP 422 `devcontainer_policy_denied`: `TCP forwarding is disabled in this lane`. |
+| `forwardPorts: ["8080"]` | HTTP 422 `devcontainer_invalid`: `Expected at most 16 distinct integer TCP ports from 1024 to 65535`. Shape is validated first. |
+| `remoteEnv` contains a host-environment token | HTTP 422 `devcontainer_unsupported`: `Variable substitution is not supported`, with pointer `/remoteEnv`. |
+| Trailing comma | HTTP 422 `devcontainer_invalid`: `Trailing commas are not accepted`. |
+| Multiple fallback configs | HTTP 422 `devcontainer_ambiguous`: `Select one exact devcontainer config path`. |
+| A competing native build option | HTTP 422 `devcontainer_conflict`: `Native build inputs cannot override devcontainer import`. |
+| Changed admitted UUID descriptor | HTTP 409 `devcontainer_conflict`: `Request ID is already bound to another descriptor`. |
+| Select a managed publication as an extension base | HTTP 409: `Managed devcontainer publications cannot be extended`. |
+| Exact otherwise-valid dev launch | HTTP 409 `devcontainer_runtime_unavailable`: `No qualified confined managed SSH and console runtime is configured`. |
+
+Other unsupported inputs include registry `image`, Compose, raw build/run flags, host requirements, tool extensions, secrets, UID sync, lifecycle hooks and port publishing/attributes. Use an ordinary explicit Hub registry or Dockerfile operation when appropriate; it is a separate lane, not a fallback for a managed image job.
+
+## Runtime and qualification status
+
+Managed launch currently **fails closed**. Hub's ordinary chroot and connection address do not constitute qualified access into the managed workload. Managed images cannot launch as a service/production instance, through the operator-native selector, by implicit job matching on the layer stack, or by cloning a managed source instance. Ordinary lanes remain separate. No managed SSH or console is offered; TCP forwarding is not configured or available through this import. No selectable volumes, host binds, sockets, backup, attachment or cleanup operations are offered. The intended instance-private upper is not a selectable volume.
+
+The remaining runtime work needs a qualified CPU boot envelope, a confined owner-authenticated SSH/console broker with pinned guest identity, no forwarding, guest account/cwd checks and persistent profile binding across stop/resume. M52-03 needs separately approved build, VM, attach and retention evidence on the deployed Afterglow dashboard. M52-05 separately needs an approved exact-owner volume contract covering allowed selection, guest target, ownership, attachment, retention, backup and cleanup, then live verification. Neither an isolated build nor local tests satisfy either gate.

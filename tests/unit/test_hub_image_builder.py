@@ -261,6 +261,30 @@ def test_materialized_result_preserves_order_full_provenance_and_actual_runtime(
     assert result["source"]["root_digest"] == sha(b"root")
 
 
+@pytest.mark.parametrize("value", ("", '[{"postCreateCommand":"untrusted fixture"}]'))
+def test_managed_result_refuses_exact_verified_label_before_writing_outputs(tmp_path, value):
+    materialized = materialization(tmp_path)
+    config = json.dumps({"config": {"Labels": {"devcontainer.metadata": value}}}).encode()
+    config_path = tmp_path / sha(config).split(":")[1]
+    config_path.write_bytes(config)
+    materialized["image"]["config_descriptor"] = {"digest": sha(config), "size": len(config)}
+    materialized["source_blob_paths"] = [str(config_path)]
+    output = tmp_path / "outputs.pack"
+    output.write_bytes(bytes(1024))
+    with pytest.raises(builder.DevcontainerImageMetadata, match="forbidden devcontainer metadata"):
+        builder.materialized_result(materialized, tmp_path, 1024, {"reject_devcontainer_metadata": True})
+    assert output.read_bytes() == bytes(1024)
+    assert "devcontainer_config_verified" not in builder.materialized_result(materialized, tmp_path, 1024)
+
+
+def test_managed_result_binds_missing_label_to_exact_verified_config(tmp_path):
+    materialized = materialization(tmp_path)
+    (tmp_path / "outputs.pack").write_bytes(bytes(1024))
+    result = builder.materialized_result(materialized, tmp_path, 1024, {"reject_devcontainer_metadata": True})
+    assert result["devcontainer_config_verified"] == materialized["image"]["config_descriptor"]["digest"]
+    assert "devcontainer_config_verified" not in result["manifest"]
+
+
 def test_materialized_result_refuses_receipt_byte_contradiction(tmp_path):
     materialized = materialization(tmp_path)
     materialized["receipt"]["results"][0]["receipt"]["image_digest"] = sha(b"not these bytes")

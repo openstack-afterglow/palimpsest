@@ -150,7 +150,7 @@ async def _binding(session, image):
     if origin.kind != "migration":
         if (
             record is not None
-            or origin.kind not in ("ordinary", "legacy", "extension", "composition")
+            or origin.kind not in ("ordinary", "legacy", "extension", "composition", "devcontainer")
             or (marked and origin.kind != "legacy")
             or (origin.kind in ("extension", "composition")) != bool(origin.base_id and origin.base_digest)
         ):
@@ -169,6 +169,9 @@ async def _binding(session, image):
 
 
 async def require_extendable(session, image):
+    origin = await session.get(ImageOrigin, image.id)
+    if origin is not None and origin.kind == "devcontainer":
+        raise HTTPException(409, "Managed devcontainer publications cannot be extended")
     record = await _binding(session, image)
     if record is not None and record.seal["report"]["effective_risk_verdict"] != "clean":
         raise HTTPException(409, "Non-clean managed migrations cannot be extended")

@@ -21,18 +21,21 @@ passes its registration callback to keep publication and registration under one 
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from palimpsest_hub.services import git_source
-from palimpsest_hub.services.git_context import ContextError, ContextTooLarge, write_context_tar
+from palimpsest_hub.services import devcontainer, git_source
+from palimpsest_hub.services.git_context import ContextError, ContextTooLarge, parse_ignore, write_context_tar
 from palimpsest_hub.services.git_source import GitBuildRequest, GitSourceError, default_resolver
 from palimpsest_hub.services.hub_store import FinalizedBlob, LocalPathBlobStore
 from palimpsest_hub.services.worker_leases import run_blocking
@@ -55,6 +58,8 @@ class StagedGitContext:
     revision: str
     host: str
     dockerfile_text: str  # the Dockerfile body, sent inline to the image job
+    devcontainer: dict | None = field(default=None, repr=False)
+    plan: devcontainer.Plan | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,13 +136,18 @@ def _read_dockerfile(checkout: Path, dockerfile_path: str) -> str:
         raise GitSourceError("dockerfile", "Dockerfile is not valid UTF-8") from None
 
 
-def _pack(context: Path, out: Path, max_members: int, max_expanded_bytes: int) -> tuple[str, int]:
+def _pack(
+    context: Path, out: Path, max_members: int, max_expanded_bytes: int, *, ignore=None, exclude=None
+) -> tuple[str, int]:
     too_large = GitSourceError("context", "build context exceeds the worker's member or byte limit")
-    ignore = _read_dockerignore(context)
+    if ignore is None:
+        ignore = _read_dockerignore(context)
     try:
         with out.open("wb") as handle:
             # Stop at the first entry beyond the member limit instead of packing all of them first.
-            digest, entries = write_context_tar(context, handle, ignore_lines=ignore, max_entries=max_members)
+            digest, entries = write_context_tar(
+                context, handle, ignore_lines=ignore, max_entries=max_members, exclude=exclude
+            )
     except ContextTooLarge:
         raise too_large from None
     # Mirror the worker's extract_context limits so an oversized repo fails here, not in the worker.
@@ -147,6 +157,149 @@ def _pack(context: Path, out: Path, max_members: int, max_expanded_bytes: int) -
     if len(members) > max_members or expanded > max_expanded_bytes:
         raise too_large
     return digest, entries
+
+
+def _dev_error(code, message, path=None, *, status=422):
+    return devcontainer.DevcontainerError([devcontainer.Diagnostic(code, "", message)], path=path, status=status)
+
+
+def _snapshot_path(checkout, relative, *, directory=False, optional=False, selected=None):
+    """No symlink components in a worker-owned checkout, before any reads."""
+    path = checkout
+    parts = relative.split("/") if relative != "." else []
+    for index, part in enumerate(parts):
+        spelling_mismatch = False
+        for entry in path.iterdir():
+            if entry.name == part:
+                break
+            spelling_mismatch |= entry.name.casefold() == part.casefold()
+        else:
+            if spelling_mismatch:
+                raise _dev_error("devcontainer_invalid", "Snapshot path does not match exact checkout case", selected)
+            if optional:
+                return None
+            raise _dev_error("devcontainer_missing", "Required snapshot path is missing", selected)
+        path /= part
+        mode = path.lstat().st_mode
+        predicate = stat.S_ISDIR if index < len(parts) - 1 or directory else stat.S_ISREG
+        if not predicate(mode):
+            raise _dev_error("devcontainer_invalid", "Snapshot path is not a real file or directory", selected)
+    return path
+
+
+def _discover(checkout, selector):
+    if selector is not None:
+        return selector, _snapshot_path(checkout, selector, selected=selector)
+    for selector in devcontainer.PRIMARY_CONFIG:
+        match = _snapshot_path(checkout, selector, optional=True, selected=selector)
+        if match is not None:
+            return selector, match
+    parent = _snapshot_path(checkout, ".devcontainer", directory=True, optional=True)
+    candidates = []
+    if parent is not None:
+        for entry in parent.iterdir():
+            path = f".devcontainer/{entry.name}/devcontainer.json"
+            if not devcontainer.config_path(path):
+                continue
+            if entry.is_symlink():
+                raise _dev_error("devcontainer_invalid", "Config discovery may not traverse a symlink")
+            if not entry.is_dir():
+                continue
+            match = _snapshot_path(entry, "devcontainer.json", optional=True, selected=path)
+            if match is not None:
+                candidates.append((path, match))
+                if len(candidates) > 1:
+                    raise _dev_error("devcontainer_ambiguous", "Select one exact devcontainer config path")
+    if not candidates:
+        raise _dev_error("devcontainer_missing", "No devcontainer config found")
+    return candidates[0]
+
+
+def _bounded_read(checkout, path, limit, selected):
+    parts = path.relative_to(checkout).parts
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent = os.open(checkout, directory_flags)
+        try:
+            for name in parts[:-1]:
+                child = os.open(name, directory_flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _dev_error("devcontainer_invalid", "Snapshot input is not a regular file", selected)
+            data = stream.read(limit + 1)
+    except OSError:
+        raise _dev_error("devcontainer_invalid", "Cannot read the exact regular snapshot input", selected) from None
+    if len(data) > limit:
+        raise _dev_error("devcontainer_limit", "Snapshot file exceeds its byte limit", selected, status=413)
+    return data
+
+
+def _prepare_devcontainer(checkout, selector, out, max_members, max_expanded_bytes):
+    selected, config = _discover(checkout, selector)
+    raw = _bounded_read(checkout, config, devcontainer.MAX_CONFIG_BYTES, selected)
+    plan = devcontainer.convert(raw, selected)
+    if devcontainer.config_layout(plan.build.dockerfile):
+        raise _dev_error("devcontainer_invalid", "A devcontainer config cannot be used as Dockerfile input", selected)
+    context = _snapshot_path(checkout, plan.build.context, directory=True, selected=selected)
+    dockerfile = _snapshot_path(checkout, plan.build.dockerfile, selected=selected)
+    body = _bounded_read(checkout, dockerfile, MAX_DOCKERFILE_BYTES, selected)
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _dev_error("devcontainer_invalid", "Dockerfile is not valid UTF-8", selected) from None
+    if not text:
+        raise _dev_error("devcontainer_invalid", "Dockerfile is empty", selected)
+    prefix = "" if plan.build.context == "." else plan.build.context + "/"
+    specific = plan.build.dockerfile + ".dockerignore"
+    primary = _snapshot_path(checkout, specific, optional=True, selected=selected)
+    if primary is None:
+        primary = _snapshot_path(checkout, prefix + ".dockerignore", optional=True, selected=selected)
+    plm = _snapshot_path(checkout, prefix + ".plmignore", optional=True, selected=selected)
+    sources = []
+    rules = []
+    remaining = MAX_DOCKERIGNORE_BYTES
+    try:
+        for path in (primary, plm):
+            if path is not None:
+                content = _bounded_read(checkout, path, remaining, selected)
+                remaining -= len(content)
+                sources.append(path.relative_to(checkout).as_posix())
+                rules.extend(content.decode("utf-8").splitlines())
+        effective = parse_ignore(rules)
+    except (UnicodeDecodeError, ContextError):
+        raise _dev_error("devcontainer_invalid", "Invalid context ignore rules", selected) from None
+
+    def exclude(relative):
+        return (
+            ".git" in relative.split("/")
+            or devcontainer.config_layout(prefix + relative)
+            # The Hub has already applied the exact ignore selection; do not
+            # let the worker's Dockerfile frontend read a different root rule set.
+            or relative == ".dockerignore"
+        )
+
+    digest, entries = _pack(context, out, max_members, max_expanded_bytes, ignore=rules, exclude=exclude)
+    profile = plan.dev.to_dict()
+    provenance = {
+        "version": plan.version,
+        "selected_path": selected,
+        "config_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "dockerfile_path": plan.build.dockerfile,
+        "dockerfile_digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+        "context_path": plan.build.context,
+        "context_digest": "sha256:" + digest,
+        "ignore_digest": devcontainer.digest_json({"sources": sources, "rules": effective, "version": plan.version}),
+        "profile": profile,
+        "profile_digest": devcontainer.digest_json(profile),
+        "plan_digest": plan.digest,
+        "notices": [asdict(item) for item in plan.notices],
+    }
+    return text, digest, entries, provenance, plan
 
 
 @asynccontextmanager
@@ -161,6 +314,8 @@ async def prepare_git_context(
     resolver: Callable[[str, int], list[str]] = default_resolver,
     runner=None,
     github_user_token: str | None = None,
+    import_devcontainer: bool = False,
+    config_selector: str | None = None,
 ):
     hosts = tuple(allowed_hosts)
     if not hosts:
@@ -176,11 +331,17 @@ async def prepare_git_context(
         checkout = scratch / "src"
         kwargs = {"github_user_token": github_user_token} if github_user_token is not None else {}
         await run_blocking(git_source.fetch, pinned, checkout, runner=run, **kwargs)
-        context = await run_blocking(_real_dir_inside, checkout, request.context_subdir)
-        await run_blocking(_check_dockerfile, checkout, request.dockerfile_path)
-        dockerfile_text = await run_blocking(_read_dockerfile, checkout, request.dockerfile_path)
+        profile = plan = None
         tar_path = scratch / "context.tar"
-        digest, entries = await run_blocking(_pack, context, tar_path, max_members, max_expanded_bytes)
+        if import_devcontainer:
+            dockerfile_text, digest, entries, profile, plan = await run_blocking(
+                _prepare_devcontainer, checkout, config_selector, tar_path, max_members, max_expanded_bytes
+            )
+        else:
+            context = await run_blocking(_real_dir_inside, checkout, request.context_subdir)
+            await run_blocking(_check_dockerfile, checkout, request.dockerfile_path)
+            dockerfile_text = await run_blocking(_read_dockerfile, checkout, request.dockerfile_path)
+            digest, entries = await run_blocking(_pack, context, tar_path, max_members, max_expanded_bytes)
         finalized = await run_blocking(store.inspect_file, tar_path, max_bytes=max_context_bytes)
         if finalized.blob_digest != f"sha256:{digest}":
             raise GitSourceError("digest", "staged blob digest does not match the packed context")
@@ -191,6 +352,8 @@ async def prepare_git_context(
             revision=pinned.revision,
             host=pinned.host,
             dockerfile_text=dockerfile_text,
+            devcontainer=profile,
+            plan=plan,
         )
         yield PreparedGitContext(tar_path, finalized, context)
     finally:

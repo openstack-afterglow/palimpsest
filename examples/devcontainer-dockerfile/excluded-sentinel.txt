@@ -1,0 +1,1 @@
+This harmless fixture must not enter the staged context.

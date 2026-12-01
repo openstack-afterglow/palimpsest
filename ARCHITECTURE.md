@@ -10,6 +10,14 @@ A successful create recomputes the report under payload locks and records a serv
 
 Native start and retained resume require fresh, explicit composition acknowledgement when risky. Both reauthorize source publications, pin exact output payloads, and record separate operation, actor, time, report and acknowledgement evidence. Instance admission still requires the existing original operator approval, storage and quota gates. Ordinary Hub instances do not launch compositions. New deployment bootstrap creates the additive composition record and audit tables; the offline database copy retains them.
 
+## M5.2 pinned devcontainer import (local source; managed launch unavailable)
+
+`POST /v1/git-builds` uses `source_mode: "devcontainer"` only on explicit selection. The Git adapter opens one bounded config from the pinned checkout, selects the effective `.dockerignore` and `.plmignore`, and applies extra tar exclusions before context custody. `services/devcontainer.py` parses bounded JSONC and produces separate build and development inputs. Ordinary Git jobs do not discover configs. Managed `PATH` precedence keeps verified OCI image `PATH` but denies config overrides; other reserved OCI keys are dropped and duplicate or oversized keys are refused in the managed projection only.
+
+The existing context/job transaction freezes the private profile, exact source and input digests inside the creator-scoped job receipt; the worker gets only build inputs and the instruction to refuse `devcontainer.metadata`. The worker checks the exact verified final OCI config before writing outputs. The Hub requires the leased worker's matching config proof before accepting staged outputs. Completion atomically binds the job's ordered outputs to an exact private `ImageOrigin` (`devcontainer`) and publication, without embedding the profile or proof in the image manifest.
+
+The managed binding guard rejects service/native and implicit selectors, and refuses otherwise-valid CPU dev launch before allocation with `devcontainer_runtime_unavailable`. The ordinary chroot is not a confined SSH or console broker. No managed TCP forwarding, selectable volumes, guest writes, attach or retention proof is provided. See [the devcontainer contract](docs/devcontainer.md).
+
 ## M5.4 project-linked GitHub source
 
 GitHub remains canonical for source writes, clone, deletion, and recovery. Hub `/v1/git-repositories` registers an exact canonical URL and immutable GitHub repository ID in the caller's project. The GitHub account must own the repository to register it. The exact Hub creator can unlink it without mutating GitHub or deleting existing jobs or images. Collaborators use their own GitHub credential and the Hub's existing human `packages:write` permission; an image API key or public image is not Git authority.
