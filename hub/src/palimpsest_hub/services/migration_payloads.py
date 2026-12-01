@@ -25,7 +25,7 @@ def _publication_directory(store, image):
         binding = image["storage_binding"]
         destination = None
         if binding == _LOCAL_BINDING:
-            root = published_images._open_directory(store.root.resolve())
+            root = published_images._open_directory(store.root)
             stack.callback(os.close, root)
         elif isinstance(binding, dict) and binding.get("kind") == "manila-namespace-v1":
             base, fresh = published_images.storage_destination(store)

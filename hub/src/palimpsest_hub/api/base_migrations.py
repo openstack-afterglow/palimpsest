@@ -77,7 +77,7 @@ async def _recheck(actor, *, write=False):
 
 @router.post("/base-migrations/check", operation_id="check_base_migration")
 async def check(request: Request, actor: dict = Depends(_reader)):
-    body = await bounded_json(request, CheckRequest, 4096)
+    body = await bounded_json(request, CheckRequest, 4096, invalid_detail="invalid base migration check request")
     return await base_migrations.check(
         _factory_or_503(), _store_or_503(), actor, body.model_dump(mode="json"), recheck=lambda: _recheck(actor)
     )
@@ -90,7 +90,12 @@ async def get_report(check_id: UUID, actor: dict = Depends(_reader)):
 
 @router.post("/base-migrations/{check_id}/register", status_code=201, operation_id="register_base_migration")
 async def register(check_id: UUID, request: Request, actor: dict = Depends(_writer)):
-    body = await bounded_json(request, RegisterRequest, 4096)
+    body = await bounded_json(
+        request,
+        RegisterRequest,
+        4096,
+        invalid_detail="invalid base migration registration request; generic confirmation fields are not accepted",
+    )
     return await base_migrations.register(
         _factory_or_503(),
         _store_or_503(),

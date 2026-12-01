@@ -171,11 +171,6 @@ _INDEX_TYPES = {
 }
 
 
-def _is_squashfs(path):
-    with open(path, "rb") as stream:
-        return stream.read(4) == b"hsqs"
-
-
 def _incoherent(reason):
     # Reasons describe only the caller's own declaration and own staged documents.
     return HTTPException(status_code=422, detail="image source closure is incoherent: " + reason)
@@ -604,14 +599,30 @@ def _publish_pinned(source, destination, verified):
                 os.close(fd)
 
 
+def _require_local_payload_parent(path):
+    if path.parent.resolve() != path.parent or path.parent.is_symlink():
+        raise HubStoreError("publication payload parent contains symlinks")
+
+
+def _inspect_staged_squashfs(store, source, digest, size):
+    _require_local_payload_parent(source)
+    verified = store.inspect_file(source, max_bytes=size)
+    if verified.blob_digest != digest or verified.size_bytes != size:
+        raise HubStoreError("payload mismatch")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(source, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise HubStoreError("publication input must be regular")
+        return verified, stream.read(4) == b"hsqs"
+
+
 def _publish_no_replace(source, destination, verified):
     """Publish durable immutable bytes; never repair/overwrite a published path."""
     if hasattr(destination, "fd"):
         return _publish_pinned(source, destination, verified)
     target = destination.blob_path(verified.blob_digest)
+    _require_local_payload_parent(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.parent.resolve() != target.parent or target.parent.is_symlink():
-        raise HubStoreError("publication target contains symlinks")
     if target.exists() or target.is_symlink():
         if destination.inspect_file(target, max_bytes=verified.size_bytes) != verified:
             raise HubStoreError("immutable publication payload conflicts")
@@ -906,10 +917,7 @@ async def _register_payloads(
         if verified_sources is None:
             source = store.blob_path(digest)
             try:
-                verified = await run_blocking(store.inspect_file, source, max_bytes=size)
-                if verified.blob_digest != digest or verified.size_bytes != size:
-                    raise HubStoreError("payload mismatch")
-                squashfs = await run_blocking(_is_squashfs, source)
+                verified, squashfs = await run_blocking(_inspect_staged_squashfs, store, source, digest, size)
             except (HubStoreError, OSError):
                 raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
             if not squashfs:

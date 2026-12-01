@@ -13,12 +13,14 @@ from test_image_jobs import images as images_fixture  # noqa: F401 — imported 
 from test_migration_squashfs import _Image
 
 from palimpsest_hub.api import base_migrations as api
+from palimpsest_hub.api import hub as hub_api
 from palimpsest_hub.api import published_images as publication_api
 from palimpsest_hub.image_models import PalimpsestHubPublishedImage
 from palimpsest_hub.migration_models import ImageOrigin, MigrationAudit, MigrationCheck, MigrationRecord
 from palimpsest_hub.services import base_migrations as service
 from palimpsest_hub.services import image_quota, migration_inspection, migration_payloads, migration_squashfs
 from palimpsest_hub.services import published_images as publications
+from palimpsest_hub.services.hub_store import get_blob_store
 
 ACTIONS = {
     "packages:read",
@@ -197,8 +199,14 @@ async def test_nonclean_needs_fresh_dedicated_intent_and_denies_extension(migrat
     assert bool(value["report"]["coverage"]) is incomplete
     assert (await register(migration, value)).json()["detail"]["reason"] == "acknowledgement-required"
     for field in ("force", "yes", "confirm", "recreate"):
-        assert (await register(migration, value, **{field: True})).status_code == 422
-    assert (await register(migration, value, acknowledge_compatibility_risk="true")).status_code == 422
+        refusal = await register(migration, value, **{field: True})
+        assert refusal.status_code == 422
+        assert refusal.json()["detail"] == (
+            "invalid base migration registration request; generic confirmation fields are not accepted"
+        )
+    refusal = await register(migration, value, acknowledge_compatibility_risk="true")
+    assert refusal.status_code == 422
+    assert refusal.json()["detail"].startswith("invalid base migration registration request")
     approved = await register(migration, value, acknowledge_compatibility_risk=True)
     assert approved.status_code == 201, approved.text
     image = approved.json()
@@ -439,3 +447,31 @@ async def test_payload_hash_is_not_repeated_at_launch_admission(migration, tmp_p
                 session, migration.store, ACTOR, selected, request, action="start", prepared=prepared
             )
             assert decision.effective_risk == "clean"
+
+
+@pytest.mark.parametrize("internal_alias", ["directory", "file"])
+async def test_configured_cas_root_alias_supports_publication_and_migration(
+    migration, tmp_path, monkeypatch, internal_alias
+):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    migration.settings.palimpsest_hub_local_path = str(alias / "cas")
+    monkeypatch.setattr(hub_api, "get_blob_store", lambda: get_blob_store(migration.settings))
+    inputs, contents = await candidates(migration, tmp_path)
+    checked = await check(migration, inputs)
+    assert checked.status_code == 200 and checked.json()["effective_verdict"] == "clean"
+    approved = await register(migration, checked.json())
+    assert approved.status_code == 201, approved.text
+
+    # A configured ancestor alias is allowed; an alias below the store root is not.
+    payloads = actual / "cas" / "blobs" / "sha256"
+    original = payloads if internal_alias == "directory" else payloads / digest(contents[0])[7:]
+    elsewhere = tmp_path / "elsewhere"
+    original.rename(elsewhere)
+    original.symlink_to(elsewhere, target_is_directory=internal_alias == "directory")
+    replacement = await publish_manifest(migration, publication_manifest(contents[0]), name="after-symlink")
+    assert replacement.status_code == 409, replacement.text
+    denied = await register(migration, checked.json(), name="after-symlink")
+    assert denied.status_code == 409, denied.text
