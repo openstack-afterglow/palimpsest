@@ -101,6 +101,12 @@ def test_a_symlink_leaving_the_context_is_refused(tmp_path, target):
         build(tmp_path)
 
 
+def test_a_symlink_loop_is_refused(tmp_path):
+    (tmp_path / "loop").symlink_to("loop")
+    with pytest.raises(ContextError, match="symlink target cannot be resolved"):
+        build(tmp_path)
+
+
 def test_a_fifo_is_refused(tmp_path):
     make_tree(tmp_path)
     os.mkfifo(tmp_path / "pipe")
@@ -115,7 +121,13 @@ def test_negated_ignore_rules_are_refused_not_guessed():
 
 @pytest.mark.parametrize("rule", ["**/.env", "src/**/*.pem", "**"])
 def test_double_star_rules_are_refused_because_they_could_miss_root_secrets(rule):
-    with pytest.raises(ContextError, match="'\*\*'"):
+    with pytest.raises(ContextError, match=r"'\*\*'"):
+        parse_ignore([rule])
+
+
+@pytest.mark.parametrize("rule", [r"some\path", "secret.[^b]"])
+def test_ignore_rules_with_incompatible_escaping_or_bracket_syntax_are_refused(rule):
+    with pytest.raises(ContextError, match="not supported in ignore rules"):
         parse_ignore([rule])
 
 

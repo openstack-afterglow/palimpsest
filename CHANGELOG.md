@@ -16,6 +16,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ### Fixed
 
+- Refuse managed devcontainer publications as migration inputs and prevent managed-only memberships from authorizing ordinary payload reuse.
+- Apply shared SQL slots and per-operation rate limits to migration check/register and composition check/create. Check migration acknowledgements before payload work, bind archived reports to the check principal, and hash composition payloads before taking blob locks.
+- Fail closed on Git ignore dialect mismatches and symlink loops. Reserve more managed environment names and enforce the combined environment budget during devcontainer import.
+
 - Publish and inspect images when the configured local CAS root uses a system path alias, while still rejecting aliases inside the store. Invalid migration registration requests now name the correct operation and reject generic confirmation fields explicitly.
 
 - Reject native package archives whose selected root descriptor contradicts

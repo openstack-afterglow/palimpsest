@@ -21,8 +21,33 @@ NEWLINE = re.compile(r"\r\n?|\n")
 NESTED_CONFIG = re.compile(r"\.devcontainer/[^/]+/devcontainer\.json")
 PRIMARY_CONFIG = (".devcontainer/devcontainer.json", ".devcontainer.json")
 ROOT_TOKEN = "${localWorkspaceFolder}"
-RESERVED_EXACT = frozenset(("HOME", "USER", "LOGNAME", "SHELL", "ENV", "BASH_ENV", "PYTHONPATH", "PYTHONHOME", "PATH"))
-RESERVED_PREFIX = ("PALIMPSEST_", "LD_", "DYLD_", "SSH_")
+RESERVED_EXACT = frozenset(
+    (
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PATH",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "GLIBC_TUNABLES",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+        "PYTHONSTARTUP",
+        "IFS",
+        "TMPDIR",
+    )
+)
+RESERVED_PREFIX = ("PALIMPSEST_", "LD_", "DYLD_", "SSH_", "MALLOC_", "GIT_", "BASH_FUNC_")
+_DEFAULT_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/"}
+_MAX_EFFECTIVE_ENV_BYTES = 16 * 1024
 DENIED = frozenset(
     (
         "initializeCommand",
@@ -102,6 +127,7 @@ def workspace(value: object) -> bool:
 
 
 def user(value: object) -> bool:
+    """Validate selector syntax only; the guest must resolve accounts and reject UID 0 aliases."""
     return (
         isinstance(value, str)
         and bool(USER.fullmatch(value))
@@ -340,6 +366,23 @@ def _build_path(value: str, selected_path: str) -> str | None:
     return path if len(path.encode()) <= 1024 else None
 
 
+def _session_env(workload, overrides):
+    session = workload.copy()
+    for key, value in overrides:
+        if value is None:
+            session.pop(key, None)
+        else:
+            session[key] = value
+    return session
+
+
+def _env_too_large(workload, session):
+    return (
+        sum(len(k) + 1 + len(v.encode()) for env in (workload, session) for k, v in env.items())
+        > _MAX_EFFECTIVE_ENV_BYTES
+    )
+
+
 def convert(config_bytes: bytes, selected_path: str, policy_version: int = POLICY_VERSION) -> Plan:
     if not config_path(selected_path):
         raise DevcontainerError([Diagnostic("devcontainer_invalid", "", "Unsupported config path")])
@@ -520,6 +563,12 @@ def convert(config_bytes: bytes, selected_path: str, policy_version: int = POLIC
     def order(item):
         return item.pointer, item.code, item.line, item.column
 
+    if not errors:
+        workload = {**_DEFAULT_ENV, **dict(profile.get("workload_env", ()))}
+        session = _session_env(workload, profile.get("session_env", ()))
+        if _env_too_large(workload, session):
+            report((), "Effective environment exceeds 16 KiB", kind="policy_denied")
+
     if errors:
         raise DevcontainerError(sorted(errors, key=order), path=selected_path)
     return Plan(BuildInputs(dockerfile, context, args, target), DevInputs(**profile), tuple(sorted(notices, key=order)))
@@ -548,7 +597,7 @@ def project(profile: dict, runtime: dict) -> Projection:
 
     if not workspace(cwd) or not user(workload_user) or not user(session_user):
         fail("Managed workspace and non-root identities are required")
-    workload = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/"}
+    workload = _DEFAULT_ENV.copy()
     seen = set()
     excluded = False
     for entry in runtime["env"]:
@@ -560,13 +609,12 @@ def project(profile: dict, runtime: dict) -> Projection:
             excluded = True
         else:
             workload[key] = value
-    workload.update(profile.get("workload_env", {}))
-    session = workload.copy()
-    for key, value in profile.get("session_env", {}).items():
-        if value is None:
-            session.pop(key, None)
-        else:
-            session[key] = value
-    if sum(len(k) + 1 + len(v.encode()) for env in (workload, session) for k, v in env.items()) > 16 * 1024:
+    workload_overrides = profile.get("workload_env", {})
+    session_overrides = profile.get("session_env", {})
+    if any(reserved(key) for overrides in (workload_overrides, session_overrides) for key in overrides):
+        fail("Reserved map key is not permitted")
+    workload.update(workload_overrides)
+    session = _session_env(workload, session_overrides.items())
+    if _env_too_large(workload, session):
         fail("Effective environment exceeds 16 KiB")
     return Projection(cwd, workload_user, session_user, workload, session, excluded)

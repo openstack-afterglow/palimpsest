@@ -16,7 +16,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.image_models import PalimpsestHubPublishedImage
 from palimpsest_hub.migration_models import CompositionAudit, CompositionRecord, ImageOrigin
 from palimpsest_hub.models import exact_identity
-from palimpsest_hub.services import migration_inspection, published_images
+from palimpsest_hub.services import inspection_slots, migration_inspection, published_images
 from palimpsest_hub.services.migration_payloads import pin_launch_payloads, recheck_launch_payloads, verify_payloads
 from palimpsest_hub.services.worker_leases import run_blocking, sql_mutex
 
@@ -214,15 +214,16 @@ def _input_pins(request):
 
 
 async def check(factory, store, actor, request, *, recheck):
-    await recheck()
-    async with factory() as session:
-        images, spec, _, _ = await _inputs(session, actor, *_input_pins(request))
-    result = await run_blocking(_assess, store, images, spec)
-    await recheck()
-    async with factory() as session:
-        if (await _inputs(session, actor, *_input_pins(request)))[:2] != (images, spec):
-            raise _refuse("composition-input-changed", 409)
-    return result
+    async with inspection_slots.reserve(factory, actor, "composition-check"):
+        await recheck()
+        async with factory() as session:
+            images, spec, _, _ = await _inputs(session, actor, *_input_pins(request))
+        result = await run_blocking(_assess, store, images, spec)
+        await recheck()
+        async with factory() as session:
+            if (await _inputs(session, actor, *_input_pins(request)))[:2] != (images, spec):
+                raise _refuse("composition-input-changed", 409)
+        return result
 
 
 def _ack(result, supplied):
@@ -257,81 +258,85 @@ def _marker(seal):
 
 
 async def create(factory, store, actor, request, *, recheck):
+    async with inspection_slots.reserve(factory, actor, "composition-create"):
+        return await _create(factory, store, actor, request, recheck=recheck)
+
+
+async def _create(factory, store, actor, request, *, recheck):
     from palimpsest_hub.api.hub import _locked_blobs
 
     await recheck()
     async with factory() as session:
         resolved = await _inputs(session, actor, *_input_pins(request))
     images, spec, layers, slots = resolved
-    digests = {item["digest"] for image in images for item in _layers(image)}
-    async with _locked_blobs(store, list(digests)):
-        result = await run_blocking(_assess, store, images, spec)
-        if request["report_digest"] != result["report_digest"]:
-            raise _refuse("composition-report-changed", 409)
-        _ack(result, request.get("acknowledgement_digest"))
-        audience = result["report"]["audience"]
-        visibility = audience["visibility"]
-        if audience.get("owner") not in (None, actor["user_id"]) or audience.get("project") not in (
-            None,
-            actor["project_id"],
-        ):
-            raise _refuse("composition-audience-unavailable", 403)
-        seal = {
-            "base": request["base"],
-            "layers": request["layers"],
-            "slots": slots,
-            "inputs": [{"id": image["id"], "digest": image["manifest_digest"]} for image in images],
-            "assessment": result,
+    result = await run_blocking(_assess, store, images, spec)
+    if request["report_digest"] != result["report_digest"]:
+        raise _refuse("composition-report-changed", 409)
+    _ack(result, request.get("acknowledgement_digest"))
+    audience = result["report"]["audience"]
+    visibility = audience["visibility"]
+    if audience.get("owner") not in (None, actor["user_id"]) or audience.get("project") not in (
+        None,
+        actor["project_id"],
+    ):
+        raise _refuse("composition-audience-unavailable", 403)
+    seal = {
+        "base": request["base"],
+        "layers": request["layers"],
+        "slots": slots,
+        "inputs": [{"id": image["id"], "digest": image["manifest_digest"]} for image in images],
+        "assessment": result,
+    }
+    base = images[0]["manifest"]
+    output = published_images.normalized(
+        {
+            **{
+                key: base[key]
+                for key in ("schema", "mode", "platform", "os_family", "os_version", "base_image_digest", "runtime")
+            },
+            "source": {"kind": "local", "metadata": {"composition": _marker(seal)}},
+            "layers": [{key: item[key] for key in ("digest", "size_bytes")} for item in layers],
         }
-        base = images[0]["manifest"]
-        output = published_images.normalized(
-            {
-                **{
-                    key: base[key]
-                    for key in ("schema", "mode", "platform", "os_family", "os_version", "base_image_digest", "runtime")
-                },
-                "source": {"kind": "local", "metadata": {"composition": _marker(seal)}},
-                "layers": [{key: item[key] for key in ("digest", "size_bytes")} for item in layers],
-            }
-        )
-        destination_proof = await run_blocking(
-            published_images.prepare_composition_destination, store, actor, output, visibility
-        )
-        await recheck()
-        async with sql_mutex(factory, published_images.IMAGE_MUTEX) as session:
-            if await _inputs(session, actor, *_input_pins(request)) != resolved:
-                raise _refuse("composition-input-changed", 409)
-            existing_id = await session.scalar(
-                select(PalimpsestHubPublishedImage.id).where(
-                    exact_identity(PalimpsestHubPublishedImage.project_id, actor["project_id"]),
-                    PalimpsestHubPublishedImage.request_id == request["request_id"],
-                )
+    )
+    destination_proof = await run_blocking(
+        published_images.prepare_composition_destination, store, actor, output, visibility
+    )
+    await recheck()
+    digests = {item["digest"] for image in images for item in _layers(image)}
+    async with _locked_blobs(store, list(digests)), sql_mutex(factory, published_images.IMAGE_MUTEX) as session:
+        if await _inputs(session, actor, *_input_pins(request)) != resolved:
+            raise _refuse("composition-input-changed", 409)
+        existing_id = await session.scalar(
+            select(PalimpsestHubPublishedImage.id).where(
+                exact_identity(PalimpsestHubPublishedImage.project_id, actor["project_id"]),
+                PalimpsestHubPublishedImage.request_id == request["request_id"],
             )
-            row = await published_images.register_image(
-                session,
-                store,
-                actor,
-                request["request_id"],
-                request["name"],
-                output,
-                visibility=visibility,
-                source_base=(request["base"]["id"], request["base"]["digest"]),
-                composition_destination=destination_proof,
-            )
-            record = await session.get(CompositionRecord, row.id)
-            if record is None:
-                if existing_id is not None:
-                    raise _refuse("composition-provenance-changed", 409)
-                session.add(CompositionRecord(image_id=row.id, manifest_digest=row.manifest_digest, seal=seal))
-                await session.flush()
-                _audit(session, actor, row.id, "create", request["request_id"], result)
-            elif record.seal != seal or record.manifest_digest != row.manifest_digest:
+        )
+        row = await published_images.register_image(
+            session,
+            store,
+            actor,
+            request["request_id"],
+            request["name"],
+            output,
+            visibility=visibility,
+            source_base=(request["base"]["id"], request["base"]["digest"]),
+            composition_destination=destination_proof,
+        )
+        record = await session.get(CompositionRecord, row.id)
+        if record is None:
+            if existing_id is not None:
                 raise _refuse("composition-provenance-changed", 409)
-            await recheck()
-            await session.refresh(row)
-            response = await published_images.image_value(session, row, actor=actor)
-            await session.commit()
-            return response
+            session.add(CompositionRecord(image_id=row.id, manifest_digest=row.manifest_digest, seal=seal))
+            await session.flush()
+            _audit(session, actor, row.id, "create", request["request_id"], result)
+        elif record.seal != seal or record.manifest_digest != row.manifest_digest:
+            raise _refuse("composition-provenance-changed", 409)
+        await recheck()
+        await session.refresh(row)
+        response = await published_images.image_value(session, row, actor=actor)
+        await session.commit()
+        return response
 
 
 async def _binding(session, row):

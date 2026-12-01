@@ -117,6 +117,9 @@ async def image_reuse_policies(session, row, actor, visibility, *, digest=None):
     """Publication authorship never erases restrictions on borrowed ancestors."""
     if not image_readable(row, actor):
         return None
+    origin = await session.get(ImageOrigin, row.id)
+    if origin is not None and origin.kind == "devcontainer":
+        return None  # Managed publications cannot authorize reuse into another publication.
     await image_value(session, row, internal=True)
     metadata = row.manifest_json.get("source", {}).get("metadata")
     if isinstance(metadata, dict) and "composition" in metadata:
@@ -160,6 +163,20 @@ async def reusable_payload(session, digest, size, actor, visibility):
         ):
             return policies[digest]
     return None
+
+
+async def _managed_only_payload(session, digest):
+    memberships = (
+        select(ImageOrigin.kind)
+        .join(PalimpsestHubImageMembership, PalimpsestHubImageMembership.image_id == ImageOrigin.image_id)
+        .where(PalimpsestHubImageMembership.blob_digest == digest)
+    )
+    return await session.scalar(
+        select(
+            memberships.where(ImageOrigin.kind == "devcontainer").exists()
+            & ~memberships.where(ImageOrigin.kind != "devcontainer").exists()
+        )
+    )
 
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -981,6 +998,7 @@ async def _register_payloads(
                         or accessible.created_by == actor["user_id"]
                         or (visibility == "internal" and accessible.project_id == project)
                     )
+                    and not await _managed_only_payload(session, digest)
                 )
                 if reusable is None and not legacy_reusable:
                     raise HTTPException(status_code=404, detail="publication payload not found")
@@ -1164,16 +1182,16 @@ async def publish_image(
         inherited_policies = {}
         if base_image_id is not None:
             base = await session.get(PalimpsestHubPublishedImage, base_image_id)
-            inherited_policies = (
-                await image_reuse_policies(session, base, actor, visibility) if base is not None else None
-            )
-            if inherited_policies is None:
+            if base is None or not image_readable(base, actor):
                 raise HTTPException(status_code=404, detail="published base image not found")
             if base.manifest_digest != base_manifest_digest:
                 raise HTTPException(status_code=409, detail="published base image changed")
             from palimpsest_hub.services.base_migrations import require_extendable
 
             await require_extendable(session, base)
+            inherited_policies = await image_reuse_policies(session, base, actor, visibility)
+            if inherited_policies is None:
+                raise HTTPException(status_code=404, detail="published base image not found")
         row = await register_image(
             session,
             store,

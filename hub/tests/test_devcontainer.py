@@ -192,6 +192,20 @@ def test_valid_forward_ports_are_denied_except_empty():
         "LD_PRELOAD",
         "DYLD_PATH",
         "SSH_AUTH_SOCK",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "GLIBC_TUNABLES",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+        "PYTHONSTARTUP",
+        "IFS",
+        "TMPDIR",
+        "MALLOC_CHECK_",
+        "GIT_CONFIG",
+        "BASH_FUNC_example",
     ),
 )
 def test_config_env_reservations_and_oci_filtering(key):
@@ -200,6 +214,9 @@ def test_config_env_reservations_and_oci_filtering(key):
     projected = dc.project({}, runtime(env=[key + "=image"]))
     assert projected.excluded_oci_env is (key != "PATH")
     assert (projected.workload_env.get(key) == "image") is (key == "PATH")
+    for profile in ({"workload_env": {key: "old"}}, {"session_env": {key: None}}):
+        with pytest.raises(dc.DevcontainerError, match="Reserved map key"):
+            dc.project(profile, runtime())
 
 
 @pytest.mark.parametrize("value", ("root", "0", "00", "user:group", "", False))
@@ -283,3 +300,14 @@ def test_managed_only_env_limits_and_workspace_default():
     )
     refused("devcontainer_invalid", "/containerEnv", containerEnv={"A": None})
     refused("devcontainer_limit", "/remoteEnv", remoteEnv={f"KEY{i}": None for i in range(65)})
+
+
+def test_admission_caps_combined_effective_env_bytes_after_overrides():
+    env = {"A": "é" * 2048, "B": "é" * 2048}
+    refused("devcontainer_policy_denied", "", containerEnv=env)
+    plan = convert(containerEnv=env, remoteEnv={"B": None})
+    projected = dc.project(plan.dev.to_dict(), runtime())
+    assert projected.workload_env["B"] == env["B"]
+    assert "B" not in projected.session_env
+    with pytest.raises(dc.DevcontainerError, match="Effective environment exceeds 16 KiB"):
+        dc.project(plan.dev.to_dict(), runtime(env=["EXTRA=" + "a" * 2048]))

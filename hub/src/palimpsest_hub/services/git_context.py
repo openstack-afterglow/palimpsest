@@ -10,7 +10,7 @@ with `fnmatch`, where `*` also crosses `/`, so it can ignore more than Docker wo
 directory prefixes (ignoring `tmp` drops everything under `tmp/`). Rules that Docker interprets
 differently are refused rather than guessed and fail closed: negated rules (`!pattern`), `**`
 (Docker's `**/` matches zero or more directories, so `**/.env` also covers a root `.env`, which
-`fnmatch` cannot express), and any rule that climbs with `..`.
+`fnmatch` cannot express), backslash escapes, `[^` bracket expressions, and rules with `..`.
 
 The rules come from the repository, so their cost is bounded: at most `MAX_IGNORE_RULES` rules of
 at most `MAX_NAME_BYTES` bytes, each compiled once and tried once per entry (an ignored directory
@@ -70,6 +70,8 @@ def parse_ignore(lines: Sequence[str]) -> tuple[str, ...]:
             raise ContextError("negated ignore rules are not supported")
         if "**" in line:
             raise ContextError("'**' ignore rules are not supported; they could leave secrets in the context")
+        if "\\" in line or "[^" in line:
+            raise ContextError("backslashes and '[^' are not supported in ignore rules")
         line = line.removeprefix("./").strip("/")
         if not line or ".." in line.split("/"):
             raise ContextError("ignore rule must stay inside the context")
@@ -163,7 +165,13 @@ def write_context_tar(
                 target = os.readlink(path)
                 if os.path.isabs(target):
                     raise ContextError("symlink target must be relative")
-                resolved = (path.parent / target).resolve(strict=False)
+                try:
+                    try:
+                        resolved = (path.parent / target).resolve(strict=True)
+                    except FileNotFoundError:
+                        resolved = (path.parent / target).resolve(strict=False)
+                except (OSError, RuntimeError):
+                    raise ContextError("context symlink target cannot be resolved") from None
                 if not resolved.is_relative_to(real_root):
                     raise ContextError("symlink escapes the context")
                 if exclude is not None:

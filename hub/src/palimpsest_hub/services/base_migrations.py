@@ -1,9 +1,8 @@
 """Hub-owned assessment, immutable publication and per-operation risk admission."""
 
 import json
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -34,29 +33,22 @@ from palimpsest_hub.migration_models import (
     MigrationRecord,
 )
 from palimpsest_hub.models import exact_identity
-from palimpsest_hub.services import migration_inspection, published_images
+from palimpsest_hub.services import inspection_slots, migration_inspection, published_images
 from palimpsest_hub.services.migration_payloads import (
     PayloadStamp,
     pin_launch_payloads,
     recheck_launch_payloads,
     verify_payloads,
 )
-from palimpsest_hub.services.worker_leases import MutexBusy, run_blocking, sql_mutex
+from palimpsest_hub.services.worker_leases import run_blocking, sql_mutex
 
 _ROLES = ("existing_image", "old_base", "new_base")
 _VERDICTS = ("clean", "conflict", "incomplete")
 _POLICY = "amd64-openstack-ubuntu-lts-v1"
 _CHECK_TTL = timedelta(minutes=30)
-_RATE_WINDOW = timedelta(minutes=1)
-_SLOT_TTL = timedelta(minutes=3)
-_CHECK_MUTEX = "build-api:base-migration-inspection"
 _BODY_LIMIT = migration_inspection.MAX_OUTPUT + 64 * 1024
 # These are separate from publication and VM quotas, and apply across API replicas.
-_SCOPE_LIMITS = ((120, 4, 192, 48 << 20), (12, 2, 24, 16 << 20), (6, 1, 8, 8 << 20))
-
-
-def _now():
-    return datetime.now(UTC).replace(tzinfo=None)
+_CACHE_LIMITS = ((192, 48 << 20), (24, 16 << 20), (8, 8 << 20))
 
 
 def _scope(actor):
@@ -71,10 +63,6 @@ def _can_read(actor):
             "migration_actions", ()
         )
     return {"packages:read", "images:migration_read"} <= set(actor.get("package_actions", ()))
-
-
-def _capacity():
-    return HTTPException(429, "Migration inspection capacity unavailable", headers={"Retry-After": "5"})
 
 
 def _changed():
@@ -148,6 +136,7 @@ async def _binding(session, image):
     metadata = image.manifest_json.get("source", {}).get("metadata")
     marked = isinstance(metadata, dict) and "migration" in metadata
     if origin.kind != "migration":
+        # Managed devcontainers are listable, but _resolve_inputs refuses them as migration inputs.
         if (
             record is not None
             or origin.kind not in ("ordinary", "legacy", "extension", "composition", "devcontainer")
@@ -275,6 +264,10 @@ def _checks():
 
 async def _resolve_inputs(session, actor, pins):
     rows = await _read_rows(session, actor, pins)
+    for row in rows:
+        origin = await session.get(ImageOrigin, row.id)
+        if origin is not None and origin.kind == "devcontainer":
+            raise HTTPException(409, {"reason": "managed-publication-input"})
     images = [await published_images.image_value(session, row, internal=True) for row in rows]
     if any(
         isinstance(metadata := image["manifest"]["source"].get("metadata"), dict) and "composition" in metadata
@@ -345,87 +338,23 @@ def _project(check_id, seal):
     }
 
 
-def _filters(table, actor, index):
-    if index == 1:
-        return (exact_identity(table.project, actor["project_id"]),)
-    if index == 2:
-        return (exact_identity(table.owner, actor["user_id"]),)
-    return ()
-
-
-@asynccontextmanager
-async def _fence(factory):
-    try:
-        async with sql_mutex(factory, _CHECK_MUTEX, wait_seconds=0) as session:
-            yield session
-    except MutexBusy:
-        raise _capacity() from None
-
-
-async def _reserve(factory, actor, key):
-    async with _fence(factory) as session:
-        now = _now()
-        await session.execute(delete(MigrationCheck).where(MigrationCheck.expires_at <= now))
-        history = MigrationInspection.started_at > now - _RATE_WINDOW
-        active = MigrationInspection.active_until > now
-        await session.execute(
-            delete(MigrationInspection).where(~history, ~active | MigrationInspection.active_until.is_(None))
-        )
-        cached = await session.scalar(select(MigrationCheck).where(MigrationCheck.key == key))
-        for index, (rate, slots, _, _) in enumerate(_SCOPE_LIMITS):
-            filters = _filters(MigrationInspection, actor, index)
-            if (
-                await session.scalar(select(func.count()).select_from(MigrationInspection).where(history, *filters))
-                >= rate
-            ):
-                raise _capacity()
-            if (
-                cached is None
-                and await session.scalar(select(func.count()).select_from(MigrationInspection).where(active, *filters))
-                >= slots
-            ):
-                raise _capacity()
-        if cached is None and await session.scalar(
-            select(MigrationInspection.id).where(MigrationInspection.key == key, active).limit(1)
-        ):
-            raise _capacity()
-        attempt = MigrationInspection(
-            id=str(uuid4()),
-            owner=actor["user_id"],
-            project=actor["project_id"],
-            key=key,
-            started_at=now,
-            active_until=now + _SLOT_TTL if cached is None else None,
-        )
-        session.add(attempt)
-        await session.commit()
-        return attempt.id, (cached.id, cached.seal) if cached is not None else None
-
-
-async def _release(factory, identity):
-    async with factory() as session:
-        row = await session.get(MigrationInspection, identity)
-        if row is not None:
-            row.active_until = None
-            await session.commit()
-
-
 async def _store_check(factory, actor, attempt_id, key, seal, size):
-    async with _fence(factory) as session:
+    async with inspection_slots.fence(factory) as session:
         attempt = await session.get(MigrationInspection, attempt_id)
-        now = _now()
+        now = inspection_slots.now()
         if attempt is None or attempt.active_until is None or attempt.active_until <= now:
-            raise _capacity()
-        for index, (_, _, count_limit, byte_limit) in enumerate(_SCOPE_LIMITS):
+            raise inspection_slots.capacity()
+        await session.execute(delete(MigrationCheck).where(MigrationCheck.expires_at <= now))
+        for index, (count_limit, byte_limit) in enumerate(_CACHE_LIMITS):
             count, total = (
                 await session.execute(
                     select(func.count(), func.coalesce(func.sum(MigrationCheck.size_bytes), 0)).where(
-                        MigrationCheck.expires_at > now, *_filters(MigrationCheck, actor, index)
+                        MigrationCheck.expires_at > now, *inspection_slots.scope_filters(MigrationCheck, actor, index)
                     )
                 )
             ).one()
             if count >= count_limit or total + size > byte_limit:
-                raise _capacity()
+                raise inspection_slots.capacity()
         check_id = str(uuid4())
         session.add(
             MigrationCheck(
@@ -525,27 +454,32 @@ def _sealed(scope, pair, checked, inherited, specs):
 
 async def check(factory, store, actor, request, *, recheck):
     pins = _request_pins(request)
-    async with factory() as session:
-        _, images, pair, specs, inherited = await _resolve_inputs(session, actor, pins)
-        _bounded(images)
-    scope = _seal_scope(actor, pins, [image["storage_binding"] for image in images])
-    key = structure.report_digest(scope)
-    attempt, cached = await _reserve(factory, actor, key)
-    if cached is not None:
-        if (
-            not _valid_seal(cached[1])
-            or any(cached[1].get(key) != value for key, value in scope.items())
-            or cached[1]["report"].get("inherited_risks") != inherited
-        ):
-            raise _changed()
-        return _project(*cached)
-    try:
+    async with inspection_slots.reserve(factory, actor, "migration-check") as attempt:
+        await recheck()
+        async with factory() as session:
+            _, images, pair, specs, inherited = await _resolve_inputs(session, actor, pins)
+            _bounded(images)
+            scope = _seal_scope(actor, pins, [image["storage_binding"] for image in images])
+            key = structure.report_digest(scope)
+            cached = await session.scalar(
+                select(MigrationCheck).where(
+                    MigrationCheck.key == key, MigrationCheck.expires_at > inspection_slots.now()
+                )
+            )
+            if cached is not None:
+                if (
+                    not _valid_seal(cached.seal)
+                    or any(cached.seal.get(field) != value for field, value in scope.items())
+                    or cached.seal["report"].get("inherited_risks") != inherited
+                ):
+                    raise _changed()
+                return _project(cached.id, cached.seal)
         try:
             checked = await run_blocking(_assess, store, images, specs)
         except migration_inspection.InspectionRefused as error:
             raise HTTPException(422, str(error)) from None
         except migration_inspection.InspectionCapacity:
-            raise _capacity() from None
+            raise inspection_slots.capacity() from None
         await recheck()
         async with factory() as session:
             _, current, _, _, current_inherited = await _resolve_inputs(session, actor, pins)
@@ -556,16 +490,14 @@ async def check(factory, store, actor, request, *, recheck):
         seal = _sealed(scope, pair, checked, inherited, specs)
         size = len(json.dumps(seal, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii"))
         if size > _BODY_LIMIT:
-            raise _capacity()
+            raise inspection_slots.capacity()
         check_id = await _store_check(factory, actor, attempt, key, seal, size)
         return _project(check_id, seal)
-    finally:
-        await _release(factory, attempt)
 
 
 async def _preview(session, actor, check_id):
     row = await session.get(MigrationCheck, check_id)
-    if row is None or row.expires_at <= _now():
+    if row is None or row.expires_at <= inspection_slots.now():
         raise _unavailable()
     if (row.owner, row.project) != (actor["user_id"], actor["project_id"]) or row.seal.get("scope") != _scope(actor):
         raise _unavailable()
@@ -580,9 +512,13 @@ async def get_report(factory, actor, check_id):
     async with factory() as session:
         record = await session.scalar(select(MigrationRecord).where(MigrationRecord.check_id == check_id).limit(1))
         if record is not None:
+            if not isinstance(record.seal, dict) or record.seal.get("scope") != _scope(actor):
+                raise _unavailable()
             image = await session.get(PalimpsestHubPublishedImage, record.image_id)
             if image is None or await _binding(session, image) is None:
                 raise _changed()
+            if (image.created_by, image.project_id) != (actor["user_id"], actor["project_id"]):
+                raise _unavailable()
             seal = record.seal
         else:
             seal = (await _preview(session, actor, check_id)).seal
@@ -698,6 +634,11 @@ async def _reuse(session, actor, rows, specs, visibility):
 
 
 async def register(factory, store, actor, check_id, request, *, recheck):
+    async with inspection_slots.reserve(factory, actor, "migration-register"):
+        return await _register(factory, store, actor, check_id, request, recheck=recheck)
+
+
+async def _register(factory, store, actor, check_id, request, *, recheck):
     from palimpsest_hub.api.hub import _locked_blobs
 
     fingerprint = structure.report_digest({"actor": _scope(actor), "check_id": check_id, "request": request})
@@ -716,6 +657,7 @@ async def register(factory, store, actor, check_id, request, *, recheck):
             or [image["storage_binding"] for image in images] != seal["storage_bindings"]
         ):
             raise _changed()
+        _decision(seal, pair, request, action="create-combination")
         _bounded(images)
         await _reuse(session, actor, rows, specs, request["visibility"])
     output, slots = _build_combination(images, specs, seal)

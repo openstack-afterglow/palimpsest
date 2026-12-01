@@ -24,6 +24,15 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## Hub security review follow-up: migration, composition, and devcontainer
+
+- `services/base_migrations.py` rejects a managed devcontainer in any pin before loading its graph. Report retrieval keeps the original owner/project/key scope even after registration. Registration checks the report digest and acknowledgement before blob locks or reads. `services/published_images.py` excludes managed devcontainer origins from reuse authority, including the legacy fallback when no other publication membership exists. Independently staged bytes are still eligible.
+- `services/inspection_slots.py` shares SQL-fenced admission across migration check/register and composition check/create. Each project can hold at most 2 of 4 slots. Denied work cannot reach the image graph. `services/layer_compositions.py` assesses and hashes outside blob locks, then rechecks the graph and destination stamps at publication.
+- `services/git_context.py` refuses incompatible ignore syntax and reports symlink loops as context errors. `services/devcontainer.py` expands managed environment reservations and checks the combined UTF-8 environment byte cap during conversion and projection.
+- Local verification, one pytest process per file: `hub/tests/test_base_migrations.py` (25), `test_layer_compositions.py` (16), `test_git_context.py` (30), `test_devcontainer.py` (197), and `test_devcontainer_snapshot.py` (11) passed. Selected publication/extension cases in `test_image_jobs.py` passed (33). Ruff lint and format passed for all touched Python files; the test lane manifest is valid. These checks used local fixtures, not a deployed Hub, OpenStack, or guest execution. Older mixed-version writers are not a substitute for complete rollout.
+- Additional caller checks passed: `test_image_keys.py` (27), native managed launch and publication cases in `test_instances.py` (3), publication cases in `test_hub_api.py` (6), and bootstrap, publication-graph, and API mutex cases in `test_migrate.py` (15).
+- **Documented, not fixed:** account selectors are syntax-only on the Hub. Detecting names that resolve to UID 0 requires a guest account database and a qualified runtime. [The devcontainer contract](devcontainer.md) and architecture make verified nonzero UID and primary GID mandatory before qualification. Managed launch remains unavailable.
+
 ## Goal iteration 27: Linux host verification on pieroot-server — 2026-12-01 (Goal 83/110)
 
 - **What ran (herdr `hc exec --on` / ssh, no sudo, no ACL change):** M54-03 real build (registered lane, real build-worker container, BuildKit `COPY`/`RUN`; context `sha256:5668bc13…`, image `f02f42c6-…`, manifest `sha256:8eced2a7…`) — rechecked in `spec.md`; M53-04 execution evidence on native amd64 KVM (archive `f154622e…` printed `GOARCH=amd64`, guest `uname -m` x86_64, QEMU `-accel kvm`) — M53-04 stays open because it includes the GATE. Reports: `pieroot-server:/home/pieroot/plm-goal-20261201/scratch-m53/REPORT2.md`, `scratch-m54/REPORT.md`, `REPORT2.md`.

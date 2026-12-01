@@ -11,6 +11,7 @@ from test_image_jobs import HUMAN, digest, publication_manifest, publish_manifes
 from test_image_jobs import images as images_fixture  # noqa: F401 — imported pytest fixture
 from test_migration_squashfs import _Image
 
+from palimpsest_hub.api import hub as hub_api
 from palimpsest_hub.api import layer_compositions as api
 from palimpsest_hub.api import native_instances as native_api
 from palimpsest_hub.api import published_images as publication_api
@@ -19,7 +20,7 @@ from palimpsest_hub.auth import get_os_conn
 from palimpsest_hub.image_models import PalimpsestHubPublishedImage
 from palimpsest_hub.migration_models import CompositionAudit, CompositionRecord, ImageOrigin
 from palimpsest_hub.native_models import PalimpsestNativeInstance
-from palimpsest_hub.services import image_quota, instances, migration_inspection, migration_payloads
+from palimpsest_hub.services import image_quota, inspection_slots, instances, migration_inspection, migration_payloads
 from palimpsest_hub.services import layer_compositions as service
 from palimpsest_hub.services import native_instances as native
 from palimpsest_hub.services import published_images as publications
@@ -169,6 +170,24 @@ async def publish_combination(h, body, headers=HUMAN):
     return await h.client.post(CREATE, json=body, headers=headers)
 
 
+@pytest.mark.parametrize("endpoint", [CHECK, CREATE])
+async def test_attempt_limit_applies_before_graph_fanout(composition, monkeypatch, endpoint):
+    h = composition
+    missing = {"id": str(uuid4()), "digest": WRONG}
+    selection = {"base": missing, "layers": [{**missing, "layer_digest": WRONG}]}
+    body = selection if endpoint == CHECK else creation(selection, {"report_digest": WRONG})
+    monkeypatch.setattr(inspection_slots, "_LIMITS", ((120, 4), (12, 2), (1, 1)))
+    assert (await h.client.post(endpoint, json=body, headers=HUMAN)).status_code == 404
+
+    async def no_db_fanout(*args):
+        pytest.fail("unadmitted composition resolved its input graph")
+
+    monkeypatch.setattr(service, "_inputs", no_db_fanout)
+    refused = await h.client.post(endpoint, json=body, headers=HUMAN)
+    assert refused.status_code == 429
+    assert refused.headers["retry-after"] == "5"
+
+
 def no_copy(*args, **kwargs):
     pytest.fail("composition attempted to copy publication bytes")
 
@@ -184,24 +203,26 @@ async def test_destination_hash_precedes_image_mutex_and_stat_rejects_drift(
     selection = picks(base, leaf)
     assessment = await assess(h, selection)
     inside = False
+    blobs_locked = False
     events = []
     real_mutex = service.sql_mutex
+    real_locks = hub_api._locked_blobs
     real_pin = migration_payloads.pin_launch_payloads
     real_recheck = migration_payloads.recheck_launch_payloads
     real_hash = migration_payloads._verify
 
     def hash_payload(*args, **kwargs):
-        assert not inside, "publication mutex held during payload hashing"
+        assert not inside and not blobs_locked, "publication mutex or blob locks held during payload hashing"
         return real_hash(*args, **kwargs)
 
     def pin(*args, **kwargs):
-        assert not inside
+        assert not inside and not blobs_locked
         stamps = real_pin(*args, **kwargs)
         events.append("pin")
         return stamps
 
     def recheck(*args, **kwargs):
-        assert inside
+        assert inside and blobs_locked
         events.append("stat")
         return real_recheck(*args, **kwargs)
 
@@ -218,6 +239,18 @@ async def test_destination_hash_precedes_image_mutex_and_stat_rejects_drift(
             finally:
                 inside = False
 
+    @asynccontextmanager
+    async def locks(store, digests):
+        nonlocal blobs_locked
+        assert events == ["pin"]
+        async with real_locks(store, digests):
+            blobs_locked = True
+            try:
+                yield
+            finally:
+                blobs_locked = False
+
+    monkeypatch.setattr(hub_api, "_locked_blobs", locks)
     monkeypatch.setattr(migration_payloads, "_verify", hash_payload)
     monkeypatch.setattr(migration_payloads, "pin_launch_payloads", pin)
     monkeypatch.setattr(migration_payloads, "recheck_launch_payloads", recheck)
