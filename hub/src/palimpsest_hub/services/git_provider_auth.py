@@ -104,9 +104,11 @@ async def authorize_git_read(
     if not isinstance(commit_sha, str) or not _COMMIT_SHA.fullmatch(commit_sha):
         return False
 
-    async def check(owner: str, repo: str, token: str) -> bool:
+    async def check(owner: str, repo: str, token: ProviderToken) -> bool:
         return (
-            await provider_client.check_commit_read(owner=owner, repo=repo, commit_sha=commit_sha.lower(), token=token)
+            await provider_client.check_commit_read(
+                owner=owner, repo=repo, commit_sha=commit_sha.lower(), token=token.value
+            )
             is ProviderAccess.ALLOW
         )
 
@@ -131,7 +133,7 @@ async def authorized_git_token(
     user_id: str,
     repo_url: str,
     token_store: EncryptedTokenStore,
-    check: Callable[[str, str, str], Awaitable[bool]],
+    check: Callable[[str, str, ProviderToken], Awaitable[bool]],
     provider_timeout: float,
     clock: Callable[[], datetime],
     max_token_lifetime: timedelta = _MAX_TOKEN_LIFETIME,
@@ -160,7 +162,7 @@ async def authorized_git_token(
                 or loop.time() >= deadline
             ):
                 return None
-            allowed = await check(*parts, token.value)
+            allowed = await check(*parts, token)
         if allowed is True and _valid_expiry(token, clock(), max_token_lifetime) and loop.time() < deadline:
             return token
     except Exception:

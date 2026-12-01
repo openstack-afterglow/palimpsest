@@ -28,6 +28,10 @@ class Runner:
 
     def __call__(self, args, cwd=None, **_):
         self.calls.append(list(args))
+        if "--version" in args:
+            return subprocess.CompletedProcess(args, 0, b"git version 2.37.1 (Apple Git-1)\n", b"")
+        if "rev-parse" in args:
+            return subprocess.run(args)
         if "fetch" in args and self.fail_fetch:
             raise subprocess.CalledProcessError(128, args)
         if "init" in args:
@@ -40,7 +44,7 @@ class Runner:
             for rel, target_path in self.links.items():
                 (cwd / rel).parent.mkdir(parents=True, exist_ok=True)
                 os.symlink(target_path, cwd / rel)
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
 
 
 @pytest.fixture
@@ -53,16 +57,17 @@ def store(tmp_path):
 
 @pytest.fixture
 def head(monkeypatch):
-    """fetch verifies HEAD with a direct subprocess call; make it report the pinned commit."""
+    """Stub the Git process outputs; the real tree preflight is covered in test_git_source."""
     state = {"head": SHA}
     real = subprocess.run
 
     def fake(args, *a, **kw):
-        if args[:2] == ["git", "rev-parse"]:
-            return subprocess.CompletedProcess(args, 0, state["head"] + "\n", "")
+        if "rev-parse" in args:
+            return subprocess.CompletedProcess(args, 0, state["head"].encode() + b"\n", b"")
         return real(args, *a, **kw)
 
     monkeypatch.setattr(git_source.subprocess, "run", fake)
+    monkeypatch.setattr(git_source, "_check_fetched_tree", lambda *_, **__: None)
     return state
 
 

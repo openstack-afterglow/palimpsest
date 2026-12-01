@@ -74,9 +74,14 @@
       - >-
         palimpsest_git_allowed_hosts
         | select('string')
-        | select('match', '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\Z')
+        | select('match', '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?\\Z')
         | list | length == palimpsest_git_allowed_hosts | length
-    fail_msg: "palimpsest_git_allowed_hosts must be at most 16 unique lowercase DNS host names (no scheme, port or path)"
+      - >-
+        palimpsest_git_allowed_hosts
+        | select('search', ':')
+        | map('regex_replace', '^.*:', '')
+        | map('int') | select('gt', 65535) | list | length == 0
+    fail_msg: "palimpsest_git_allowed_hosts must be at most 16 unique lowercase DNS names, optionally with :port (1–65535)"
   tags: precheck
 
 - name: Precheck | Require the explicit pre-provisioned namespace mount

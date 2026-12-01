@@ -9,6 +9,7 @@ from palimpsest_hub.api.hub import _legacy_writer
 from palimpsest_hub.api.image_jobs import bounded_json, request_body
 from palimpsest_hub.rate_limit import limiter
 from palimpsest_hub.services import git_links
+from palimpsest_hub.services.git_credentials import CredentialConflict
 from palimpsest_hub.services.git_provider_auth import GITHUB_PROVIDER
 from palimpsest_hub.services.github_provider import VERIFICATION_URL, ProviderError
 
@@ -26,6 +27,8 @@ async def start_device(request: Request, actor: dict = Depends(_legacy_writer)):
     credentials, provider = git_links.services()
     try:
         challenge = await credentials.start_device(actor["user_id"], GITHUB_PROVIDER, provider)
+    except CredentialConflict:
+        raise HTTPException(status_code=409, detail="Git credential identity conflicts with an existing row") from None
     except ProviderError:
         raise HTTPException(status_code=502, detail="GitHub device authorization is unavailable") from None
     return {**challenge, "verification_url": VERIFICATION_URL}

@@ -54,6 +54,9 @@ def test_paths_must_stay_inside_the_repository(path):
         ("https://10.0.0.5/o/r.git", "host"),
         ("https://[::1]/o/r.git", "host"),
         ("https://evil.example/o/r.git", "host-not-allowed"),
+        ("https://github.com:8443/o/r.git", "host-not-allowed"),
+        ("https://github.com:0/o/r.git", "port"),
+        ("https://github.com:65536/o/r.git", "port"),
     ],
 )
 def test_url_is_rejected_before_any_dns_lookup(url, code):
@@ -97,6 +100,14 @@ def test_unresolvable_host_is_rejected():
 def test_allow_list_comparison_ignores_case_and_trailing_dot():
     pinned = git_source.validate(request(url="https://GitHub.com./o/r.git"), ["GITHUB.COM"], resolver=public)
     assert pinned.host == "github.com"
+
+
+def test_allow_list_port_is_exact():
+    pinned = git_source.validate(request(url="https://github.com:8443/o/r"), ["GITHUB.COM.:8443"], resolver=public)
+    assert pinned.port == 8443
+    with pytest.raises(GitSourceError, match="host-not-allowed"):
+        git_source.validate(request(), ["github.com:8443"], resolver=public)
+    assert git_source.validate(request(url="https://github.com:443/o/r"), ALLOWED, resolver=public).port == 443
 
 
 def _git(cwd, *args):
@@ -154,6 +165,63 @@ def test_fetch_is_refused_when_the_protocol_is_not_allowed(repo, tmp_path):
     assert raised.value.code == "fetch"
 
 
+@pytest.mark.parametrize("caps", [{"max_bytes": 4096}, {"max_files": 2}])
+def test_fetch_rejects_regular_tree_over_the_configured_limit_before_checkout(repo, tmp_path, caps):
+    root, _, _ = repo
+    (root / "reference.txt").write_bytes(b"fixture\n" * 2048)
+    _git(root, "add", "reference.txt")
+    _git(root, "commit", "-q", "-m", "reference")
+    sha = _git(root, "rev-parse", "HEAD")
+    bare = tmp_path / "bare"
+    _git(root, "clone", "--bare", ".", str(bare))
+    calls = []
+
+    def record(args, **kwargs):
+        calls.append(args)
+        return subprocess.run(args, **kwargs)
+
+    dest = tmp_path / "ctx"
+    with pytest.raises(GitSourceError, match="size"):
+        git_source.fetch(pinned(bare, sha), dest, allow_schemes="file", runner=record, **caps)
+    assert any("fetch" in call for call in calls) and not any("checkout" in call for call in calls)
+    assert not (dest / "reference.txt").exists()
+
+
+@pytest.mark.parametrize("mode", ["symlink", "gitlink"])
+def test_fetch_rejects_non_regular_tree_entries_before_checkout(repo, tmp_path, mode):
+    root, _, sha = repo
+    if mode == "symlink":
+        (root / "alias").symlink_to("app.txt")
+        _git(root, "add", "alias")
+    else:
+        _git(root, "update-index", "--add", "--cacheinfo", f"160000,{sha},external")
+    _git(root, "commit", "-q", "-m", "non-regular entry")
+    dest = tmp_path / "ctx"
+    with pytest.raises(GitSourceError, match="symlink" if mode == "symlink" else "mode"):
+        git_source.fetch(pinned(root, _git(root, "rev-parse", "HEAD")), dest, allow_schemes="file")
+    assert not (dest / "app.txt").exists()
+
+
+@pytest.mark.parametrize("version", [b"git version 2.36.9\n", b"unrecognized\n"])
+def test_fetch_fails_closed_before_init_when_git_cannot_pin_dns(tmp_path, version):
+    def runner(args, **kwargs):
+        assert args == ["git", "--version"]
+        return subprocess.CompletedProcess(args, 0, version, b"")
+
+    source = PinnedSource("https://github.com/o/r", "github.com", 443, "140.82.112.3", SHA)
+    with pytest.raises(GitSourceError, match=r"Git 2\.37 or newer is required"):
+        git_source.fetch(source, tmp_path / "ctx", runner=runner)
+    assert not (tmp_path / "ctx" / ".git").exists()
+
+
+def test_fetch_fails_busy_before_starting_another_checkout(repo, tmp_path):
+    root, first, _ = repo
+    with git_source._FETCH_SLOTS, git_source._FETCH_SLOTS, pytest.raises(GitSourceError, match="busy"):
+        git_source.fetch(pinned(root, first), tmp_path / "ctx", allow_schemes="file")
+    assert not (tmp_path / "ctx").exists()
+    git_source.fetch(pinned(root, first), tmp_path / "ctx", allow_schemes="file")
+
+
 def test_tree_caps_are_enforced_and_escaping_symlinks_are_refused(tmp_path):
     tree = tmp_path / "t"
     tree.mkdir()
@@ -199,3 +267,9 @@ def test_a_symlinked_directory_inside_the_checkout_is_allowed(tmp_path):
     (root / "real" / "f.txt").write_text("x")
     os.symlink(root / "real", root / "alias")
     assert git_source.check_tree(root)[1] == 1
+
+
+def test_check_tree_refuses_symlink_loops(tmp_path):
+    (tmp_path / "loop").symlink_to("loop")
+    with pytest.raises(GitSourceError, match="symlink loop"):
+        git_source.check_tree(tmp_path)
