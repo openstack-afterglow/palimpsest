@@ -24,6 +24,13 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## Hub security re-review follow-up
+
+- `services/git_context.py` rejects both `[!` and `[^` bracket forms and backslash escapes rather than applying a different ignore rule than Docker. The install guide, CLI usage, devcontainer guide and architecture now say Git disallows all symlinks and submodule entries before checkout; supported internal symlinks in prepared context uploads are unaffected.
+- `services/inspection_slots.py` records the cleanup ID before the capacity transaction commits and uses `worker_leases.py` to drain cancellation-shielded commit and release. Tests cancel at commit, fence exit and release, and verify immediate reuse of the actor's slot with its rate attempt intact. The three-minute lease expiry remains a fallback after process loss or database failure.
+- `services/git_source.py` and `services/image_jobs.py` share exact host/port matching. An allow-list containing only `github.com:443` now admits linked builds; a nondefault GitHub port alone does not.
+- Local verification, one pytest process per Hub file: `test_base_migrations.py` (28), `test_layer_compositions.py` (16), `test_git_context.py` (31), `test_git_source.py` (56), `test_git_staging.py` (25), and full `test_image_jobs.py` (195) passed. Ruff lint and format passed on eight Python files; test lane manifest passed. Tests used local fixtures and synthetic GitHub I/O, not deployed services or live MariaDB.
+
 ## Hub security review follow-up: migration, composition, and devcontainer
 
 - `services/base_migrations.py` rejects a managed devcontainer in any pin before loading its graph. Report retrieval keeps the original owner/project/key scope even after registration. Registration checks the report digest and acknowledgement before blob locks or reads. `services/published_images.py` excludes managed devcontainer origins from reuse authority, including the legacy fallback when no other publication membership exists. Independently staged bytes are still eligible.

@@ -2,15 +2,15 @@
 
 The same tree always produces the same bytes and sha256: entries are sorted, timestamps and
 ownership are zeroed, and modes are reduced to 0644 (file) / 0755 (directory or executable).
-Symlinks are stored as links, never followed, and a link whose target leaves the context is
-refused. Special files (FIFOs, devices, sockets) are refused.
+Git fetch rejects symlinks before checkout. The tar writer independently stores contained
+symlinks as links for other callers, without following them. Special files are refused.
 
 Ignore rules come from `.dockerignore` lines. Supported: exact paths, `*`/`?` globs (matched
 with `fnmatch`, where `*` also crosses `/`, so it can ignore more than Docker would), and
 directory prefixes (ignoring `tmp` drops everything under `tmp/`). Rules that Docker interprets
 differently are refused rather than guessed and fail closed: negated rules (`!pattern`), `**`
 (Docker's `**/` matches zero or more directories, so `**/.env` also covers a root `.env`, which
-`fnmatch` cannot express), backslash escapes, `[^` bracket expressions, and rules with `..`.
+`fnmatch` cannot express), backslash escapes, `[^` and `[!` bracket expressions, and rules with `..`.
 
 The rules come from the repository, so their cost is bounded: at most `MAX_IGNORE_RULES` rules of
 at most `MAX_NAME_BYTES` bytes, each compiled once and tried once per entry (an ignored directory
@@ -70,8 +70,8 @@ def parse_ignore(lines: Sequence[str]) -> tuple[str, ...]:
             raise ContextError("negated ignore rules are not supported")
         if "**" in line:
             raise ContextError("'**' ignore rules are not supported; they could leave secrets in the context")
-        if "\\" in line or "[^" in line:
-            raise ContextError("backslashes and '[^' are not supported in ignore rules")
+        if "\\" in line or "[^" in line or "[!" in line:
+            raise ContextError("backslashes, '[^' and '[!' are not supported in ignore rules")
         line = line.removeprefix("./").strip("/")
         if not line or ".." in line.split("/"):
             raise ContextError("ignore rule must stay inside the context")

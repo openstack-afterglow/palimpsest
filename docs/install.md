@@ -269,6 +269,11 @@ image-source policy above to allow the Dockerfile's base image. The anonymous
 build lane cannot use private Git credentials. Which hosts to allow is an
 operator decision. `examples/git-build` is a minimal context for a first build.
 
+The Hub rejects Git commits containing symlinks, including internal symlinks, or
+submodule entries before checkout. This applies to anonymous and linked builds,
+including managed devcontainer imports. Prepared Dockerfile context uploads are
+a separate input path.
+
 ### Unreleased linked GitHub repositories
 
 Bootstrap the stopped Hub database after a restorable backup. Configure these Hub API settings:
@@ -277,7 +282,7 @@ Bootstrap the stopped Hub database after a restorable backup. Configure these Hu
 - `PALIMPSEST_HUB_GITHUB_CLIENT_ID`: that App's client ID for device authorization.
 - `PALIMPSEST_HUB_GIT_SECRET_KEY`: a dedicated 32-byte random key encoded as 64 hex characters. Provide it through secret configuration, not CLI arguments or SQL/CAS backups. Set the same key across API replicas. Rotation invalidates stored credentials and pending grants; users reconnect.
 
-Configure the App for device flow and expiring user access tokens. Grant only read-only Contents and GitHub's implicit read-only Metadata, and install it on the target repositories. No App private key, client secret, or installation token is used. Add `github.com` to `PALIMPSEST_HUB_GIT_ALLOWED_HOSTS` for actual builds, and configure the existing build worker and exact image-source policy. The API needs HTTPS egress to `github.com` and `api.github.com`. The Hub maintenance worker needs the normal DB/CAS binding, not the App configuration or encryption key. These App settings are Hub environment inputs; this change does not wire a Kolla role or perform a rollout.
+Configure the App for device flow and expiring user access tokens. Grant only read-only Contents and GitHub's implicit read-only Metadata, and install it on the target repositories. No App private key, client secret, or installation token is used. Add `github.com` or `github.com:443` to `PALIMPSEST_HUB_GIT_ALLOWED_HOSTS` for actual builds, and configure the existing build worker and exact image-source policy. The API needs HTTPS egress to `github.com` and `api.github.com`. The Hub maintenance worker needs the normal DB/CAS binding, not the App configuration or encryption key. These App settings are Hub environment inputs; this change does not wire a Kolla role or perform a rollout.
 
 The GitHub repository owner retains backup, recovery, and access control. Hub never mirrors Git history. Link and context metadata can migrate with Hub SQL/CAS state, but encrypted credentials are not copied by `palimpsest-hub-migrate-data`; users reauthorize. App-only rollback may leave the additive tables; older workers do not process linked-context expiry.
 

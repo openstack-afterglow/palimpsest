@@ -89,6 +89,17 @@ def default_resolver(host: str, port: int) -> list[str]:
     return [item[4][0] for item in infos]
 
 
+def host_allowed(host: str, port: int, allowed_hosts: Iterable[str]) -> bool:
+    """Match a normalized host against exact HTTPS host or host/port entries."""
+    for item in allowed_hosts:
+        name, sep, explicit_port = item.lower().rpartition(":")
+        if (name if sep else explicit_port).rstrip(".") == host and (
+            explicit_port == str(port) if sep else port == 443
+        ):
+            return True
+    return False
+
+
 def validate(
     request: GitBuildRequest,
     allowed_hosts: Iterable[str],
@@ -118,13 +129,7 @@ def validate(
         raise GitSourceError("port", "invalid repository port") from None
     if not port:
         raise GitSourceError("port", "invalid repository port")
-    for item in allowed_hosts:
-        name, sep, explicit_port = item.lower().rpartition(":")
-        if (name if sep else explicit_port).rstrip(".") == host and (
-            explicit_port == str(port) if sep else port == 443
-        ):
-            break
-    else:
+    if not host_allowed(host, port, allowed_hosts):
         raise GitSourceError("host-not-allowed", f"{host}:{port} is not in the operator allow-list")
     addresses = resolver(host, port)
     if not addresses:

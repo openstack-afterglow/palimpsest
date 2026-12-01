@@ -125,7 +125,7 @@ def test_double_star_rules_are_refused_because_they_could_miss_root_secrets(rule
         parse_ignore([rule])
 
 
-@pytest.mark.parametrize("rule", [r"some\path", "secret.[^b]"])
+@pytest.mark.parametrize("rule", [r"some\path", "secret.[^b]", "secret.[!b]"])
 def test_ignore_rules_with_incompatible_escaping_or_bracket_syntax_are_refused(rule):
     with pytest.raises(ContextError, match="not supported in ignore rules"):
         parse_ignore([rule])

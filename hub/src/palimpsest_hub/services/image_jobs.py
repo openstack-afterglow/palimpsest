@@ -44,7 +44,7 @@ from palimpsest_hub.services.blob_references import retain_blob
 from palimpsest_hub.services.digest import compute_config_digest
 from palimpsest_hub.services.git_context import ContextError
 from palimpsest_hub.services.git_context_retention import RetainedContext, fits_project_retention_cap
-from palimpsest_hub.services.git_source import GitSourceError
+from palimpsest_hub.services.git_source import GitSourceError, host_allowed
 from palimpsest_hub.services.git_staging import (
     GitStagingUnavailable,
     PreparedGitContext,
@@ -764,7 +764,7 @@ async def admit_git_dockerfile(req, token_info):
         repository_id = None
         token = None
         if req.registered:
-            if "github.com" not in options["allowed_hosts"]:
+            if not host_allowed("github.com", 443, options["allowed_hosts"]):
                 raise HTTPException(status_code=503, detail="linked GitHub builds are not enabled on this Hub")
             req = req.model_copy(update={"repo_url": git_links.canonical_repository(req.repo_url)})
             link, token = await git_links.linked_source(token_info, req.repo_url, revision=req.revision)

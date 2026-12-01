@@ -46,9 +46,9 @@ def _mutex_timeout(exc: OperationalError) -> bool:
     return code == 1205 or (isinstance(original, sqlite3.OperationalError) and str(original) == "database is locked")
 
 
-async def run_blocking(fn, *args, **kwargs):
-    """Drain an uncancellable thread before the enclosing SQL fence can exit."""
-    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+async def run_cancellation_safe(coroutine):
+    """Drain an effect before propagating cancellation, even on repeated cancellation."""
+    task = asyncio.create_task(coroutine)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -59,6 +59,11 @@ async def run_blocking(fn, *args, **kwargs):
         with suppress(BaseException):
             task.result()
         raise
+
+
+async def run_blocking(fn, *args, **kwargs):
+    """Drain an uncancellable thread before the enclosing SQL fence can exit."""
+    return await run_cancellation_safe(asyncio.to_thread(fn, *args, **kwargs))
 
 
 class RenewableLease:

@@ -82,6 +82,8 @@ palimpsest image git-job "$JOB_ID"
 
 Only the GitHub repository owner can link it. A Hub project writer with matching current GitHub access can resolve or build it. `git-resolve` returns the GitHub clone URL; clone with your own GitHub identity. Use the same explicit UUID to reconcile an unchanged build request. Even replay requires current source access. `git-job` displays private Git provenance only while both approvals still hold. `--visibility` affects only the image: publish publicly only if its output files are safe to share.
 
+Git builds refuse any commit containing a symlink or submodule entry before checkout, even outside the selected context subdirectory.
+
 The dashboard offers authorization, linking, build submission, and private provenance under **Build a playbook** and **Linked GitHub source**. Select the linked repository, enter the full SHA, and explicitly submit. Select **Show Git provenance** on the resulting job. Unlinking is CLI-only: `palimpsest image git-unlink "$LINK_ID"` removes the caller's project link but does not touch source or images. `git-disconnect` forgets the Hub's stored credential; revoke the App authorization in GitHub to invalidate the GitHub grant itself.
 
 Use `palimpsest image git-build --devcontainer` to explicitly import a config from an exact commit instead of supplying native build paths. See the [devcontainer example and refusal messages](../devcontainer.md). Managed import publishes private images only and currently does not offer a VM launch.

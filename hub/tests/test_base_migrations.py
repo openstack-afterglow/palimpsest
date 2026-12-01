@@ -1,6 +1,7 @@
 """Migration product tests: real SQL and pinned stored bytes, no cloud or remote effects."""
 
-from contextlib import AsyncExitStack
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from fastapi import HTTPException
 from palimpsest_local import base_migration as structure
 from palimpsest_local.image_manifest import manifest_digest, normalize_manifest
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from test_image_jobs import HUMAN, digest, publication_manifest, publish_manifest, upload_publication_payload
 from test_image_jobs import images as images_fixture  # noqa: F401 — imported pytest fixture
 from test_migration_squashfs import _Image
@@ -17,7 +19,13 @@ from palimpsest_hub.api import base_migrations as api
 from palimpsest_hub.api import hub as hub_api
 from palimpsest_hub.api import published_images as publication_api
 from palimpsest_hub.image_models import PalimpsestHubPublicationPayload, PalimpsestHubPublishedImage
-from palimpsest_hub.migration_models import ImageOrigin, MigrationAudit, MigrationCheck, MigrationRecord
+from palimpsest_hub.migration_models import (
+    ImageOrigin,
+    MigrationAudit,
+    MigrationCheck,
+    MigrationInspection,
+    MigrationRecord,
+)
 from palimpsest_hub.models import PalimpsestHubLayer
 from palimpsest_hub.services import base_migrations as service
 from palimpsest_hub.services import (
@@ -485,6 +493,66 @@ async def test_inspection_slots_refuse_before_graph_fanout(migration, monkeypatc
         response = await register(migration, {"id": str(uuid4()), "report_digest": missing[0]["manifest_digest"]})
         assert response.status_code == 429
         assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.parametrize("point", ["commit", "fence-exit", "release"])
+async def test_cancelled_inspection_releases_the_committed_slot(migration, monkeypatch, point):
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+    entered = False
+    real_fence = inspection_slots.fence
+    real_commit = AsyncSession.commit
+    real_get = AsyncSession.get
+
+    async def pause_commit(session):
+        if any(isinstance(row, MigrationInspection) for row in session.new):
+            paused.set()
+            await resume.wait()
+        await real_commit(session)
+
+    @asynccontextmanager
+    async def pause_fence_exit(factory):
+        async with real_fence(factory) as session:
+            yield session
+        paused.set()
+        await resume.wait()
+
+    async def pause_release_get(session, entity, *args, **kwargs):
+        if entity is MigrationInspection and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return await real_get(session, entity, *args, **kwargs)
+
+    async def reserve_once():
+        nonlocal entered
+        async with inspection_slots.reserve(migration.factory, ACTOR, "composition-check"):
+            entered = True
+
+    with monkeypatch.context() as patch:
+        if point == "commit":
+            patch.setattr(AsyncSession, "commit", pause_commit)
+        elif point == "fence-exit":
+            patch.setattr(inspection_slots, "fence", pause_fence_exit)
+        else:
+            patch.setattr(AsyncSession, "get", pause_release_get)
+        task = asyncio.create_task(reserve_once())
+        try:
+            await asyncio.wait_for(paused.wait(), timeout=3)
+            task.cancel()
+            if point == "release":
+                await asyncio.sleep(0)
+                task.cancel()
+        finally:
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+
+    assert entered is (point == "release")
+    async with migration.factory() as session:
+        row = (await session.scalars(select(MigrationInspection))).one()
+        assert row.active_until is None  # Release the slot, but retain the rate attempt.
+    async with inspection_slots.reserve(migration.factory, ACTOR, "migration-register"):
+        pass
 
 
 @pytest.mark.parametrize("partial", ["old_base", "kept", "base-xattrs"])

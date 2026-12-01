@@ -2734,6 +2734,21 @@ async def test_linked_git_config_defaults_to_disabled(images):
 
 
 @pytest.mark.parametrize(
+    ("allowed_host", "status"),
+    [("github.com:443", 202), ("GitHub.COM.:443", 202), ("github.com:8443", 503)],
+)
+async def test_linked_git_build_requires_github_default_https_port(images, github, allowed_host, status):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "selected commit")
+    images.settings.palimpsest_hub_git_allowed_hosts = (allowed_host,)
+
+    reply = await build_linked_git(images)
+    assert reply.status_code == status, reply.text
+    assert any("fetch" in args for args in github.fetches) is (status == 202)
+
+
+@pytest.mark.parametrize(
     ("client_id", "expected"),
     [("Iv1.8df72ad9560c774c", 200), ("Iv23synthetic", 200), ("Iv1/bad", 503), (".Iv1bad", 503)],
 )

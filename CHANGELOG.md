@@ -17,10 +17,11 @@ All notable changes to Palimpsest Local are documented here.
 ### Fixed
 
 - Refuse managed devcontainer publications as migration inputs and prevent managed-only memberships from authorizing ordinary payload reuse.
+- Release migration and composition inspection slots even if the request is cancelled while returning or releasing its reservation.
 - Apply shared SQL slots and per-operation rate limits to migration check/register and composition check/create. Check migration acknowledgements before payload work, bind archived reports to the check principal, and hash composition payloads before taking blob locks.
 - Fail closed on Git ignore dialect mismatches and symlink loops. Reserve more managed environment names and enforce the combined environment budget during devcontainer import.
 
-- Bound Git source checkout before writing files and cap simultaneous fetches. Require Git 2.37 for DNS pinning; anonymous Git ports other than 443 require an explicit `host:port` entry.
+- Bound Git source checkout before writing files and cap simultaneous fetches. Git sources containing symlinks or submodule entries are now refused before checkout. Require Git 2.37 for DNS pinning; anonymous Git ports other than 443 require an explicit `host:port` entry. Linked GitHub builds accept `github.com:443` as well as `github.com`. Reject `[!` Git ignore rules rather than giving them Python-only semantics.
 - Rate-limit image job detail and cache only brief, credential-scoped GitHub access verdicts. Isolate blocking GitHub calls from the shared executor. Return a clean conflict for colliding Git credential identities.
 - Publish and inspect images when the configured local CAS root uses a system path alias, while still rejecting aliases inside the store. Invalid migration registration requests now name the correct operation and reject generic confirmation fields explicitly.
 
