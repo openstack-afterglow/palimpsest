@@ -189,6 +189,20 @@ button.danger:hover { background: #fff1ef; }
 #image-job-form legend { padding: 0 8px; font-size: 14px; font-weight: 600; }
 #image-job-form input, #image-job-form textarea, #image-job-form select { min-width: 0; font-size: 16px; }
 #image-job-form .hint, #image-job-help { color: #626f65; line-height: 1.6; }
+.risk-acknowledgement { display: flex; align-items: center; gap: .75rem; }
+.risk-acknowledgement input { flex: none; width: auto; margin: 0; accent-color: #346538; }
+.risk-acknowledgement label { display: flex; justify-content: center; min-block-size: 48px; cursor: pointer; }
+#base-migrations .facts, .migration-summary .facts { grid-template-columns: minmax(0, 12rem) minmax(0, 1fr); margin: 1rem 0; }
+#base-migrations .form-grid > * { min-width: 0; }
+#base-migrations .form-grid input:not([type="checkbox"]), #base-migrations select, #base-migrations textarea { font-size: 1rem; }
+.migration-summary { overflow-wrap: anywhere; }
+.migration-summary p { line-height: 1.55; }
+#migration-findings { max-block-size: 30rem; overflow: auto; }
+@media (max-width: 720px) {
+  #base-migrations .facts, .migration-summary .facts { grid-template-columns: 1fr; gap: .25rem; }
+  #base-migrations .facts > *, .migration-summary .facts > * { grid-column: 1; }
+  #base-migrations .facts dd, .migration-summary .facts dd { margin-block-end: .75rem; }
+}
 #instance-list .row-main { flex: 1; overflow-wrap: anywhere; }
 #instance-list details { margin-top: 12px; font-size: 13px; }
 #instance-list summary { cursor: pointer; padding: 8px 0; }

@@ -46,6 +46,17 @@ Decision: migration replaces a published `oci-root` base prefix and keeps the re
 - Not implemented: stored-layer listers, manifest/OS admission, service enrichment, CLI/API/dashboard migration requests, registration, acknowledgement controls or run-time gate. Listers must enumerate the stored translated payload, including synthesized/inherited parents; refuse root opacity or kept-root metadata unequal to the new base's effective root; and supply canonical xattrs identities on every non-whiteout entry before attesting complete input. These are lister prerequisites, not pure-function enforcement or runtime compatibility proof.
 - Review: one independent review, not an Astra/Sol signoff; its findings are applied. Regression tests cover hidden subtrees, malformed input, fixed report/digest, bounded retention, shuffled input and deterministic operation counts. No second review is claimed.
 
+## M5.1 stored base migrations and operator-native admission
+
+The Hub inspects three authorized immutable `oci-root` publications. It checks ordered digest/size prefix and exact managed-base binding, then uses the existing M51 pure cores for comparison and admission. Ubuntu `22.04`, `24.04`, and `26.04` on `linux/amd64` support same-release revisions and adjacent forward transitions only. No `application` delta, downgrade, or same-manifest/same-payload replacement is admitted.
+
+- `services/migration_payloads.py` opens exact local or Manila namespace descriptors and checks regular-file identity, byte size and SHA-256. A private verified snapshot feeds `migration_inspection.py`; an isolated read-only process enumerates SquashFS 4.0 zstd/gzip via `migration_squashfs.py`. It does not mount, extract or open filesystem nodes. A separate root pass proves absence of root opacity and kept-root equality. Unknown base topology suppresses all findings; unknown kept topology suppresses only that occurrence. Content/xattr gaps yield incomplete evidence. The report never claims ABI, package dependency or runtime compatibility.
+- `services/base_migrations.py` reserves inspection slots in SQL across Hub replicas, rate-limits attempts and bounds the 30-minute preview cache by bytes and records. Cache reuse requires exact ordered pins, storage binding, owner/scope and reader policy. Report identity covers the structural evidence, release change, package-state conflicts and inherited verdict links. Only readers authorized for all three inputs receive report details.
+- `migration_models.py` records server origin, preview, committed proof and admission audit separately. Drained-writer bootstrap seeds legacy origins without changing their manifest bytes, before creating dependent ledgers. Interrupted first cutover can resume without giving late unclassified rows a legacy origin. New ordinary writers cannot set the reserved migration marker. Registration rechecks authorized bytes without re-running inspection. It preserves the original runtime descriptor, uses new-base lowers followed by unchanged kept lowers, recomputes logical nodes and commits the distinct result, provenance and audit atomically under existing publication quota and locks. Exact request replay returns the same result even after preview expiry. Non-clean managed ancestors cannot be extended; authorized ordinary digest reuse remains ordinary.
+- CLI and dashboard submit the same explicit risk acknowledgement as the Hub API. Fresh operator-native creates and eligible retained resumes hash the selected managed payloads before taking the shared native admission mutex. Commit checks the publication, report and storage binding and rechecks file identity, size and timestamps without reading payload bytes. Registration history is not intent. Operator-native execution supports only `restart_policy=no` regardless of the verdict. Ordinary `/instances`, unbound local OCI launches and compatibility reports cannot launch managed combinations by claiming the migration is clean.
+
+Portable tests and source review do not qualify a live workload. The M4 dependency, independent review, supported OpenStack qualification and M5.1 GATE remain separate. Do not mix writers that lack origin classification or consumers that lack the managed gate.
+
 ## Layer lineage impact and staged compatibility diagnosis — 2026-11-15 decision record (client, read-only)
 
 Decision: a parent or base replacement is shown as a plan before anything is done, and compatibility is reported per stage with explicit `unverified` ([change](openspec/changes/add-layer-lineage-impact-and-staged-diagnosis/design.md)). Existing layers, runs and instances stay bound to their recorded digests; nothing here rebuilds, converts, transfers or deploys.
@@ -3047,6 +3058,11 @@ uv run python scripts/test_lanes.py run gate2
 구조 영향이 없는 bugfix/refactor도 source를 읽은 뒤 이 문서 `Maintenance`의 최신 summary에 영향 없음과 이유를 남긴다. 계획 문서나 roadmap만 갱신하고 구현 상태를 승격하지 않는다.
 
 ## Maintenance
+
+M5.1 stored migration review scope: exact Hub publication/inspection ledgers,
+bounded SquashFS reader, risk admission at native launch, CLI and dashboard
+surfaces. See the M5.1 section above and the dated handoff for verification
+scope. No architecture stamp, mixed-version rollout, or live qualification.
 
 2026-11-18 release0.3.32 preparation review: checked matching client/Hub
 manifests and module versions, the exact Hub client dependency, native-generated

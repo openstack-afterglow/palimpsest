@@ -28,10 +28,11 @@ class Element {
   }
 }
 
-function dashboard({ rows = [], mutate = async () => ({}), clock = () => 0 } = {}) {
+function dashboard({ rows = [], published = [], mutate = async () => ({}), clock = () => 0 } = {}) {
   const ids = [
     "playbook-list", "playbook-facts", "playbook-layers", "playbook-title", "playbook-detail",
     "playbook-message", "launch-form", "launch-submit", "launch-reason", "launch-message",
+    "playbook-migration",
     "launch-name", "launch-lifecycle", "launch-image", "launch-flavor", "launch-network",
     "launch-key", "launch-boot", "launch-writable", "launch-command", "launch-readiness",
     "refresh-playbooks", "refresh-instances", "instance-list", "instance-message",
@@ -71,7 +72,7 @@ function dashboard({ rows = [], mutate = async () => ({}), clock = () => 0 } = {
     },
     json: async (path, options) => {
       if (path === "/image-jobs?limit=100") return [job];
-      if (path === "/published-images?limit=200&offset=0") return { items: [] };
+      if (path === "/published-images?limit=200&offset=0") return { items: published };
       if (path === "/instances?limit=50") return rows;
       if (path.startsWith("/instances/")) {
         requests.push({ path, ...options });
@@ -128,6 +129,26 @@ function dashboard({ rows = [], mutate = async () => ({}), clock = () => 0 } = {
     submit: () => get("launch-form").dispatch("submit"),
   };
 }
+
+test("a managed publication never reaches ordinary instance creation even with a matching image job", async () => {
+  const migration = { verdict: "conflict" }, output = `sha256:${"a".repeat(64)}`;
+  const page = dashboard({ published: [{
+    id: "job-1", name: "Managed migration", visibility: "private", manifest_digest: `sha256:${"b".repeat(64)}`,
+    manifest: { platform: "linux/amd64", layers: [{ digest: output, size_bytes: 4096 }] }, migration,
+  }] });
+  const reviewed = [];
+  page.Hub.showMigrationPublication = (_host, summary) => assert.equal(summary, migration);
+  page.Hub.selectMigrationImage = (id) => reviewed.push(id);
+  await page.connect();
+  const line = page.get("playbook-list").children[0];
+  assert.match(line.children[0].children[2].textContent, /operator-native only/);
+  await line.children[1].children[0].dispatch("click");
+  assert.equal(page.get("launch-form").hidden, true);
+  await page.submit();
+  assert.deepEqual(page.requests, []);
+  await page.get("playbook-migration").children[0].dispatch("click");
+  assert.deepEqual(reviewed, ["job-1"]);
+});
 
 test("normal create sends one request and restores the submit button", async () => {
   const page = dashboard();

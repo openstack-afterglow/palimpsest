@@ -496,6 +496,19 @@ class HubClient:
     def get_published_image(self, image_id: str) -> dict:
         return self._json_request("GET", "/published-images/" + urllib.parse.quote(image_id, safe=""))
 
+    def check_base_migration(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Check exact published inputs and store the structure report without registering an image."""
+        return self._json_request("POST", "/base-migrations/check", request)
+
+    def get_base_migration_report(self, report_id: str) -> dict[str, Any]:
+        return self._json_request("GET", "/base-migrations/" + urllib.parse.quote(report_id, safe=""))
+
+    def register_base_migration(self, report_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Register from a reviewed report without choosing or retrying any acknowledgement."""
+        return self._json_request(
+            "POST", "/base-migrations/" + urllib.parse.quote(report_id, safe="") + "/register", request
+        )
+
     def open_published_image_blob(self, image_id: str, digest: str):
         """Open one payload stream authorized by its exact image; caller verifies bytes."""
         if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
@@ -538,6 +551,12 @@ class HubClient:
     def create_native_instance(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run a finite native workload through an explicitly approved server profile."""
         return self._json_request("POST", "/native-instances", request)
+
+    def resume_native_instance(self, instance_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Resume only through the operator-native API, carrying the exact request and risk acknowledgement."""
+        return self._json_request(
+            "POST", "/native-instances/" + urllib.parse.quote(instance_id, safe="") + "/resume", request
+        )
 
     def list_native_instances(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return self._json_request("GET", "/native-instances", query={"limit": limit})

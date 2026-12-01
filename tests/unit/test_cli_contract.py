@@ -3707,6 +3707,8 @@ def test_cli_instance_lifecycle_completion_candidates():
         "advance",
         "stop",
         "resume",
+        "native-create",
+        "native-resume",
         "renew",
         "connection",
         "rm",
@@ -3718,6 +3720,306 @@ def test_cli_instance_lifecycle_completion_candidates():
     }
     assert completion.resolve_candidates(parser, ["instance", "create", "--lifecycle", ""]) == ["dev", "service"]
     assert completion.resolve_candidates(parser, ["instance", "create", "--restart", ""]) == ["no", "unless-stopped"]
+    assert set(completion.resolve_candidates(parser, ["image", "migrate", ""])) >= {"check", "register", "report"}
+
+
+_MIGRATION_ACK = "--yes-i-understand-the-risk"
+_MIGRATION_DIGEST = "sha256:" + "d" * 64
+_MIGRATION_MANIFESTS = tuple("sha256:" + char * 64 for char in "abc")
+_MIGRATION_CHECK = [
+    "image",
+    "migrate",
+    "check",
+    "--existing-image-id",
+    _INSTANCE_IMAGE,
+    "--existing-image-manifest-digest",
+    _MIGRATION_MANIFESTS[0],
+    "--old-base-id",
+    _INSTANCE_NETWORK,
+    "--old-base-manifest-digest",
+    _MIGRATION_MANIFESTS[1],
+    "--new-base-id",
+    _INSTANCE_VOLUME,
+    "--new-base-manifest-digest",
+    _MIGRATION_MANIFESTS[2],
+]
+_MIGRATION_REGISTER = [
+    "image",
+    "migrate",
+    "register",
+    _INSTANCE_ID,
+    "--name",
+    "migrated",
+    "--report-digest",
+    _MIGRATION_DIGEST,
+]
+_NATIVE_CREATE = [
+    "instance",
+    "native-create",
+    "--name",
+    "native-run",
+    "--image-id",
+    _INSTANCE_IMAGE,
+    "--profile",
+    "approved",
+    "--timeout",
+    "60",
+    "--command-json",
+    '["/bin/app", "--serve"]',
+]
+_NATIVE_RESUME = ["instance", "native-resume", _INSTANCE_ID]
+
+
+def _migration_details(**overrides):
+    from palimpsest_local.base_migration import STATEMENT
+
+    return {
+        "statement": STATEMENT,
+        "inherited_risks": [],
+        "old_base_os": {"family": "ubuntu", "version": "22.04"},
+        "new_base_os": {"family": "ubuntu", "version": "24.04"},
+        "os_release_changed": True,
+        "coverage": [],
+        "findings_truncated": False,
+        **overrides,
+    }
+
+
+def _migration_summary():
+    return _migration_details(
+        report_id=_INSTANCE_ID,
+        report_digest=_MIGRATION_DIGEST,
+        original_image_id=_INSTANCE_IMAGE,
+        original_image_manifest_digest=_MIGRATION_MANIFESTS[0],
+        comparison_verdict="clean",
+        verdict="clean",
+        package_state_conflict=0,
+        requires_risk_acknowledgement=False,
+    )
+
+
+@pytest.mark.parametrize(("comparison", "effective"), [("clean", "conflict"), ("incomplete", "incomplete")])
+def test_cli_migration_check_and_report_preserve_authoritative_evidence(monkeypatch, capsys, comparison, effective):
+    received = []
+    inherited = [{"role": "existing", "report_digest": _MIGRATION_DIGEST, "verdict": "conflict"}]
+    coverage = [{"role": "old_base", "index": 0, "layer": _MIGRATION_MANIFESTS[1], "reason": "identity-unavailable"}]
+    report = _migration_details(
+        verdict=comparison,
+        requires_risk_acknowledgement=comparison != "clean",
+        effective_risk_verdict=effective,
+        inherited_risks=inherited if comparison == "clean" else [],
+        coverage=coverage if comparison == "incomplete" else [],
+        findings_truncated=comparison == "incomplete",
+        counts={"package_state_conflict": 0},
+    )
+    result = {
+        "id": _INSTANCE_ID,
+        "report_digest": _MIGRATION_DIGEST,
+        "report": report,
+        "effective_verdict": effective,
+        "requires_risk_acknowledgement": True,
+    }
+
+    def request(self, method, path, body=None):
+        received.append((method, path, body))
+        return result
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    for argv in (_MIGRATION_CHECK, ["image", "migrate", "report", _INSTANCE_ID]):
+        assert cli.main(argv) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == result
+        assert report["statement"] in captured.err
+        assert f"Comparison verdict: {comparison}; effective risk verdict: {effective}" in captured.err
+        assert "Base OS release changed: ubuntu 22.04 to ubuntu 24.04" in captured.err
+        assert "Observed package-state conflicts: 0" in captured.err
+        assert "A clean verdict is not a compatibility guarantee." in captured.err
+        if report["coverage"]:
+            assert "Inspection coverage has gaps" in captured.err
+            assert "Findings are truncated" in captured.err
+            assert "may omit package-state conflicts" in captured.err
+        if report["inherited_risks"]:
+            assert "Inherited migration risk" in captured.err
+    assert received == [
+        (
+            "POST",
+            "/base-migrations/check",
+            {
+                "existing_image_id": _INSTANCE_IMAGE,
+                "existing_image_manifest_digest": _MIGRATION_MANIFESTS[0],
+                "old_base_id": _INSTANCE_NETWORK,
+                "old_base_manifest_digest": _MIGRATION_MANIFESTS[1],
+                "new_base_id": _INSTANCE_VOLUME,
+                "new_base_manifest_digest": _MIGRATION_MANIFESTS[2],
+            },
+        ),
+        ("GET", f"/base-migrations/{_INSTANCE_ID}", None),
+    ]
+
+
+def test_cli_migration_register_posts_exact_opt_in_and_shows_original_reuse(monkeypatch, capsys):
+    received = []
+    migration = _migration_summary()
+    migration.update(verdict="conflict", requires_risk_acknowledgement=True, package_state_conflict=2)
+    result = {"id": _INSTANCE_VOLUME, "manifest_digest": _MIGRATION_MANIFESTS[2], "migration": migration}
+
+    def request(self, method, path, body):
+        received.append((method, path, body))
+        return result
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert (
+        cli.main([*_MIGRATION_REGISTER, "--request-id", _REQUEST_ID, "--visibility", "internal", _MIGRATION_ACK]) == 0
+    )
+    assert received == [
+        (
+            "POST",
+            f"/base-migrations/{_INSTANCE_ID}/register",
+            {
+                "request_id": _REQUEST_ID,
+                "name": "migrated",
+                "report_digest": _MIGRATION_DIGEST,
+                "visibility": "internal",
+                "acknowledge_compatibility_risk": True,
+            },
+        ),
+    ]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == result
+    assert f"New publication: {_INSTANCE_VOLUME} ({_MIGRATION_MANIFESTS[2]})" in captured.err
+    assert f"Original publication: {_INSTANCE_IMAGE} ({_MIGRATION_MANIFESTS[0]})" in captured.err
+    assert f"plm published pull {_INSTANCE_IMAGE}" in captured.err
+    assert f"plm image migrate report {_INSTANCE_ID}" in captured.err
+    assert migration["statement"] in captured.err
+    assert "Observed package-state conflicts: 2" in captured.err
+
+
+def test_cli_native_create_and_resume_post_exact_operator_bound_requests(monkeypatch, capsys):
+    def request(self, method, path, body):
+        received.append((method, path, body))
+        return {"id": _INSTANCE_ID, "migration": _migration_summary()}
+
+    received = []
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    monkeypatch.setattr("palimpsest_local.cloud_cli.hub_credentials", lambda name: ("cloud-token", "p" * 32))
+    monkeypatch.delenv("PALIMPSEST_TOKEN", raising=False)
+    prefix = ["--url", "https://hub.example", "--cloud", "mycloud"]
+    risk = ["--request-id", _REQUEST_ID, "--report-digest", _MIGRATION_DIGEST, _MIGRATION_ACK]
+    assert cli.main([*prefix, *_NATIVE_CREATE, *risk, "--phase", "gpu", "--no-keep", "--restart-policy", "no"]) == 0
+    assert cli.main([*prefix, *_NATIVE_RESUME, *risk, "--restart-policy", "no"]) == 0
+    binding = {
+        "request_id": _REQUEST_ID,
+        "report_digest": _MIGRATION_DIGEST,
+        "acknowledge_compatibility_risk": True,
+        "restart_policy": "no",
+    }
+    assert received == [
+        (
+            "POST",
+            "/native-instances",
+            {
+                **binding,
+                "name": "native-run",
+                "image_id": _INSTANCE_IMAGE,
+                "profile": "approved",
+                "timeout": 60,
+                "command": ["/bin/app", "--serve"],
+                "phase": "gpu",
+                "keep": False,
+            },
+        ),
+        ("POST", f"/native-instances/{_INSTANCE_ID}/resume", binding),
+    ]
+    captured = capsys.readouterr()
+    assert captured.err.count(_migration_summary()["statement"]) == 2
+    assert captured.err.count("A clean verdict is not a compatibility guarantee.") == 2
+    assert captured.err.count("You must verify that the migrated image runs.") == 2
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_migration_operations_generate_new_request_ids_without_implicit_acknowledgement(monkeypatch, capsys, argv):
+    received = []
+
+    def request(self, method, path, body):
+        received.append(body)
+        if path.startswith("/base-migrations/"):
+            return {
+                "id": _INSTANCE_VOLUME,
+                "manifest_digest": _MIGRATION_MANIFESTS[2],
+                "migration": _migration_summary(),
+            }
+        return {"id": _INSTANCE_ID}
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert cli.main(argv) == 0
+    assert cli.main(argv) == 0
+    request_ids = {body["request_id"] for body in received}
+    assert len(request_ids) == 2
+    captured = capsys.readouterr()
+    for request_id in request_ids:
+        assert uuid.UUID(request_id).version == 4
+        assert f"Request ID: {request_id}" in captured.err
+    assert all("acknowledge_compatibility_risk" not in body for body in received)
+    if argv == _NATIVE_RESUME:
+        assert all(set(body) == {"request_id"} for body in received)
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+@pytest.mark.parametrize(
+    "substitute", ["--yes", "--force", "--confirm", "--yes-i-understand-the-ris", _MIGRATION_ACK + "=true"]
+)
+def test_cli_migration_acknowledgement_has_no_generic_abbreviated_or_value_substitute(monkeypatch, argv, substitute):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid flag reached Hub credentials"))
+    assert cli.main([*argv, substitute]) == 2
+
+
+@pytest.mark.parametrize("argv", [_instance_create_argv(), ["instance", "resume", _INSTANCE_ID], _MIGRATION_CHECK])
+def test_cli_accepts_acknowledgement_only_on_operator_native_or_registration(monkeypatch, argv):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid flag reached Hub credentials"))
+    assert cli.main([*argv, _MIGRATION_ACK]) == 2
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_migration_requests_reject_malformed_replay_ids_before_hub(monkeypatch, capsys, argv):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid request ID reached Hub credentials"))
+    assert cli.main([*argv, "--request-id", _BAD_UUID]) == 1
+    assert "--request-id must be a UUID" in capsys.readouterr().err
+
+
+def test_cli_native_refusal_does_not_retry_or_replace_the_original_request(monkeypatch, capsys):
+    sent = []
+
+    def request(self, method, path, body):
+        sent.append((method, path, body))
+        raise cli.HubError("HTTP 409: compatibility risk acknowledgement is required")
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    argv = [*_NATIVE_RESUME, "--request-id", _REQUEST_ID, "--report-digest", _MIGRATION_DIGEST]
+    assert cli.main(argv) == 1
+    assert sent == [
+        (
+            "POST",
+            f"/native-instances/{_INSTANCE_ID}/resume",
+            {"request_id": _REQUEST_ID, "report_digest": _MIGRATION_DIGEST},
+        ),
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Request ID: {_REQUEST_ID}" in captured.err
+    assert "compatibility risk acknowledgement is required" in captured.err
+
+
+def test_cli_migration_report_with_missing_evidence_fails_without_emitting_a_result(monkeypatch, capsys):
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path: {"report": {}})
+    assert cli.main(["image", "migrate", "report", _INSTANCE_ID]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "omitted required evidence" in captured.err
 
 
 @pytest.mark.parametrize(

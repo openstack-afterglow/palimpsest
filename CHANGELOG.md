@@ -2,6 +2,11 @@
 
 All notable changes to Palimpsest Local are documented here.
 
+## Unreleased
+
+- Check Ubuntu base migrations against exact published amd64 SquashFS payloads. Register a separate immutable result without changing the original, and keep the original runtime configuration. The authenticated Hub API, CLI and dashboard show structural-only findings, package-state conflicts and incomplete evidence.
+- Require dedicated compatibility-risk acknowledgement for non-clean managed registration and each fresh operator-native create or resume. Generic confirmation cannot substitute, automatic restart is unavailable for non-clean results, and ordinary publication/instance lanes retain their existing authority.
+
 ## [0.3.32] - 2026-11-18 (UTC; prepared)
 
 Prepared patch source for console lifecycle/build controls, the Afterglow API contract, per-subject image-quota overrides and destruction-only carrier-ctime RM; not published, deployed or live-verified. Run the new API image's `palimpsest-hub-bootstrap` offline before the new app starts so `palimpsest_hub_image_quota_overrides` exists; app-only rollback ignores overrides, but must never drop their additive history table.

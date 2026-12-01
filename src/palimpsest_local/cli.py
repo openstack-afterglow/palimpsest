@@ -47,7 +47,7 @@ from .buildkit import (
     resolve_named_oci_contexts,
 )
 from .digest import digest_file, digest_hex, require_digest
-from .errors import ArtifactValidationError, PalimpsestError
+from .errors import ArtifactValidationError, HubError, PalimpsestError
 from .hub import (
     DEFAULT_HUB_URL,
     DISK_FORMAT_MEDIA_TYPES,
@@ -379,6 +379,7 @@ _CLOUD_CONSUMERS = frozenset(
         ("image", "push"),
         ("image", "git-build"),
         ("image", "git-job"),
+        ("image", "migrate"),
         ("layer", "ls"),
         ("layer", "check"),
         ("layer", "pull"),
@@ -395,6 +396,8 @@ _CLOUD_CONSUMERS = frozenset(
         ("instance", "advance"),
         ("instance", "stop"),
         ("instance", "resume"),
+        ("instance", "native-create"),
+        ("instance", "native-resume"),
         ("instance", "renew"),
         ("instance", "connection"),
         ("instance", "rm"),
@@ -925,6 +928,20 @@ def _parse_volume_size(value: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _add_migration_admission_options(parser: argparse.ArgumentParser, *, require_report: bool = False) -> None:
+    parser.add_argument("--report-digest", required=require_report, help="exact reviewed migration report SHA-256")
+    parser.add_argument(
+        "--request-id",
+        help="UUID of the original request for exact transport replay; omit for a fresh operation",
+    )
+    parser.add_argument(
+        "--yes-i-understand-the-risk",
+        dest="acknowledge_compatibility_risk",
+        action="store_true",
+        help="acknowledge migration compatibility risk; verify that the result runs yourself",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="palimpsest",
@@ -969,11 +986,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hub boot images and local Docker image operations",
         description=(
             "ls/pull/push manage Hub cloud boot images; import/verify use local cloud-image files. "
+            "migrate checks and registers new combinations of published OCI-root images. "
             "inspect/history/rm/save/load operate on Docker images. "
             "Use store ls for locally stored boot images/layers, or images for local Docker inventory."
         ),
     )
     image_commands = image.add_subparsers(dest="image_operation", required=True)
+    migration = image_commands.add_parser("migrate", help="check or register a published OCI-root base migration")
+    migration_commands = migration.add_subparsers(dest="migration_operation", required=True)
+    migration_check = migration_commands.add_parser(
+        "check", allow_abbrev=False, help="compare pinned published images and store the structure report"
+    )
+    for role, name in (("existing-image", "existing image"), ("old-base", "old base"), ("new-base", "new base")):
+        migration_check.add_argument(f"--{role}-id", required=True, help=f"published {name} UUID")
+        migration_check.add_argument(
+            f"--{role}-manifest-digest", required=True, help=f"exact published {name} manifest SHA-256"
+        )
+    migration_report = migration_commands.add_parser(
+        "report", allow_abbrev=False, help="read a saved structure report without registering an image"
+    )
+    migration_report.add_argument("report_id", help="Hub migration report UUID")
+    migration_register = migration_commands.add_parser(
+        "register",
+        allow_abbrev=False,
+        help="register from a reviewed report with the original runtime config; keep the original image",
+    )
+    migration_register.add_argument("report_id", help="Hub migration report UUID")
+    migration_register.add_argument("--name", required=True, help="name of the new published image")
+    migration_register.add_argument("--visibility", choices=("private", "internal", "public"), help="Hub audience")
+    _add_migration_admission_options(migration_register, require_report=True)
     image_git_build = image_commands.add_parser(
         "git-build",
         help="submit a pinned Git checkout for a server-side Dockerfile build (Hub POST /git-builds)",
@@ -1179,10 +1220,41 @@ def build_parser() -> argparse.ArgumentParser:
             "Hub API instance lifecycle. create reserves the boot volume; advance submits the one explicit "
             "provider effect bound to that volume (create-server or delete-volume); stop and rm act on the "
             "instance's server and are never retried automatically. rm is the only command that deletes an "
-            "instance and its guest-private upper layer. Requires PALIMPSEST_TOKEN or --cloud."
+            "instance and its guest-private upper layer. Requires PALIMPSEST_TOKEN or --cloud. "
+            "Operator-authorized native-create and native-resume use a separate native route."
         ),
     )
     instance_commands = instance.add_subparsers(dest="instance_operation", required=True)
+    native_create = instance_commands.add_parser(
+        "native-create", allow_abbrev=False, help="launch a finite workload through an operator-approved native profile"
+    )
+    native_create.add_argument("--name", required=True, help="native instance name")
+    native_create.add_argument("--image-id", required=True, help="published Hub image UUID")
+    native_create.add_argument("--profile", required=True, help="exact operator-approved native profile")
+    native_create.add_argument("--phase", choices=("cpu", "gpu"), help="native execution phase (Hub default: cpu)")
+    native_create.add_argument("--timeout", type=int, required=True, help="workload timeout in seconds (1-3600)")
+    native_create.add_argument("--command-json", required=True, help="JSON array of strings: native workload argv")
+    native_create.add_argument(
+        "--keep", action=argparse.BooleanOptionalAction, help="retain the instance if operator-approved (Hub default)"
+    )
+    native_create.add_argument(
+        "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
+    )
+    _add_migration_admission_options(native_create)
+    native_resume = instance_commands.add_parser(
+        "native-resume",
+        allow_abbrev=False,
+        help="resume an operator-suspended native instance under its original grant",
+        description=(
+            "Resume only an exact retained native VM that an operator has suspended in Nova. "
+            "The original operator grant and workload deadline must still be valid. This does not start a shut-off VM."
+        ),
+    )
+    native_resume.add_argument("instance_id", help="Hub native instance UUID")
+    native_resume.add_argument(
+        "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
+    )
+    _add_migration_admission_options(native_resume)
     instance_ls = instance_commands.add_parser("ls", help="list Hub instances in the caller's project")
     instance_ls.add_argument("--limit", type=int, default=50, help="maximum results (1-100; default: 50)")
     instance_status = instance_commands.add_parser("status", help="show one Hub instance (point-in-time state)")
@@ -2805,6 +2877,142 @@ def _json_argv(value: str, flag: str) -> list[str]:
     return parsed
 
 
+def _migration_admission_request(args: argparse.Namespace) -> dict[str, object]:
+    request: dict[str, object] = {
+        "request_id": str(uuid.uuid4()) if args.request_id is None else _uuid_arg(args.request_id, "--request-id"),
+    }
+    if args.report_digest is not None:
+        request["report_digest"] = require_digest(args.report_digest)
+    if args.acknowledge_compatibility_risk:
+        request["acknowledge_compatibility_risk"] = True
+    return request
+
+
+def _print_migration_result(
+    details: dict, *, comparison_verdict: str, effective_verdict: str, package_state_conflicts: int
+) -> None:
+    print(details["statement"], file=sys.stderr)
+    print(f"Comparison verdict: {comparison_verdict}; effective risk verdict: {effective_verdict}", file=sys.stderr)
+    if details["inherited_risks"]:
+        print("Inherited migration risk is included in the effective verdict; see JSON for bindings.", file=sys.stderr)
+    old_os, new_os = details["old_base_os"], details["new_base_os"]
+    transition = "changed" if details["os_release_changed"] else "unchanged"
+    print(
+        f"Base OS release {transition}: {old_os['family']} {old_os['version']} to {new_os['family']} {new_os['version']}",
+        file=sys.stderr,
+    )
+    if details["coverage"]:
+        print("Inspection coverage has gaps; see JSON for excluded or incomplete layers.", file=sys.stderr)
+    if details["findings_truncated"]:
+        print("Findings are truncated; counts include findings before truncation.", file=sys.stderr)
+    print(f"Observed package-state conflicts: {package_state_conflicts}", file=sys.stderr)
+    if comparison_verdict == "incomplete":
+        print("Incomplete comparison: the observed count may omit package-state conflicts.", file=sys.stderr)
+    print(
+        "A clean verdict is not a compatibility guarantee. You must verify that the migrated image runs.",
+        file=sys.stderr,
+    )
+
+
+def _print_registered_migration(migration: dict) -> None:
+    _print_migration_result(
+        migration,
+        comparison_verdict=migration["comparison_verdict"],
+        effective_verdict=migration["verdict"],
+        package_state_conflicts=migration["package_state_conflict"],
+    )
+    original_id = migration["original_image_id"]
+    print(f"Original publication: {original_id} ({migration['original_image_manifest_digest']})", file=sys.stderr)
+    print(f"Read the report: plm image migrate report {migration['report_id']}", file=sys.stderr)
+    print(
+        f"Reuse the original under its existing access and launch rules: plm published pull {original_id}; "
+        f"for operator-authorized launch, use plm instance native-create --image-id {original_id} "
+        "with its required options.",
+        file=sys.stderr,
+    )
+
+
+def _emit_migration_response(result: dict, operation: str) -> int:
+    if not isinstance(result, dict):
+        raise HubError("Hub returned a malformed migration response")
+    try:
+        if operation in ("check", "report"):
+            report = result["report"]
+            _print_migration_result(
+                report,
+                comparison_verdict=report["verdict"],
+                effective_verdict=report["effective_risk_verdict"],
+                package_state_conflicts=report["counts"]["package_state_conflict"],
+            )
+        elif operation == "register" or result.get("migration") is not None:
+            if operation == "register":
+                print(f"New publication: {result['id']} ({result['manifest_digest']})", file=sys.stderr)
+            _print_registered_migration(result["migration"])
+    except (KeyError, TypeError):
+        raise HubError("Hub migration response omitted required evidence") from None
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _dispatch_image_migration(args: argparse.Namespace) -> int:
+    op = args.migration_operation
+    if op == "check":
+        request: dict[str, object] = {
+            "existing_image_id": _uuid_arg(args.existing_image_id, "--existing-image-id"),
+            "existing_image_manifest_digest": require_digest(args.existing_image_manifest_digest),
+            "old_base_id": _uuid_arg(args.old_base_id, "--old-base-id"),
+            "old_base_manifest_digest": require_digest(args.old_base_manifest_digest),
+            "new_base_id": _uuid_arg(args.new_base_id, "--new-base-id"),
+            "new_base_manifest_digest": require_digest(args.new_base_manifest_digest),
+        }
+        result = hub_client(args.url, args.hub_cloud).check_base_migration(request)
+    else:
+        report_id = _uuid_arg(args.report_id, "report_id")
+        if op == "register":
+            request = _migration_admission_request(args)
+            request["name"] = args.name
+            if args.visibility is not None:
+                request["visibility"] = args.visibility
+            client = hub_client(args.url, args.hub_cloud)
+            print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+            result = client.register_base_migration(report_id, request)
+        else:
+            result = hub_client(args.url, args.hub_cloud).get_base_migration_report(report_id)
+    return _emit_migration_response(result, op)
+
+
+def _dispatch_native_instance(args: argparse.Namespace) -> int:
+    request = _migration_admission_request(args)
+    instance_id = None if args.instance_operation == "native-create" else _uuid_arg(args.instance_id, "instance_id")
+    if instance_id is None:
+        command = _json_argv(args.command_json, "--command-json")
+        if not command or not command[0]:
+            raise PalimpsestError("--command-json must include a nonempty executable")
+        if not 1 <= args.timeout <= 3600:
+            raise PalimpsestError("--timeout must be between 1 and 3600 seconds")
+        request.update(
+            name=args.name,
+            image_id=_uuid_arg(args.image_id, "--image-id"),
+            profile=args.profile,
+            timeout=args.timeout,
+            command=command,
+        )
+        for field in ("keep", "phase"):
+            value = getattr(args, field)
+            if value is not None:
+                request[field] = value
+    if args.restart_policy is not None:
+        request["restart_policy"] = args.restart_policy
+    client = hub_client(args.url, args.hub_cloud)
+    print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+    result = (
+        client.create_native_instance(request)
+        if instance_id is None
+        else client.resume_native_instance(instance_id, request)
+    )
+    return _emit_migration_response(result, args.instance_operation)
+
+
 def _instance_create_request(args: argparse.Namespace) -> dict:
     request: dict = {
         "request_id": _uuid_arg(args.request_id, "--request-id"),
@@ -2842,6 +3050,8 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
 
 def _dispatch_instance(args: argparse.Namespace) -> int:
     op = args.instance_operation
+    if op in {"native-create", "native-resume"}:
+        return _dispatch_native_instance(args)
     # Validate every local argument before any credential lookup or Hub call.
     request = _instance_create_request(args) if op == "create" else None
     advance_ids = (
@@ -2882,6 +3092,8 @@ def dispatch_args(args: argparse.Namespace) -> int:
     op = args.operation
     if op == "instance":
         return _dispatch_instance(args)
+    if op == "image" and args.image_operation == "migrate":
+        return _dispatch_image_migration(args)
     if op == "admin":
         return _dispatch_image_quota(args)
     if op == "published" and args.published_operation == "quota":

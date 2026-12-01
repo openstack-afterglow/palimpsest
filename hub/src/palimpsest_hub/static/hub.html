@@ -9,6 +9,7 @@
   <script defer src="/app/hub-packages.js"></script>
   <script defer src="/app/hub-playbooks.js"></script>
   <script defer src="/app/hub-image-jobs.js"></script>
+  <script defer src="/app/hub-base-migrations.js"></script>
 </head>
 <body>
   <header class="masthead"><div class="brand">PALIMPSEST <span>/ HUB</span></div><a href="/docs">API reference ↗</a></header>
@@ -20,7 +21,7 @@
     </section>
     <section class="workspace" id="workspace" hidden>
       <section class="panel identity"><h2>Connected identity</h2><p id="identity"></p><p id="permissions"></p></section>
-      <nav class="tabs" aria-label="Workspace sections"><a href="#artifacts">Images & layers</a><a href="#upload">Upload</a><a href="#build">Build</a><a href="#playbooks">Playbooks</a><a href="#packages">Native packages</a></nav>
+      <nav class="tabs" aria-label="Workspace sections"><a href="#artifacts">Images & layers</a><a href="#upload">Upload</a><a href="#build">Build</a><a href="#playbooks">Playbooks</a><a href="#base-migrations">Base migrations</a><a href="#packages">Native packages</a></nav>
       <section id="artifacts" class="panel">
         <div class="panel-heading"><div><p class="eyebrow">CONTENT-ADDRESSED</p><h2>Images & layers</h2></div><p>Verified downloads are streamed in chunks. Project managers can delete project-owned registrations without dependent layers or foreign-project grants; shared catalogs remain system-managed and blob cleanup is deferred.</p></div>
         <div class="toolbar"><label>Exact name<input id="search-name" placeholder="ubuntu-base"></label><label>Type<select id="search-kind"><option value="">All</option><option value="squashfs">SquashFS</option><option value="cloud-image">Cloud image</option></select></label><label>Digest prefix<input id="search-digest" placeholder="At least 4 hex characters"></label><label>Architecture<select id="search-arch"><option value="">All</option><option value="x86_64">x86_64</option><option value="aarch64">aarch64</option></select></label><label>OS variant<input id="search-os" placeholder="ubuntu-24.04"></label><label>Ubuntu base<input id="search-ubuntu" placeholder="ubuntu-24.04"></label><label>Disk format<select id="search-format"><option value="">All</option><option value="raw">raw</option><option value="qcow2">qcow2</option><option value="vmdk">vmdk</option><option value="vdi">vdi</option><option value="vhd">vhd</option><option value="vhdx">vhdx</option></select></label><button type="button" class="secondary" id="search">Search</button></div>
@@ -84,6 +85,7 @@
           <dl id="playbook-facts" class="facts"></dl>
           <h4>Layers, lowest first</h4><ol id="playbook-layers" class="layers"></ol>
           <p id="launch-reason" class="hint"></p>
+          <div id="playbook-migration"></div>
           <form id="launch-form" class="form-grid" hidden>
             <label>VM name<input id="launch-name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}" placeholder="demo-vm"></label>
             <label>Lifecycle<select id="launch-lifecycle"><option value="service">service: keeps running</option><option value="dev">dev: shelved after the last session ends</option></select></label>
@@ -101,6 +103,91 @@
         </div>
         <div class="list-heading"><h3>VMs in this project</h3><button type="button" class="secondary" id="refresh-instances">Refresh</button></div>
         <p id="instance-message" role="status"></p><div id="instance-list" class="rows" aria-live="polite"></div>
+      </section>
+      <section id="base-migrations" class="panel" aria-labelledby="migration-heading">
+        <div class="panel-heading">
+          <div><p class="eyebrow">IMMUTABLE IMAGES</p><h2 id="migration-heading">Base migrations</h2></div>
+          <p>Check how kept layers overlap a replacement base. Registration makes a separate publication with the original runtime configuration. It does not modify the original or start a VM.</p>
+        </div>
+        <h3 id="migration-check-heading">Check an exact replacement</h3>
+        <p id="migration-check-help">Use publication IDs and published manifest digests from Playbooks, not layer or registry digests. All three are required.</p>
+        <form id="migration-check-form" class="form-grid" aria-labelledby="migration-check-heading" aria-describedby="migration-check-help" method="post" action="/v1/base-migrations/check">
+          <label>Existing image ID<input id="migration-existing-image-id" name="existing_image_id" required spellcheck="false" autocomplete="off"></label>
+          <label>Existing image manifest digest<input id="migration-existing-image-manifest-digest" name="existing_image_manifest_digest" required pattern="sha256:[0-9a-f]{64}" spellcheck="false" autocomplete="off"></label>
+          <label>Old base ID<input id="migration-old-base-id" name="old_base_id" required spellcheck="false" autocomplete="off"></label>
+          <label>Old base manifest digest<input id="migration-old-base-manifest-digest" name="old_base_manifest_digest" required pattern="sha256:[0-9a-f]{64}" spellcheck="false" autocomplete="off"></label>
+          <label>New base ID<input id="migration-new-base-id" name="new_base_id" required spellcheck="false" autocomplete="off"></label>
+          <label>New base manifest digest<input id="migration-new-base-manifest-digest" name="new_base_manifest_digest" required pattern="sha256:[0-9a-f]{64}" spellcheck="false" autocomplete="off"></label>
+          <div class="wide actions"><button type="submit" id="migration-check-submit">Check structure</button></div>
+        </form>
+        <div class="native-section">
+          <h3 id="migration-load-heading">Read a saved report</h3>
+          <form id="migration-load-form" class="form-grid" aria-labelledby="migration-load-heading" method="get" action="/v1/base-migrations">
+            <label>Report ID (required)<input id="migration-report-id" name="report_id" required spellcheck="false" autocomplete="off"></label>
+            <div class="actions"><button type="submit" class="secondary" id="migration-load-submit">Read report</button></div>
+          </form>
+          <p id="migration-report-message" role="status"></p>
+          <div id="migration-report" hidden>
+            <h4 id="migration-report-heading" tabindex="-1">Structure report</h4>
+            <div id="migration-report-summary"></div>
+            <details><summary>Reported findings</summary><pre class="descriptor" id="migration-findings"></pre></details>
+          </div>
+        </div>
+        <div id="migration-register" class="native-section" hidden>
+          <h3 id="migration-register-heading">Register a new publication</h3>
+          <p id="migration-register-help">The Hub checks the report pin, current image authority, audience and quota again. The original stays available under its existing rules.</p>
+          <form id="migration-register-form" class="form-grid" aria-labelledby="migration-register-heading" aria-describedby="migration-register-help migration-report-heading" method="post" action="/v1/base-migrations">
+            <label>New image name (required)<input id="migration-name" name="name" required pattern="[a-z0-9][a-z0-9.+\-]{0,63}"></label>
+            <label>Audience<select id="migration-visibility" name="visibility"><option value="private">private: only you</option><option value="internal">internal: project members</option><option value="public">public: anyone</option></select></label>
+            <div id="migration-register-risk" class="wide risk-acknowledgement" hidden>
+              <input type="checkbox" id="migration-register-ack" name="acknowledge_compatibility_risk" autocomplete="off" disabled>
+              <label for="migration-register-ack">I understand this migrated image may not run. I accept the compatibility risk for this registration only.</label>
+            </div>
+            <div class="wide actions"><button type="submit" id="migration-register-submit">Register migrated image</button></div>
+          </form>
+        </div>
+        <p id="migration-register-message" role="status"></p>
+        <div id="migration-receipt" hidden></div>
+        <div id="native-migration" class="native-section">
+          <h3 id="native-image-heading">Operator-native launch</h3>
+          <p id="native-image-help">Only a published linux/amd64 migration can use this form. Your original token must match a current operator profile and grant. Compatibility acknowledgement grants no authority.</p>
+          <form id="native-image-form" class="form-grid" aria-labelledby="native-image-heading" aria-describedby="native-image-help" method="get" action="/v1/published-images">
+            <label>Migrated publication ID (required)<input id="native-image-id" name="image_id" required spellcheck="false" autocomplete="off"></label>
+            <div class="actions"><button type="submit" class="secondary" id="native-image-submit">Read publication</button></div>
+          </form>
+          <div id="native-image-summary" hidden></div>
+          <form id="native-create-form" class="form-grid" aria-labelledby="native-create-heading" aria-describedby="native-image-help native-image-summary" method="post" action="/v1/native-instances" hidden>
+            <h4 id="native-create-heading" class="wide">Create an operator-native VM</h4>
+            <label>VM name (required)<input id="native-create-name" name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}"></label>
+            <label>Exact operator profile (required)<input id="native-create-profile" name="profile" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}" spellcheck="false" autocomplete="off"></label>
+            <label>Phase<select id="native-create-phase" name="phase"><option value="cpu">CPU</option><option value="gpu">GPU (requires operator approval)</option></select></label>
+            <label>Timeout in seconds (required)<input id="native-create-timeout" name="timeout" type="number" min="1" max="3600" step="1" value="60" required></label>
+            <label class="wide">Command (required) <span class="hint">One argument per line. This operation runs a bounded command; it does not establish service readiness.</span><textarea id="native-create-command" name="command" rows="3" required spellcheck="false" autocomplete="off"></textarea></label>
+            <label class="wide check"><input type="checkbox" id="native-create-keep" name="keep" autocomplete="off"> Retain the VM after the command (requires separate operator approval)</label>
+            <div id="native-create-risk" class="wide risk-acknowledgement" hidden>
+              <input type="checkbox" id="native-create-ack" name="acknowledge_compatibility_risk" autocomplete="off" disabled>
+              <label for="native-create-ack">I understand this migrated image may not run. I accept the compatibility risk for this VM creation only.</label>
+            </div>
+            <div class="wide actions"><button type="submit" id="native-create-submit">Create operator-native VM</button><span>Automatic restart is off.</span></div>
+          </form>
+          <p id="native-create-message" role="status"></p>
+        </div>
+        <div class="native-section">
+          <div class="list-heading"><h3>Your operator-native instances</h3><button type="button" class="secondary" id="native-refresh">Refresh native instances</button></div>
+          <div id="native-instance-list" class="rows"></div>
+          <form id="native-resume-form" class="form-grid" aria-labelledby="native-resume-heading" aria-describedby="native-resume-target native-resume-help" method="post" action="/v1/native-instances" hidden>
+            <h4 id="native-resume-heading" class="wide">Resume a retained operator-native VM</h4>
+            <p id="native-resume-target" class="wide"></p>
+            <p id="native-resume-help" class="wide">Resume only after the operator suspends this exact retained VM outside the Hub, within its original grant and allocation deadline. Listing it here does not confirm suspension. The Hub verifies current provider state before resuming; a stopped or rebooted VM cannot be resumed here.</p>
+            <div id="native-resume-summary" class="wide"></div>
+            <div id="native-resume-risk" class="wide risk-acknowledgement" hidden>
+              <input type="checkbox" id="native-resume-ack" name="acknowledge_compatibility_risk" autocomplete="off" disabled>
+              <label for="native-resume-ack">I understand this migrated image may not run. I accept the compatibility risk for this VM resume only.</label>
+            </div>
+            <div class="wide actions"><button type="submit" id="native-resume-submit">Resume operator-native VM</button></div>
+          </form>
+          <p id="native-resume-message" role="status"></p>
+        </div>
       </section>
     </section>
     <section id="packages" class="panel"></section>

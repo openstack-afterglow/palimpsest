@@ -22,9 +22,20 @@ from palimpsest_hub.services import native_instances as service
 router = APIRouter()
 
 
-class NativeInstanceRequest(BaseModel):
+class NativeLaunchIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
+    report_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$", strict=True)
+    acknowledge_compatibility_risk: bool = Field(default=False, strict=True)
+    restart_policy: Literal["no", "unless-stopped"] | None = None
+
+    def request_body(self):
+        # Preserve the pre-migration create fingerprint when new controls are omitted.
+        optional = {"report_digest", "acknowledge_compatibility_risk", "restart_policy"}
+        return self.model_dump(mode="json", exclude=optional - self.model_fields_set)
+
+
+class NativeInstanceRequest(NativeLaunchIntent):
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
     image_id: UUID
     profile: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -56,7 +67,27 @@ async def create(
         get_settings(),
         actor,
         conn,
-        req.model_dump(mode="json"),
+        req.request_body(),
+        background=background,
+    )
+
+
+@router.post("/native-instances/{instance_id}/resume", status_code=202, operation_id="resume_native_instance")
+async def resume(
+    instance_id: UUID,
+    req: NativeLaunchIntent,
+    background: BackgroundTasks,
+    actor: dict = Depends(_legacy_writer),
+    conn=Depends(get_os_conn),
+):
+    return await service.resume(
+        _factory_or_503(),
+        _store_or_503(),
+        get_settings(),
+        actor,
+        conn,
+        str(instance_id),
+        req.request_body(),
         background=background,
     )
 

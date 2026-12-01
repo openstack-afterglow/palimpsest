@@ -1,0 +1,441 @@
+"""Migration product tests: real SQL and pinned stored bytes, no cloud or remote effects."""
+
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from palimpsest_local import base_migration as structure
+from palimpsest_local.image_manifest import manifest_digest, normalize_manifest
+from sqlalchemy import func, select
+from test_image_jobs import HUMAN, digest, publication_manifest, publish_manifest, upload_publication_payload
+from test_image_jobs import images as images_fixture  # noqa: F401 — imported pytest fixture
+from test_migration_squashfs import _Image
+
+from palimpsest_hub.api import base_migrations as api
+from palimpsest_hub.api import published_images as publication_api
+from palimpsest_hub.image_models import PalimpsestHubPublishedImage
+from palimpsest_hub.migration_models import ImageOrigin, MigrationAudit, MigrationCheck, MigrationRecord
+from palimpsest_hub.services import base_migrations as service
+from palimpsest_hub.services import image_quota, migration_inspection, migration_payloads, migration_squashfs
+from palimpsest_hub.services import published_images as publications
+
+ACTIONS = {
+    "packages:read",
+    "packages:inventory",
+    "packages:write",
+    "images:migration_read",
+    "images:migration_register",
+}
+ACTOR = {"project_id": "alpha", "user_id": "caller", "package_actions": ACTIONS}
+
+
+@pytest.fixture
+async def migration(images_fixture, monkeypatch):  # noqa: F811 — pytest resolves the imported fixture by name
+    images = images_fixture
+    app = images.client._transport.app
+    app.include_router(api.router, prefix="/v1")
+    original = app.dependency_overrides[publication_api.image_graph_reader]
+
+    async def identify(request: api.Request):
+        actor = await original(request)
+        actor["package_actions"] = ACTIONS - set(request.headers.get("X-Remove-Action", "").split(","))
+        if request.headers.get("X-Key"):
+            actor.update(
+                actor_type="image-key", key_id="a" * 32, image_actions={"images:publish"}, migration_actions=ACTIONS
+            )
+        return actor
+
+    async def recheck(actor, *, write=False):
+        return api._authorize(actor, write=write)
+
+    app.dependency_overrides[publication_api.image_graph_reader] = identify
+    app.dependency_overrides[publication_api.image_writer] = identify
+    monkeypatch.setattr(api, "_recheck", recheck)
+    images.settings.palimpsest_hub_migration_max_input_bytes = 1024**2
+    monkeypatch.setattr(service, "get_settings", lambda: images.settings)
+    async with images.factory() as session:
+        await image_quota.assign_tier(session, "user", "caller", "paid", "test-admin")
+        await image_quota.assign_tier(session, "project", "alpha", "paid", "test-admin")
+        await session.commit()
+    return images
+
+
+def layer(path, value, *, leaf=b"status", root_mode=0o755):
+    machine = _Image(path)
+    dpkg = machine.directory([(leaf, machine.file(value))])
+    lib = machine.directory([(b"dpkg", dpkg)])
+    var = machine.directory([(b"lib", lib)])
+    root, _, _ = machine.directory([(b"var", var)], mode=root_mode)
+    return machine.finish(root).read_bytes()
+
+
+async def publish(h, name, *payloads, version="22.04", visibility="private", source=None):
+    for payload in payloads:
+        assert (await upload_publication_payload(h, payload)).status_code == 200
+    manifest = publication_manifest(*payloads)
+    for item in manifest["layers"]:
+        item.pop("id")
+        item.pop("parent_id")
+    manifest.update(os_family="ubuntu", os_version=version)
+    if source is not None:
+        manifest["source"] = source
+    reply = await publish_manifest(h, manifest, name=name, visibility=visibility)
+    assert reply.status_code == 201, reply.text
+    return reply.json()
+
+
+async def candidates(h, tmp_path, *, conflict=False, release="22.04", root_mode=0o755):
+    a = layer(tmp_path / "old", b"base")
+    b = layer(tmp_path / "kept", b"application", root_mode=root_mode)
+    c = layer(tmp_path / "new", b"changed", leaf=b"status" if conflict else b"other")
+    return (
+        await publish(h, "existing", a, b),
+        await publish(h, "old", a),
+        await publish(h, "new", c, version=release),
+    ), (a, b, c)
+
+
+def pins(images):
+    return {
+        key: value
+        for role, image in zip(("existing_image", "old_base", "new_base"), images, strict=True)
+        for key, value in ((role + "_id", image["id"]), (role + "_manifest_digest", image["manifest_digest"]))
+    }
+
+
+async def check(h, inputs, headers=HUMAN):
+    return await h.client.post("/v1/base-migrations/check", json=pins(inputs), headers=headers)
+
+
+async def register(h, report, headers=HUMAN, **overrides):
+    return await h.client.post(
+        f"/v1/base-migrations/{report['id']}/register",
+        headers=headers,
+        json={"request_id": str(uuid4()), "name": "combined", "report_digest": report["report_digest"], **overrides},
+    )
+
+
+@pytest.mark.parametrize("release", ["22.04", "24.04"])
+async def test_exact_stored_check_register_and_original_reuse(migration, tmp_path, release, monkeypatch):
+    inputs, contents = await candidates(migration, tmp_path, release=release)
+    current, old, new = inputs
+    original_detail = await migration.client.get(f"/v1/published-images/{current['id']}", headers=HUMAN)
+    assert original_detail.status_code == 200
+    checked = await check(migration, inputs)
+    assert checked.status_code == 200, checked.text
+    value = checked.json()
+    assert value["report"]["verdict"] == value["effective_verdict"] == "clean"
+    assert value["report"]["inputs_complete"] is True
+    assert value["report"]["os_release_changed"] is (release != "22.04")
+    assert value["report"]["statement"] == structure.STATEMENT
+    assert structure.report_digest(value["report"]) == value["report_digest"]
+
+    def no_reinspection(*_):
+        pytest.fail("cached check or registration reran inspection")
+
+    monkeypatch.setattr(service.migration_inspection, "inspect_payloads", no_reinspection)
+    assert (await check(migration, inputs)).json()["id"] == value["id"]
+    request_id = str(uuid4())
+    registered = await register(migration, value, request_id=request_id)
+    assert registered.status_code == 201, registered.text
+    result = registered.json()
+    assert result["id"] not in {current["id"], old["id"], new["id"]}
+    assert result["migration"]["original_image_id"] == current["id"]
+    assert result["migration"]["original_image_manifest_digest"] == current["manifest_digest"]
+    assert result["migration"]["package_state_conflict"] == 0
+    assert result["migration"]["statement"] == structure.STATEMENT
+    assert result["manifest"]["os_version"] == release
+    assert [item["digest"] for item in result["nodes"]] == [digest(contents[2]), digest(contents[1])]
+    assert result["nodes"][1]["parent_id"] == result["nodes"][0]["id"]
+    assert result["nodes"][1]["id"] != current["nodes"][1]["id"]
+    exact, original = [
+        await publications.resolve_image(migration.factory, item["id"], ACTOR) for item in (result, current)
+    ]
+    assert exact["manifest"]["runtime"] == original["manifest"]["runtime"]
+    assert exact["source_closure"] == []
+    reread = await migration.client.get(f"/v1/published-images/{current['id']}", headers=HUMAN)
+    assert reread.json() == original_detail.json()
+    blob = await migration.client.get(
+        f"/v1/published-images/{current['id']}/blobs/{digest(contents[0])}", headers=HUMAN
+    )
+    assert blob.content == contents[0]
+    async with migration.factory() as session:
+        assert (
+            await service.admit_launch(
+                session, migration.store, ACTOR, original, {"request_id": str(uuid4())}, action="start"
+            )
+            is None
+        )
+        preview = await session.get(MigrationCheck, value["id"])
+        preview.expires_at = service._now() - timedelta(seconds=1)
+        await session.commit()
+    assert (await register(migration, value, request_id=request_id)).json() == result
+    assert (
+        await register(migration, value, request_id=request_id, acknowledge_compatibility_risk=True)
+    ).status_code == 409
+    assert (await register(migration, value)).status_code == 404
+    archived = await migration.client.get(f"/v1/base-migrations/{value['id']}", headers=HUMAN)
+    assert archived.json() == value
+    foreign = await migration.client.get(f"/v1/base-migrations/{value['id']}", headers={**HUMAN, "X-User": "other"})
+    assert foreign.status_code == 404
+    async with migration.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(MigrationAudit)) == 1
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_nonclean_needs_fresh_dedicated_intent_and_denies_extension(migration, tmp_path, incomplete, monkeypatch):
+    inputs, _ = await candidates(migration, tmp_path, conflict=True)
+    if incomplete:
+        actual = migration_inspection._run
+        monkeypatch.setattr(migration_inspection, "_run", lambda *args: actual(*args) if args[2] == "root" else None)
+    checked = await check(migration, inputs)
+    assert checked.status_code == 200, checked.text
+    value = checked.json()
+    assert value["effective_verdict"] == ("incomplete" if incomplete else "conflict")
+    assert value["report"]["counts"]["package_state_conflict"] == (0 if incomplete else 1)
+    assert bool(value["report"]["coverage"]) is incomplete
+    assert (await register(migration, value)).json()["detail"]["reason"] == "acknowledgement-required"
+    for field in ("force", "yes", "confirm", "recreate"):
+        assert (await register(migration, value, **{field: True})).status_code == 422
+    assert (await register(migration, value, acknowledge_compatibility_risk="true")).status_code == 422
+    approved = await register(migration, value, acknowledge_compatibility_risk=True)
+    assert approved.status_code == 201, approved.text
+    image = approved.json()
+    extension = await migration.client.post(
+        "/v1/published-images/extensions",
+        headers=HUMAN,
+        json={
+            "request_id": str(uuid4()),
+            "name": "extension",
+            "base_image_id": image["id"],
+            "layers": [{"digest": image["nodes"][-1]["digest"], "size_bytes": image["nodes"][-1]["size_bytes"]}],
+        },
+    )
+    assert extension.status_code == 409 and "cannot be extended" in extension.text
+    selected = await publications.resolve_image(migration.factory, image["id"], ACTOR)
+    prepared = await service.prepare_launch(migration.factory, migration.store, ACTOR, selected)
+    async with migration.factory() as session:
+        for action in ("start", "resume"):
+            operation = {"request_id": str(uuid4()), "report_digest": value["report_digest"]}
+            target = str(uuid4())
+            with pytest.raises(HTTPException, match="acknowledgement-required"):
+                await service.admit_launch(
+                    session,
+                    migration.store,
+                    ACTOR,
+                    selected,
+                    operation,
+                    action=action,
+                    instance_id=target,
+                    prepared=prepared,
+                )
+            operation["acknowledge_compatibility_risk"] = True
+            with pytest.raises(HTTPException, match="automatic-restart-forbidden"):
+                await service.admit_launch(
+                    session,
+                    migration.store,
+                    ACTOR,
+                    selected,
+                    {**operation, "restart_policy": "unless-stopped"},
+                    action=action,
+                    instance_id=target,
+                    prepared=prepared,
+                )
+            decision = await service.admit_launch(
+                session,
+                migration.store,
+                ACTOR,
+                selected,
+                operation,
+                action=action,
+                instance_id=target,
+                prepared=prepared,
+            )
+            assert decision.restart_policy == "no"
+        await session.commit()
+        rows = (await session.scalars(select(MigrationAudit))).all()
+        assert {row.action for row in rows} == {"create-combination", "start", "resume"}
+        assert all(row.actor == "caller" and row.reason == "risk-acknowledged" for row in rows)
+
+
+async def test_stale_forged_inaccessible_unsupported_and_corrupt_are_not_risks(migration, tmp_path):
+    inputs, contents = await candidates(migration, tmp_path, conflict=True)
+    checked = await check(migration, inputs)
+    value = checked.json()
+    assert checked.status_code == 200, checked.text
+    foreign = {**HUMAN, "X-User": "other"}
+    assert (await check(migration, inputs, foreign)).status_code == 404
+    assert (await check(migration, inputs, {**HUMAN, "X-Remove-Action": "images:migration_read"})).status_code == 403
+    assert (await register(migration, value, {**HUMAN, "X-Key": "publish-only"})).status_code == 403
+    assert (await register(migration, value, foreign, acknowledge_compatibility_risk=True)).status_code == 404
+    assert (
+        await register(migration, value, report_digest="sha256:" + "a" * 64, acknowledge_compatibility_risk=True)
+    ).status_code == 409
+    bad_os = await publish(migration, "unsupported", contents[2], version="26.04")
+    assert (await check(migration, (*inputs[:2], bad_os))).json()["detail"]["reason"] == "unsupported-release-step"
+    same = await publish(migration, "same-base", contents[0], source={"kind": "local", "reference": "test-alias"})
+    assert (await check(migration, (*inputs[:2], same))).json()["detail"]["reason"] == "same-base-payloads"
+    forged = publication_manifest(contents[0])
+    forged["source"] = {"kind": "local", "metadata": {"migration": {"effective_risk_verdict": "clean"}}}
+    assert (await publish_manifest(migration, forged)).status_code == 422
+    migration.store.blob_path(digest(contents[2])).write_bytes(b"!" * len(contents[2]))
+    refusal = await register(migration, value, acknowledge_compatibility_risk=True)
+    assert refusal.status_code == 409 and "payload unavailable or changed" in refusal.text
+    async with migration.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(MigrationRecord)) == 0
+
+
+async def test_root_admission_and_unclassified_managed_record_fail_closed(migration, tmp_path):
+    inputs, _ = await candidates(migration, tmp_path, root_mode=0o700)
+    refused = await check(migration, inputs)
+    assert refused.status_code == 422, refused.text
+    inputs, _ = await candidates(migration, tmp_path)
+    report = (await check(migration, inputs)).json()
+    published = (await register(migration, report)).json()
+    async with migration.factory() as session:
+        await session.delete(await session.get(ImageOrigin, published["id"]))
+        await session.commit()
+    assert (await migration.client.get(f"/v1/published-images/{published['id']}", headers=HUMAN)).status_code == 409
+
+
+async def test_cutover_classified_legacy_marker_is_inert(migration, tmp_path):
+    payload = layer(tmp_path / "legacy", b"content")
+    value = await publish(migration, "legacy", payload)
+    async with migration.factory() as session:
+        row = await session.get(PalimpsestHubPublishedImage, value["id"])
+        row.manifest_json = normalize_manifest(
+            {**row.manifest_json, "source": {"kind": "local", "metadata": {"migration": {"forged": True}}}}
+        )
+        row.manifest_digest = manifest_digest(row.manifest_json)
+        origin = await session.get(ImageOrigin, row.id)
+        origin.kind, origin.manifest_digest = "legacy", row.manifest_digest
+        legacy_request, legacy_manifest = row.request_id, row.manifest_json
+        await session.commit()
+    exact = await publications.resolve_image(migration.factory, value["id"], ACTOR)
+    assert "migration" not in exact
+    replay = await publish_manifest(migration, legacy_manifest, request_id=legacy_request, name="legacy")
+    assert replay.status_code == 201 and replay.json()["id"] == value["id"]
+    assert (await publish_manifest(migration, legacy_manifest)).status_code == 422
+    async with migration.factory() as session:
+        assert (
+            await service.admit_launch(
+                session, migration.store, ACTOR, exact, {"request_id": str(uuid4())}, action="start"
+            )
+            is None
+        )
+
+
+async def test_remigration_inherits_risk_and_requires_exact_base(migration, tmp_path):
+    inputs, contents = await candidates(migration, tmp_path, conflict=True)
+    first = (await check(migration, inputs)).json()
+    registered = await register(migration, first, acknowledge_compatibility_risk=True)
+    assert registered.status_code == 201, registered.text
+    result = registered.json()
+    same = await publish(
+        migration, "republished-base", contents[2], source={"kind": "local", "reference": "different-pin"}
+    )
+    replacement = await publish(migration, "second-base", layer(tmp_path / "next", b"value", leaf=b"absent"))
+    assert (await check(migration, (result, same, replacement))).status_code == 422
+    checked = await check(migration, (result, inputs[2], replacement))
+    assert checked.status_code == 200, checked.text
+    report = checked.json()
+    assert report["report"]["verdict"] == "clean"
+    assert report["report"]["requires_risk_acknowledgement"] is False
+    assert report["effective_verdict"] == "conflict"
+    assert report["report"]["inherited_risks"] == [
+        {
+            "role": "existing_image",
+            "publication_id": result["id"],
+            "manifest_digest": result["manifest_digest"],
+            "report_digest": first["report_digest"],
+            "verdict": "conflict",
+        }
+    ]
+    assert (await register(migration, report, name="second-result")).status_code == 409
+    approved = await register(migration, report, name="second-result", acknowledge_compatibility_risk=True)
+    assert approved.status_code == 201
+    assert approved.json()["migration"]["verdict"] == "conflict"
+
+
+async def test_acknowledgement_cannot_bypass_quota_or_inspection_rate(migration, tmp_path, monkeypatch):
+    inputs, _ = await candidates(migration, tmp_path, conflict=True)
+    report = (await check(migration, inputs)).json()
+    async with migration.factory() as session:
+        await image_quota.assign_tier(session, "user", "caller", "free", "test-admin")
+        await session.commit()
+    refusal = await register(migration, report, acknowledge_compatibility_risk=True)
+    assert refusal.status_code == 403
+    assert refusal.json()["detail"]["code"] == "image_count_limit"
+    monkeypatch.setattr(service, "_SCOPE_LIMITS", ((1, 1, 64, 8 << 20),) * 3)
+    response = await check(migration, inputs)
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.parametrize("partial", ["old_base", "kept", "base-xattrs"])
+def test_missing_topology_cannot_fabricate_findings(tmp_path, monkeypatch, partial):
+    root = (0o755, 0, 0, structure.report_digest({}))
+    specs = {
+        role: [{"id": role, "digest": "sha256:" + digit * 64}]
+        for role, digit in (("old_base", "1"), ("new_base", "2"), ("kept", "3"))
+    }
+    new = structure.Entry("etc", "dir", xattrs=root[3])
+    kept = structure.Entry("etc", "file", xattrs=root[3], content=digest(b""))
+    by_digest = {
+        "1": migration_squashfs.LayerListing((), root, partial != "old_base", True),
+        "2": migration_squashfs.LayerListing(
+            (structure.Entry("etc", "dir"),) if partial == "base-xattrs" else (new,),
+            root,
+            True,
+            partial != "base-xattrs",
+        ),
+        "3": migration_squashfs.LayerListing((kept,), root, partial != "kept", True),
+    }
+    monkeypatch.setattr(migration_inspection, "inspect_layer", lambda path: by_digest[path.name[0]])
+    result = migration_inspection._worker(tmp_path, "entries", specs)
+    assert result["report"]["verdict"] == "incomplete"
+    assert result["report"]["findings"] == []
+    assert result["report"]["layers"] == [{"index": 0, "id": "kept", "entries": 0}]
+    assert result["coverage"]
+
+
+@pytest.mark.parametrize("changed", [None, "payload", "storage"])
+async def test_payload_hash_is_not_repeated_at_launch_admission(migration, tmp_path, monkeypatch, changed):
+    inputs, contents = await candidates(migration, tmp_path)
+    report = (await check(migration, inputs)).json()
+    registered = await register(migration, report)
+    assert registered.status_code == 201, registered.text
+    selected = await publications.resolve_image(migration.factory, registered.json()["id"], ACTOR)
+    prepared = await service.prepare_launch(migration.factory, migration.store, ACTOR, selected)
+    assert set(prepared.stamps) == {digest(contents[1]), digest(contents[2])}
+
+    def no_hash(*_args, **_kwargs):
+        pytest.fail("payload was hashed during final admission")
+
+    monkeypatch.setattr(migration_payloads, "_verify", no_hash)
+    if changed == "payload":
+        # Replace with the same bytes and size: only the storage identity moved.
+        original = migration.store.blob_path(digest(contents[2]))
+        replacement = original.with_name("test-replacement")
+        replacement.write_bytes(contents[2])
+        replacement.replace(original)
+    elif changed == "storage":
+        async with migration.factory() as session:
+            row = await session.get(PalimpsestHubPublishedImage, selected["id"])
+            row.storage_binding_json = {"kind": "local", "root": "moved"}
+            await session.commit()
+    async with migration.factory() as session:
+        request = {"request_id": str(uuid4()), "report_digest": report["report_digest"]}
+        if changed:
+            message = "payload unavailable or changed" if changed == "payload" else "binding is stale or invalid"
+            with pytest.raises(HTTPException, match=message):
+                await service.admit_launch(
+                    session, migration.store, ACTOR, selected, request, action="start", prepared=prepared
+                )
+            assert await session.scalar(select(func.count()).select_from(MigrationAudit)) == 1
+        else:
+            decision = await service.admit_launch(
+                session, migration.store, ACTOR, selected, request, action="start", prepared=prepared
+            )
+            assert decision.effective_risk == "clean"

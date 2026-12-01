@@ -24,6 +24,7 @@ from palimpsest_hub.image_models import (
     PalimpsestHubPublicationPayload,
     PalimpsestHubPublishedImage,
 )
+from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.models import PalimpsestHubLayer, exact_identity
 from palimpsest_hub.services import image_quota
 from palimpsest_hub.services.blob_references import retain_blob
@@ -685,6 +686,9 @@ async def image_value(session, row, *, internal=False, actor=None):
         ):
             raise HTTPException(status_code=409, detail="published image graph is incomplete")
         nodes.append(serialize_node(node))
+    from palimpsest_hub.services.base_migrations import migration_summary
+
+    migration = await migration_summary(session, row, actor)
     return {
         "id": row.id,
         "name": row.name,
@@ -697,6 +701,7 @@ async def image_value(session, row, *, internal=False, actor=None):
         "nodes": nodes,
         "source_closure": await stored_source_closure(session, row.id),
         "created_at": row.created_at.isoformat(),
+        **({"migration": migration} if migration is not None else {}),
         **({"created_by": row.created_by} if internal or (actor and actor.get("user_id") == row.created_by) else {}),
     }
 
@@ -707,7 +712,7 @@ async def resolve_image(factory, image_id, actor):
         row = await session.get(PalimpsestHubPublishedImage, image_id)
         if row is None or not image_readable(row, actor):
             raise HTTPException(status_code=404, detail="published image not found")
-        return await image_value(session, row, internal=True)
+        return await image_value(session, row, internal=True, actor=actor)
 
 
 async def register_image(
@@ -723,12 +728,21 @@ async def register_image(
     image_id=None,
     inherited_policies=None,
     source_closure=None,
+    source_base=None,
+    managed=False,
+    verified_sources=None,
+    admit=None,
 ):
     """Caller holds all payload locks and owns the encompassing SQL transaction."""
     manifest = normalized(manifest)
     visibility = visibility_value(visibility)
     visible_images(actor)
     identity = manifest_digest(manifest)
+    source_metadata = manifest["source"].get("metadata")
+    marked = isinstance(source_metadata, dict) and "migration" in source_metadata
+    if managed and (not marked or source_base is None or verified_sources is None or admit is None):
+        raise RuntimeError("Managed registration requires verified source, marker and admission")
+    kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
     closure = normalize_source_closure(source_closure, manifest)
     project = actor["project_id"]
     existing = await session.scalar(
@@ -750,9 +764,21 @@ async def register_image(
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
         if await stored_source_closure(session, existing.id) != (closure or []):
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
+        origin = await session.get(ImageOrigin, existing.id)
+        if origin is None or origin.manifest_digest != identity:
+            raise HTTPException(status_code=409, detail="publication request_id conflicts")
+        legacy_replay = origin.kind == "legacy" and not managed
+        if not legacy_replay and (
+            origin.kind != kind or (origin.base_id, origin.base_digest) != (source_base or (None, None))
+        ):
+            raise HTTPException(status_code=409, detail="publication request_id conflicts")
         return existing
+    if marked and not managed:
+        raise HTTPException(422, "Image migration metadata is server-owned")
     # Replay above returns before quota; the caller's global image mutex makes check-then-insert atomic.
     await image_quota.enforce(session, actor, name, manifest, visibility, source=source_bytes(closure))
+    if admit is not None:
+        admit()
     if closure:
         await verify_source_closure(session, store, actor, manifest, closure)
     opened = []
@@ -780,7 +806,7 @@ async def register_image(
             destination, binding = await run_blocking(open_destination)
         except (HubStoreError, OSError, ValueError):
             raise HTTPException(status_code=503, detail="publication namespace isolation is not verified") from None
-        return await _register_payloads(
+        row = await _register_payloads(
             session,
             store,
             actor,
@@ -794,7 +820,20 @@ async def register_image(
             image_id=image_id,
             inherited_policies=inherited_policies or {},
             closure=closure,
+            verified_sources=verified_sources,
         )
+        base_id, base_digest = source_base or (None, None)
+        session.add(
+            ImageOrigin(
+                image_id=row.id,
+                manifest_digest=identity,
+                kind=kind,
+                base_id=base_id,
+                base_digest=base_digest,
+            )
+        )
+        await session.flush()
+        return row
     finally:
         for destination in opened:
             if hasattr(destination, "close"):
@@ -816,6 +855,7 @@ async def _register_payloads(
     image_id,
     inherited_policies,
     closure,
+    verified_sources,
 ):
     from palimpsest_hub.api.hub import _visible_filter
 
@@ -863,18 +903,24 @@ async def _register_payloads(
         reuse_policies[digest] = sorted(set([*reuse_policies[digest], *inherited_policies.get(digest, [])]))
         if not audience_within(reuse_policies[digest], visibility, project):
             raise HTTPException(status_code=404, detail="publication payload not found")
-        try:
-            verified = await run_blocking(store.inspect_file, store.blob_path(digest), max_bytes=size)
+        if verified_sources is None:
+            source = store.blob_path(digest)
+            try:
+                verified = await run_blocking(store.inspect_file, source, max_bytes=size)
+                if verified.blob_digest != digest or verified.size_bytes != size:
+                    raise HubStoreError("payload mismatch")
+                squashfs = await run_blocking(_is_squashfs, source)
+            except (HubStoreError, OSError):
+                raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
+            if not squashfs:
+                # Staging accepts opaque source blobs; only SquashFS bytes may become a layer payload.
+                raise HTTPException(status_code=422, detail="publication payload is not SquashFS")
+        else:
+            source, verified = verified_sources[digest]
             if verified.blob_digest != digest or verified.size_bytes != size:
-                raise HubStoreError("payload mismatch")
-            squashfs = await run_blocking(_is_squashfs, store.blob_path(digest))
-        except (HubStoreError, OSError):
-            raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
-        if not squashfs:
-            # Staging accepts opaque source blobs; only SquashFS bytes may become a layer payload.
-            raise HTTPException(status_code=422, detail="publication payload is not SquashFS")
+                raise HTTPException(status_code=409, detail="verified migration payload identity changed")
         try:
-            await run_blocking(_publish_no_replace, store.blob_path(digest), destination, verified)
+            await run_blocking(_publish_no_replace, source, destination, verified)
         except (HubStoreError, OSError):
             raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
         physical = await session.scalar(
@@ -1034,7 +1080,9 @@ async def publish_image(
                 raise HTTPException(status_code=404, detail="published base image not found")
             if base.manifest_digest != base_manifest_digest:
                 raise HTTPException(status_code=409, detail="published base image changed")
-            await image_value(session, base, internal=True)
+            from palimpsest_hub.services.base_migrations import require_extendable
+
+            await require_extendable(session, base)
         row = await register_image(
             session,
             store,
@@ -1046,6 +1094,7 @@ async def publish_image(
             require_staged=True,
             inherited_policies=inherited_policies,
             source_closure=closure,
+            source_base=(base_image_id, base_manifest_digest) if base_image_id is not None else None,
         )
         if recheck is not None:
             # Revalidate the original, pre-target-rewrite subject after locks and payload copies.

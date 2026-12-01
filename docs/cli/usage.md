@@ -35,6 +35,27 @@ For repeated acquisition across images/instances, use the explicit
 It retains compressed and derived digest-addressed bytes after the last
 consumer is released; it does not automatically deploy a cache or attach disks.
 
+## Managed base migrations
+
+Use the immutable UUID and **published manifest SHA-256** of all three inputs, not an OCI source manifest digest, layer digest, tag or name:
+
+```sh
+plm image migrate check \
+  --existing-image-id "$ORIGINAL_UUID" --existing-image-manifest-digest "$ORIGINAL_SHA256" \
+  --old-base-id "$OLD_UUID" --old-base-manifest-digest "$OLD_SHA256" \
+  --new-base-id "$NEW_UUID" --new-base-manifest-digest "$NEW_SHA256"
+plm image migrate report "$REPORT_UUID"
+plm image migrate register "$REPORT_UUID" --name migrated --report-digest "$REPORT_SHA256"
+```
+
+Check reads the stored SquashFS data without launching anything. Only `linux/amd64` Ubuntu `oci-root` combinations are supported: `22.04`, `24.04`, `26.04`, with same-release or adjacent forward replacements. Review the report's comparison and effective verdicts, including inherited risk, coverage gaps and package-state conflicts. A clean comparison is not a guarantee. The check does not prove ABI, package dependencies or runtime compatibility; you must verify the result yourself. Zero observed package-state conflicts do not clear incomplete evidence.
+
+Registration creates a distinct immutable publication, preserves the original runtime configuration and links back to the original. Read or pull the original by UUID using ordinary published-image commands. A non-clean registration requires `--yes-i-understand-the-risk` on that exact report. The generated request UUID identifies one operation; use `--request-id` with the same UUID and options only for explicit transport replay.
+
+For managed execution, use `plm instance native-create` with the result UUID, operator profile, bounded command and timeout. Use `plm instance native-resume` only for an eligible retained native instance. Pass `--report-digest` and `--yes-i-understand-the-risk` on **each** non-clean create or resume. `--yes`, `--force` and registration acknowledgement do not count. A runtime grant is still required. Managed results cannot be launched through ordinary `instance create` or an unbound local `run`.
+
+All operator-native create and resume requests support only `--restart-policy no`, including requests for clean managed images and ordinary published images. Omitting the option also means no automatic restart.
+
 ## Hub cloud images, layers, and bundles
 
 `image ls` queries cloud-image metadata and accepts server-side filters plus `--limit` (default 50, valid 1–200). `image pull DIGEST` verifies the Hub object is a complete cloud image, stores it locally, and optionally copies it beneath `--output`. `image verify PATH --digest DIGEST` checks local bytes. `image import` adds an existing qcow2/raw image to the local store; it does not upload it. `image push` uploads a local cloud image and requires `--name`; `--publish` controls Hub visibility.
