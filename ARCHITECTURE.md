@@ -4416,9 +4416,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "84e1230f7311a6a5da337fc14bc963c36ec5d065c87272115a9476a51f700e6f",
-  "reviewed_at": "2026-12-01T11:16:22Z",
-  "summary": "Pure M5.1/M5.4/M5.5 cores plus examples/amd64-compile (M53-02 example; Dockerfile/Go source reviewed by the author, built and inspected locally). Not wired, not released. Product implementations in separate worktrees are not included."
+  "source_sha256": "7283dce05724e02faaadb4466811643422312a0540bae316f40677bf2d1f417c",
+  "reviewed_at": "2026-12-01T12:46:32Z",
+  "summary": "M5.1-M5.5 product implementations (Hub migration/composition/devcontainer/Git-link services, CLI, dashboard) plus M5.3 client fixes and examples/amd64-compile, integrated with origin/dev 3635274. Independently reviewed with fixes applied; verified by per-file tests and isolated-Hub/browser smokes (synthetic Keystone/GitHub, fake Nova seam). No deployed Hub, VM, real GitHub App or Afterglow proof; managed devcontainer launch is fail-closed; last review fixes confirmed by smoke, not re-reviewed."
 }
 ```
 <!-- architecture-review:end -->
