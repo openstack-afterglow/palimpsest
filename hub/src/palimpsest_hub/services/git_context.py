@@ -2,8 +2,8 @@
 
 The same tree always produces the same bytes and sha256: entries are sorted, timestamps and
 ownership are zeroed, and modes are reduced to 0644 (file) / 0755 (directory or executable).
-Git fetch rejects symlinks before checkout. The tar writer independently stores contained
-symlinks as links for other callers, without following them. Special files are refused.
+Git fetch checks symlink containment after checkout. The tar writer stores contained
+relative symlinks as links, never follows them, and refuses escaping links or special files.
 
 Ignore rules come from `.dockerignore` lines. Supported: exact paths, `*`/`?` globs (matched
 with `fnmatch`, where `*` also crosses `/`, so it can ignore more than Docker would), and

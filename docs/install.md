@@ -269,10 +269,10 @@ image-source policy above to allow the Dockerfile's base image. The anonymous
 build lane cannot use private Git credentials. Which hosts to allow is an
 operator decision. `examples/git-build` is a minimal context for a first build.
 
-The Hub rejects Git commits containing symlinks, including internal symlinks, or
-submodule entries before checkout. This applies to anonymous and linked builds,
-including managed devcontainer imports. Prepared Dockerfile context uploads are
-a separate input path.
+Before checkout, the Hub bounds Git tree size and entry count and admits only
+regular files, symlinks, and submodule entries. Submodules are never initialized.
+The Hub rejects escaping symlinks after checkout. This applies to anonymous and
+linked builds, including managed devcontainer imports.
 
 ### Unreleased linked GitHub repositories
 

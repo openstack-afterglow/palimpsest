@@ -533,7 +533,8 @@ entitlement is admitted. `palimpsest_image_run_network` defaults to `none`;
 operator-selected `default` enables isolated worker RUN networking when the
 workload actually requires it. The dedicated worker VM remains the privileged
 kernel boundary, not hostile-code or arbitrary-network isolation.
-The separate Git build lane refuses symlink and submodule entries before checkout.
+The separate Git build lane bounds tree size, entry count and modes before
+checkout, then rejects escaping symlinks. It never initializes submodules.
 
 Persist each `request_id` before POST. Repeating the identical project/request
 returns its existing job/instance; changing that request returns409. A lost

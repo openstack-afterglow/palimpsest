@@ -165,9 +165,20 @@ def test_fetch_is_refused_when_the_protocol_is_not_allowed(repo, tmp_path):
     assert raised.value.code == "fetch"
 
 
-@pytest.mark.parametrize("caps", [{"max_bytes": 4096}, {"max_files": 2}])
-def test_fetch_rejects_regular_tree_over_the_configured_limit_before_checkout(repo, tmp_path, caps):
-    root, _, _ = repo
+@pytest.fixture
+def mixed_repo(repo):
+    root, _, sha = repo
+    (root / "alias").symlink_to("app.txt")
+    _git(root, "add", "alias")
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{sha},external")
+    _git(root, "commit", "-q", "-m", "internal symlink and uninitialized submodule")
+    return root
+
+
+@pytest.mark.parametrize("caps", [{"max_bytes": 4096}, {"max_files": 4}])
+def test_fetch_rejects_mixed_tree_over_the_configured_limit_before_checkout(mixed_repo, tmp_path, caps):
+    root = mixed_repo
+    # Sort after both special entries so the byte limit cannot mask a mode refusal.
     (root / "reference.txt").write_bytes(b"fixture\n" * 2048)
     _git(root, "add", "reference.txt")
     _git(root, "commit", "-q", "-m", "reference")
@@ -187,19 +198,35 @@ def test_fetch_rejects_regular_tree_over_the_configured_limit_before_checkout(re
     assert not (dest / "reference.txt").exists()
 
 
-@pytest.mark.parametrize("mode", ["symlink", "gitlink"])
-def test_fetch_rejects_non_regular_tree_entries_before_checkout(repo, tmp_path, mode):
-    root, _, sha = repo
-    if mode == "symlink":
-        (root / "alias").symlink_to("app.txt")
-        _git(root, "add", "alias")
-    else:
-        _git(root, "update-index", "--add", "--cacheinfo", f"160000,{sha},external")
-    _git(root, "commit", "-q", "-m", "non-regular entry")
+def test_fetch_preserves_internal_link_and_does_not_initialize_gitlink(mixed_repo, tmp_path):
+    sha = _git(mixed_repo, "rev-parse", "HEAD")
+    bare = tmp_path / "bare"
+    _git(mixed_repo, "clone", "--bare", ".", str(bare))
+    expected_bytes = sum((mixed_repo / name).stat().st_size for name in ("Dockerfile", "app.txt")) + len(b"app.txt")
     dest = tmp_path / "ctx"
-    with pytest.raises(GitSourceError, match="symlink" if mode == "symlink" else "mode"):
-        git_source.fetch(pinned(root, _git(root, "rev-parse", "HEAD")), dest, allow_schemes="file")
-    assert not (dest / "app.txt").exists()
+    out = git_source.fetch(pinned(bare, sha), dest, allow_schemes="file", max_bytes=expected_bytes, max_files=4)
+    assert (out / "alias").is_symlink()
+    assert (out / "alias").readlink().as_posix() == "app.txt"
+    assert (out / "alias").read_text() == "two\n"
+    assert (out / "external").is_dir() and not list((out / "external").iterdir())
+    with pytest.raises(GitSourceError, match="byte limit"):
+        git_source.fetch(pinned(bare, sha), tmp_path / "too-small", allow_schemes="file", max_bytes=expected_bytes - 1)
+    assert not (tmp_path / "too-small" / "app.txt").exists()
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_fetch_refuses_escaping_link_after_checkout(mixed_repo, tmp_path, absolute):
+    target = tmp_path / "outside"
+    target.write_text("outside")
+    (mixed_repo / "escape").symlink_to(target if absolute else "../outside")
+    _git(mixed_repo, "add", "escape")
+    _git(mixed_repo, "commit", "-q", "-m", "escaping link")
+    sha = _git(mixed_repo, "rev-parse", "HEAD")
+    dest = tmp_path / "ctx"
+    with pytest.raises(GitSourceError, match="points outside the checkout") as error:
+        git_source.fetch(pinned(mixed_repo, sha), dest, allow_schemes="file")
+    assert error.value.code == "symlink"
+    assert (dest / "escape").is_symlink()  # The tree preflight admitted the mode.
 
 
 @pytest.mark.parametrize("version", [b"git version 2.36.9\n", b"unrecognized\n"])

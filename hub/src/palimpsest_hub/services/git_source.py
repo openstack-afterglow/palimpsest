@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from palimpsest_hub.services.git_provider_auth import repository_parts
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_TREE_OBJECT_ID = re.compile(rb"[0-9a-f]{40}")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 MAX_BYTES = 256 * 1024 * 1024
 MAX_FILES = 50_000
@@ -222,11 +223,16 @@ def _check_fetched_tree(cwd: Path, env: dict[str, str], cfg: list[str], *, max_b
                         fields = header.split()
                         if not separator or not path or len(fields) != 4:
                             raise GitSourceError("fetch", "git returned an invalid tree listing")
-                        mode, kind, _, size = fields
-                        if mode == b"120000":
-                            raise GitSourceError("symlink", "repository contains a symlink")
-                        if mode not in (b"100644", b"100755") or kind != b"blob":
-                            raise GitSourceError("mode", "repository contains a non-regular file")
+                        mode, kind, object_id, size = fields
+                        if not _TREE_OBJECT_ID.fullmatch(object_id):
+                            raise GitSourceError("fetch", "git returned an invalid tree object ID")
+                        if mode == b"160000" and kind == b"commit":
+                            if size != b"-":
+                                raise GitSourceError("fetch", "git returned an invalid submodule entry size")
+                            # Count the gitlink as an entry, but never initialize the submodule.
+                            continue
+                        if mode not in (b"100644", b"100755", b"120000") or kind != b"blob":
+                            raise GitSourceError("mode", "repository contains an unsupported tree entry")
                         if not size.isdigit() or len(size) > 20:
                             raise GitSourceError("fetch", "git returned an invalid blob size")
                         total += int(size)
