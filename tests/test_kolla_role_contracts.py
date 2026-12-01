@@ -344,7 +344,7 @@ def _execute_git_allow_list(tmp_path, variables):
     return json.loads(output.read_text())
 
 
-@pytest.mark.parametrize("hosts", [None, [], ["github.com"], ["github.com", "git.example.org"]])
+@pytest.mark.parametrize("hosts", [None, [], ["github.com"], ["github.com", "git.example.org:8443"]])
 def test_ansible_git_allow_list_reaches_the_api_as_json_and_defaults_to_off(tmp_path, hosts):
     rendered = _execute_git_allow_list(tmp_path, {} if hosts is None else {"palimpsest_git_allowed_hosts": hosts})
     assert rendered["ok"] is True
@@ -358,7 +358,9 @@ def test_ansible_git_allow_list_reaches_the_api_as_json_and_defaults_to_off(tmp_
         "github.com",
         {"github.com": 1},
         ["https://github.com"],
-        ["github.com:443"],
+        ["github.com:0"],
+        ["github.com:65536"],
+        ["github.com:008443"],
         ["github.com/owner"],
         ["GitHub.com"],
         ["github.com", "github.com"],
@@ -370,7 +372,7 @@ def test_ansible_git_allow_list_reaches_the_api_as_json_and_defaults_to_off(tmp_
         [f"h{index}.example.org" for index in range(17)],
     ],
 )
-def test_ansible_git_allow_list_precheck_rejects_anything_but_exact_host_names(tmp_path, hosts):
+def test_ansible_git_allow_list_precheck_rejects_invalid_host_or_port_entries(tmp_path, hosts):
     assert _execute_git_allow_list(tmp_path, {"palimpsest_git_allowed_hosts": hosts})["ok"] is False
 
 

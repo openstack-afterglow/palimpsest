@@ -26,11 +26,23 @@ GitHub remains canonical for source writes, clone, deletion, and recovery. Hub `
 
 `POST /v1/git-builds` with `registered: true` reuses pinned `git_source` and `git_staging`; `credential_ref` remains unavailable. The App credential enters only Git HTTPS fetch via an exact URL-scoped subprocess environment header (not argv, Git config files, the staged archive, or the worker). Git redirects, private addresses and revision mismatches still fail closed. Images are published by the existing isolated job executor. The private job receipt links repository, full commit SHA, Dockerfile/context paths and digest, job ID, and publication ID. Linked Git provenance is absent from public image metadata and job list responses. Job detail rechecks access before returning it.
 
+The Hub requires Git 2.37 or newer for DNS pinning. An anonymous allow-list entry `host` permits HTTPS on port 443 only; `host:port` permits that exact port. After the shallow fetch, the Hub verifies `FETCH_HEAD` and streams its NUL-delimited tree listing under byte, entry-count, and time bounds. It accepts only regular and executable blobs, up to 256 MiB and 50,000 files, before checkout. It rechecks the materialized tree before packing. At most two fetch/checkouts run per API process; new fetches receive 503 when both slots are occupied. This bounds checkout, not the size of the pack Git receives while fetching.
+
+Job detail is limited to 30 requests per minute per remote IP. On linked Git provenance reads, the API still verifies job ownership, the current project link, Hub permission, and the current GitHub credential. Only the provider verdict is cached: at most 1,024 entries per process, each keyed by user, project link, immutable repository ID, SHA and credential identity. Grants and explicit denials last at most 30 seconds and never beyond the checked token's expiry. Builds do not consume cached verdicts. Blocking GitHub API calls use four dedicated workers per process; cancelled awaiters do not release slots before their worker finishes.
+
 Managed context registration, quota admission, job, and both durable references are serialized together under the CAS digest and project SQL locks. A registered job cannot reuse another user's context, and ordinary Dockerfile builds cannot borrow managed contexts by digest. The project cap counts distinct managed context digests (10 GiB); the staged archive default is 16 MiB. The Hub maintenance worker uses `git_context_retention` after 30 days from the terminal job. It commits release of job and unused upload references first, rechecks all other CAS references under the digest lock, and collects only eligible bytes. Retry tickets survive an interrupted file deletion. Released input bytes are not a backup; the GitHub author can restore a ref and the Hub user can submit a new build. Expiry preserves provenance and published image payloads.
 
 Anonymous Git admission also holds the digest lock from publication through durable registration. The linked-context expiry worker cannot collect shared bytes in an anonymous build's admission gap.
 
 Offline bootstrap adds the Git links, managed contexts, and encrypted credentials tables. Data migration copies links and managed contexts with the existing job/ref tables, not credential ciphertext. Users reconnect after a data migration or key rotation. This is a source contract, not live verification; the historical M4 assessment below does not describe this linked lane.
+
+Accepted residual risks:
+
+- A repository can be renamed or transferred in the seconds between authorization and Git fetch. The Git transport uses the validated URL and pinned SHA, not immutable repository ID. Closing the window requires a provider fetch-by-ID interface.
+- HTTP limits use the remote IP only, following the Hub's shared limiter. Proxies and users sharing an IP also share its budget; per-user keying is a separate cross-route change.
+- Git credential ciphertext has no key ID or rotation key ring. Changing the key invalidates stored credentials and pending device grants; users reconnect.
+- Context expiry conservatively protects digests with unowned rows and can retain their CAS bytes indefinitely. It cannot infer authority to delete these rows; ownership reconciliation needs a separate policy.
+- Request-ID collisions still return a distinct 409, exposing existence without the other request's receipt or payload. This is accepted to preserve conflict and replay semantics.
 
 ## M4 CPU slices: access preflight, Git source admission, session lifecycle — 2026-11-09 source
 

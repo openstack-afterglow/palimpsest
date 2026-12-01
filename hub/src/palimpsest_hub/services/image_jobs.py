@@ -799,6 +799,8 @@ async def admit_git_dockerfile(req, token_info):
         except GitStagingUnavailable:
             raise HTTPException(status_code=503, detail="git builds are not enabled on this Hub") from None
         except GitSourceError as exc:
+            if exc.code in ("busy", "git-version"):
+                raise HTTPException(status_code=503, detail=str(exc)) from None
             if import_devcontainer:
                 if exc.code == "revision":
                     _refuse_devcontainer(
@@ -807,7 +809,7 @@ async def admit_git_dockerfile(req, token_info):
                 if exc.code in ("size", "context"):
                     _refuse_devcontainer("devcontainer_limit", "", "Pinned checkout or context exceeds its limits")
                 if exc.code == "symlink":
-                    _refuse_devcontainer("devcontainer_invalid", "", "Snapshot symlink leaves the pinned checkout")
+                    _refuse_devcontainer("devcontainer_invalid", "", "Pinned checkout contains an unsupported symlink")
             raise HTTPException(status_code=422, detail=f"git source rejected: {exc.code}") from None
         except ContextError as exc:
             if import_devcontainer:

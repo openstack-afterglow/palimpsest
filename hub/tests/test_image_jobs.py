@@ -20,7 +20,9 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from palimpsest_local.image_source_policy import ImageSourcePolicy, ImageSourceRule
 from pydantic import SecretStr
-from sqlalchemy import select
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -100,11 +102,14 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_git_secret_key=SecretStr(""),
     )
     monkeypatch.setattr(limiter, "enabled", False)
+    monkeypatch.setattr(git_source, "_check_fetched_tree", lambda *_, **__: None)
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
     monkeypatch.setattr(hub, "get_blob_store", lambda: store)
     for module in (hub, builds, git_links, image_jobs, service, publications, published_images):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
     app = FastAPI()
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.include_router(image_jobs.router, prefix="/v1")
     app.include_router(git_api.router, prefix="/v1")
     app.include_router(published_images.router, prefix="/v1")
@@ -2241,8 +2246,13 @@ class FakeGit:
                 target = cwd / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text)
-        out = self.head + "\n" if args[1:3] == ["rev-parse", "HEAD"] else ""
-        return subprocess.CompletedProcess(args, 0, out, "")
+        if "--version" in args:
+            out = b"git version 2.37.0\n"
+        elif "rev-parse" in args:
+            out = self.head.encode() + b"\n"
+        else:
+            out = b""
+        return subprocess.CompletedProcess(args, 0, out, b"")
 
 
 def public_dns(monkeypatch):
@@ -2672,7 +2682,13 @@ class FakeGitHub:
         if args[1] == "checkout":
             for name, text in self.commits[self.checked_out].items():
                 (cwd / name).write_text(text)
-        return subprocess.CompletedProcess(args, 0, self.checked_out + "\n" if args[1] == "rev-parse" else "", "")
+        if "--version" in args:
+            out = b"git version 2.37.0\n"
+        elif "rev-parse" in args:
+            out = self.checked_out.encode() + b"\n"
+        else:
+            out = b""
+        return subprocess.CompletedProcess(args, 0, out, b"")
 
 
 @pytest.fixture
@@ -2782,6 +2798,105 @@ async def test_linked_git_device_ciphertext_is_bound_to_subject_and_app(images, 
     assert (await images.client.delete("/v1/git-credentials", headers=HUMAN)).status_code == 204
     assert await credentials.get(user_id="caller", provider=GITHUB_PROVIDER) is None
     assert (await link_git(images)).status_code == 403
+
+
+async def test_device_start_returns_conflict_without_touching_a_colliding_credential(images, github, monkeypatch):
+    await connect_git(images)
+    async with images.factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE UNIQUE INDEX fixture_credential_nocase "
+                "ON palimpsest_hub_git_credentials (user_id COLLATE NOCASE, provider)"
+            )
+        )
+
+    async def unreachable():
+        pytest.fail("credential collision must be rejected before contacting the provider")
+
+    monkeypatch.setattr(github, "start_device", unreachable)
+    response = await images.client.post("/v1/git-credentials/device", headers={**HUMAN, "X-User": "Caller"})
+    assert response.status_code == 409, response.text
+    credentials, _ = git_links.services()
+    assert (await credentials.get(user_id="caller", provider=GITHUB_PROVIDER)).value == _FAKE_TOKEN
+    assert await credentials.get(user_id="Caller", provider=GITHUB_PROVIDER) is None
+
+
+async def test_job_detail_rate_limit_prevents_further_provider_calls(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "reference")
+    submitted = await build_linked_git(images)
+    assert submitted.status_code == 202, submitted.text
+    job_url = f"/v1/image-jobs/{submitted.json()['id']}"
+    limiter.reset()
+    monkeypatch.setattr(limiter, "enabled", True)
+    try:
+        first = await images.client.get(job_url, headers=HUMAN)
+        assert first.status_code == 200 and first.json()["git"] is not None
+        count = len(github.calls)
+        for _ in range(29):
+            assert (await images.client.get(job_url, headers=HUMAN)).status_code == 200
+        assert (await images.client.get(job_url, headers=HUMAN)).status_code == 429
+        assert len(github.calls) == count
+    finally:
+        limiter.reset()
+
+
+async def test_job_detail_verdict_cache_is_scoped_and_expires(images, github, monkeypatch):
+    instant = datetime.now(UTC)
+    elapsed = 0
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (instant + timedelta(seconds=elapsed)).astimezone(tz)
+
+    monkeypatch.setattr(git_links, "datetime", FrozenDateTime)
+    monkeypatch.setattr(git_links, "monotonic", lambda: elapsed)
+    credentials, _ = git_links.services()
+    token = ProviderToken(_FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, instant + timedelta(seconds=40))
+    other_user = {**HUMAN, "X-User": "other"}
+    other_project = {**HUMAN, "X-Project": "beta"}
+    for user in ("caller", "other"):
+        await credentials.put(user_id=user, provider=GITHUB_PROVIDER, token=token)
+    for headers in (HUMAN, other_project):
+        assert (await link_git(images, headers=headers)).status_code == 201
+    github.push(GIT_SHA, "reference")
+    urls = []
+    for headers in (HUMAN, other_user, other_project):
+        job = await build_linked_git(images, headers=headers)
+        assert job.status_code == 202, job.text
+        urls.append(f"/v1/image-jobs/{job.json()['id']}")
+
+    async def provenance(index, headers):
+        response = await images.client.get(urls[index], headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()["git"]
+
+    assert await provenance(0, HUMAN) is not None
+    calls = len(github.calls)
+    assert await provenance(0, HUMAN) is not None
+    assert len(github.calls) == calls
+    saved = github.commits.pop(GIT_SHA)
+    assert await provenance(1, other_user) is None
+    assert await provenance(2, other_project) is None
+    assert len(github.calls) == calls + 4
+    assert (await images.client.get(urls[0], headers=other_user)).status_code == 404
+
+    github.commits[GIT_SHA] = saved
+    elapsed = 29
+    assert await provenance(1, other_user) is None
+    assert len(github.calls) == calls + 4
+    elapsed = 30
+    assert await provenance(1, other_user) is not None
+    assert len(github.calls) == calls + 6
+    await credentials.delete(user_id="other", provider=GITHUB_PROVIDER)
+    assert await provenance(1, other_user) is None
+    elapsed = 39
+    assert await provenance(0, HUMAN) is not None
+    elapsed = 40
+    assert await provenance(0, HUMAN) is None
+    assert len(github.calls) == calls + 8
 
 
 async def test_linked_git_authorization_matrix(images, github):

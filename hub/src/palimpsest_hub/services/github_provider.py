@@ -6,8 +6,10 @@ import asyncio
 import json
 import re
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import Protocol
 from urllib.parse import urlencode
@@ -27,6 +29,31 @@ _OAUTH = "https://github.com/login"
 _MAX_JSON = 4 * 1024**2
 _MAX_PAGES = 20
 _TIMEOUT = 5
+_WORKERS = 4
+_provider_slots = asyncio.Semaphore(_WORKERS)
+_provider_executor = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="github-provider")
+
+
+async def _run_provider(fn, /, *args, **kwargs):
+    try:
+        async with asyncio.timeout(_TIMEOUT):
+            await _provider_slots.acquire()
+    except TimeoutError:
+        raise ProviderError() from None
+    try:
+        work = asyncio.get_running_loop().run_in_executor(_provider_executor, partial(fn, *args, **kwargs))
+    except BaseException:
+        _provider_slots.release()
+        raise
+
+    def finished(result):
+        # A cancelled caller must not free a slot while its blocking work is still running.
+        _provider_slots.release()
+        if not result.cancelled():
+            result.exception()
+
+    work.add_done_callback(finished)
+    return await asyncio.shield(work)
 
 
 class ProviderError(RuntimeError):
@@ -127,7 +154,7 @@ class GitHubAppProvider:
             raise ProviderError() from None
 
     async def start_device(self) -> DeviceChallenge:
-        data = await asyncio.to_thread(self._json, f"{_OAUTH}/device/code", fields={"client_id": self._client_id})
+        data = await _run_provider(self._json, f"{_OAUTH}/device/code", fields={"client_id": self._client_id})
         if not isinstance(data, dict) or data.get("verification_uri") != VERIFICATION_URL:
             raise ProviderError()
         device, user, expires, interval = (
@@ -147,7 +174,7 @@ class GitHubAppProvider:
         return DeviceChallenge(device, user, expires, interval)
 
     async def poll_device(self, device_code: str, now: datetime) -> ProviderToken | PendingAuthorization:
-        data = await asyncio.to_thread(
+        data = await _run_provider(
             self._json,
             f"{_OAUTH}/oauth/access_token",
             fields={
@@ -221,10 +248,10 @@ class GitHubAppProvider:
         return None
 
     async def repository(self, owner: str, repo: str, token: str) -> ProviderRepository | None:
-        return await asyncio.to_thread(self._repository, owner, repo, token)
+        return await _run_provider(self._repository, owner, repo, token)
 
     async def user_id(self, token: str) -> int | None:
-        row = await asyncio.to_thread(self._json, f"{_API}/user", token=token)
+        row = await _run_provider(self._json, f"{_API}/user", token=token)
         value = row.get("id") if isinstance(row, dict) else None
         return value if _positive_int(value) else None
 
@@ -255,4 +282,4 @@ class GitHubAppProvider:
         return ProviderAccess.DENY
 
     async def check_commit_read(self, *, owner: str, repo: str, commit_sha: str, token: str) -> ProviderAccess:
-        return await asyncio.to_thread(self._commit_read, owner, repo, commit_sha, token)
+        return await _run_provider(self._commit_read, owner, repo, commit_sha, token)

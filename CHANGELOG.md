@@ -16,6 +16,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ### Fixed
 
+- Bound Git source checkout before writing files and cap simultaneous fetches. Require Git 2.37 for DNS pinning; anonymous Git ports other than 443 require an explicit `host:port` entry.
+- Rate-limit image job detail and cache only brief, credential-scoped GitHub access verdicts. Isolate blocking GitHub calls from the shared executor. Return a clean conflict for colliding Git credential identities.
 - Publish and inspect images when the configured local CAS root uses a system path alias, while still rejecting aliases inside the store. Invalid migration registration requests now name the correct operation and reject generic confirmation fields explicitly.
 
 - Reject native package archives whose selected root descriptor contradicts

@@ -260,14 +260,14 @@ service, migrate production data or authorize an operational rollout.
 operator lists exact HTTPS Git host names in `palimpsest_git_allowed_hosts`; the
 Kolla default is `[]`. The role passes the list to the Hub API only, as
 `PALIMPSEST_HUB_GIT_ALLOWED_HOSTS`, and the controller precheck rejects anything
-but at most 16 unique lowercase DNS names. Listing a host permits anonymous
-HTTPS fetches of a caller-chosen repository and pinned commit from any port of
-that host; the Hub
-still refuses non-public resolved addresses, redirects and any `credential_ref`,
-and a Git build also needs the image-source policy above to allow the
-Dockerfile's base image. The anonymous build lane cannot use private Git credentials. Which hosts
-to allow is an operator decision. `examples/git-build` is a minimal context for
-a first build.
+but at most 16 unique lowercase DNS names, each optionally followed by
+`:port`. Listing `git.example.org` permits HTTPS fetches only on port 443;
+list `git.example.org:8443` to permit only port 8443 for that entry. Git 2.37
+or newer is required for DNS pinning. The Hub refuses non-public resolved
+addresses, redirects and any `credential_ref`. A Git build also needs the
+image-source policy above to allow the Dockerfile's base image. The anonymous
+build lane cannot use private Git credentials. Which hosts to allow is an
+operator decision. `examples/git-build` is a minimal context for a first build.
 
 ### Unreleased linked GitHub repositories
 

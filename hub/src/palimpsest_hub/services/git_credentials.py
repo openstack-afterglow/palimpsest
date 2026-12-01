@@ -12,11 +12,16 @@ from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sqlalchemy.exc import IntegrityError
 
 from palimpsest_hub.git_models import GitCredential
 from palimpsest_hub.services.git_provider_auth import ProviderToken
 from palimpsest_hub.services.github_provider import GitHubProvider, PendingAuthorization, ProviderError
 from palimpsest_hub.services.worker_leases import sql_mutex
+
+
+class CredentialConflict(RuntimeError):
+    """The database already holds a credential for a colliding identity."""
 
 
 class SqlGitCredentials:
@@ -55,6 +60,10 @@ class SqlGitCredentials:
             if row is None and create:
                 row = GitCredential(user_id=user_id, provider=provider)
                 session.add(row)
+                try:
+                    await session.flush()
+                except IntegrityError:
+                    raise CredentialConflict() from None
             yield session, row
             await session.commit()
 

@@ -282,7 +282,8 @@ async def list_jobs(limit: int = Query(50, ge=1, le=100), token_info: dict = Dep
 
 
 @router.get("/image-jobs/{job_id}", operation_id="get_image_job")
-async def get_job(job_id: UUID, token_info: dict = Depends(_legacy_inventory)):
+@limiter.limit("30/minute")
+async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_legacy_inventory)):
     async with _factory_or_503()() as session:
         row = await session.get(PalimpsestHubImageJob, str(job_id))
         if (
@@ -295,7 +296,9 @@ async def get_job(job_id: UUID, token_info: dict = Depends(_legacy_inventory)):
     if git is None:
         return service.serialize_job(row)
     try:
-        link, _ = await git_links.linked_source(token_info, git["repo_url"], revision=git["revision"])
+        link, _ = await git_links.linked_source(
+            token_info, git["repo_url"], revision=git["revision"], provenance_repository_id=git["repository_id"]
+        )
     except HTTPException as exc:
         if exc.status_code not in (403, 404, 503):
             raise

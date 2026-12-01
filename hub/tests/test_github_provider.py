@@ -1,8 +1,11 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
+from threading import Event, current_thread
 from urllib.parse import parse_qs
 
 import pytest
 
+from palimpsest_hub.services import github_provider
 from palimpsest_hub.services.git_provider_auth import CONTENTS_READ_ONLY, ProviderAccess
 from palimpsest_hub.services.github_provider import (
     VERIFICATION_URL,
@@ -157,3 +160,48 @@ async def test_default_transport_configuration_refuses_redirects_without_exposin
     monkeypatch.setattr(provider._pool, "request", request)
     with pytest.raises(ProviderError):
         await provider.user_id(TOKEN)
+
+
+async def test_cancelled_provider_call_holds_process_slot_until_worker_exits(monkeypatch):
+    monkeypatch.setattr(github_provider, "_provider_slots", asyncio.Semaphore(1))
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    threads = []
+    submitted = []
+    submit = github_provider._provider_executor.submit
+
+    def record(*args, **kwargs):
+        submitted.append(True)
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(github_provider._provider_executor, "submit", record)
+
+    def blocked(*_):
+        threads.append(current_thread().name)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=2)
+        return {"id": 1}
+
+    def available(*_):
+        threads.append(current_thread().name)
+        return {"id": 2}
+
+    first = GitHubAppProvider("IvSynthetic", 7, blocked)
+    second = GitHubAppProvider("IvSynthetic", 7, available)
+    task = asyncio.create_task(first.user_id(TOKEN))
+    queued = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        queued = asyncio.create_task(second.user_id(TOKEN))
+        await asyncio.sleep(0)
+        assert not queued.done() and len(submitted) == 1
+    finally:
+        release.set()
+        if queued is not None:
+            assert await asyncio.wait_for(queued, timeout=1) == 2
+        await asyncio.gather(task, return_exceptions=True)
+    assert len(threads) == 2 and all(name.startswith("github-provider") for name in threads)
