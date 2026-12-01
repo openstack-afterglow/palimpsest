@@ -24,6 +24,13 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## Goal iteration 27: Linux host verification on pieroot-server — 2026-12-01 (Goal 83/110)
+
+- **What ran (herdr `hc exec --on` / ssh, no sudo, no ACL change):** M54-03 real build (registered lane, real build-worker container, BuildKit `COPY`/`RUN`; context `sha256:5668bc13…`, image `f02f42c6-…`, manifest `sha256:8eced2a7…`) — rechecked in `spec.md`; M53-04 execution evidence on native amd64 KVM (archive `f154622e…` printed `GOARCH=amd64`, guest `uname -m` x86_64, QEMU `-accel kvm`) — M53-04 stays open because it includes the GATE. Reports: `pieroot-server:/home/pieroot/plm-goal-20261201/scratch-m53/REPORT2.md`, `scratch-m54/REPORT.md`, `REPORT2.md`.
+- **Linux-native test results:** see `spec.md` Iteration 27. One pre-existing Linux failure in `tests/unit/test_vz_commit.py` (source and test unchanged since `deaf4f2`, M3 commit-path file, not modified). Kolla contract tests pass (57) when the venv `bin` is on PATH. A broad `pytest tests` run on the server was aborted after many fixture errors; it is not evidence.
+- **Cleanup:** temporary local worktrees and merged branches removed (leftover diffs saved under `~/.cache/plm-worktrees/_leftover-patches-20261201/`); server repo clone, venvs and bundle removed; no docker/libvirt resources from this work remain; the server's own services and pre-existing libvirt domains were untouched. The two usage-limited remote omp agents were killed and removed.
+- **Pending:** same as Iteration 26 minus M54-03; M53-04 needs GATE; M54-04 needs a VM reproduction path (published Hub layers lack the OCI source closure that `plm run` needs; the Nova path needs a deployed Hub).
+
 ## Goal iterations 25–26: M5.1–M5.5 integrated and locally verified — 2026-12-01 (Goal 82/110)
 
 - **Branch and SHAs:** `docs/goal-resume-20261123-r2` (pushed). Integrated branches: `feat/m53-publish` `dd73fa9`, `feat/m54-git-source` `4033e65`, `feat/m51-registration` `0be558c` + `feat/m51-smoke-fixes` `593d624`, `feat/m55-composition` `33ccf86`, `feat/m52-devcontainer-impl` `9968345`, `fix/merge-image-jobs` `b462689` (test only), and `origin/dev` `3635274` (#143 Kolla preconditions, version 0.3.33) at merge `ee5c3f0`. PR #140 text: `design/m52-devcontainer` `4a046d4` (independent review fixes applied; not re-reviewed).
