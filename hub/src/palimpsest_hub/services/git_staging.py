@@ -2,21 +2,21 @@
 
 Order of effects, each gated by the previous one:
 1. an empty operator allow-list refuses before any DNS or network work (`GitStagingUnavailable`);
-2. a set `credential_ref` is refused: private-Git credentials are not implemented yet, and
-   silently fetching anonymously would build something other than what was asked for;
+2. any caller-supplied `credential_ref` is refused; only linked admission can
+   pass a verified user's credential separately;
 3. `git_source.validate` admits the request (https, allow-listed host, every resolved address
    public) and pins the first address;
 4. `git_source.fetch` checks out exactly the pinned commit into a scratch directory under the
    store root, with redirects off and the address pinned, then bounds the tree;
 5. the build context is `context_subdir` of the checkout: it must be a real directory inside the
-   checkout, and `dockerfile_path` must be a regular file inside that context (otherwise the blob
-   could not build it); the context's own `.dockerignore` applies;
-6. the deterministic tar is promoted through `store.promote_file`, which verifies the digest and
-   enforces `max_context_bytes`;
+   checkout, and `dockerfile_path` must be a regular file in the checkout (sent
+   inline to the worker); the context's own `.dockerignore` applies;
+6. inspect the deterministic tar under `max_context_bytes` before the caller
+   publishes it under its CAS lock;
 7. the scratch directory is removed on every path, success or failure.
 
-The blob is not attached to any project or build row here. Ownership is decided by the route
-that will expose this (M4-05), so this module never leaves an unowned row behind.
+The admission path owns durable reference registration. Anonymous Git admission
+passes its registration callback to keep publication and registration under one lock.
 """
 
 from __future__ import annotations
@@ -26,14 +26,15 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from palimpsest_hub.services import git_source
 from palimpsest_hub.services.git_context import ContextError, ContextTooLarge, write_context_tar
 from palimpsest_hub.services.git_source import GitBuildRequest, GitSourceError, default_resolver
-from palimpsest_hub.services.hub_store import LocalPathBlobStore
+from palimpsest_hub.services.hub_store import FinalizedBlob, LocalPathBlobStore
 from palimpsest_hub.services.worker_leases import run_blocking
 
 STALE_SCRATCH_SECONDS = 3600.0
@@ -54,6 +55,13 @@ class StagedGitContext:
     revision: str
     host: str
     dockerfile_text: str  # the Dockerfile body, sent inline to the image job
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedGitContext:
+    source: Path
+    verified: FinalizedBlob
+    context: StagedGitContext
 
 
 def sweep_stale_scratch(uploads_dir: Path, *, now: float, max_age: float = STALE_SCRATCH_SECONDS) -> int:
@@ -141,6 +149,54 @@ def _pack(context: Path, out: Path, max_members: int, max_expanded_bytes: int) -
     return digest, entries
 
 
+@asynccontextmanager
+async def prepare_git_context(
+    request: GitBuildRequest,
+    *,
+    allowed_hosts: Iterable[str],
+    store: LocalPathBlobStore,
+    max_context_bytes: int,
+    max_members: int = DEFAULT_MAX_MEMBERS,
+    max_expanded_bytes: int = DEFAULT_MAX_EXPANDED_BYTES,
+    resolver: Callable[[str, int], list[str]] = default_resolver,
+    runner=None,
+    github_user_token: str | None = None,
+):
+    hosts = tuple(allowed_hosts)
+    if not hosts:
+        raise GitStagingUnavailable("git staging has no allow-listed hosts")
+    if request.credential_ref is not None:
+        raise GitSourceError("credential", "caller-supplied credential_ref is not accepted")
+    run = subprocess.run if runner is None else runner  # looked up at call time, not import time
+    pinned = await run_blocking(git_source.validate, request, hosts, resolver=resolver)
+    await run_blocking(lambda: store.uploads_dir.mkdir(parents=True, exist_ok=True))
+    await run_blocking(sweep_stale_scratch, store.uploads_dir, now=time.time())
+    scratch = Path(await run_blocking(tempfile.mkdtemp, prefix="gitctx-", dir=store.uploads_dir))
+    try:
+        checkout = scratch / "src"
+        kwargs = {"github_user_token": github_user_token} if github_user_token is not None else {}
+        await run_blocking(git_source.fetch, pinned, checkout, runner=run, **kwargs)
+        context = await run_blocking(_real_dir_inside, checkout, request.context_subdir)
+        await run_blocking(_check_dockerfile, checkout, request.dockerfile_path)
+        dockerfile_text = await run_blocking(_read_dockerfile, checkout, request.dockerfile_path)
+        tar_path = scratch / "context.tar"
+        digest, entries = await run_blocking(_pack, context, tar_path, max_members, max_expanded_bytes)
+        finalized = await run_blocking(store.inspect_file, tar_path, max_bytes=max_context_bytes)
+        if finalized.blob_digest != f"sha256:{digest}":
+            raise GitSourceError("digest", "staged blob digest does not match the packed context")
+        context = StagedGitContext(
+            blob_digest=finalized.blob_digest,
+            size_bytes=finalized.size_bytes,
+            entries=entries,
+            revision=pinned.revision,
+            host=pinned.host,
+            dockerfile_text=dockerfile_text,
+        )
+        yield PreparedGitContext(tar_path, finalized, context)
+    finally:
+        await run_blocking(shutil.rmtree, scratch, True)
+
+
 async def stage_git_context(
     request: GitBuildRequest,
     *,
@@ -151,35 +207,24 @@ async def stage_git_context(
     max_expanded_bytes: int = DEFAULT_MAX_EXPANDED_BYTES,
     resolver: Callable[[str, int], list[str]] = default_resolver,
     runner=None,
+    register: Callable[[StagedGitContext, bool], Awaitable[None]] | None = None,
 ) -> StagedGitContext:
-    hosts = tuple(allowed_hosts)
-    if not hosts:
-        raise GitStagingUnavailable("git staging has no allow-listed hosts")
-    if request.credential_ref is not None:
-        raise GitSourceError("credential", "credential_ref is not supported yet; refusing to fetch anonymously")
-    run = subprocess.run if runner is None else runner  # looked up at call time, not import time
-    pinned = await run_blocking(git_source.validate, request, hosts, resolver=resolver)
-    await run_blocking(lambda: store.uploads_dir.mkdir(parents=True, exist_ok=True))
-    await run_blocking(sweep_stale_scratch, store.uploads_dir, now=time.time())
-    scratch = Path(await run_blocking(tempfile.mkdtemp, prefix="gitctx-", dir=store.uploads_dir))
-    try:
-        checkout = scratch / "src"
-        await run_blocking(git_source.fetch, pinned, checkout, runner=run)
-        context = await run_blocking(_real_dir_inside, checkout, request.context_subdir)
-        await run_blocking(_check_dockerfile, checkout, request.dockerfile_path)
-        dockerfile_text = await run_blocking(_read_dockerfile, checkout, request.dockerfile_path)
-        tar_path = scratch / "context.tar"
-        digest, entries = await run_blocking(_pack, context, tar_path, max_members, max_expanded_bytes)
-        finalized = await run_blocking(store.promote_file, tar_path, max_bytes=max_context_bytes)
-        if finalized.blob_digest != f"sha256:{digest}":
-            raise GitSourceError("digest", "staged blob digest does not match the packed context")
-        return StagedGitContext(
-            blob_digest=finalized.blob_digest,
-            size_bytes=finalized.size_bytes,
-            entries=entries,
-            revision=pinned.revision,
-            host=pinned.host,
-            dockerfile_text=dockerfile_text,
-        )
-    finally:
-        await run_blocking(shutil.rmtree, scratch, True)
+    from palimpsest_hub.api.hub import _locked_blob
+
+    async with (
+        prepare_git_context(
+            request,
+            allowed_hosts=allowed_hosts,
+            store=store,
+            max_context_bytes=max_context_bytes,
+            max_members=max_members,
+            max_expanded_bytes=max_expanded_bytes,
+            resolver=resolver,
+            runner=runner,
+        ) as prepared,
+        _locked_blob(store, prepared.context.blob_digest),
+    ):
+        created = await run_blocking(store.publish_verified, prepared.source, prepared.verified)
+        if register is not None:
+            await register(prepared.context, created)
+        return prepared.context

@@ -17,7 +17,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 # Keep the complete destination metadata available to offline migration callers.
-from palimpsest_hub import image_key_models, image_models, instance_models, native_models  # noqa: F401
+from palimpsest_hub import git_models, image_key_models, image_models, instance_models, native_models  # noqa: F401
 from palimpsest_hub.config import validate_keystone_id
 from palimpsest_hub.image_key_models import IMAGE_ACTIONS, MAX_EXPIRY_DAYS
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY
@@ -33,6 +33,8 @@ _TABLES = (
     "palimpsest_hub_builds",
     "palimpsest_worker_claims",
     "palimpsest_hub_build_contexts",
+    "palimpsest_hub_git_links",
+    "palimpsest_hub_git_contexts",
     "palimpsest_hub_image_jobs",
     "palimpsest_hub_publication_payloads",
     "palimpsest_hub_layer_nodes",
@@ -395,6 +397,8 @@ async def migrate(
                         "palimpsest_worker_claims",
                         "palimpsest_image_export_delegations",
                         "palimpsest_hub_build_contexts",
+                        "palimpsest_hub_git_links",
+                        "palimpsest_hub_git_contexts",
                         "palimpsest_hub_image_jobs",
                         "palimpsest_hub_publication_payloads",
                         "palimpsest_hub_layer_nodes",

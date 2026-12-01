@@ -666,6 +666,24 @@ class HubClient:
         """Submit a pinned Git checkout (URL, full commit SHA, Dockerfile and context paths) for a server-side build."""
         return self._json_request("POST", "/git-builds", request)
 
+    def github_device_authorization(self, request_id: str | None = None) -> dict[str, Any]:
+        path = "/git-credentials/device"
+        if request_id is not None:
+            path += "/" + urllib.parse.quote(request_id, safe="") + "/poll"
+        return self._json_request("POST", path)
+
+    def forget_github_credential(self) -> None:
+        self._json_request("DELETE", "/git-credentials")
+
+    def link_github_repository(self, repo_url: str) -> dict[str, Any]:
+        return self._json_request("POST", "/git-repositories", {"repo_url": repo_url})
+
+    def resolve_github_repository(self, repo_url: str) -> dict[str, Any]:
+        return self._json_request("POST", "/git-repositories/resolve", {"repo_url": repo_url})
+
+    def unlink_github_repository(self, link_id: str) -> None:
+        self._json_request("DELETE", "/git-repositories/" + urllib.parse.quote(link_id, safe=""))
+
     def list_image_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return self._json_request("GET", "/image-jobs", query={"limit": limit})
 

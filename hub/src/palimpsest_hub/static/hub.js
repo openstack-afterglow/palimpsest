@@ -186,7 +186,7 @@ async function json(path, options = {}) {
 }
 function bodyOptions(method, body) { return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }; }
 // Other dashboard scripts use the same connection: one token, one cancellation scope.
-Object.assign(window.Hub, { json, bodyOptions, guard, report, connection: () => connectionVersion, identity: () => identity });
+Object.assign(window.Hub, { api, json, bodyOptions, guard, report, connection: () => connectionVersion, identity: () => identity });
 function reportUploadError(version, error, upload = activeUpload) {
   if (version !== connectionVersion) return;
   if (error.status === 404 && upload && activeUpload === upload && error.path === `/uploads/${upload.sessionId}`) {

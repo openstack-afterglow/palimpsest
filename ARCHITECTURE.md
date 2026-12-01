@@ -1,5 +1,19 @@
 # Palimpsest Architecture
 
+## M5.4 project-linked GitHub source
+
+GitHub remains canonical for source writes, clone, deletion, and recovery. Hub `/v1/git-repositories` registers an exact canonical URL and immutable GitHub repository ID in the caller's project. The GitHub account must own the repository to register it. The exact Hub creator can unlink it without mutating GitHub or deleting existing jobs or images. Collaborators use their own GitHub credential and the Hub's existing human `packages:write` permission; an image API key or public image is not Git authority.
+
+`/v1/git-credentials/device` starts a user-authorized GitHub App device grant. The API stores only a bounded device challenge and a short-lived access token, never a refresh token. AES-256-GCM binds ciphertext to the exact Hub user, provider, App, and record type. `SecretStr` supplies the operator-managed key, separate from SQL/CAS. The adapter verifies current access through the caller's intersection with a non-suspended installation for the configured App with Contents:read and implicit Metadata:read. It admits a full SHA only with repository branch/tag reachability evidence, not a bare commit-object lookup that could resolve in a fork. Provider failures or exhausted proof bounds deny access.
+
+`POST /v1/git-builds` with `registered: true` reuses pinned `git_source` and `git_staging`; `credential_ref` remains unavailable. The App credential enters only Git HTTPS fetch via an exact URL-scoped subprocess environment header (not argv, Git config files, the staged archive, or the worker). Git redirects, private addresses and revision mismatches still fail closed. Images are published by the existing isolated job executor. The private job receipt links repository, full commit SHA, Dockerfile/context paths and digest, job ID, and publication ID. Linked Git provenance is absent from public image metadata and job list responses. Job detail rechecks access before returning it.
+
+Managed context registration, quota admission, job, and both durable references are serialized together under the CAS digest and project SQL locks. A registered job cannot reuse another user's context, and ordinary Dockerfile builds cannot borrow managed contexts by digest. The project cap counts distinct managed context digests (10 GiB); the staged archive default is 16 MiB. The Hub maintenance worker uses `git_context_retention` after 30 days from the terminal job. It commits release of job and unused upload references first, rechecks all other CAS references under the digest lock, and collects only eligible bytes. Retry tickets survive an interrupted file deletion. Released input bytes are not a backup; the GitHub author can restore a ref and the Hub user can submit a new build. Expiry preserves provenance and published image payloads.
+
+Anonymous Git admission also holds the digest lock from publication through durable registration. The linked-context expiry worker cannot collect shared bytes in an anonymous build's admission gap.
+
+Offline bootstrap adds the Git links, managed contexts, and encrypted credentials tables. Data migration copies links and managed contexts with the existing job/ref tables, not credential ciphertext. Users reconnect after a data migration or key rotation. This is a source contract, not live verification; the historical M4 assessment below does not describe this linked lane.
+
 ## M4 CPU slices: access preflight, Git source admission, session lifecycle — 2026-11-09 source
 
 Source-reviewed by the author only; test-passed on hosted CI and the Hub scrubbed-environment suite, not released, deployed or live-verified.
@@ -3068,6 +3082,15 @@ still allow deliberate root selection. The Hub's package version stores the
 verified platform list; the mutable tag still has one CAS target, not a
 per-platform mapping. These changes do not affect runtime backend gates,
 package SQL/schema or the original archive bytes.
+
+2026-12-01 M5.4 source review: the linked GitHub lane adds an encrypted user
+credential store, private project links, and managed context registrations.
+Provider ACL and SHA reachability are checked at admission and receipt read;
+the isolated worker receives only the previously authorized immutable snapshot.
+The hourly maintenance role releases managed references under the same CAS lock
+used by admission. Existing anonymous Git and manually uploaded context policy
+is unchanged. Scope and offline fixture receipts are in the development
+handoff. No architecture stamp, deployed Hub, or real GitHub/VM proof ran.
 
 2026-11-18 release0.3.32 preparation review: checked matching client/Hub
 manifests and module versions, the exact Hub client dependency, native-generated

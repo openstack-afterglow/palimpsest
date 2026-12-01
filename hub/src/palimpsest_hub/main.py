@@ -27,6 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from palimpsest_hub.api.builds import router as build_router
 from palimpsest_hub.api.catalog import router as catalog_router
+from palimpsest_hub.api.git_links import router as git_router
 from palimpsest_hub.api.hub import configure_blocking_operations
 from palimpsest_hub.api.hub import router as hub_router
 from palimpsest_hub.api.image_admin import router as image_admin_router
@@ -120,6 +121,7 @@ app.include_router(package_router, prefix="/v1", tags=["packages"])
 app.include_router(policy_router, prefix="/v1")
 app.include_router(catalog_router, prefix="/v1")
 app.include_router(image_job_router, prefix="/v1", tags=["image-jobs"])
+app.include_router(git_router, prefix="/v1", tags=["git"])
 app.include_router(instance_router, prefix="/v1", tags=["instances"])
 app.include_router(published_image_router, prefix="/v1", tags=["published-images"])
 app.include_router(native_instance_router, prefix="/v1", tags=["native-instances"])
@@ -139,6 +141,8 @@ def _execution_path(request: Request) -> bool:
         "/v1/registry-imports",
         "/v1/dockerfile-builds",
         "/v1/git-builds",
+        "/v1/git-repositories",
+        "/v1/git-credentials",
         "/v1/image-jobs",
         "/v1/image-worker",
         "/v1/instances",

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import os
 import subprocess
 import tarfile
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +25,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from palimpsest_hub.api import builds, hub, image_jobs, published_images
+from palimpsest_hub.api import git_links as git_api
+from palimpsest_hub.git_models import GitContext, GitCredential
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob
 from palimpsest_hub.models import (
     Base,
@@ -31,11 +35,22 @@ from palimpsest_hub.models import (
     RuntimeBlobReference,
 )
 from palimpsest_hub.rate_limit import limiter
-from palimpsest_hub.services import git_source
+from palimpsest_hub.services import git_credentials, git_links, git_source, instances
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services import published_images as publications
 from palimpsest_hub.services.blob_references import blob_referenced
 from palimpsest_hub.services.digest import compute_config_digest
+from palimpsest_hub.services.git_context_expiry import run_git_context_expiry
+from palimpsest_hub.services.git_context_retention import CONTEXT_RETENTION, PROJECT_RETAINED_CONTEXT_BYTES
+from palimpsest_hub.services.git_credentials import SqlGitCredentials
+from palimpsest_hub.services.git_provider_auth import (
+    CONTENTS_READ_ONLY,
+    GITHUB_APP_USER_TOKEN,
+    GITHUB_PROVIDER,
+    ProviderAccess,
+    ProviderToken,
+)
+from palimpsest_hub.services.github_provider import DeviceChallenge, PendingAuthorization, ProviderRepository
 from palimpsest_hub.services.hub_store import HubStoreError, LocalPathBlobStore
 
 KEY = "disposable-image-worker-key-01234567890123456789"
@@ -79,14 +94,18 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_max_context_expanded_bytes=256 * 1024 * 1024,
         palimpsest_hub_max_context_members=10000,
         palimpsest_hub_git_allowed_hosts=(),
+        palimpsest_hub_github_app_id=0,
+        palimpsest_hub_github_client_id="",
+        palimpsest_hub_git_secret_key=SecretStr(""),
     )
     monkeypatch.setattr(limiter, "enabled", False)
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
     monkeypatch.setattr(hub, "get_blob_store", lambda: store)
-    for module in (hub, builds, image_jobs, service, publications, published_images):
+    for module in (hub, builds, git_links, image_jobs, service, publications, published_images):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
     app = FastAPI()
     app.include_router(image_jobs.router, prefix="/v1")
+    app.include_router(git_api.router, prefix="/v1")
     app.include_router(published_images.router, prefix="/v1")
     app.include_router(hub.router, prefix="/v1")
 
@@ -2380,3 +2399,397 @@ async def test_a_git_build_job_reads_back_the_commit_it_was_built_from(images, m
         "context_subdir": ".",
         "dockerfile_path": "Dockerfile",
     }
+
+
+_LINKED_URL = "https://github.com/owner/source"
+_FAKE_TOKEN = "synthetic-github-user-token-for-tests"
+_DEVICE_CODE = "synthetic-device-code-for-tests"
+_LINK_API = "/v1/git-repositories"
+
+
+class FakeGitHub:
+    """Canonical provider state, independent of Hub projects, images and CAS."""
+
+    def __init__(self):
+        self.repo_id = 17
+        self.allowed = {_FAKE_TOKEN}
+        self.owner = 9
+        self.identities = {_FAKE_TOKEN: self.owner, "collaborator-fixture": 55}
+        self.commits = {}
+        self.calls = []
+        self.fetches = []
+        self.interval = 0
+
+    async def start_device(self):
+        return DeviceChallenge(_DEVICE_CODE, "ABCD-EFGH", 900, self.interval)
+
+    async def poll_device(self, device_code, now):
+        assert device_code == _DEVICE_CODE
+        return ProviderToken(_FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, now + timedelta(hours=1))
+
+    async def repository(self, owner, repo, token):
+        self.calls.append(("repo", owner, repo, token))
+        if token not in self.allowed or owner != "owner" or repo != "source" or self.repo_id is None:
+            return None
+        return ProviderRepository(self.repo_id, self.owner, f"{owner}/{repo}")
+
+    async def user_id(self, token):
+        return self.identities.get(token)
+
+    async def check_commit_read(self, *, owner, repo, commit_sha, token):
+        self.calls.append(("commit", owner, repo, commit_sha, token))
+        return ProviderAccess.ALLOW if commit_sha in self.commits else ProviderAccess.DENY
+
+    def push(self, revision, text):
+        self.commits[revision] = {"Dockerfile": "FROM scratch\nCOPY src.txt /src.txt\n", "src.txt": text}
+
+    def git(self, args, cwd=None, env=None, **_):
+        self.fetches.append(args)
+        if "fetch" in args:
+            assert args[-2] == _LINKED_URL + ".git"
+            assert env["GIT_CONFIG_KEY_0"] == f"http.{_LINKED_URL}.git.extraHeader"
+            scheme, encoded = env["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: ").split(" ", 1)
+            assert scheme == "Basic"
+            authenticated = base64.b64decode(encoded).decode().removeprefix("x-access-token:")
+            assert authenticated in self.allowed
+            assert all(authenticated not in arg for arg in args)
+            self.checked_out = args[-1]
+        else:
+            assert "GIT_CONFIG_COUNT" not in env and "GIT_CONFIG_VALUE_0" not in env
+        if args[1] == "init":
+            (cwd / ".git").mkdir()
+        if args[1] == "checkout":
+            for name, text in self.commits[self.checked_out].items():
+                (cwd / name).write_text(text)
+        return subprocess.CompletedProcess(args, 0, self.checked_out + "\n" if args[1] == "rev-parse" else "", "")
+
+
+@pytest.fixture
+def github(images, monkeypatch):
+    images.settings.palimpsest_hub_git_allowed_hosts = ("github.com",)
+    images.settings.palimpsest_hub_github_app_id = 11
+    images.settings.palimpsest_hub_github_client_id = "IvSyntheticOnly"
+    images.settings.palimpsest_hub_git_secret_key = SecretStr("b2" * 32)
+    provider = FakeGitHub()
+    monkeypatch.setattr(git_links, "github_provider", lambda *_: provider)
+    monkeypatch.setattr(git_source.subprocess, "run", provider.git)
+    public_dns(monkeypatch)
+    return provider
+
+
+async def connect_git(images):
+    route = "/v1/git-credentials/device"
+    start = await images.client.post(route, headers=HUMAN)
+    assert start.status_code == 200, start.text
+    assert start.json()["verification_url"] == "https://github.com/login/device"
+    assert _DEVICE_CODE not in start.text
+    poll = f"{route}/{start.json()['request_id']}/poll"
+    assert (await images.client.post(poll, headers={**HUMAN, "X-User": "other"})).status_code == 404
+    connected = await images.client.post(poll, headers=HUMAN)
+    assert connected.status_code == 200, connected.text
+    assert connected.json()["status"] == "connected" and _FAKE_TOKEN not in connected.text
+    assert (await images.client.post(poll, headers=HUMAN)).status_code == 404
+
+
+async def link_git(images, *, headers=HUMAN, url=_LINKED_URL):
+    return await images.client.post(_LINK_API, headers=headers, json={"repo_url": url})
+
+
+async def build_linked_git(images, *, headers=HUMAN, **overrides):
+    body = git_body(registered=True, repo_url=_LINKED_URL)
+    body.update(overrides)
+    return await images.client.post("/v1/git-builds", headers=headers, json=body)
+
+
+async def test_linked_git_config_defaults_to_disabled(images):
+    assert (await images.client.post("/v1/git-credentials/device", headers=HUMAN)).status_code == 503
+    assert (await link_git(images)).status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("client_id", "expected"),
+    [("Iv1.8df72ad9560c774c", 200), ("Iv23synthetic", 200), ("Iv1/bad", 503), (".Iv1bad", 503)],
+)
+async def test_linked_git_client_id_accepts_current_and_legacy_forms(images, github, client_id, expected):
+    images.settings.palimpsest_hub_github_client_id = client_id
+    response = await images.client.post("/v1/git-credentials/device", headers=HUMAN)
+    assert response.status_code == expected
+
+
+async def test_linked_git_device_checks_respect_poll_and_expiry_bounds(images, github, monkeypatch):
+    instant = datetime(2026, 12, 1, tzinfo=UTC)
+    calls = []
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(git_credentials, "datetime", FrozenDateTime)
+    actual_poll = github.poll_device
+    github.interval = 5
+
+    async def poll(code, now):
+        calls.append(now)
+        if len(calls) == 1:
+            return PendingAuthorization(slow_down=True)
+        return await actual_poll(code, now)
+
+    monkeypatch.setattr(github, "poll_device", poll)
+    route = "/v1/git-credentials/device"
+    first = (await images.client.post(route, headers=HUMAN)).json()
+    poll_path = f"{route}/{first['request_id']}/poll"
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 5}
+    assert not calls
+    instant += timedelta(seconds=5)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 10}
+    instant += timedelta(seconds=9)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 1}
+    assert len(calls) == 1
+    instant += timedelta(seconds=1)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json()["status"] == "connected"
+    second = (await images.client.post(route, headers=HUMAN)).json()
+    instant += timedelta(seconds=second["expires_in"])
+    poll_path = f"{route}/{second['request_id']}/poll"
+    assert (await images.client.post(poll_path, headers=HUMAN)).status_code == 404
+    assert len(calls) == 2
+
+
+async def test_linked_git_device_ciphertext_is_bound_to_subject_and_app(images, github):
+    assert (await images.client.post("/v1/git-credentials/device")).status_code == 403
+    await connect_git(images)
+    credentials, _ = git_links.services()
+    async with images.factory() as session:
+        row = await session.get(GitCredential, ("caller", GITHUB_PROVIDER))
+        ciphertext = row.token
+        assert _FAKE_TOKEN.encode() not in ciphertext and row.device is None
+        session.add(GitCredential(user_id="other", provider=GITHUB_PROVIDER, token=ciphertext))
+        await session.commit()
+    assert await credentials.get(user_id="other", provider=GITHUB_PROVIDER) is None
+    other_app = SqlGitCredentials(images.factory, bytes.fromhex("b2" * 32), 12)
+    assert await other_app.get(user_id="caller", provider=GITHUB_PROVIDER) is None
+    assert (await images.client.delete("/v1/git-credentials", headers=HUMAN)).status_code == 204
+    assert await credentials.get(user_id="caller", provider=GITHUB_PROVIDER) is None
+    assert (await link_git(images)).status_code == 403
+
+
+async def test_linked_git_authorization_matrix(images, github):
+    github.push(GIT_SHA, "selected commit")
+    assert (await link_git(images)).status_code == 403
+    await connect_git(images)
+    linked = await link_git(images, url="https://github.com/Owner/Source")
+    assert linked.status_code == 201 and linked.json()["repo_url"] == _LINKED_URL
+    collaborator = {**HUMAN, "X-User": "collaborator"}
+    credentials, _ = git_links.services()
+    collaborator_token = "collaborator-fixture"
+    await credentials.put(
+        user_id="collaborator",
+        provider=GITHUB_PROVIDER,
+        token=ProviderToken(
+            collaborator_token, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, datetime.now(UTC) + timedelta(hours=1)
+        ),
+    )
+    github.allowed.add(collaborator_token)
+    assert (await link_git(images, headers=collaborator)).status_code == 403
+    allowed = await images.client.post(_LINK_API + "/resolve", headers=collaborator, json={"repo_url": _LINKED_URL})
+    assert allowed.status_code == 200 and allowed.json()["clone_url"] == _LINKED_URL + ".git"
+    calls = len(github.calls)
+    assert (await build_linked_git(images, headers={})).status_code == 403
+    assert (await build_linked_git(images, headers={**HUMAN, "X-Project": "beta"})).status_code == 404
+    assert (await build_linked_git(images, repo_url=_LINKED_URL + "-wrong")).status_code == 404
+    assert (await build_linked_git(images, revision="main")).status_code == 422
+    assert (await build_linked_git(images, credential_ref="not-a-secret")).status_code == 422
+    assert len(github.calls) == calls
+    assert (await build_linked_git(images, revision="f" * 40)).status_code == 403
+    github.repo_id += 1
+    assert (await build_linked_git(images)).status_code == 403
+    github.repo_id -= 1
+    await credentials.put(
+        user_id="caller",
+        provider=GITHUB_PROVIDER,
+        token=ProviderToken(
+            _FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, datetime.now(UTC) - timedelta(seconds=1)
+        ),
+    )
+    calls = len(github.calls)
+    assert (await build_linked_git(images)).status_code == 403
+    assert len(github.calls) == calls and not github.fetches
+    assert (await build_linked_git(images, headers=collaborator)).status_code == 202
+
+
+async def test_linked_git_push_build_publication_and_provider_owned_recovery(images, github):
+    await connect_git(images)
+    link = (await link_git(images)).json()
+    github.push(GIT_SHA, "first pinned version")
+    github.push("b" * 40, "newer version not selected")
+    request_id = str(uuid4())
+    submitted = await build_linked_git(images, request_id=request_id, visibility="public")
+    assert submitted.status_code == 202, submitted.text
+    receipt = submitted.json()
+    git = receipt["git"]
+    assert git["revision"] == GIT_SHA and git["repo_url"] == _LINKED_URL
+    assert all(secret not in submitted.text for secret in (_FAKE_TOKEN, _DEVICE_CODE))
+    job, worker = await claim(images)
+    assert job["request"]["dockerfile"] == github.commits[GIT_SHA]["Dockerfile"]
+    assert "git" not in job["request"] and _FAKE_TOKEN not in repr(job)
+    context = await images.client.get(path(job) + "/inputs/" + git["context_digest"], headers=worker)
+    assert context.status_code == 200
+    with tarfile.open(fileobj=io.BytesIO(context.content), mode="r") as archive:
+        assert archive.extractfile("src.txt").read() == b"first pinned version"
+    layer = b"hsqs-fake-build-output"
+    assert (await stage(images, job, worker, layer)).status_code == 200
+    output = descriptor(layer)
+    output["manifest"]["source"]["kind"] = "local"
+    completed = await images.client.post(path(job) + "/complete", headers=worker, json=output)
+    assert completed.status_code == 200, completed.text
+    job_url = f"/v1/image-jobs/{job['id']}"
+    read_back = (await images.client.get(job_url, headers=HUMAN)).json()
+    assert read_back["git"] == git and read_back["published_image_id"] == job["id"]
+    public_image = await images.client.get(
+        f"/v1/published-images/{job['id']}", headers={**HUMAN, "X-Project": "beta", "X-User": "other"}
+    )
+    assert public_image.status_code == 200 and _LINKED_URL not in public_image.text and GIT_SHA not in public_image.text
+    assert (await images.client.post(_LINK_API + "/resolve", json={"repo_url": _LINKED_URL})).status_code == 403
+    assert (
+        await images.client.delete(f"{_LINK_API}/{link['id']}", headers={**HUMAN, "X-User": "other"})
+    ).status_code == 404
+    assert (await images.client.delete(f"{_LINK_API}/{link['id']}", headers=HUMAN)).status_code == 204
+    assert GIT_SHA in github.commits  # Unlink cannot delete the provider's source.
+    assert (await images.client.get(job_url, headers=HUMAN)).json()["git"] is None
+    saved = github.commits.pop(GIT_SHA)  # Provider-only delete and recovery.
+    assert (await link_git(images)).status_code == 201
+    assert (await build_linked_git(images, request_id=request_id, visibility="public")).status_code == 403
+    # A new VM's input snapshot uses the sealed publication, not source access.
+    async with images.factory() as session:
+        vm_request = {"image_job_id": job["id"], "layer_digests": [digest(layer)], "command": []}
+        actor = {"project_id": "alpha", "user_id": "caller"}
+        vm_input = await instances.snapshot(session, vm_request, actor, images.store)
+        assert vm_input["published_image_id"] == job["id"]
+        assert vm_input["published_manifest_digest"] == public_image.json()["manifest_digest"]
+        assert vm_input["runtime"] == output["runtime"]
+        assert vm_input["layers"] == [{"digest": digest(layer), "size_bytes": len(layer)}]
+        with pytest.raises(HTTPException) as denied:
+            await instances.snapshot(session, vm_request, {**actor, "user_id": "other"}, images.store)
+        assert denied.value.status_code == 404
+    github.commits[GIT_SHA] = saved
+    assert (await images.client.get(job_url, headers=HUMAN)).json()["git"] == git
+    assert (await build_linked_git(images, request_id=request_id, visibility="public")).json()["id"] == job["id"]
+    assert [args[1] for args in github.fetches].count("checkout") == 1
+
+
+async def test_linked_git_context_quota_is_atomic_and_deduplicates_project_digest(images, github):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "one")
+    github.push("b" * 40, "two")
+    a = await build_linked_git(images)
+    assert a.status_code == 202, a.text
+    same = await build_linked_git(images)
+    assert same.status_code == 202, same.text
+    context_digest = a.json()["git"]["context_digest"]
+    assert same.json()["git"]["context_digest"] == context_digest
+    async with images.factory() as session:
+        session.add(
+            GitContext(
+                id=str(uuid4()),
+                project_id="alpha",
+                created_by="someone",
+                digest="sha256:" + "e" * 64,
+                size_bytes=PROJECT_RETAINED_CONTEXT_BYTES - images.store.size(context_digest),
+            )
+        )
+        await session.commit()
+    before = set(images.store.blobs_dir.rglob("*"))
+    assert (await build_linked_git(images, revision="b" * 40)).status_code == 413
+    assert set(images.store.blobs_dir.rglob("*")) == before
+    async with images.factory() as session:
+        assert len((await session.scalars(select(PalimpsestHubImageJob))).all()) == 2
+    assert not list(images.store.uploads_dir.glob("gitctx-*"))
+
+
+async def test_anonymous_git_registers_before_expiry_can_remove_shared_blob(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "shared context")
+    response = await build_linked_git(images)
+    assert response.status_code == 202, response.text
+    expired = response.json()
+    context_digest = expired["git"]["context_digest"]
+    instant = datetime.now(UTC)
+    async with images.factory() as session:
+        job = await session.get(PalimpsestHubImageJob, expired["id"])
+        job.status, job.completed_at = "error", instant - CONTEXT_RETENTION
+        await session.commit()
+
+    original_lock = hub._locked_blob
+    expiry_calls = []
+
+    @asynccontextmanager
+    async def expire_at_publish_unlock(store, digest_value):
+        async with original_lock(store, digest_value):
+            yield
+        if digest_value == context_digest and not expiry_calls:
+            expiry_calls.append(digest_value)
+            await run_git_context_expiry(factory=images.factory, store=store, now=instant)
+
+    monkeypatch.setattr(hub, "_locked_blob", expire_at_publish_unlock)
+    monkeypatch.setattr(git_source.subprocess, "run", FakeGit(github.commits[GIT_SHA]))
+    anonymous = await images.client.post("/v1/git-builds", headers=HUMAN, json=git_body())
+    assert expiry_calls == [context_digest]
+    assert anonymous.status_code == 202, anonymous.text
+    assert images.store.exists(context_digest)
+    async with images.factory() as session:
+        assert await session.get(RuntimeBlobReference, ("git-context", expired["id"], context_digest)) is None
+        assert await session.get(RuntimeBlobReference, ("context", context_digest, context_digest)) is not None
+        new_job = await session.get(PalimpsestHubImageJob, anonymous.json()["id"])
+        assert new_job.context_digest == context_digest
+
+
+async def test_linked_git_expiry_releases_refs_preserves_shared_cas_and_retries_delete(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "shared context")
+    expired = (await build_linked_git(images)).json()
+    active = (await build_linked_git(images)).json()
+    digest_value = expired["git"]["context_digest"]
+    instant = datetime.now(UTC)
+    worker = {"factory": images.factory, "store": images.store, "now": instant}
+    async with images.factory() as session:
+        row = await session.get(PalimpsestHubImageJob, expired["id"])
+        row.status, row.completed_at = "error", instant - CONTEXT_RETENTION
+        session.add(RuntimeBlobReference(resource_kind="context", resource_id=digest_value, digest=digest_value))
+        await session.commit()
+    await run_git_context_expiry(**worker)
+    async with images.factory() as session:
+        assert await session.get(GitContext, expired["id"]) is None
+        assert await session.get(RuntimeBlobReference, ("image-job", expired["id"], digest_value)) is None
+        assert await session.get(RuntimeBlobReference, ("git-context", expired["id"], digest_value)) is None
+        assert await session.get(RuntimeBlobReference, ("image-job", active["id"], digest_value)) is not None
+        active_job = await session.get(PalimpsestHubImageJob, active["id"])
+        active_job.status, active_job.completed_at = "error", instant - CONTEXT_RETENTION + timedelta(seconds=1)
+        await session.commit()
+    assert images.store.exists(digest_value)
+    await run_git_context_expiry(**worker)
+    instant += timedelta(seconds=1)
+    worker["now"] = instant
+    await run_git_context_expiry(**worker)
+    assert images.store.exists(digest_value)
+    async with images.factory() as session:
+        assert (await session.get(GitContext, active["id"])).released_at is not None
+        legacy = await session.get(RuntimeBlobReference, ("context", digest_value, digest_value))
+        await session.delete(legacy)
+        await session.commit()
+    real_delete = images.store.delete
+
+    def fail_delete(_):
+        raise OSError("fixture disk failure")
+
+    monkeypatch.setattr(images.store, "delete", fail_delete)
+    with pytest.raises(OSError, match="fixture disk failure"):
+        await run_git_context_expiry(**worker)
+    monkeypatch.setattr(images.store, "delete", real_delete)
+    await run_git_context_expiry(**worker)
+    assert not images.store.exists(digest_value)
+    async with images.factory() as session:
+        assert await session.get(GitContext, active["id"]) is None
+        assert (await session.get(PalimpsestHubImageJob, expired["id"])).context_digest == digest_value

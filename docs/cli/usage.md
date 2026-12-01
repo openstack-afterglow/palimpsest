@@ -46,6 +46,23 @@ palimpsest image import ./ubuntu.qcow2 --disk-format qcow2 --arch x86_64 --os-va
 palimpsest image push ./ubuntu.qcow2 --name ubuntu-dev --arch x86_64 --publish
 ```
 
+### Build a linked GitHub commit
+
+Use your regular GitHub access to push a commit to a branch or tag. In the Hub's project, connect your GitHub account with `palimpsest image git-connect`; enter the returned `user_code` at the returned GitHub verification URL. Then run `palimpsest image git-connect --request-id "$DEVICE_REQUEST_ID"`. Wait the returned interval if approval is pending. No token belongs in argv, a URL, a Dockerfile, or build arguments.
+
+```sh
+palimpsest image git-link https://github.com/owner/repository
+palimpsest image git-resolve https://github.com/owner/repository
+palimpsest image git-build --registered --repo-url https://github.com/owner/repository \
+  --revision "$FULL_COMMIT_SHA" --request-id "$REQUEST_UUID" \
+  --name example --os-family alpine --os-version 3
+palimpsest image git-job "$JOB_ID"
+```
+
+Only the GitHub repository owner can link it. A Hub project writer with matching current GitHub access can resolve or build it. `git-resolve` returns the GitHub clone URL; clone with your own GitHub identity. Use the same explicit UUID to reconcile an unchanged build request. Even replay requires current source access. `git-job` displays private Git provenance only while both approvals still hold. `--visibility` affects only the image: publish publicly only if its output files are safe to share.
+
+The dashboard offers authorization, linking, build submission, and private provenance under **Build a playbook** and **Linked GitHub source**. Select the linked repository, enter the full SHA, and explicitly submit. Select **Show Git provenance** on the resulting job. Unlinking is CLI-only: `palimpsest image git-unlink "$LINK_ID"` removes the caller's project link but does not touch source or images. `git-disconnect` forgets the Hub's stored credential; revoke the App authorization in GitHub to invalidate the GitHub grant itself.
+
 `layer pack DIRECTORY --tag TAG` produces a local SquashFS layer with the fixed zstd recipe. `layer push VALUE` accepts a local tag/digest and optionally supplies Hub chain metadata; `--parent`, `--base-image`, and `--ubuntu-base` describe that chain. `layer ls` has the same 1–200 `--limit` restriction. `bundle pull` exports a Hub chain as an OCI image-layout directory and can include its base image. `bundle verify` verifies an extracted bundle directory.
 
 ```sh

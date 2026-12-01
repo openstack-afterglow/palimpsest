@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -78,6 +78,16 @@ def _valid_expiry(token: ProviderToken, now: datetime, max_lifetime: timedelta) 
     return timedelta(0) < remaining <= min(max_lifetime, _MAX_TOKEN_LIFETIME)
 
 
+def repository_parts(repo_url: str) -> tuple[str, str] | None:
+    match = _REPOSITORY_URL.fullmatch(repo_url)
+    if match is None:
+        return None
+    owner, repo = match.groups()
+    if repo in {".", ".."} or repo.lower().endswith(".git"):
+        return None
+    return owner, repo
+
+
 async def authorize_git_read(
     *,
     hub_can_build: bool,
@@ -91,20 +101,51 @@ async def authorize_git_read(
     max_token_lifetime: timedelta = _MAX_TOKEN_LIFETIME,
 ) -> bool:
     """Use a shared I/O timeout in seconds and an expiry cap that callers may only lower."""
+    if not isinstance(commit_sha, str) or not _COMMIT_SHA.fullmatch(commit_sha):
+        return False
+
+    async def check(owner: str, repo: str, token: str) -> bool:
+        return (
+            await provider_client.check_commit_read(owner=owner, repo=repo, commit_sha=commit_sha.lower(), token=token)
+            is ProviderAccess.ALLOW
+        )
+
+    return (
+        await authorized_git_token(
+            hub_can_build=hub_can_build,
+            user_id=user_id,
+            repo_url=repo_url,
+            token_store=token_store,
+            check=check,
+            provider_timeout=provider_timeout,
+            clock=clock,
+            max_token_lifetime=max_token_lifetime,
+        )
+        is not None
+    )
+
+
+async def authorized_git_token(
+    *,
+    hub_can_build: bool,
+    user_id: str,
+    repo_url: str,
+    token_store: EncryptedTokenStore,
+    check: Callable[[str, str, str], Awaitable[bool]],
+    provider_timeout: float,
+    clock: Callable[[], datetime],
+    max_token_lifetime: timedelta = _MAX_TOKEN_LIFETIME,
+) -> ProviderToken | None:
+    """Return only the exact short-lived token that passed both current checks."""
     if hub_can_build is not True or not isinstance(user_id, str) or not user_id.strip():
-        return False
-    if not isinstance(repo_url, str) or not isinstance(commit_sha, str):
-        return False
-    repo_match = _REPOSITORY_URL.fullmatch(repo_url)
-    if repo_match is None or not _COMMIT_SHA.fullmatch(commit_sha):
-        return False
-    owner, repo = repo_match.groups()
-    if repo in {".", ".."} or repo.lower().endswith(".git"):
-        return False
+        return None
+    parts = repository_parts(repo_url) if isinstance(repo_url, str) else None
+    if parts is None:
+        return None
 
     try:
         if not math.isfinite(provider_timeout) or provider_timeout <= 0:
-            return False
+            return None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + provider_timeout
         async with asyncio.timeout_at(deadline):
@@ -118,15 +159,11 @@ async def authorize_git_read(
                 or not _valid_expiry(token, clock(), max_token_lifetime)
                 or loop.time() >= deadline
             ):
-                return False
-            verdict = await provider_client.check_commit_read(
-                owner=owner, repo=repo, commit_sha=commit_sha.lower(), token=token.value
-            )
-        return (
-            verdict is ProviderAccess.ALLOW
-            and _valid_expiry(token, clock(), max_token_lifetime)
-            and loop.time() < deadline
-        )
+                return None
+            allowed = await check(*parts, token.value)
+        if allowed is True and _valid_expiry(token, clock(), max_token_lifetime) and loop.time() < deadline:
+            return token
     except Exception:
         # Dependency failures may contain sensitive data, so expose only denial.
-        return False
+        return None
+    return None

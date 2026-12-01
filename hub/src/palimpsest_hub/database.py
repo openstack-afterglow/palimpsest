@@ -203,6 +203,7 @@ async def create_schema() -> None:
         raise RuntimeError("database is not initialized")
     # Register the independent image-job and instance ledgers before cold bootstrap.
     from palimpsest_hub import (  # noqa: F401
+        git_models,
         image_key_models,
         image_models,
         instance_lifecycle_models,
