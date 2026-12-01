@@ -343,9 +343,7 @@ def test_identical_plain_directories_merge_without_acknowledgement(count):
     assert not report.findings
 
 
-@pytest.mark.parametrize(
-    "change", [{"mode": 0o700}, {"uid": 1001}, {"gid": 101}, {"xattrs": _digest(101)}, {"xattrs": None}]
-)
+@pytest.mark.parametrize("change", [{"mode": 0o700}, {"uid": 1001}, {"gid": 101}, {"xattrs": _digest(101)}])
 def test_plain_directories_compare_against_the_topmost_attributes(change):
     original = Entry("opt/python", "dir", mode=0o755, uid=1000, gid=100, xattrs=_digest(100))
     changed = replace(original, **change)
@@ -359,8 +357,15 @@ def test_plain_directories_compare_against_the_topmost_attributes(change):
     assert reverted.findings[1].related_layer == middle.digest
 
 
+def test_directories_with_unknown_xattrs_never_merge_silently():
+    directory = Entry("opt/python", "dir", mode=0o755, uid=1000, gid=100, xattrs=None)
+    report = _check(_layer(2, directory), _layer(3, directory))
+    assert report.verdict == "acknowledgement-required"
+    assert set(_codes(report)) == {"path-conflict"}
+
+
 def test_plain_directory_merge_does_not_suppress_package_state_overlap():
-    directory = Entry("var/lib/dpkg/updates", "dir", mode=0o755)
+    directory = Entry("var/lib/dpkg/updates", "dir", mode=0o755, xattrs=_digest(100))
     report = _check(_layer(2, directory), _layer(3, directory))
     assert report.verdict == "acknowledgement-required"
     assert _codes(report) == ["package_state_conflict"]

@@ -375,6 +375,8 @@ def _check_filesystem(layers: Sequence[_ListedLayer], findings: _Findings) -> tu
                     and earlier is not None
                     and earlier[1] == "dir"
                     and held.get(path) is earlier
+                    and entry.xattrs is not None
+                    and earlier[2].xattrs is not None
                     and base_migration._same(earlier[2], entry) is True
                 ):
                     earlier = None
