@@ -5,6 +5,7 @@ import vm from "node:vm";
 
 const asset = (name) => readFileSync(new URL(`../../src/palimpsest_hub/static/${name}`, import.meta.url), "utf8");
 const html = asset("hub.html"), source = asset("hub-base-migrations.js");
+const compositions = asset("hub-layer-compositions.js");
 const id = (number) => `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`;
 const digest = (character) => `sha256:${character.repeat(64)}`;
 const pins = {
@@ -64,8 +65,15 @@ class Element {
     this.children = [];
     this.listeners = new Map();
   }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
+  append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  insertBefore(child, target) {
+    child.remove();
+    this.children.splice(target === null ? this.children.length : this.children.indexOf(target), 0, child);
+    child.parent = this;
+  }
+  remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
+  setAttribute(name, value) { this[name] = value; }
   scrollIntoView() {}
   focus() { this.focused = true; }
   reset() { for (const control of this.controls) { control.value = control.defaultValue; control.checked = false; } }
@@ -79,7 +87,7 @@ class Element {
   get text() { return [this.textContent, ...this.children.map((child) => child.text)].join(" "); }
 }
 
-function dashboard({ checked = sealed(), rows = [], execute } = {}) {
+function dashboard({ checked = sealed(), rows = [], execute, catalog = null } = {}) {
   const elements = new Map([...html.matchAll(/<([a-z][a-z0-9]*)\b([^<>]*\bid="([^"<>]+)"[^<>]*)>/gi)]
     .map(([, tag, attrs, id]) => [id, new Element(tag, "", attrs)]));
   const get = (id) => {
@@ -112,6 +120,7 @@ function dashboard({ checked = sealed(), rows = [], execute } = {}) {
         if (result !== undefined) return result;
       }
       if (path === "/native-instances?limit=50") return rows;
+      if (catalog && path === "/published-images?limit=200&offset=0") return { items: catalog };
       if (path === "/base-migrations/check" || path === `/base-migrations/${checked.id}`) return checked;
       if (path === `/base-migrations/${checked.id}/register`) return image(checked);
       if (path === `/published-images/${imageId}`) return image(checked);
@@ -122,7 +131,9 @@ function dashboard({ checked = sealed(), rows = [], execute } = {}) {
     inspectPublication: async (id) => { originals.push(id); }, onConnect: [], onDisconnect: [],
   };
   const window = { Hub, crypto: { randomUUID: () => id(++issued) }, addEventListener() {} };
-  vm.runInContext(source, vm.createContext({ window, document: { getElementById: get } }), { filename: "hub-base-migrations.js" });
+  const context = vm.createContext({ window, document: { getElementById: get } });
+  vm.runInContext(source, context, { filename: "hub-base-migrations.js" });
+  if (catalog) vm.runInContext(compositions, context, { filename: "hub-layer-compositions.js" });
   function fields(values) { for (const [id, field] of Object.entries(values)) get(id).value = field; }
   function checkFields(overrides = {}) {
     fields(Object.fromEntries(Object.entries({ ...pins, ...overrides }).map(([name, value]) => [`migration-${name.replaceAll("_", "-")}`, value])));
@@ -243,7 +254,7 @@ test("operator-native creation consumes only the current image's dedicated ackno
   await page.connect();
   await page.loadReport();
   page.ack("migration-register");
-  await page.Hub.selectMigrationImage(imageId);
+  await page.Hub.selectNativeImage(imageId);
   assert.equal(page.get("migration-register-ack").checked, false);
   assert.equal(page.get("native-create-ack").checked, false);
   page.createFields();
@@ -251,7 +262,7 @@ test("operator-native creation consumes only the current image's dedicated ackno
   await page.fire("native-create-form");
   assert.equal(page.mutations().length, 0, "Retain approval is not acknowledgement");
   page.ack("native-create");
-  await page.Hub.selectMigrationImage(replacement.id);
+  await page.Hub.selectNativeImage(replacement.id);
   assert.equal(page.get("native-create-ack").checked, false);
   await page.fire("native-create-form");
   assert.equal(page.mutations().length, 0);
@@ -268,7 +279,7 @@ test("native resume uses the selected retained VM and cannot reuse either a crea
   const page = dashboard({ rows: [instance(20), instance(21), instance(22, { resume_eligible: false })] });
   await page.connect();
   assert.equal(page.get("native-instance-list").children[2].children.length, 1);
-  await page.Hub.selectMigrationImage(imageId);
+  await page.Hub.selectNativeImage(imageId);
   page.ack("native-create");
   page.reviewResume();
   assert.equal(page.get("native-create-ack").checked, false);
@@ -293,7 +304,7 @@ test("native hard refusal is displayed; it is never retried or routed to ordinar
     if (path === "/native-instances") throw new Error("403: Native execution requires the exact original caller profile identity");
   } });
   await page.connect();
-  await page.Hub.selectMigrationImage(imageId);
+  await page.Hub.selectNativeImage(imageId);
   page.createFields();
   page.ack("native-create");
   await page.fire("native-create-form");
@@ -311,7 +322,7 @@ test("readers can inspect a report and publication, but cannot register, create 
   const page = dashboard({ rows: [instance(20)] });
   await page.connect(false);
   await page.loadReport();
-  await page.Hub.selectMigrationImage(imageId);
+  await page.Hub.selectNativeImage(imageId);
   assert.equal(page.get("migration-report").hidden, false);
   assert.equal(page.get("native-image-summary").hidden, false);
   assert.equal(page.get("migration-register").hidden, true);
@@ -363,10 +374,230 @@ test("published migration metadata does not offer a launch for a different platf
   const unsupported = image(sealed(), { manifest: { platform: "linux/arm64", mode: "oci-root" } });
   const page = dashboard({ execute: (path) => path === `/published-images/${imageId}` ? unsupported : undefined });
   await page.connect();
-  await page.Hub.selectMigrationImage(imageId);
+  await page.Hub.selectNativeImage(imageId);
   assert.equal(page.get("native-image-summary").hidden, false);
   assert.equal(page.get("native-create-form").hidden, true);
   assert.match(page.get("native-create-message").textContent, /requires linux\/amd64 OCI-root/);
   await page.fire("native-create-form");
   assert.equal(page.mutations().length, 0);
+});
+
+const published = (number, name, pinDigest, layers) => ({
+  id: id(number), name, manifest_digest: digest(pinDigest),
+  manifest: { platform: "linux/amd64", mode: "oci-root", layers: layers.map((value) => ({ id: `logical-${value}`, digest: digest(value) })) },
+});
+const compositionBase = published(31, "Ubuntu", "a", ["1", "2"]);
+const firstExtension = published(32, "Python", "b", ["1", "2", "3"]);
+const secondExtension = published(33, "Torch", "c", ["1", "2", "4"]);
+const unrelated = published(34, "Unrelated", "d", ["1", "5", "6"]);
+const candidates = [compositionBase, firstExtension, secondExtension, unrelated];
+const basePin = { id: compositionBase.id, digest: compositionBase.manifest_digest };
+const firstPin = { id: firstExtension.id, digest: firstExtension.manifest_digest, layer_digest: digest("3") };
+const secondPin = { id: secondExtension.id, digest: secondExtension.manifest_digest, layer_digest: digest("4") };
+const compositionReportDigest = digest("e"), compositionAckDigest = digest("f");
+function compositionResult(layers, verdict = "acknowledgement-required") {
+  const risky = verdict === "acknowledgement-required", refused = verdict === "refused";
+  return {
+    report_digest: compositionReportDigest,
+    acknowledgement_digest: risky ? compositionAckDigest : null,
+    report: {
+      base: { digest: compositionBase.manifest_digest, arch: "linux/amd64", os_family: "ubuntu", os_release: "24.04" },
+      verdict, ordered_digests: layers.map((layer) => layer.layer_digest), audience: { visibility: "private" },
+      stages: { structure: refused ? "failed" : "passed", filesystem: "passed", distribution_abi: "unverified",
+        kernel_device: "unverified", smoke_test: "unverified" },
+      refusal_count: Number(refused), acknowledgement_count: Number(risky), package_state_conflict_count: Number(risky),
+      all_findings_digest: digest("7"), findings_truncated: false,
+      package_state_policy: "Topmost package database wins; lower metadata is not merged.",
+      findings: risky ? [{ severity: "acknowledgement", code: "package-state-overlap", path: hostilePath, layer_index: 0 }]
+        : refused ? [{ severity: "refusal", code: "identity-restoration", path: "etc/machine-id" }] : [],
+    },
+  };
+}
+function compositionSummary(verdict, layers = [firstPin, secondPin]) {
+  const { report, ...pins } = compositionResult(layers, verdict);
+  return { ...pins, verdict: report.verdict, ordered_digests: report.ordered_digests };
+}
+function chooseComposition(page, ...layers) {
+  page.get("composition-base").value = compositionBase.id;
+  page.fire("composition-base", "change");
+  for (const layer of layers) {
+    const key = `${layer.id}/${layer.layer_digest}`;
+    assert.ok(page.get("composition-layer").children.some((option) => option.value === key));
+    page.get("composition-layer").value = key;
+    page.fire("composition-layer", "change");
+    page.fire("composition-add", "click");
+  }
+}
+const publicationPosts = ({ requests }) => requests.filter(({ path }) => path === "/layer-compositions");
+
+test("composition selects source publication pins, checks real DOM order, and requires explicit publish consent", async () => {
+  const receipt = { ...published(35, "new-stack", "8", ["1", "2", "4", "3"]), composition: compositionSummary(undefined, [secondPin, firstPin]) };
+  const page = dashboard({ catalog: candidates, execute(path, method, body) {
+    if (path === "/layer-compositions/check") return compositionResult(body.layers);
+    if (path === "/layer-compositions") return receipt;
+  } });
+  await page.connect();
+  chooseComposition(page, firstPin, secondPin);
+  const [first, second] = page.get("composition-order").children;
+  assert.ok(page.get("composition-layer").children.every(({ textContent }) => !textContent.includes(unrelated.name)));
+  button(second.children[1], "Move up").dispatch("click");
+  assert.deepEqual(page.get("composition-order").children, [second, first], "Existing DOM rows move into order");
+  assert.match(page.get("composition-order-message").textContent, /position 1 of 2/);
+  await page.fire("composition-check-form");
+  assert.deepEqual(page.requests.at(-1), { path: "/layer-compositions/check", method: "POST", body: { base: basePin, layers: [secondPin, firstPin] } });
+  assert.ok(page.get("composition-findings").text.includes(hostilePath));
+  assert.match(page.get("composition-summary").text, /private.*unverified.*lower metadata is not merged/);
+  page.get("composition-name").value = receipt.name;
+  await page.fire("composition-create-form");
+  assert.equal(publicationPosts(page).length, 0, "Server digest does not imply consent");
+  assert.equal(page.get("composition-create-ack").required, true);
+  page.get("composition-create-ack").checked = true;
+  await page.fire("composition-create-form");
+  assert.deepEqual(publicationPosts(page), [{
+    path: "/layer-compositions", method: "POST", body: { request_id: id(101), base: basePin, layers: [secondPin, firstPin],
+      name: receipt.name, report_digest: compositionReportDigest, acknowledgement_digest: compositionAckDigest },
+  }]);
+  assert.equal(page.get("composition-create-ack").checked, false);
+  assert.match(page.get("composition-receipt").text, /Published composition.*new-stack/);
+  await button(page.get("composition-receipt"), "Read published playbook").dispatch("click");
+  assert.deepEqual(page.originals, [receipt.id]);
+});
+
+test("refused, mismatched and stale composition reports cannot publish", async () => {
+  let resolve, response;
+  const page = dashboard({ catalog: candidates, execute(path) {
+    if (path === "/layer-compositions/check") return response || new Promise((done) => { resolve = done; });
+  } });
+  await page.connect();
+  chooseComposition(page, firstPin, secondPin);
+  const check = page.fire("composition-check-form");
+  button(page.get("composition-order").children[1].children[1], "Move up").dispatch("click");
+  resolve(compositionResult([firstPin, secondPin]));
+  await check;
+  assert.equal(page.get("composition-report").hidden, true);
+  response = compositionResult([firstPin, secondPin]);
+  await page.fire("composition-check-form");
+  assert.match(page.get("composition-check-message").text, /does not match/);
+  response = compositionResult([secondPin, firstPin], "refused");
+  await page.fire("composition-check-form");
+  assert.equal(page.get("composition-report").hidden, false);
+  assert.match(page.get("composition-findings").text, /identity-restoration.*etc\/machine-id/);
+  assert.equal(page.get("composition-create-form").hidden, true);
+  assert.equal(page.get("composition-create-ack").disabled, true);
+  await page.fire("composition-create-form");
+  assert.equal(publicationPosts(page).length, 0);
+});
+
+test("composition reorder and disconnect revoke publish consent; readers can check", async () => {
+  const page = dashboard({ catalog: candidates, execute(path, method, body) {
+    if (path === "/layer-compositions/check") return compositionResult(body.layers);
+  } });
+  await page.connect();
+  chooseComposition(page, firstPin, secondPin);
+  await page.fire("composition-check-form");
+  page.get("composition-create-ack").checked = true;
+  button(page.get("composition-order").children[1].children[1], "Remove").dispatch("click");
+  assert.equal(page.get("composition-create-form").hidden, true);
+  assert.equal(page.get("composition-create-ack").checked, false);
+  await page.fire("composition-check-form");
+  page.get("composition-create-ack").checked = true;
+  page.disconnect();
+  assert.equal(page.get("composition-create-ack").checked, false);
+  assert.equal(page.get("composition-report").hidden, true);
+  assert.equal(page.get("composition-order").children.length, 0);
+  await page.connect(false);
+  chooseComposition(page, firstPin);
+  await page.fire("composition-check-form");
+  assert.equal(page.get("composition-report").hidden, false);
+  assert.equal(page.get("composition-create-form").hidden, true);
+  await page.fire("composition-create-form");
+  assert.equal(publicationPosts(page).length, 0);
+});
+
+test("lost composition publication reply reuses request ID only after fresh consent", async () => {
+  const receipt = { ...published(35, "retry-stack", "8", ["1", "2", "3"]), composition: compositionSummary(undefined, [firstPin]) };
+  let attempts = 0;
+  const page = dashboard({ catalog: candidates, execute(path, method, body) {
+    if (path === "/layer-compositions/check") return compositionResult(body.layers);
+    if (path === "/layer-compositions") {
+      if (++attempts === 1) throw new Error("Lost response");
+      return receipt;
+    }
+  } });
+  await page.connect();
+  chooseComposition(page, firstPin);
+  await page.fire("composition-check-form");
+  page.get("composition-name").value = receipt.name;
+  page.get("composition-create-ack").checked = true;
+  await page.fire("composition-create-form");
+  assert.match(page.get("composition-create-message").text, /Lost response/);
+  await page.fire("composition-create-form");
+  assert.equal(attempts, 1);
+  page.get("composition-create-ack").checked = true;
+  await page.fire("composition-create-form");
+  assert.equal(attempts, 2);
+  assert.deepEqual(publicationPosts(page)[0].body, publicationPosts(page)[1].body);
+});
+
+test("composition native create and resume consume separate action-bound consent", async () => {
+  const built = { ...published(35, "new-stack", "8", ["1", "2", "3", "4"]), composition: compositionSummary() };
+  const retained = (number, composition) => instance(number, { image_id: built.id, manifest_digest: built.manifest_digest, migration: null, composition });
+  const other = { ...compositionSummary(), acknowledgement_digest: digest("9"), report_digest: digest("0") };
+  const page = dashboard({ catalog: [], rows: [retained(40, built.composition), retained(41, other)],
+    execute: (path) => path === `/published-images/${built.id}` ? built : undefined });
+  await page.connect();
+  await page.Hub.selectNativeImage(built.id);
+  page.createFields();
+  assert.equal(page.get("native-create-ack").disabled, true);
+  assert.equal(page.get("native-create-composition-ack").required, true);
+  page.get("native-create-ack").checked = true;
+  await page.fire("native-create-form");
+  assert.equal(page.mutations().length, 0, "Migration approval cannot acknowledge a composition");
+  const create = page.get("native-create-composition-ack");
+  create.checked = true;
+  await page.fire("native-create-form");
+  assert.equal(create.checked, false);
+  assert.equal(page.mutations()[0].body.composition_acknowledgement_digest, compositionAckDigest);
+  assert.ok(!("report_digest" in page.mutations()[0].body));
+  assert.ok(!("acknowledge_compatibility_risk" in page.mutations()[0].body));
+  page.reviewResume();
+  await page.fire("native-resume-form");
+  assert.equal(page.mutations().length, 1, "Create consent cannot acknowledge resume");
+  const resume = page.get("native-resume-composition-ack");
+  resume.checked = true;
+  page.reviewResume(1);
+  assert.equal(resume.checked, false);
+  await page.fire("native-resume-form");
+  assert.equal(page.mutations().length, 1, "Consent for one retained VM cannot acknowledge another");
+  resume.checked = true;
+  await page.fire("native-resume-form");
+  assert.deepEqual(page.mutations()[1], {
+    path: `/native-instances/${id(41)}/resume`, method: "POST",
+    body: { request_id: id(102), composition_acknowledgement_digest: other.acknowledgement_digest },
+  });
+  assert.equal(resume.checked, false);
+  page.reviewResume(1);
+  await page.fire("native-resume-form");
+  assert.equal(page.mutations().length, 2, "A second resume requires fresh consent");
+});
+
+test("clean composition publishes and runs without transmitting an acknowledgement", async () => {
+  const built = { ...published(35, "clean-stack", "8", ["1", "2", "3"]), composition: compositionSummary("clean", [firstPin]) };
+  const page = dashboard({ catalog: candidates, execute(path, method, body) {
+    if (path === "/layer-compositions/check") return compositionResult(body.layers, "clean");
+    if (path === "/layer-compositions" || path === `/published-images/${built.id}`) return built;
+  } });
+  await page.connect();
+  chooseComposition(page, firstPin);
+  await page.fire("composition-check-form");
+  page.get("composition-name").value = built.name;
+  assert.equal(page.get("composition-create-risk").hidden, true);
+  await page.fire("composition-create-form");
+  assert.ok(!("acknowledgement_digest" in publicationPosts(page)[0].body));
+  await button(page.get("composition-receipt"), "Review operator-native launch").dispatch("click");
+  page.createFields();
+  assert.equal(page.get("native-create-composition-ack").disabled, true);
+  await page.fire("native-create-form");
+  const nativeCreate = page.requests.find(({ path }) => path === "/native-instances");
+  assert.ok(nativeCreate && !("composition_acknowledgement_digest" in nativeCreate.body));
 });

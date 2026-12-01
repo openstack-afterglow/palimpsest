@@ -1622,6 +1622,8 @@ resubmission. Unknown/ambiguous build scratch is retained, never replayed.
 Rollback requires all writers stopped, exact previous image/config pins and
 paired SQL/CAS restore; do not roll older workers over new live ownership state.
 
+For a version that enables stored layer compositions, run the reviewed Hub bootstrap before enabling that API. It creates `palimpsest_hub_composition_records` and `palimpsest_hub_composition_audit`, which depend on image origins and are copied by offline migration. Keep both ledgers with their image rows and CAS. Older binaries do not understand managed composition origins; do not remove their ledgers to make those binaries accept the publications. Metadata-only composition requires every lower to exist in the exact destination scope; bootstrap does not copy payloads between namespaces.
+
 The `/app` web console uses the existing project-scoped `/v1/layers` and
 resumable `/v1/uploads` endpoints, plus `POST /v1/builds`, `GET /v1/builds`,
 and `GET /v1/builds/{id}`. A build request supplies `name`, full

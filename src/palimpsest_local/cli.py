@@ -385,6 +385,7 @@ _CLOUD_CONSUMERS = frozenset(
         ("image", "git-resolve"),
         ("image", "git-unlink"),
         ("image", "migrate"),
+        ("image", "compose"),
         ("layer", "ls"),
         ("layer", "check"),
         ("layer", "pull"),
@@ -947,6 +948,26 @@ def _add_migration_admission_options(parser: argparse.ArgumentParser, *, require
     )
 
 
+def _add_composition_inputs(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-id", required=True, help="published base image UUID")
+    parser.add_argument("--base-manifest-digest", required=True, help="exact published base manifest SHA-256")
+    parser.add_argument(
+        "--layer",
+        required=True,
+        action="append",
+        nargs=3,
+        metavar=("PUBLICATION_ID", "MANIFEST_DIGEST", "LAYER_DIGEST"),
+        help="pin a published layer by image UUID, manifest SHA-256 and payload SHA-256; repeat from bottom to top",
+    )
+
+
+def _add_native_composition_admission(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--composition-acknowledgement-digest",
+        help="exact reviewed composition acknowledgement SHA-256; supply explicitly for each risky start or resume",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="palimpsest",
@@ -992,6 +1013,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "ls/pull/push manage Hub cloud boot images; import/verify use local cloud-image files. "
             "migrate checks and registers new combinations of published OCI-root images. "
+            "compose checks and creates new images from an explicitly ordered set of published layers. "
             "inspect/history/rm/save/load operate on Docker images. "
             "Use store ls for locally stored boot images/layers, or images for local Docker inventory."
         ),
@@ -1020,6 +1042,26 @@ def build_parser() -> argparse.ArgumentParser:
     migration_register.add_argument("--name", required=True, help="name of the new published image")
     migration_register.add_argument("--visibility", choices=("private", "internal", "public"), help="Hub audience")
     _add_migration_admission_options(migration_register, require_report=True)
+    image_compose = image_commands.add_parser("compose", help="check or create an ordered published layer composition")
+    composition_commands = image_compose.add_subparsers(dest="composition_operation", required=True)
+    composition_check = composition_commands.add_parser(
+        "check", allow_abbrev=False, help="inspect pinned layers in order and show the report without publishing"
+    )
+    _add_composition_inputs(composition_check)
+    composition_create = composition_commands.add_parser(
+        "create", allow_abbrev=False, help="publish a new immutable composition from reviewed pins and report"
+    )
+    _add_composition_inputs(composition_create)
+    composition_create.add_argument("--name", required=True, help="name of the new published image")
+    composition_create.add_argument("--report-digest", required=True, help="exact reviewed composition report SHA-256")
+    composition_create.add_argument(
+        "--acknowledgement-digest",
+        help="explicitly acknowledge reviewed composition risks using the exact acknowledgement SHA-256",
+    )
+    composition_create.add_argument(
+        "--request-id",
+        help="UUID of the original request for exact transport replay; omit for a fresh operation",
+    )
     image_git_build = image_commands.add_parser(
         "git-build",
         help="submit a pinned Git checkout for a server-side Dockerfile build (Hub POST /git-builds)",
@@ -1260,6 +1302,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
     )
     _add_migration_admission_options(native_create)
+    _add_native_composition_admission(native_create)
     native_resume = instance_commands.add_parser(
         "native-resume",
         allow_abbrev=False,
@@ -1274,6 +1317,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
     )
     _add_migration_admission_options(native_resume)
+    _add_native_composition_admission(native_resume)
     instance_ls = instance_commands.add_parser("ls", help="list Hub instances in the caller's project")
     instance_ls.add_argument("--limit", type=int, default=50, help="maximum results (1-100; default: 50)")
     instance_status = instance_commands.add_parser("status", help="show one Hub instance (point-in-time state)")
@@ -3000,8 +3044,64 @@ def _dispatch_image_migration(args: argparse.Namespace) -> int:
     return _emit_migration_response(result, op)
 
 
+def _dispatch_image_composition(args: argparse.Namespace) -> int:
+    request: dict[str, object] = {
+        "base": {
+            "id": _uuid_arg(args.base_id, "--base-id"),
+            "digest": require_digest(args.base_manifest_digest),
+        },
+        "layers": [
+            {
+                "id": _uuid_arg(publication_id, "--layer PUBLICATION_ID"),
+                "digest": require_digest(manifest_digest),
+                "layer_digest": require_digest(layer_digest),
+            }
+            for publication_id, manifest_digest, layer_digest in args.layer
+        ],
+    }
+    creating = args.composition_operation == "create"
+    if creating:
+        request.update(
+            request_id=str(uuid.uuid4()) if args.request_id is None else _uuid_arg(args.request_id, "--request-id"),
+            name=args.name,
+            report_digest=require_digest(args.report_digest),
+        )
+        if args.acknowledgement_digest is not None:
+            request["acknowledgement_digest"] = require_digest(args.acknowledgement_digest)
+    client = hub_client(args.url, args.hub_cloud)
+    if creating:
+        print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+        result = client.create_layer_composition(request)
+        # A successful Hub write must remain visible even if its summary cannot be rendered.
+        print(json.dumps(result, indent=2))
+    else:
+        result = client.check_layer_composition(request)
+    try:
+        summary = result["composition"] if creating else result
+        verdict = summary["verdict"] if creating else summary["report"]["verdict"]
+        report_digest = summary["report_digest"]
+        acknowledgement_digest = summary["acknowledgement_digest"]
+        if creating:
+            print(f"New publication: {result['id']} ({result['manifest_digest']})", file=sys.stderr)
+    except (KeyError, TypeError):
+        if creating:
+            print("warning: Hub composition response omitted required evidence", file=sys.stderr)
+            return 0
+        raise HubError("Hub composition response omitted required evidence") from None
+    print(f"Composition verdict: {verdict}", file=sys.stderr)
+    print(f"Report digest: {report_digest}", file=sys.stderr)
+    if acknowledgement_digest is not None:
+        print(f"Acknowledgement digest: {acknowledgement_digest}", file=sys.stderr)
+    print("A composition report does not verify ABI, kernel/device, or runtime compatibility.", file=sys.stderr)
+    if not creating:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
 def _dispatch_native_instance(args: argparse.Namespace) -> int:
     request = _migration_admission_request(args)
+    if args.composition_acknowledgement_digest is not None:
+        request["composition_acknowledgement_digest"] = require_digest(args.composition_acknowledgement_digest)
     instance_id = None if args.instance_operation == "native-create" else _uuid_arg(args.instance_id, "instance_id")
     if instance_id is None:
         command = _json_argv(args.command_json, "--command-json")
@@ -3113,6 +3213,8 @@ def dispatch_args(args: argparse.Namespace) -> int:
         return _dispatch_instance(args)
     if op == "image" and args.image_operation == "migrate":
         return _dispatch_image_migration(args)
+    if op == "image" and args.image_operation == "compose":
+        return _dispatch_image_composition(args)
     if op == "admin":
         return _dispatch_image_quota(args)
     if op == "published" and args.published_operation == "quota":

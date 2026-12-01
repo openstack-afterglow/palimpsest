@@ -636,6 +636,7 @@ def test_admin_assignment_elsewhere_never_changes_current_project_ceiling(keysto
         "packages:inventory",
         "packages:read",
         "images:migration_read",
+        "images:composition_read",
         "cache:read",
         "keys:list",
         "keys:revoke_own",
@@ -766,6 +767,7 @@ async def test_current_assignment_and_issued_token_authority_intersect(keystone_
         "packages:inventory",
         "packages:read",
         "images:migration_read",
+        "images:composition_read",
         "cache:read",
         "keys:list",
         "keys:revoke_own",
@@ -2492,6 +2494,7 @@ def test_policy_defaults_and_packaged_sample_enforce_native_tiers(tmp_path, monk
                 "packages:inventory",
                 "packages:read",
                 "images:migration_read",
+                "images:composition_read",
                 "cache:read",
                 "keys:list",
                 "keys:revoke_own",
@@ -2502,6 +2505,7 @@ def test_policy_defaults_and_packaged_sample_enforce_native_tiers(tmp_path, monk
             {
                 "packages:write",
                 "images:migration_register",
+                "images:composition_create",
                 "cache:write",
                 "packages:manage_own",
                 "keys:issue",
@@ -3102,7 +3106,15 @@ async def test_policy_allow_cannot_uplift_native_role_ceiling(native_http, tmp_p
     token = {"X-Auth-Token": ORIGINAL_SUBJECT}
     projection = await h.client.get("/v1/policy/capabilities", headers=token)
     expected = (
-        {"packages:inventory", "packages:read", "images:migration_read", "cache:read", "keys:list", "keys:revoke_own"}
+        {
+            "packages:inventory",
+            "packages:read",
+            "images:migration_read",
+            "images:composition_read",
+            "cache:read",
+            "keys:list",
+            "keys:revoke_own",
+        }
         if role in {"reader", "member"}
         else set()
     )
@@ -3111,6 +3123,7 @@ async def test_policy_allow_cannot_uplift_native_role_ceiling(native_http, tmp_p
             {
                 "packages:write",
                 "images:migration_register",
+                "images:composition_create",
                 "cache:write",
                 "packages:manage_own",
                 "keys:issue",

@@ -10,6 +10,7 @@
   <script defer src="/app/hub-playbooks.js"></script>
   <script defer src="/app/hub-image-jobs.js"></script>
   <script defer src="/app/hub-base-migrations.js"></script>
+  <script defer src="/app/hub-layer-compositions.js"></script>
 </head>
 <body>
   <header class="masthead"><div class="brand">PALIMPSEST <span>/ HUB</span></div><a href="/docs">API reference ↗</a></header>
@@ -21,7 +22,7 @@
     </section>
     <section class="workspace" id="workspace" hidden>
       <section class="panel identity"><h2>Connected identity</h2><p id="identity"></p><p id="permissions"></p></section>
-      <nav class="tabs" aria-label="Workspace sections"><a href="#artifacts">Images & layers</a><a href="#upload">Upload</a><a href="#build">Build</a><a href="#playbooks">Playbooks</a><a href="#base-migrations">Base migrations</a><a href="#packages">Native packages</a></nav>
+      <nav class="tabs" aria-label="Workspace sections"><a href="#artifacts">Images & layers</a><a href="#upload">Upload</a><a href="#build">Build</a><a href="#playbooks">Playbooks</a><a href="#layer-compositions">Layer compositions</a><a href="#base-migrations">Base migrations</a><a href="#packages">Native packages</a></nav>
       <section id="artifacts" class="panel">
         <div class="panel-heading"><div><p class="eyebrow">CONTENT-ADDRESSED</p><h2>Images & layers</h2></div><p>Verified downloads are streamed in chunks. Project managers can delete project-owned registrations without dependent layers or foreign-project grants; shared catalogs remain system-managed and blob cleanup is deferred.</p></div>
         <div class="toolbar"><label>Exact name<input id="search-name" placeholder="ubuntu-base"></label><label>Type<select id="search-kind"><option value="">All</option><option value="squashfs">SquashFS</option><option value="cloud-image">Cloud image</option></select></label><label>Digest prefix<input id="search-digest" placeholder="At least 4 hex characters"></label><label>Architecture<select id="search-arch"><option value="">All</option><option value="x86_64">x86_64</option><option value="aarch64">aarch64</option></select></label><label>OS variant<input id="search-os" placeholder="ubuntu-24.04"></label><label>Ubuntu base<input id="search-ubuntu" placeholder="ubuntu-24.04"></label><label>Disk format<select id="search-format"><option value="">All</option><option value="raw">raw</option><option value="qcow2">qcow2</option><option value="vmdk">vmdk</option><option value="vdi">vdi</option><option value="vhd">vhd</option><option value="vhdx">vhdx</option></select></label><button type="button" class="secondary" id="search">Search</button></div>
@@ -120,6 +121,55 @@
         <div class="list-heading"><h3>VMs in this project</h3><button type="button" class="secondary" id="refresh-instances">Refresh</button></div>
         <p id="instance-message" role="status"></p><div id="instance-list" class="rows" aria-live="polite"></div>
       </section>
+      <section id="layer-compositions" class="panel" aria-labelledby="composition-heading">
+        <div class="panel-heading">
+          <div><p class="eyebrow">IMMUTABLE IMAGES</p><h2 id="composition-heading">Layer compositions</h2></div>
+          <p>Check an ordered stack before publishing it. The new image inherits the strictest audience; the original publications are unchanged.</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="secondary" id="composition-refresh">Refresh publications</button>
+          <button type="button" class="secondary" id="composition-more" hidden>Load more publications</button>
+        </div>
+        <p id="composition-catalog-message" role="status"></p>
+        <h3 id="composition-check-heading">Choose a base and layers</h3>
+        <form id="composition-check-form" class="form-grid" aria-labelledby="composition-check-heading" method="post" action="/v1/layer-compositions/check">
+          <label class="wide" for="composition-base">Root base publication (required)
+            <select id="composition-base" name="base" required></select>
+          </label>
+          <label class="wide" for="composition-layer">Layer and source publication
+            <select id="composition-layer" name="layer" aria-describedby="composition-layer-help"></select>
+          </label>
+          <p id="composition-layer-help" class="wide hint">Pick candidate layers from visible publications with the same base stack. The Hub verifies recorded root, ancestry and access during the check.</p>
+          <div class="wide actions"><button type="button" class="secondary" id="composition-add">Add layer</button></div>
+          <div class="wide">
+            <h4>Selected layers, lowest first</h4>
+            <p class="hint">A later layer can overwrite or delete content from an earlier layer.</p>
+            <ol id="composition-order" class="layers"></ol>
+            <p id="composition-order-message" role="status"></p>
+          </div>
+          <div class="wide actions"><button type="submit" id="composition-check-submit">Check composition</button></div>
+        </form>
+        <p id="composition-check-message" role="status"></p>
+        <div id="composition-report" class="native-section" hidden>
+          <h3>Composition report</h3>
+          <div id="composition-summary"></div>
+          <h4>Findings</h4>
+          <ul id="composition-findings" class="composition-findings"></ul>
+        </div>
+        <form id="composition-create-form" class="form-grid" aria-labelledby="composition-create-heading" method="post" action="/v1/layer-compositions" hidden>
+          <h3 id="composition-create-heading" class="wide">Publish this composition</h3>
+          <label for="composition-name">New image name (required)
+            <input id="composition-name" name="name" required pattern="[a-z0-9][a-z0-9.+\-]{0,63}">
+          </label>
+          <div id="composition-create-risk" class="wide risk-acknowledgement" hidden>
+            <input type="checkbox" id="composition-create-ack" name="acknowledgement_digest" aria-describedby="composition-package-policy" autocomplete="off" disabled>
+            <label for="composition-create-ack">I accept the reported risks for publishing this exact ordered composition only.</label>
+          </div>
+          <div class="wide actions"><button type="submit" id="composition-create-submit">Publish composition</button></div>
+        </form>
+        <p id="composition-create-message" role="status"></p>
+        <div id="composition-receipt" hidden></div>
+      </section>
       <section id="base-migrations" class="panel" aria-labelledby="migration-heading">
         <div class="panel-heading">
           <div><p class="eyebrow">IMMUTABLE IMAGES</p><h2 id="migration-heading">Base migrations</h2></div>
@@ -166,9 +216,9 @@
         <div id="migration-receipt" hidden></div>
         <div id="native-migration" class="native-section">
           <h3 id="native-image-heading">Operator-native launch</h3>
-          <p id="native-image-help">Only a published linux/amd64 migration can use this form. Your original token must match a current operator profile and grant. Compatibility acknowledgement grants no authority.</p>
+          <p id="native-image-help">Use a published linux/amd64 migration or composition. Your original token must match a current operator profile and grant. Risk acknowledgement grants no authority.</p>
           <form id="native-image-form" class="form-grid" aria-labelledby="native-image-heading" aria-describedby="native-image-help" method="get" action="/v1/published-images">
-            <label>Migrated publication ID (required)<input id="native-image-id" name="image_id" required spellcheck="false" autocomplete="off"></label>
+            <label>Published image ID (required)<input id="native-image-id" name="image_id" required spellcheck="false" autocomplete="off"></label>
             <div class="actions"><button type="submit" class="secondary" id="native-image-submit">Read publication</button></div>
           </form>
           <div id="native-image-summary" hidden></div>
@@ -183,6 +233,10 @@
             <div id="native-create-risk" class="wide risk-acknowledgement" hidden>
               <input type="checkbox" id="native-create-ack" name="acknowledge_compatibility_risk" autocomplete="off" disabled>
               <label for="native-create-ack">I understand this migrated image may not run. I accept the compatibility risk for this VM creation only.</label>
+            </div>
+            <div id="native-create-composition-risk" class="wide risk-acknowledgement" hidden>
+              <input type="checkbox" id="native-create-composition-ack" name="composition_acknowledgement_digest" autocomplete="off" disabled>
+              <label for="native-create-composition-ack">I accept the reported composition risk for this VM creation only.</label>
             </div>
             <div class="wide actions"><button type="submit" id="native-create-submit">Create operator-native VM</button><span>Automatic restart is off.</span></div>
           </form>
@@ -199,6 +253,10 @@
             <div id="native-resume-risk" class="wide risk-acknowledgement" hidden>
               <input type="checkbox" id="native-resume-ack" name="acknowledge_compatibility_risk" autocomplete="off" disabled>
               <label for="native-resume-ack">I understand this migrated image may not run. I accept the compatibility risk for this VM resume only.</label>
+            </div>
+            <div id="native-resume-composition-risk" class="wide risk-acknowledgement" hidden>
+              <input type="checkbox" id="native-resume-composition-ack" name="composition_acknowledgement_digest" autocomplete="off" disabled>
+              <label for="native-resume-composition-ack">I accept the reported composition risk for this VM resume only.</label>
             </div>
             <div class="wide actions"><button type="submit" id="native-resume-submit">Resume operator-native VM</button></div>
           </form>

@@ -10,6 +10,8 @@ All notable changes to Palimpsest Local are documented here.
 - Enforce a 10 GiB per-project cap on managed Git build contexts. The Hub worker releases terminal job and unused upload references after 30 days and collects bytes only when all durable CAS references are gone.
 - Check Ubuntu base migrations against exact published amd64 SquashFS payloads. Register a separate immutable result without changing the original, and keep the original runtime configuration. The authenticated Hub API, CLI and dashboard show structural-only findings, package-state conflicts and incomplete evidence.
 - Require dedicated compatibility-risk acknowledgement for non-clean managed registration and each fresh operator-native create or resume. Generic confirmation cannot substitute, automatic restart is unavailable for non-clean results, and ordinary publication/instance lanes retain their existing authority.
+- Compose recorded Ubuntu OCI-root layer branches through the Hub API, CLI, or dashboard. Assess exact stored payloads in the selected order, then register a metadata-only immutable publication at the strictest input visibility.
+- Require a separate composition acknowledgement for accepted findings and each risky native start or resume. Refuse unverifiable listings, identity restoration, and missing destination payloads without changing source publications.
 
 ### Fixed
 

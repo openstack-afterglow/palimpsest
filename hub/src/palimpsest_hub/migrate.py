@@ -25,6 +25,9 @@ from palimpsest_hub.migration_models import (
     ATTEMPT_TABLE,
     AUDIT_TABLE,
     CHECK_TABLE,
+    COMPOSITION_AUDIT_TABLE,
+    COMPOSITION_RECORD_TABLE,
+    COMPOSITION_TABLES,
     MIGRATION_TABLES,
     ORIGIN_TABLE,
     RECORD_TABLE,
@@ -57,6 +60,8 @@ _TABLES = (
     ATTEMPT_TABLE,
     RECORD_TABLE,
     AUDIT_TABLE,
+    COMPOSITION_RECORD_TABLE,
+    COMPOSITION_AUDIT_TABLE,
     "palimpsest_native_instances",
     "palimpsest_native_resume_requests",
     "palimpsest_hub_instances",
@@ -399,6 +404,11 @@ async def migrate(
             present_migrations = source_names & MIGRATION_TABLES
             if present_migrations and present_migrations != MIGRATION_TABLES:
                 raise MigrationError("source base-migration schema is incomplete")
+            present_compositions = source_names & COMPOSITION_TABLES
+            if present_compositions and present_compositions != COMPOSITION_TABLES:
+                raise MigrationError("source composition schema is incomplete")
+            if present_compositions and present_migrations != MIGRATION_TABLES:
+                raise MigrationError("source composition origin schema is incomplete")
             published: dict[str, dict] = {}
             for table_name in _TABLES:
                 destination_table = await _reflect(destination, table_name)
@@ -440,6 +450,7 @@ async def migrate(
                             _SOURCE_BLOBS,
                         }
                         and table_name not in MIGRATION_TABLES
+                        and table_name not in COMPOSITION_TABLES
                         and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX))
                     ):
                         raise

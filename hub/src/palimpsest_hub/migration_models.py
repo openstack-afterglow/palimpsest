@@ -14,6 +14,9 @@ ATTEMPT_TABLE = "palimpsest_hub_migration_inspections"
 RECORD_TABLE = "palimpsest_hub_migration_records"
 AUDIT_TABLE = "palimpsest_hub_migration_audit"
 MIGRATION_TABLES = frozenset({ORIGIN_TABLE, CHECK_TABLE, ATTEMPT_TABLE, RECORD_TABLE, AUDIT_TABLE})
+COMPOSITION_RECORD_TABLE = "palimpsest_hub_composition_records"
+COMPOSITION_AUDIT_TABLE = "palimpsest_hub_composition_audit"
+COMPOSITION_TABLES = frozenset({COMPOSITION_RECORD_TABLE, COMPOSITION_AUDIT_TABLE})
 
 
 class ImageOrigin(Base):
@@ -84,3 +87,33 @@ class MigrationAudit(Base):
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=_now)
 
     __table_args__ = (Index("idx_migration_audit_image_operation", "image_id", "operation_id", "action"),)
+
+
+class CompositionRecord(Base):
+    __tablename__ = COMPOSITION_RECORD_TABLE
+
+    image_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey(f"{ORIGIN_TABLE}.image_id", ondelete="RESTRICT"), primary_key=True
+    )
+    manifest_digest: Mapped[str] = mapped_column(VARCHAR(71), nullable=False)
+    seal: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class CompositionAudit(Base):
+    __tablename__ = COMPOSITION_AUDIT_TABLE
+
+    id: Mapped[str] = mapped_column(CHAR(36), primary_key=True)
+    image_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey(f"{COMPOSITION_RECORD_TABLE}.image_id", ondelete="RESTRICT"), nullable=False
+    )
+    actor: Mapped[str] = mapped_column(VARCHAR(128), nullable=False)
+    project: Mapped[str] = mapped_column(VARCHAR(64), nullable=False)
+    credential_id: Mapped[str | None] = mapped_column(VARCHAR(64))
+    operation_id: Mapped[str] = mapped_column(CHAR(36), nullable=False)
+    instance_id: Mapped[str | None] = mapped_column(CHAR(36))
+    action: Mapped[str] = mapped_column(VARCHAR(24), nullable=False)
+    report_digest: Mapped[str] = mapped_column(VARCHAR(71), nullable=False)
+    acknowledgement_digest: Mapped[str | None] = mapped_column(VARCHAR(71))
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=_now)
+
+    __table_args__ = (Index("idx_composition_audit_image_operation", "image_id", "operation_id", "action"),)
