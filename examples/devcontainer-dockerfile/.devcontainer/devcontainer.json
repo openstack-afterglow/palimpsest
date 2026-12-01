@@ -1,0 +1,17 @@
+{
+  // Paths resolve from this file. The context is the pinned checkout root.
+  "name": "Baked CPU workspace",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "..",
+    "target": "dev",
+    "args": {"BASE_RELEASE": "3.22"}
+  },
+  "workspaceFolder": "/workspace",
+  "containerUser": "dev",
+  "remoteUser": "dev",
+  "containerEnv": {"APP_MODE": "dev", "WORKLOAD_ONLY": "yes"},
+  "remoteEnv": {"APP_MODE": "shell", "WORKLOAD_ONLY": null},
+  "forwardPorts": [],
+  "customizations": {}
+}

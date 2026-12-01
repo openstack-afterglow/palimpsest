@@ -1,0 +1,8 @@
+{
+  "build": {"dockerfile": "Dockerfile", "context": ".."},
+  "postCreateCommand": [],
+  "features": {},
+  "mounts": [],
+  "forwardPorts": [8080],
+  "remoteEnv": {"EXAMPLE": "${localEnv:PATH}"}
+}

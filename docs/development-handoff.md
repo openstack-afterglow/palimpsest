@@ -24,6 +24,18 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## M5.2 devcontainer import — local source, runtime and GATE open
+
+The Hub now admits explicit pinned devcontainer imports through the Git Dockerfile job, with a closed JSONC converter in `services/devcontainer.py`, separate snapshot and ignore staging in `services/git_staging.py`, and private origin/profile custody in `services/image_jobs.py` and `services/published_images.py`. The isolated executor rejects the exact final config label before output staging. CLI `image git-build --devcontainer` shares the Hub descriptor and diagnostics. Supported and rejected fixtures plus actual refusal messages are in [devcontainer import](devcontainer.md).
+
+Local test evidence: 182 converter/projection tests, 11 snapshot tests, 25 Git-staging tests, 5 selected CLI cases, and 6 selected worker materialization cases. Full Hub regression files passed: instances (378 passed, 5 skipped), image jobs (189), image job quotas (6), image executor (65), build worker (143), Hub API (192), and base migrations (15). The expanded run found and fixed a historical registry receipt regression. Ruff lint and format checks passed for all touched Python files; CLI reference regenerated. Test execution used synthetic Git/DNS, SQLite and local CAS, not a real builder, deployed service, or guest. No dashboard code or upstream fixture snapshot was fetched.
+
+Review fixes: `services/git_context_expiry.py` now releases unlinked managed devcontainer contexts at the same terminal cutoff as linked builds. A shared context stays until its active job releases it. `services/base_migrations.py` refuses ordinary extensions from managed devcontainer publications before registering an origin. The latest image-job suite covers standalone and shared expiry and HTTP 409 with no new extension origin.
+
+Rollback must block affected build and launch ingress before downgrading the Hub or worker. Older code cannot prove the managed binding and final-config policy; do not strip the marker, republish as ordinary, or delete retained data.
+
+Scope: M52-02 conversion, private build admission, profile projection and launch refusal, not managed VM execution. Existing chroot/provider connection metadata cannot supply an owner-authenticated confined guest session. The binding guard prevents alternate launch selectors and refuses exact managed launch before allocation. Managed SSH, console, forwarding denial inside a real broker, expanded boot validation, and managed stop/resume remain unverified and unavailable. M52-04 local docs are present; GATE still needs the required qualification and review. M52-03 needs separately approved deployed Afterglow evidence for build, new VM, guest SSH/console, and retained same-instance state. M52-05 needs explicit owner volume selection, target, ownership, attachment, retention, backup, and cleanup policy and approval; no volume support is implied by the intended private upper.
+
 ## M53-03 native package architecture binding — 2026-12-01
 
 Source: `feat/m53-publish` working tree on `a67434f`. Product CLI and

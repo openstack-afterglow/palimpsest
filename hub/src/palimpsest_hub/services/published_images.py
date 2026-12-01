@@ -730,6 +730,7 @@ async def register_image(
     source_closure=None,
     source_base=None,
     managed=False,
+    managed_devcontainer=False,
     verified_sources=None,
     admit=None,
 ):
@@ -742,7 +743,12 @@ async def register_image(
     marked = isinstance(source_metadata, dict) and "migration" in source_metadata
     if managed and (not marked or source_base is None or verified_sources is None or admit is None):
         raise RuntimeError("Managed registration requires verified source, marker and admission")
-    kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
+    if managed_devcontainer:
+        if managed or marked or source_base is not None or visibility != "private" or image_id is None:
+            raise RuntimeError("Managed devcontainer publication requires an exact private image job")
+        kind = "devcontainer"
+    else:
+        kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
     closure = normalize_source_closure(source_closure, manifest)
     project = actor["project_id"]
     existing = await session.scalar(
@@ -767,7 +773,7 @@ async def register_image(
         origin = await session.get(ImageOrigin, existing.id)
         if origin is None or origin.manifest_digest != identity:
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
-        legacy_replay = origin.kind == "legacy" and not managed
+        legacy_replay = origin.kind == "legacy" and not managed and not managed_devcontainer
         if not legacy_replay and (
             origin.kind != kind or (origin.base_id, origin.base_digest) != (source_base or (None, None))
         ):

@@ -39,7 +39,7 @@ from palimpsest_hub.config import configured_image_source_policy, get_settings
 from palimpsest_hub.git_models import GitContext
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY, PalimpsestHubBuildContext, PalimpsestHubImageJob
 from palimpsest_hub.models import exact_identity
-from palimpsest_hub.services import claim_recovery, git_links
+from palimpsest_hub.services import claim_recovery, devcontainer, git_links
 from palimpsest_hub.services.blob_references import retain_blob
 from palimpsest_hub.services.digest import compute_config_digest
 from palimpsest_hub.services.git_context import ContextError
@@ -139,6 +139,14 @@ def serialize_job(row, *, worker=False, include_linked_git=False):
         "started_at": iso(row.started_at),
         "completed_at": iso(row.completed_at),
     }
+    provenance = (row.request_json or {}).get("devcontainer") if not worker and row.kind == "dockerfile" else None
+    if provenance is not None:
+        value["devcontainer"] = {"version": provenance["version"]}
+        if not linked_git or include_linked_git:
+            value["devcontainer"].update(
+                (key, provenance[key])
+                for key in ("selected_path", "config_digest", "plan_digest", "ignore_digest", "notices")
+            )
     if linked_git:
         value["registered_git"] = True
         if value["git"] is not None:
@@ -310,6 +318,12 @@ def require_result_policy(job, descriptor):
         or job.request_json.get("source_policy") is None
     ):
         raise HTTPException(status_code=409, detail="image result source policy binding changed")
+    proof = descriptor.get("devcontainer_config_verified")
+    if "devcontainer" in job.request_json:
+        if not proof or proof != descriptor.get("source", {}).get("config_digest"):
+            raise HTTPException(409, "Managed result requires verified exact OCI config without devcontainer.metadata")
+    elif proof is not None:
+        raise HTTPException(409, "Unexpected managed config proof")
 
 
 async def fresh_writer(token_info):
@@ -385,9 +399,12 @@ async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None
         fingerprint = compute_config_digest({"kind": kind, **payload})
         if managed is not None:
             git = payload["git"]
-            link = await git_links.find_link(session, project, git["repo_url"])
-            if link is None or link.repository_id != git["repository_id"]:
-                raise HTTPException(status_code=404, detail="GitHub repository link not found")
+            if "repository_id" in git:
+                link = await git_links.find_link(session, project, git["repo_url"])
+                if link is None or link.repository_id != git["repository_id"]:
+                    raise HTTPException(status_code=404, detail="GitHub repository link not found")
+            elif "devcontainer" not in payload:
+                raise HTTPException(status_code=409, detail="managed Git context has no admitted source")
             retained = await session.execute(
                 select(GitContext.digest, GitContext.size_bytes)
                 .where(exact_identity(GitContext.project_id, project), GitContext.released_at.is_(None))
@@ -645,14 +662,21 @@ async def _git_receipt_replay(req, token_info, project, *, repository_id=None):
         return None
     stored = existing.request_json or {}
     git = stored.get("git") or {}
+    profile = stored.get("devcontainer")
+    managed = req.source_mode == "devcontainer"
     same = (
         existing.kind == "dockerfile"
         and existing.created_by == token_info["user_id"]
         and git.get("repo_url") == req.repo_url
         and git.get("repository_id") == repository_id
         and git.get("revision") == req.revision
-        and git.get("context_subdir") == req.context_subdir
-        and git.get("dockerfile_path") == req.dockerfile_path
+        and (profile is not None) == managed
+        and (
+            profile.get("selector") == req.devcontainer_path
+            if managed and profile is not None
+            else git.get("context_subdir") == req.context_subdir and git.get("dockerfile_path") == req.dockerfile_path
+        )
+        and existing.request_digest == compute_config_digest({"kind": existing.kind, **stored})
         and stored.get("name") == req.name
         and stored.get("os_family") == req.os_family
         and stored.get("os_version") == req.os_version
@@ -660,6 +684,10 @@ async def _git_receipt_replay(req, token_info, project, *, repository_id=None):
         and stored.get("visibility") == req.visibility
     )
     if not same:
+        if managed:
+            _refuse_devcontainer(
+                "devcontainer_conflict", "", "Request ID is already bound to another descriptor", status=409
+            )
         raise HTTPException(status_code=409, detail="request_id is already bound to another descriptor")
     return existing
 
@@ -673,7 +701,7 @@ def _git_payload(req, staged, *, repository_id=None):
     }
     if repository_id is not None:
         git["repository_id"] = repository_id
-    return {
+    payload = {
         "request_id": str(req.request_id),
         "name": req.name,
         "dockerfile": staged.dockerfile_text,
@@ -685,14 +713,42 @@ def _git_payload(req, staged, *, repository_id=None):
         "visibility": req.visibility,
         "git": git,
     }
+    if staged.devcontainer is not None:
+        plan = staged.plan
+        git.update(context_subdir=plan.build.context, dockerfile_path=plan.build.dockerfile)
+        payload.update(
+            devcontainer={**staged.devcontainer, "selector": req.devcontainer_path},
+            build_args=dict(plan.build.args),
+            target=plan.build.target,
+        )
+    return payload
+
+
+def _refuse_devcontainer(code, pointer, message, *, status=422):
+    error = devcontainer.DevcontainerError([devcontainer.Diagnostic(code, pointer, message)], status=status)
+    raise HTTPException(error.status, error.detail)
 
 
 async def admit_git_dockerfile(req, token_info):
     """Stage a pinned Git checkout as an owned context, then admit a Dockerfile job for it."""
-    settings, policy = _preflight("dockerfile", {"os_family": req.os_family, "os_version": req.os_version})
-    # Git fetch cannot be replayed from a receipt without a context digest, so refuse here, before
-    # any network effect, when the operator has no source policy (fail closed).
-    require_configured_policy(policy)
+
+    import_devcontainer = req.source_mode == "devcontainer"
+    if import_devcontainer:
+        if req.visibility != "private":
+            _refuse_devcontainer(
+                "devcontainer_policy_denied", "/visibility", "Managed devcontainer publication must be private"
+            )
+        if req.devcontainer_path is not None and not devcontainer.config_path(req.devcontainer_path):
+            _refuse_devcontainer("devcontainer_invalid", "/devcontainer_path", "Unsupported config path")
+    elif req.devcontainer_path is not None:
+        _refuse_devcontainer(
+            "devcontainer_conflict", "/devcontainer_path", "Config selection requires devcontainer source mode"
+        )
+    declarations = {"os_family": req.os_family, "os_version": req.os_version}
+    settings = get_settings()
+    if not import_devcontainer:
+        settings, policy = _preflight("dockerfile", declarations)
+        require_configured_policy(policy)
     if req.credential_ref is not None:
         raise HTTPException(status_code=422, detail="caller-supplied credential_ref is not accepted")
     store = _store_or_503()
@@ -716,9 +772,15 @@ async def admit_git_dockerfile(req, token_info):
         replayed = await _git_receipt_replay(req, token_info, project, repository_id=repository_id)
         if replayed is not None:
             return replayed
+        if import_devcontainer:
+            _, policy = _preflight("dockerfile", declarations)
+            require_configured_policy(policy)
         try:
-            if token is not None:
-                async with prepare_git_context(req, **options, github_user_token=token.value) as prepared:
+            if token is not None or import_devcontainer:
+                extra = {"github_user_token": token.value} if token is not None else {}
+                if import_devcontainer:
+                    extra.update(import_devcontainer=True, config_selector=req.devcontainer_path)
+                async with prepare_git_context(req, **options, **extra) as prepared:
                     return await admit(
                         "dockerfile",
                         _git_payload(req, prepared.context, repository_id=repository_id),
@@ -732,13 +794,30 @@ async def admit_git_dockerfile(req, token_info):
                 )
 
             staged = await stage_git_context(req, **options, register=register)
+        except devcontainer.DevcontainerError as exc:
+            raise HTTPException(exc.status, exc.detail) from None
         except GitStagingUnavailable:
             raise HTTPException(status_code=503, detail="git builds are not enabled on this Hub") from None
         except GitSourceError as exc:
+            if import_devcontainer:
+                if exc.code == "revision":
+                    _refuse_devcontainer(
+                        "devcontainer_conflict", "", "Fetched commit did not match the requested pin", status=409
+                    )
+                if exc.code in ("size", "context"):
+                    _refuse_devcontainer("devcontainer_limit", "", "Pinned checkout or context exceeds its limits")
+                if exc.code == "symlink":
+                    _refuse_devcontainer("devcontainer_invalid", "", "Snapshot symlink leaves the pinned checkout")
             raise HTTPException(status_code=422, detail=f"git source rejected: {exc.code}") from None
         except ContextError as exc:
+            if import_devcontainer:
+                _refuse_devcontainer(
+                    "devcontainer_invalid", "", "Pinned checkout cannot be packed with the selected ignore rules"
+                )
             raise HTTPException(status_code=422, detail=f"build context rejected: {exc}") from None
         except HubStoreError:
+            if import_devcontainer:
+                _refuse_devcontainer("devcontainer_limit", "", "Build context exceeds its byte limit", status=413)
             raise HTTPException(status_code=422, detail="build context exceeds the byte limit") from None
     return await admit("dockerfile", _git_payload(req, staged), token_info)
 
@@ -778,7 +857,7 @@ async def owned(session, job_id, lease, *, live=False):
 async def context_for(session, job):
     if not job.context_digest:
         return None
-    if linked_git_provenance(job):
+    if linked_git_provenance(job) or "devcontainer" in job.request_json:
         context = await session.get(GitContext, job.id)
         if (
             context is None
@@ -851,9 +930,11 @@ async def claim(channel: str, sequence: int, *, recover: bool = False):
                 "request": {
                     key: value
                     for key, value in job.request_json.items()
-                    if key not in ("request_id", "name", "platform", "source_policy", "source_policy_digest")
-                    and not (key == "git" and linked_git_provenance(job))
+                    if key
+                    not in ("request_id", "name", "platform", "source_policy", "source_policy_digest", "devcontainer")
+                    and not (key == "git" and (linked_git_provenance(job) or "devcontainer" in job.request_json))
                 },
+                **({"reject_devcontainer_metadata": True} if "devcontainer" in job.request_json else {}),
                 "context": context,
                 "source_policy": policy.to_dict(),
                 "source_policy_digest": policy.digest,
@@ -952,6 +1033,8 @@ async def stage_output(job_id, lease, request: Request, digest, size):
                 expiry = now() + timedelta(seconds=60)
             else:
                 job = await owned(session, job_id, lease, live=True)
+                if "devcontainer" in job.request_json and job.result_json is None:
+                    raise HTTPException(409, "Managed image output requires verified publication intent")
                 entries = job.staged_outputs
                 if (
                     job.result_json is not None
@@ -1057,6 +1140,7 @@ async def complete(job_id, lease, descriptor):
                 canonical,
                 image_id=job.id,
                 visibility=job.visibility,
+                managed_devcontainer="devcontainer" in job.request_json,
             )
         except HTTPException as exc:
             code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
@@ -1091,6 +1175,13 @@ async def complete(job_id, lease, descriptor):
 async def fail(job_id, lease, error_code):
     async with locked_jobs() as session:
         job = await owned(session, job_id, lease)
+        if error_code == "devcontainer_image_metadata" and not (
+            job.kind == "dockerfile"
+            and "devcontainer" in job.request_json
+            and not job.staged_outputs
+            and job.result_json is None
+        ):
+            raise HTTPException(409, "Metadata refusal requires an unstaged managed devcontainer build")
         if job.status == "building":
             job.status, job.error_code, job.completed_at = "error", error_code, now()
         await session.commit()

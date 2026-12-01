@@ -17,7 +17,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.image_models import PalimpsestHubImageJob
 from palimpsest_hub.models import exact_identity
 from palimpsest_hub.rate_limit import limiter
-from palimpsest_hub.services import git_links
+from palimpsest_hub.services import devcontainer, git_links
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services.digest import normalize_digest
 from palimpsest_hub.services.git_source import GitBuildRequest
@@ -126,11 +126,12 @@ class CompleteRequest(BaseModel):
     source: Source
     runtime: Runtime
     manifest: dict
+    devcontainer_config_verified: str | None = None
 
 
 class Failure(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    error_code: Literal["build_failed", "build_timeout", "cleanup_failed"]
+    error_code: Literal["build_failed", "build_timeout", "cleanup_failed", "devcontainer_image_metadata"]
 
 
 def request_body(model=None, media_type="application/json"):
@@ -149,14 +150,17 @@ def request_body(model=None, media_type="application/json"):
     return {"requestBody": {"required": True, "content": {media_type: {"schema": inline(schema)}}}}
 
 
-async def bounded_json(request: Request, model, maximum: int):
+async def bounded_json(request: Request, model, maximum: int, *, prevalidate=None):
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > maximum:
             raise HTTPException(status_code=413, detail="request body exceeds byte limit")
         body.extend(chunk)
     try:
-        return model.model_validate(json.loads(body))
+        value = json.loads(body)
+        if prevalidate is not None:
+            prevalidate(value)
+        return model.model_validate(value)
     except (ValueError, ValidationError, TypeError, RecursionError):
         # Do not reflect Dockerfile, environment, arguments or submitted credentials.
         raise HTTPException(status_code=422, detail="invalid image job descriptor") from None
@@ -222,6 +226,23 @@ class GitDockerfileBuildRequest(GitBuildRequest):
     metadata: dict = Field(default_factory=dict)
     visibility: Literal["private", "internal", "public"] = "private"
     registered: bool = Field(default=False, strict=True)
+    source_mode: Literal["dockerfile", "devcontainer"] = "dockerfile"
+    devcontainer_path: str | None = Field(default=None, max_length=1024)
+
+
+def _validate_git_variant(value):
+    if not isinstance(value, dict) or value.get("source_mode") != "devcontainer":
+        return
+    fields = {"dockerfile_path", "context_subdir", "dockerfile", "target", "build_args", "context_digest"}
+    if fields.intersection(value):
+        error = devcontainer.DevcontainerError(
+            [
+                devcontainer.Diagnostic(
+                    "devcontainer_conflict", "", "Native build inputs cannot override devcontainer import"
+                )
+            ]
+        )
+        raise HTTPException(error.status, error.detail)
 
 
 @router.post(
@@ -232,7 +253,7 @@ class GitDockerfileBuildRequest(GitBuildRequest):
 )
 @limiter.limit("6/hour")
 async def git_dockerfile_build(request: Request, token_info: dict = Depends(_legacy_writer)):
-    req = await bounded_json(request, GitDockerfileBuildRequest, 64 * 1024)
+    req = await bounded_json(request, GitDockerfileBuildRequest, 64 * 1024, prevalidate=_validate_git_variant)
     return service.serialize_job(await service.admit_git_dockerfile(req, token_info), include_linked_git=True)
 
 
@@ -344,4 +365,4 @@ async def complete(job_id: UUID, request: Request, lease: str = Depends(require_
 @router.post("/image-worker/jobs/{job_id}/fail", operation_id="fail_image_job", openapi_extra=request_body(Failure))
 async def fail(job_id: UUID, request: Request, lease: str = Depends(require_build_lease)):
     req = await bounded_json(request, Failure, 1024)
-    return service.serialize_job(await service.fail(str(job_id), lease, req.error_code))
+    return service.serialize_job(await service.fail(str(job_id), lease, req.error_code), worker=True)

@@ -1,4 +1,4 @@
-"""Execute M5.4 reference expiry under the shared CAS digest lock."""
+"""Expire managed Git context references under the shared CAS digest lock."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ async def expire_digest(factory, store, digest: str, now: datetime) -> None:
                 or job.created_by != context.created_by
                 or job.context_digest != context.digest
                 or not isinstance(git, dict)
-                or "repository_id" not in git
+                or ("repository_id" not in git and "devcontainer" not in job.request_json)
             ):
                 # No valid ownership proof for this digest. Preserve it and its references.
                 return
@@ -83,7 +83,7 @@ async def expire_digest(factory, store, digest: str, now: datetime) -> None:
             # Ref releases committed first. A crash or error here leaves a retry ticket.
             await run_blocking(store.delete, digest)
         elif len(released) == len(rows):
-            # Keep one retry ticket while non-M54 consumers retain the digest.
+            # Keep one retry ticket while non-managed consumers retain the digest.
             released.pop()
         for row in released:
             await session.delete(row)

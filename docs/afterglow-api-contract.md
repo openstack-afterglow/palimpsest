@@ -40,11 +40,13 @@ Paths below are relative to the origin. JSON admission responses are durable
 receipts, not proof that the guest is ready. Keep returned IDs outside list
 windows. Request schemas, bounds and operation IDs are in `/openapi.json`.
 
+Devcontainer imports use `source_mode: "devcontainer"` with optional `devcontainer_path`. Omit all explicit native build overrides. The job is private and its authorized receipt contains a `devcontainer` marker, not the environment/profile contents. Render structured refusal diagnostics as text. A job may settle with `error_code: "devcontainer_image_metadata"` after HTTP 202. Do not offer managed launch: the Hub refuses it before allocation until the managed runtime qualifies. This contract does not establish a deployed Afterglow integration. See [devcontainer import](devcontainer.md).
+
 | Method | Endpoint | Meaning |
 | --- | --- | --- |
 | GET | `/v1/me` | Original identity and freshly evaluated capabilities |
 | GET | `/v1/instance-options` | Authorized boot images, flavors, networks, SSH key names and limits; no allocation |
-| POST | `/v1/git-builds` | Admit a pinned Git Dockerfile build; 202 with job receipt |
+| POST | `/v1/git-builds` | Admit a pinned Git Dockerfile build or opt-in devcontainer import; 202 with job receipt |
 | POST | `/v1/registry-imports` | Admit an OCI registry import; 202 with job receipt |
 | POST | `/v1/build-contexts` | Upload a bounded tar context; 201 |
 | POST | `/v1/dockerfile-builds` | Admit a Dockerfile with optional existing context digest; 202 |

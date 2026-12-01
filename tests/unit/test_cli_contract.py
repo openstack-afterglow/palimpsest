@@ -3150,6 +3150,26 @@ def test_cli_build_can_select_registered_github_repository(monkeypatch, capsys):
     assert "linked-job" in capsys.readouterr().out
 
 
+def test_cli_devcontainer_import_omits_default_native_flags_and_prints_terminal_error(monkeypatch, capsys):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    job = {
+        "id": "job-1",
+        "status": "error",
+        "error_code": "devcontainer_image_metadata",
+        "devcontainer": {"version": 1},
+    }
+    monkeypatch.setattr(cli.HubClient, "build_git", lambda _, request: sent.append(request) or job)
+    monkeypatch.setattr(cli.HubClient, "get_image_job", lambda _, identity: job)
+    config = ".devcontainer/one/devcontainer.json"
+    assert cli.main([*_git_build_argv(), "--devcontainer", "--devcontainer-path", config]) == 1
+    assert sent[0]["source_mode"] == "devcontainer" and sent[0]["devcontainer_path"] == config
+    assert not {"dockerfile_path", "context_subdir"}.intersection(sent[0])
+    assert cli.main(["image", "git-job", "job-1"]) == 1
+    assert "devcontainer_image_metadata" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("operation", "args", "method", "expected"),
     [
