@@ -4437,9 +4437,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "f9d249ea1c50c6f8961cbfbf0c0c5a226f370136593513f28f11ef47c1089758",
-  "reviewed_at": "2026-12-01T17:20:58Z",
-  "summary": "SquashFS id/xattr index validation (reader v2), documentation of the effective listing limit, security-review fixes and follow-ups (see Iteration 28) independently reviewed or fuzz-verified; per-file Hub/root tests pass; no deployed Hub, VM or real GitHub proof; managed devcontainer launch fail-closed."
+  "source_sha256": "83760d8690dea0a9033cf32428a3e399184e89d98290108f47f7529dcbe8c0f1",
+  "reviewed_at": "2026-12-01T19:45:34Z",
+  "summary": "Reviewed M5.1/M5.5 SquashFS reader v3 index-tail rules, directory-merge refinement (known xattrs both sides), exact replay admission and symlink/gitlink Git tree acceptance after smoke, fuzz and security re-verification."
 }
 ```
 <!-- architecture-review:end -->
