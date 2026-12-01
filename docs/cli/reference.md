@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **191 command paths**, **527 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **194 command paths**, **539 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -905,10 +905,10 @@ usage: palimpsest benchmark status [-h] --root ROOT job_id
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest image [-h] {migrate,git-build,git-job,git-connect,git-disconnect,git-link,git-resolve,git-unlink,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
+usage: palimpsest image [-h] {migrate,compose,git-build,git-job,git-connect,git-disconnect,git-link,git-resolve,git-unlink,ls,check,pull,verify,import,push,inspect,history,rm,save,load} ...
 ```
 
-Subcommands: `migrate`, `git-build`, `git-job`, `git-connect`, `git-disconnect`, `git-link`, `git-resolve`, `git-unlink`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
+Subcommands: `migrate`, `compose`, `git-build`, `git-job`, `git-connect`, `git-disconnect`, `git-link`, `git-resolve`, `git-unlink`, `ls`, `check`, `pull`, `verify`, `import`, `push`, `inspect`, `history`, `rm`, `save`, `load`.
 
 ### `palimpsest image migrate`
 
@@ -973,6 +973,54 @@ usage: palimpsest image migrate register [-h] --name NAME [--visibility {private
 | `--report-digest` | string | required | exact reviewed migration report SHA-256 |
 | `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
 | `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
+
+### `palimpsest image compose`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image compose [-h] {check,create} ...
+```
+
+Subcommands: `check`, `create`.
+
+### `palimpsest image compose check`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image compose check [-h] --base-id BASE_ID --base-manifest-digest BASE_MANIFEST_DIGEST --layer PUBLICATION_ID MANIFEST_DIGEST LAYER_DIGEST
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--base-id` | string | required | published base image UUID |
+| `--base-manifest-digest` | string | required | exact published base manifest SHA-256 |
+| `--layer` | string; repeatable | required | pin a published layer by image UUID, manifest SHA-256 and payload SHA-256; repeat from bottom to top |
+
+### `palimpsest image compose create`
+
+[Behavior, restrictions, and examples](usage.md#hub-cloud-images-layers-and-bundles).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest image compose create [-h] --base-id BASE_ID --base-manifest-digest BASE_MANIFEST_DIGEST --layer PUBLICATION_ID MANIFEST_DIGEST LAYER_DIGEST --name NAME --report-digest REPORT_DIGEST [--acknowledgement-digest ACKNOWLEDGEMENT_DIGEST] [--request-id REQUEST_ID]
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--base-id` | string | required | published base image UUID |
+| `--base-manifest-digest` | string | required | exact published base manifest SHA-256 |
+| `--layer` | string; repeatable | required | pin a published layer by image UUID, manifest SHA-256 and payload SHA-256; repeat from bottom to top |
+| `--name` | string | required | name of the new published image |
+| `--report-digest` | string | required | exact reviewed composition report SHA-256 |
+| `--acknowledgement-digest` | string | `None` | explicitly acknowledge reviewed composition risks using the exact acknowledgement SHA-256 |
+| `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
 
 ### `palimpsest image git-build`
 
@@ -1453,7 +1501,7 @@ Subcommands: `native-create`, `native-resume`, `ls`, `status`, `create`, `advanc
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest instance native-create [-h] --name NAME --image-id IMAGE_ID --profile PROFILE [--phase {cpu,gpu}] --timeout TIMEOUT --command-json COMMAND_JSON [--keep | --no-keep] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk]
+usage: palimpsest instance native-create [-h] --name NAME --image-id IMAGE_ID --profile PROFILE [--phase {cpu,gpu}] --timeout TIMEOUT --command-json COMMAND_JSON [--keep | --no-keep] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk] [--composition-acknowledgement-digest COMPOSITION_ACKNOWLEDGEMENT_DIGEST]
 ```
 
 | Argument | Value | Parser default | Description |
@@ -1469,6 +1517,7 @@ usage: palimpsest instance native-create [-h] --name NAME --image-id IMAGE_ID --
 | `--report-digest` | string | `None` | exact reviewed migration report SHA-256 |
 | `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
 | `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
+| `--composition-acknowledgement-digest` | string | `None` | exact reviewed composition acknowledgement SHA-256; supply explicitly for each risky start or resume |
 
 ### `palimpsest instance native-resume`
 
@@ -1477,7 +1526,7 @@ usage: palimpsest instance native-create [-h] --name NAME --image-id IMAGE_ID --
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest instance native-resume [-h] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk] instance_id
+usage: palimpsest instance native-resume [-h] [--restart-policy {no,unless-stopped}] [--report-digest REPORT_DIGEST] [--request-id REQUEST_ID] [--yes-i-understand-the-risk] [--composition-acknowledgement-digest COMPOSITION_ACKNOWLEDGEMENT_DIGEST] instance_id
 ```
 
 | Argument | Value | Parser default | Description |
@@ -1487,6 +1536,7 @@ usage: palimpsest instance native-resume [-h] [--restart-policy {no,unless-stopp
 | `--report-digest` | string | `None` | exact reviewed migration report SHA-256 |
 | `--request-id` | string | `None` | UUID of the original request for exact transport replay; omit for a fresh operation |
 | `--yes-i-understand-the-risk` | flag | `False` | acknowledge migration compatibility risk; verify that the result runs yourself |
+| `--composition-acknowledgement-digest` | string | `None` | exact reviewed composition acknowledgement SHA-256; supply explicitly for each risky start or resume |
 
 ### `palimpsest instance ls`
 
