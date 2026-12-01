@@ -188,6 +188,8 @@ palimpsest image compose check \
 
 Inspect the JSON report and its verdict. For `clean`, repeat those exact selectors with `image compose create --name … --report-digest …`. If the result requires acknowledgement, read every finding, then explicitly pass `--acknowledgement-digest` with the reported value. Refusals cannot be overridden. Flags such as `--yes` and migration acknowledgement cannot substitute. The Hub dashboard's Layer Compositions panel offers the same workflow.
 
+Identical plain directories in different layers merge without a finding, so ordinary shared trees such as `opt/python` and `usr/local` do not need acknowledgement. Different directory attributes, file/directory replacement, whiteouts, opaque directories and package-state overlap are still reported. Retrying `image compose create` with the exact same request returns the stored publication without using inspection capacity; any changed field with that request ID is refused.
+
 The shared SquashFS reader has a 32 MiB listing budget per layer. At eight UTF-8 bytes per path, layers above roughly 116,000 entries have incomplete listings; longer paths hit the budget sooner. Composition refuses an incomplete listing instead of offering an acknowledgement.
 
 Output uses the strictest input visibility, the base runtime configuration, and new publication quota. It never rewrites an input. All destination payloads must already exist in the authorized publication namespace; the Hub does not copy bytes between namespaces. A composition changes filesystem stack order, not software package dependencies: topmost content wins, package metadata is not merged, and ABI, kernel/device behavior and smoke execution remain unverified.

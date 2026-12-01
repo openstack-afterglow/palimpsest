@@ -311,8 +311,8 @@ class _ListedLayer:
 
 def _check_filesystem(layers: Sequence[_ListedLayer], findings: _Findings) -> tuple[bool, int]:
     """Compare each listing to prior listed content only, never to base or omitted ancestors."""
-    held: dict[str, tuple[str, str | None]] = {}
-    ordinary_touches: dict[str, tuple[str, str | None]] = {}
+    held: dict[str, tuple[str, str | None, Entry]] = {}
+    ordinary_touches: dict[str, tuple[str, str | None, Entry]] = {}
     package_touches: dict[str, tuple[str, str, str | None]] = {}
     overlapping_packages: set[str] = set()
     filesystem_failed = False
@@ -320,7 +320,7 @@ def _check_filesystem(layers: Sequence[_ListedLayer], findings: _Findings) -> tu
         # Compare against lower layers, not entries earlier in this same listing.
         descendants: dict[bool, list[str]] = {}
         hide_roots: set[str] = set()
-        added: dict[str, tuple[str, str | None]] = {}
+        added: dict[str, tuple[str, str | None, Entry]] = {}
         for path in sorted(layer.entries):
             entry = layer.entries[path]
             kind = _entry_kind(entry)
@@ -332,15 +332,17 @@ def _check_filesystem(layers: Sequence[_ListedLayer], findings: _Findings) -> tu
             # trees. Only the fixed rules can exempt this target, independent of listings.
             exempt = hide and covers_identity_path(path)
             if not entry.whiteout and not exempt:
-                added[path] = (layer.digest, kind)
+                added[path] = (layer.digest, kind, entry)
             if not hide and classify_identity_path(path) == "refused":
                 findings.add("refusal", "identity-restoration", layer.index, layer.digest, path=path, kind=kind)
                 filesystem_failed = True
                 continue
+            below_opaque = False
             for ancestor in _parents(path):
                 own = layer.entries.get(ancestor)
                 if own is not None:
                     if own.opaque:
+                        below_opaque = True
                         break  # This layer hides all lower entries below the opaque directory.
                     continue
                 blocker = held.get(ancestor)
@@ -365,10 +367,21 @@ def _check_filesystem(layers: Sequence[_ListedLayer], findings: _Findings) -> tu
             if not exempt:
                 earlier_path = path
                 earlier = held.get(path) if hide else ordinary_touches.get(path)
+                # Ordinary directories merge children. Only a visible, non-opaque lower
+                # directory with the same attributes can merge without overwriting metadata.
+                if (
+                    not replaces_subtree
+                    and not below_opaque
+                    and earlier is not None
+                    and earlier[1] == "dir"
+                    and held.get(path) is earlier
+                    and base_migration._same(earlier[2], entry) is True
+                ):
+                    earlier = None
                 if replaces_subtree and (earlier is None or (hide and earlier[1] == "opaque")):
                     if hide not in descendants:
                         descendants[hide] = sorted(
-                            item for item, (_, role) in held.items() if not hide or role != "opaque"
+                            item for item, (_, role, _) in held.items() if not hide or role != "opaque"
                         )
                     candidates = descendants[hide]
                     prefix = path + "/"

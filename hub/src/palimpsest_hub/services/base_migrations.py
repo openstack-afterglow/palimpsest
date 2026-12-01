@@ -638,19 +638,20 @@ async def _reuse(session, actor, rows, specs, visibility):
 
 
 async def register(factory, store, actor, check_id, request, *, recheck):
-    async with inspection_slots.reserve(factory, actor, "migration-register"):
-        return await _register(factory, store, actor, check_id, request, recheck=recheck)
-
-
-async def _register(factory, store, actor, check_id, request, *, recheck):
-    from palimpsest_hub.api.hub import _locked_blobs
-
     fingerprint = structure.report_digest({"actor": _scope(actor), "check_id": check_id, "request": request})
     await recheck()
     async with factory() as session:
         replay = await _replay(session, actor, request, fingerprint)
         if replay is not None:
             return replay
+    async with inspection_slots.reserve(factory, actor, "migration-register"):
+        return await _register(factory, store, actor, check_id, request, fingerprint, recheck=recheck)
+
+
+async def _register(factory, store, actor, check_id, request, fingerprint, *, recheck):
+    from palimpsest_hub.api.hub import _locked_blobs
+
+    async with factory() as session:
         preview = await _preview(session, actor, check_id)
         seal = preview.seal
         if request["report_digest"] != seal["digest"]:

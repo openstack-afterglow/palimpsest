@@ -16,6 +16,7 @@ All notable changes to Palimpsest Local are documented here.
 
 ### Fixed
 
+- Treat identical plain directories in composed layers as merges rather than path conflicts. Exact composition and migration replays now return the stored result without consuming inspection rate limits or slots.
 - Refuse malformed SquashFS ID and xattr index lengths and pointers during migration and composition checks. Document the effective per-layer listing limit without changing its budget.
 - Refuse managed devcontainer publications as migration inputs and prevent managed-only memberships from authorizing ordinary payload reuse.
 - Release migration and composition inspection slots even if the request is cancelled while returning or releasing its reservation.

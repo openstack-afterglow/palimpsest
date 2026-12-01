@@ -301,6 +301,8 @@ def test_missing_or_invalid_listing_refuses_instead_of_acknowledging(entries, av
         (_file("opt/a/held"), _file("opt/a"), True),
         (_file("opt/a/held"), Entry("opt/a", "symlink", link="b"), True),
         (_file("opt/a/held"), Entry("opt/a", "dir"), False),
+        (Entry("opt/a", "dir"), _file("opt/a"), True),
+        (_file("opt/a"), Entry("opt/a", "dir"), True),
         (_file("opt/ab/held"), _whiteout("opt/a"), False),
         (_file("opt/a/held"), _whiteout("opt/a"), True),
         (_file("opt/a/held"), _opaque("opt/a"), True),
@@ -330,6 +332,45 @@ def test_revision_four_ordinary_path_conflicts(earlier, later, conflict):
         assert finding.path == later.path
         assert finding.entry_kind == ("whiteout" if later.whiteout else "opaque" if later.opaque else later.kind)
         assert finding.earlier_path == earlier.path
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_identical_plain_directories_merge_without_acknowledgement(count):
+    directory = Entry("opt/python", "dir", mode=0o755, uid=1000, gid=100, xattrs=_digest(100))
+    layers = [_layer(n, directory, _file(f"opt/python/package{n}")) for n in range(2, 2 + count)]
+    report = _check(*layers)
+    assert report.verdict == "clean"
+    assert not report.findings
+
+
+@pytest.mark.parametrize(
+    "change", [{"mode": 0o700}, {"uid": 1001}, {"gid": 101}, {"xattrs": _digest(101)}, {"xattrs": None}]
+)
+def test_plain_directories_compare_against_the_topmost_attributes(change):
+    original = Entry("opt/python", "dir", mode=0o755, uid=1000, gid=100, xattrs=_digest(100))
+    changed = replace(original, **change)
+    lower, middle, upper = _layer(2, original), _layer(3, changed), _layer(4, changed)
+    report = _check(lower, middle, upper)
+    assert _codes(report) == ["path-conflict"]
+    assert report.findings[0].layer == middle.digest
+    assert report.findings[0].related_layer == lower.digest
+    reverted = _check(lower, middle, _layer(4, original))
+    assert _codes(reverted) == ["path-conflict", "path-conflict"]
+    assert reverted.findings[1].related_layer == middle.digest
+
+
+def test_plain_directory_merge_does_not_suppress_package_state_overlap():
+    directory = Entry("var/lib/dpkg/updates", "dir", mode=0o755)
+    report = _check(_layer(2, directory), _layer(3, directory))
+    assert report.verdict == "acknowledgement-required"
+    assert _codes(report) == ["package_state_conflict"]
+    assert report.findings[0].package_state_prefix == "var/lib/dpkg"
+
+
+def test_directory_below_opaque_parent_does_not_merge_lower_children():
+    directory = Entry("srv/app", "dir")
+    report = _check(_layer(2, directory, _file("srv/app/old")), _layer(3, _opaque("srv"), directory))
+    assert [finding.path for finding in report.findings] == ["srv", "srv/app"]
 
 
 def test_repeated_hiding_is_idempotent_after_removing_earlier_content():

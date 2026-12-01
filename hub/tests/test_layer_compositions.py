@@ -18,7 +18,7 @@ from palimpsest_hub.api import published_images as publication_api
 from palimpsest_hub.api.hub import _legacy_writer
 from palimpsest_hub.auth import get_os_conn
 from palimpsest_hub.image_models import PalimpsestHubPublishedImage
-from palimpsest_hub.migration_models import CompositionAudit, CompositionRecord, ImageOrigin
+from palimpsest_hub.migration_models import CompositionAudit, CompositionRecord, ImageOrigin, MigrationInspection
 from palimpsest_hub.native_models import PalimpsestNativeInstance
 from palimpsest_hub.services import image_quota, inspection_slots, instances, migration_inspection, migration_payloads
 from palimpsest_hub.services import layer_compositions as service
@@ -328,6 +328,54 @@ async def test_default_chain_unchanged_and_clean_publication_is_native_admissibl
             )
             is None
         )
+
+
+async def test_python_torch_vllm_directory_chain_is_clean(composition, tmp_path):
+    h = composition
+    base = await publish(h, squash(tmp_path / "base", ["usr/bin/python3"], b"ubuntu"), "ubuntu")
+    site = "opt/python/lib/python3.12/site-packages"
+    py = await extend(
+        h, base, squash(tmp_path / "py", ["opt/python/bin/python", f"{site}/pip/__init__.py"], b"py"), "python"
+    )
+    torch = await extend(
+        h, py, squash(tmp_path / "torch", [f"{site}/torch/__init__.py", "usr/local/lib/libtorch.so"], b"torch"), "torch"
+    )
+    vllm = await extend(
+        h, torch, squash(tmp_path / "vllm", [f"{site}/vllm/__init__.py", "usr/local/bin/vllm"], b"vllm"), "vllm"
+    )
+    report = await assess(h, picks(base, py, torch, vllm))
+    assert report["report"]["verdict"] == "clean", report["report"]["findings"]
+    assert report["report"]["findings"] == []
+    assert report["acknowledgement_digest"] is None
+
+
+async def test_exact_create_replays_skip_admission_and_changed_request_conflicts(composition, tmp_path, monkeypatch):
+    h = composition
+    base = await publish(h, squash(tmp_path / "base", ["base"], b"ubuntu"), "ubuntu")
+    leaf = await extend(h, base, squash(tmp_path / "leaf", ["leaf"], b"leaf"), "leaf")
+    selection = picks(base, leaf)
+    report = await assess(h, selection)
+    body = creation(selection, report)
+    created = await publish_combination(h, body)
+    assert created.status_code == 201, created.text
+    async with h.factory() as session:
+        attempts = await session.scalar(select(func.count()).select_from(MigrationInspection))
+
+    def no_work(*args, **kwargs):
+        pytest.fail("exact replay reached admission or assessment")
+
+    monkeypatch.setattr(inspection_slots, "reserve", no_work)
+    monkeypatch.setattr(service, "_assess", no_work)
+    for _ in range(8):
+        replay = await publish_combination(h, body)
+        assert replay.status_code == 201 and replay.json() == created.json()
+    async with h.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(MigrationInspection)) == attempts
+    changed = await publish_combination(h, {**body, "name": "renamed"})
+    assert changed.status_code == 409
+    assert changed.json()["detail"]["reason"] == "composition-request-id-conflicts"
+    foreign = await publish_combination(h, body, {**HUMAN, "X-User": "other"})
+    assert foreign.status_code == 409
 
 
 async def test_conflict_requires_exact_ack_for_create_start_and_each_resume(composition, tmp_path):

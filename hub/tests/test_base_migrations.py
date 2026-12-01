@@ -210,6 +210,35 @@ async def test_exact_stored_check_register_and_original_reuse(migration, tmp_pat
         assert await session.scalar(select(func.count()).select_from(MigrationAudit)) == 1
 
 
+async def test_exact_registration_replays_skip_rate_limits_but_first_requests_do_not(migration, tmp_path, monkeypatch):
+    inputs, _ = await candidates(migration, tmp_path)
+    value = (await check(migration, inputs)).json()
+    request_id = str(uuid4())
+    first = await register(migration, value, request_id=request_id)
+    assert first.status_code == 201, first.text
+    async with migration.factory() as session:
+        attempts = await session.scalar(select(func.count()).select_from(MigrationInspection))
+
+    def no_reservation(*args, **kwargs):
+        pytest.fail("exact replay reserved an inspection slot")
+
+    with monkeypatch.context() as replaying:
+        replaying.setattr(inspection_slots, "reserve", no_reservation)
+        for _ in range(8):
+            replay = await register(migration, value, request_id=request_id)
+            assert replay.status_code == 201 and replay.json() == first.json()
+        changed = await register(migration, value, request_id=request_id, name="renamed")
+        assert changed.status_code == 409
+        foreign = await register(migration, value, {**HUMAN, "X-User": "other"}, request_id=request_id)
+        assert foreign.status_code == 409
+    async with migration.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(MigrationInspection)) == attempts
+    monkeypatch.setattr(inspection_slots, "_LIMITS", ((120, 4), (12, 2), (1, 1)))
+    limited = await register(migration, value)
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "5"
+
+
 @pytest.mark.parametrize("incomplete", [False, True])
 async def test_nonclean_needs_fresh_dedicated_intent_and_denies_extension(migration, tmp_path, incomplete, monkeypatch):
     inputs, _ = await candidates(migration, tmp_path, conflict=True)

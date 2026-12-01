@@ -24,6 +24,13 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## M5.5 directory merge and replay admission
+
+- `src/palimpsest_local/layer_composition.py` admits a plain directory merge only when the topmost visible lower directory has equal M5.1 attributes (`kind`, mode, uid, gid and xattrs; xattrs on one side is not equal). The tracked entry is the topmost one. Different attributes, file/directory replacements, opaque or whiteout entries, entries below a same-layer opaque parent, ancestor-not-directory, identity, and package-state rules are unchanged.
+- **Design clarification pending owner confirmation:** this REFINES the owner-confirmed rule (ii) wording "an earlier layer holds an entry at that path" for identical-attribute plain directory merges. Spec text in `spec.md` was not edited.
+- `services/base_migrations.py` and `services/layer_compositions.py` resolve exact replay before inspection slots or rate attempts. Migration replay keeps its fingerprint, creator, binding and input readability checks; composition replay checks creator, name, selectors, report and acknowledgement, image readability and source authority. Changed requests remain 409.
+- Local verification: `tests/unit/test_layer_composition.py` (167, including 11 new; no existing tests changed), Hub `test_layer_compositions.py` (18), `test_migration_squashfs.py` (39), and `test_base_migrations.py` (31). Ruff lint and format passed on six files; test lane manifest passed. Local fixtures only; no deployed Hub or VM boot.
+
 ## SquashFS index validation follow-up
 
 - `services/migration_squashfs.py` checks the exact end of the ID and xattr index arrays and walks all index pointers in bounded reads. It refuses out-of-order pointers, gaps over 8,194 bytes, and pointers that reach the index or xattr header. The ID index ends at `bytes_used` without xattrs, or at the xattr metadata stream before its header. `services/base_migrations.py` requires a fresh reader-v2 preview for new registration; already-registered reader-v1 reports and exact replay remain readable. Previously registered images were not retrospectively validated.

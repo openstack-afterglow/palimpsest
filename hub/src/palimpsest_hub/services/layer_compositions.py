@@ -257,7 +257,39 @@ def _marker(seal):
     return {"schema": "palimpsest.layer-composition.v1", "seal_digest": report_digest(seal)}
 
 
+async def _replay(session, actor, request):
+    row = await session.scalar(
+        select(PalimpsestHubPublishedImage).where(
+            exact_identity(PalimpsestHubPublishedImage.project_id, actor["project_id"]),
+            PalimpsestHubPublishedImage.request_id == request["request_id"],
+        )
+    )
+    if row is None:
+        return None
+    if row.created_by != actor["user_id"] or row.name != request["name"]:
+        raise _refuse("composition-request-id-conflicts", 409)
+    record = await _binding(session, row)
+    if record is None:
+        raise _refuse("composition-request-id-conflicts", 409)
+    seal = record.seal
+    if (
+        seal["base"] != request["base"]
+        or seal["layers"] != request["layers"]
+        or seal["assessment"]["report_digest"] != request["report_digest"]
+        or seal["assessment"]["acknowledgement_digest"] != request.get("acknowledgement_digest")
+    ):
+        raise _refuse("composition-request-id-conflicts", 409)
+    if not published_images.image_readable(row, actor) or not await _source_authority(session, actor, record):
+        raise _refuse("composition-input-unavailable", 404)
+    return await published_images.image_value(session, row, actor=actor)
+
+
 async def create(factory, store, actor, request, *, recheck):
+    await recheck()
+    async with factory() as session:
+        replay = await _replay(session, actor, request)
+        if replay is not None:
+            return replay
     async with inspection_slots.reserve(factory, actor, "composition-create"):
         return await _create(factory, store, actor, request, recheck=recheck)
 
@@ -265,7 +297,6 @@ async def create(factory, store, actor, request, *, recheck):
 async def _create(factory, store, actor, request, *, recheck):
     from palimpsest_hub.api.hub import _locked_blobs
 
-    await recheck()
     async with factory() as session:
         resolved = await _inputs(session, actor, *_input_pins(request))
     images, spec, layers, slots = resolved
@@ -304,14 +335,11 @@ async def _create(factory, store, actor, request, *, recheck):
     await recheck()
     digests = {item["digest"] for image in images for item in _layers(image)}
     async with _locked_blobs(store, list(digests)), sql_mutex(factory, published_images.IMAGE_MUTEX) as session:
+        replay = await _replay(session, actor, request)
+        if replay is not None:
+            return replay
         if await _inputs(session, actor, *_input_pins(request)) != resolved:
             raise _refuse("composition-input-changed", 409)
-        existing_id = await session.scalar(
-            select(PalimpsestHubPublishedImage.id).where(
-                exact_identity(PalimpsestHubPublishedImage.project_id, actor["project_id"]),
-                PalimpsestHubPublishedImage.request_id == request["request_id"],
-            )
-        )
         row = await published_images.register_image(
             session,
             store,
@@ -323,15 +351,9 @@ async def _create(factory, store, actor, request, *, recheck):
             source_base=(request["base"]["id"], request["base"]["digest"]),
             composition_destination=destination_proof,
         )
-        record = await session.get(CompositionRecord, row.id)
-        if record is None:
-            if existing_id is not None:
-                raise _refuse("composition-provenance-changed", 409)
-            session.add(CompositionRecord(image_id=row.id, manifest_digest=row.manifest_digest, seal=seal))
-            await session.flush()
-            _audit(session, actor, row.id, "create", request["request_id"], result)
-        elif record.seal != seal or record.manifest_digest != row.manifest_digest:
-            raise _refuse("composition-provenance-changed", 409)
+        session.add(CompositionRecord(image_id=row.id, manifest_digest=row.manifest_digest, seal=seal))
+        await session.flush()
+        _audit(session, actor, row.id, "create", request["request_id"], result)
         await recheck()
         await session.refresh(row)
         response = await published_images.image_value(session, row, actor=actor)
