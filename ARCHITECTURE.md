@@ -4431,9 +4431,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "abba4032fde0f34678550f92093f67e11e476d13f26ac1c5d4293e6169126f80",
-  "reviewed_at": "2026-12-01T15:36:22Z",
-  "summary": "Classified the 11 new M5.1-M5.5 test files in scripts/test_lanes.py (portable host-runtime lane and Hub lane) so list --check passes; no runtime/architecture impact. Prior review scope (M5.1-M5.5 product implementations, M5.3 client fixes, examples/amd64-compile, origin/dev 3635274 merge) unchanged; no deployed Hub, VM or real GitHub proof; managed devcontainer launch fail-closed."
+  "source_sha256": "8696ed7cecd9514582df5d8825c88852b55b049ce3e7dcfdddb0e72a6b880085",
+  "reviewed_at": "2026-12-01T16:17:04Z",
+  "summary": "Security-review fixes for M5.1-M5.5 (SquashFS/migration/composition slots and ordering, managed devcontainer binding, Git pre-checkout tree bounds, provider verdict cache and executor, ignore-rule and env hardening, slot cancellation) independently reviewed twice with follow-ups applied; verified by per-file Hub/root tests; no deployed Hub, VM or real GitHub proof; managed devcontainer launch fail-closed."
 }
 ```
 <!-- architecture-review:end -->
