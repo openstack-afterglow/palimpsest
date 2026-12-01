@@ -30,6 +30,15 @@ files_modified:
 - `test_migration_squashfs.py` covers the one-file mksquashfs fixture with excess `bytes_used`, exact ID index lengths, and multiple pointers with inclusive gap bounds. `test_base_migrations.py` asserts the 422 root refusal and preview cutover. Local verification: SquashFS reader (39, including real mksquashfs 4.7.5 fixture), base migrations (30), layer compositions (16); Ruff lint and format on four files and the test lane manifest passed. No kernel mount or deployed Hub was run.
 - The 32 MiB listing budget is unchanged. At eight UTF-8 bytes per path it runs out after roughly 116,000 entries, before the independent 250,000-entry ceiling; longer paths reduce coverage. Migration reports incomplete evidence; composition refuses an incomplete listing. Root-only admission has separate bounds.
 
+## Goal iteration 28: security review, fuzzing, Linux lane comparison — 2026-12-01 (Goal 83/110)
+
+- **SHAs:** lane classification `ba9d702`; security fixes `d854b37` (sec-a), `3f6e415` merged by `02e2145` (sec-b), follow-ups `7912d94`, SquashFS index hardening `18f592f`; all on `docs/goal-resume-20261123-r2`.
+- **Checks run (macOS, one process per file):** unit and Hub suites listed in Iteration 27 plus `test_test_lanes` 121, Kolla contracts 59 (venv `bin` on PATH), Hub `test_base_migrations`, `test_layer_compositions`, `test_migration_squashfs`, `test_git_source` 56, `test_git_context` 31, `test_image_jobs` ~195 and `test_auth` re-run after the last merge; whole-repo `ruff check`/`format --check`, `list --check`, CLI reference check, fixtures check and package build pass.
+- **Linux (pieroot-server, no sudo):** portable lane 6 shards on HEAD vs `origin/dev`: 1054 vs 1050 failing or erroring test IDs from server-environment causes; the 4 IDs only in HEAD's set also fail intermittently on `origin/dev`. Not CI-equivalent evidence.
+- **Fuzzing:** about 123,000 cases against the stored-SquashFS reader through the Hub worker entrypoint with production limits; no crash, hang, memory failure or nondeterminism; one correctness finding fixed (`18f592f`). Composition worker modes were not fuzzed.
+- **Residual risks (documented, not fixed):** see ARCHITECTURE M5.4 residual risks and the security re-review sections; the Git checkout size cap does not bound the incoming pack size; IP-keyed rate limits; no credential key ring.
+- **Pending:** unchanged from Iteration 27 (rollout-dependent M3/M4 items; real VM/deployed Hub evidence for M51-03/05, M55-03/04, M52-02..05, M54-04; M53-04 GATE).
+
 ## Hub security re-review follow-up
 
 - `services/git_context.py` rejects both `[!` and `[^` bracket forms and backslash escapes rather than applying a different ignore rule than Docker. The install guide, CLI usage, devcontainer guide and architecture now say Git disallows all symlinks and submodule entries before checkout; supported internal symlinks in prepared context uploads are unaffected.

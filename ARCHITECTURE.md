@@ -4435,9 +4435,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "8696ed7cecd9514582df5d8825c88852b55b049ce3e7dcfdddb0e72a6b880085",
-  "reviewed_at": "2026-12-01T16:17:04Z",
-  "summary": "Security-review fixes for M5.1-M5.5 (SquashFS/migration/composition slots and ordering, managed devcontainer binding, Git pre-checkout tree bounds, provider verdict cache and executor, ignore-rule and env hardening, slot cancellation) independently reviewed twice with follow-ups applied; verified by per-file Hub/root tests; no deployed Hub, VM or real GitHub proof; managed devcontainer launch fail-closed."
+  "source_sha256": "f9d249ea1c50c6f8961cbfbf0c0c5a226f370136593513f28f11ef47c1089758",
+  "reviewed_at": "2026-12-01T17:20:58Z",
+  "summary": "SquashFS id/xattr index validation (reader v2), documentation of the effective listing limit, security-review fixes and follow-ups (see Iteration 28) independently reviewed or fuzz-verified; per-file Hub/root tests pass; no deployed Hub, VM or real GitHub proof; managed devcontainer launch fail-closed."
 }
 ```
 <!-- architecture-review:end -->
