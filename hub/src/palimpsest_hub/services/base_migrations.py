@@ -45,7 +45,12 @@ from palimpsest_hub.services.worker_leases import run_blocking, sql_mutex
 _ROLES = ("existing_image", "old_base", "new_base")
 _VERDICTS = ("clean", "conflict", "incomplete")
 _POLICY = "amd64-openstack-ubuntu-lts-v1"
-_PREVIOUS_READER = "palimpsest.squashfs-layer-listing.v1:worker-v1"
+_PREVIOUS_READERS = frozenset(
+    (
+        "palimpsest.squashfs-layer-listing.v1:worker-v1",
+        "palimpsest.squashfs-layer-listing.v2:worker-v1",
+    )
+)
 _CHECK_TTL = timedelta(minutes=30)
 _BODY_LIMIT = migration_inspection.MAX_OUTPUT + 64 * 1024
 # These are separate from publication and VM quotas, and apply across API replicas.
@@ -113,7 +118,7 @@ def _valid_seal(seal, *, registered=False):
             seal["policy"] == _POLICY
             and (
                 seal["reader"] == migration_inspection.READER_VERSION
-                or (registered and seal["reader"] == _PREVIOUS_READER)
+                or (registered and seal["reader"] in _PREVIOUS_READERS)
             )
             and len(seal["pins"]) == len(_ROLES)
             and len(seal["storage_bindings"]) == len(_ROLES)

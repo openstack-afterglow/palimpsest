@@ -413,10 +413,13 @@ async def test_invalid_squashfs_index_is_a_hard_root_refusal(migration, tmp_path
     assert response.json()["detail"] == "Invalid stored SquashFS structure or root metadata"
 
 
-async def test_reader_revision_requires_fresh_preview_but_preserves_registered_report(migration, tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", ["v1", "v2"])
+async def test_reader_revision_requires_fresh_preview_but_preserves_registered_report(
+    migration, tmp_path, monkeypatch, version
+):
     inputs, _ = await candidates(migration, tmp_path)
     with monkeypatch.context() as legacy:
-        legacy.setattr(migration_inspection, "READER_VERSION", "palimpsest.squashfs-layer-listing.v1:worker-v1")
+        legacy.setattr(migration_inspection, "READER_VERSION", f"palimpsest.squashfs-layer-listing.{version}:worker-v1")
         previous = await check(migration, inputs)
         assert previous.status_code == 200, previous.text
         previous = previous.json()

@@ -23,7 +23,7 @@ from pathlib import Path
 import zstandard
 from palimpsest_local.base_migration import Entry, MigrationInputError, report_digest
 
-READER_VERSION = "palimpsest.squashfs-layer-listing.v2"
+READER_VERSION = "palimpsest.squashfs-layer-listing.v3"
 
 _SUPER = struct.Struct("<5I6H8Q")
 _MAGIC = 0x73717368
@@ -196,17 +196,22 @@ class _Reader:
             if not id_table < xattr_table < used or flags & (1 << 9):
                 raise InspectionError("invalid SquashFS xattr table")
             xattr_start, count, _ = struct.unpack("<QII", self.read(xattr_table, 16, used))
-            self.xattr_index = self.index(xattr_table, count, 16, xattr_start, used, exact=True, header_size=16)
+            self.xattr_index = self.index(
+                xattr_table, count, 16, xattr_start, used, exact=True, header_size=16, kernel_tail=True
+            )
             if not id_table < xattr_start < self.xattr_index.data_start < xattr_table:
                 raise InspectionError("invalid SquashFS xattr boundaries")
             self.xattr_start = after_ids = xattr_start
         # With xattrs, the ID index ends at the xattr metadata, not at the later xattr header.
-        self.ids = self.index(id_table, ids, 4, self.directory_table, after_ids, exact=True)
+        self.ids = self.index(id_table, ids, 4, self.directory_table, after_ids, exact=True, kernel_tail=True)
         boundary = self.ids.data_start
         if bool(flags & (1 << 7)) != (export_table != _NO_TABLE):
             raise InspectionError("invalid SquashFS export table")
         if export_table != _NO_TABLE:
-            boundary = self.index(export_table, self.inodes, 8, self.directory_table, boundary).data_start
+            # The kernel requires the lookup index to end exactly at the first ID metadata block.
+            boundary = self.index(
+                export_table, self.inodes, 8, self.directory_table, boundary, exact=True, kernel_tail=True
+            ).data_start
         self.fragments = None
         if fragments:
             if flags & (1 << 4):
@@ -292,6 +297,7 @@ class _Reader:
         *,
         exact: bool = False,
         header_size: int = 0,
+        kernel_tail: bool = False,
     ) -> _Index:
         start = table_start + header_size
         size = ((count * width + _META_BYTES - 1) // _META_BYTES) * 8
@@ -308,6 +314,9 @@ class _Reader:
                 if not 0 < pointer - previous <= _META_BYTES + 2 or pointer >= table_start:
                     raise InspectionError("invalid SquashFS index pointer")
                 previous = pointer
+        # Linux id/xattr/export loaders cap the last metadata block's distance from the index too.
+        if kernel_tail and table_start - previous > _META_BYTES + 2:
+            raise InspectionError("invalid SquashFS index pointer")
         return _Index(start, first, count, width)
 
     def indexed(self, table: _Index, index: int, layout: str) -> tuple:

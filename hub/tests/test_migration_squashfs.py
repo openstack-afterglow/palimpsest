@@ -116,7 +116,11 @@ class _Image:
         self.attrs += data
         return index
 
-    def finish(self, root_ref: int, *, id_count: int = 3) -> Path:
+    def finish(
+        self, root_ref: int, *, id_count: int = 3, exports: bool = False, gaps: dict[str, int] | None = None
+    ) -> Path:
+        """Insert zero bytes before named tables to model layout slack the kernel may refuse."""
+        gaps = gaps or {}
         image = bytearray(96) + self.data
 
         def table(data: bytes | bytearray, pointers: list[int] | None = None) -> int:
@@ -134,8 +138,18 @@ class _Image:
         frag_index = len(image)
         if self.frags:
             image += struct.pack("<Q", fragment_records)
+        image += bytes(gaps.get("after-fragment", 0))
+        lookup_index = _NO_TABLE
+        if exports:
+            lookup_pointers = []
+            table(bytes(8 * self.count), lookup_pointers)
+            image += bytes(gaps.get("lookup", 0))
+            lookup_index = len(image)
+            image += struct.pack(f"<{len(lookup_pointers)}Q", *lookup_pointers)
+            image += bytes(gaps.get("after-lookup", 0))
         id_pointers = []
         table(struct.pack("<III", 0, 503, 720) + bytes(4 * (id_count - 3)), id_pointers)
+        image += bytes(gaps.get("id", 0))
         id_index = len(image)
         image += struct.pack(f"<{len(id_pointers)}Q", *id_pointers)
         xattr_index = _NO_TABLE
@@ -143,6 +157,7 @@ class _Image:
             start = table(self.attrs)
             xattr_pointers = []
             table(self.attr_ids, xattr_pointers)
+            image += bytes(gaps.get("xattr", 0))
             xattr_index = len(image)
             image += struct.pack("<QII", start, len(self.attr_ids) // 16, 0)
             image += struct.pack(f"<{len(xattr_pointers)}Q", *xattr_pointers)
@@ -155,7 +170,7 @@ class _Image:
             len(self.frags) // 16,
             self.compressor,
             12,
-            0,
+            0x80 if exports else 0,
             id_count,
             4,
             0,
@@ -166,7 +181,7 @@ class _Image:
             inode_start,
             dir_start,
             frag_index,
-            _NO_TABLE,
+            lookup_index,
         )
         self.path.write_bytes(image)
         return self.path
@@ -500,6 +515,41 @@ def test_every_index_pointer_must_fit_the_metadata_sequence(tmp_path, table, vio
     path.write_bytes(image)
     with pytest.raises(squashfs.InspectionError, match="index pointer"):
         squashfs.inspect_root(path)
+
+
+def _gap_image(tmp_path, table: str, gap: int = 0, **extra) -> Path:
+    maker = _Image(tmp_path / f"{table}-{gap}-{sorted(extra)}.sqfs", compress_metadata=False)
+    if table == "xattr":
+        maker.xattrs([(0, b"a", b"1")])
+    root, _, _ = maker.directory([])
+    return maker.finish(root, exports=table in ("lookup", "after-lookup", "after-fragment"), gaps={table: gap})
+
+
+def _tail_distance(path: Path, table: str) -> int:
+    image = path.read_bytes()
+    start = struct.unpack_from("<Q", image, {"id": 48, "xattr": 56, "lookup": 88}[table])[0]
+    index = start + (16 if table == "xattr" else 0)
+    return start - struct.unpack_from("<Q", image, index)[0]
+
+
+@pytest.mark.parametrize("table", ["id", "xattr", "lookup"])
+def test_last_index_pointer_must_be_within_one_metadata_block_of_its_table(tmp_path, table):
+    distance = _tail_distance(_gap_image(tmp_path, table), table)
+    allowed = _gap_image(tmp_path, table, 8194 - distance)
+    assert _tail_distance(allowed, table) == 8194
+    assert squashfs.inspect_layer(allowed).complete
+    refused = _gap_image(tmp_path, table, 8195 - distance)
+    with pytest.raises(squashfs.InspectionError, match="index pointer"):
+        squashfs.inspect_root(refused)
+    with pytest.raises(squashfs.InspectionError, match="index pointer"):
+        squashfs.inspect_root(_gap_image(tmp_path, table, 8194, minimized=True))
+
+
+def test_lookup_index_must_end_at_id_metadata_but_fragment_index_may_have_slack(tmp_path):
+    assert squashfs.inspect_layer(_gap_image(tmp_path, "after-lookup")).complete
+    with pytest.raises(squashfs.InspectionError, match="index table length"):
+        squashfs.inspect_root(_gap_image(tmp_path, "after-lookup", 8))
+    assert squashfs.inspect_layer(_gap_image(tmp_path, "after-fragment", 8)).complete
 
 
 def test_mksquashfs_metadata_crosses_blocks(tmp_path):
