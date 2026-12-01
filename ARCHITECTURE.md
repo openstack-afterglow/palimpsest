@@ -4332,9 +4332,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "0734872b10cd0d30f0587f696392078d8ab7242a26ae967772ac4025ad0fa085",
-  "reviewed_at": "2026-11-30T17:23:45Z",
-  "summary": "Pure M5.1/M5.4/M5.5 cores (identity_paths, layer_composition, base_migration_acknowledgement, git_provider_auth, git_context_retention) reviewed with fixes; not wired, not released, not committed; M3 commit-path files unchanged; last small fixes verified by tests, not re-reviewed independently."
+  "source_sha256": "84e1230f7311a6a5da337fc14bc963c36ec5d065c87272115a9476a51f700e6f",
+  "reviewed_at": "2026-12-01T11:16:22Z",
+  "summary": "Pure M5.1/M5.4/M5.5 cores plus examples/amd64-compile (M53-02 example; Dockerfile/Go source reviewed by the author, built and inspected locally). Not wired, not released. Product implementations in separate worktrees are not included."
 }
 ```
 <!-- architecture-review:end -->
