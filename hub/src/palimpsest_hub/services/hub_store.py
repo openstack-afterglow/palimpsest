@@ -438,7 +438,13 @@ def get_blob_store(settings: Settings | BuildWorkerSettings | None = None) -> Lo
     root = (settings.palimpsest_hub_local_path or "").strip()
     if not root:
         raise HubStoreUnavailable("[palimpsest] hub_local_path 가 설정되지 않았습니다 — 허브 기능이 비활성입니다")
-    return LocalPathBlobStore(Path(root))
+    # Resolve only the configured root, not paths below it. On macOS, for
+    # example, an operator path under /var may spell the /private/var alias.
+    try:
+        canonical_root = Path(root).resolve()
+    except (OSError, RuntimeError):
+        raise HubStoreUnavailable("configured Hub local store root cannot be resolved") from None
+    return LocalPathBlobStore(canonical_root)
 
 
 _LOCK_POLL_INITIAL_SECONDS = 0.002

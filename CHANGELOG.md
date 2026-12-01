@@ -13,6 +13,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ### Fixed
 
+- Publish and inspect images when the configured local CAS root uses a system path alias, while still rejecting aliases inside the store. Invalid migration registration requests now name the correct operation and reject generic confirmation fields explicitly.
+
 - Reject native package archives whose selected root descriptor contradicts
   the image configuration's platform. Reject a `run --manifest` override
   that would change the root of a retained native package reference.

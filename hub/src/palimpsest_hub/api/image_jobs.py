@@ -149,7 +149,7 @@ def request_body(model=None, media_type="application/json"):
     return {"requestBody": {"required": True, "content": {media_type: {"schema": inline(schema)}}}}
 
 
-async def bounded_json(request: Request, model, maximum: int):
+async def bounded_json(request: Request, model, maximum: int, *, invalid_detail: str = "invalid image job descriptor"):
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > maximum:
@@ -159,7 +159,7 @@ async def bounded_json(request: Request, model, maximum: int):
         return model.model_validate(json.loads(body))
     except (ValueError, ValidationError, TypeError, RecursionError):
         # Do not reflect Dockerfile, environment, arguments or submitted credentials.
-        raise HTTPException(status_code=422, detail="invalid image job descriptor") from None
+        raise HTTPException(status_code=422, detail=invalid_detail) from None
 
 
 def content_descriptor(request: Request, maximum: int, digest: str | None = None):
