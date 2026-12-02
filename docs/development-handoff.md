@@ -28,6 +28,7 @@ files_modified:
 
 - `cf0d8b4`: SquashFS reader v4 removes kernel-accepted false refusals (ignores `fragment_table_start` when there are no fragments, ignores advisory flag bits, reads directories with `file_size < 3` as empty); index-tail rules unchanged; cached v3 previews are invalidated, registered v1–v3 seals still verify. Composition workers validate spec and digests before payload access (invalid spec 422; missing entries output 503 with no API fallback).
 - Checks on `52142d6`: 51-image mksquashfs matrix complete; FuzzCompose index-tail repros refused; hub `test_migration_squashfs` 56, `test_base_migrations` 33, `test_layer_compositions` 41, `test_hub_api` 192, `test_migrate` 101; ruff/format/lanes; `M51Smoke` and `M55Smoke` full matrices PASS (`memory:1413`, `memory:1415`). FuzzSquash source review found nothing; its runtime campaign did not run (macOS sandbox limit). No kernel mount.
+- Correction (after `M55Smoke` noted the semantic change): `cf0d8b4` had turned missing entries output into HTTP 503 `composition-report-budget-exceeded`, which mislabels timeouts, crashes and malformed output and changed the recorded M55 contract (unverified listing → refused report). The follow-up restores the refused `filesystem-unverified` report (HTTP 200, no acknowledgement digest), built in the Hub from the same JSON-validated spec the root worker accepted; 503 `composition-report-budget-exceeded` remains only for the worker's real byte-bound capacity error. `test_layer_compositions` 41 passed.
 
 ## 2026-12-02 M52-05 ungated source
 

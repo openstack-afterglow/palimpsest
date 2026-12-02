@@ -20,7 +20,7 @@ All notable changes to Palimpsest Local are documented here.
 - Treat identical plain directories in composed layers as merges rather than path conflicts. Exact composition and migration replays now return the stored result without consuming inspection rate limits or slots.
 - Refuse malformed SquashFS ID, xattr, and export index lengths and pointers during migration and composition checks, matching the Linux mount rules. Document the effective per-layer listing limit without changing its budget.
 - Accept kernel-compatible empty SquashFS directories and unused fragment offsets without relaxing real table checks. Require fresh migration previews under reader v4 while preserving registered reports.
-- Validate composition inputs inside the worker before opening payloads. Refuse malformed requests and return a bounded error when the listing worker cannot return a report.
+- Validate composition inputs inside the worker before opening payloads and refuse malformed requests. When the listing worker returns no report (timeout, crash or malformed output), the check remains a hard `filesystem-unverified` refusal with no acknowledgement path.
 - Refuse managed devcontainer publications as migration inputs and prevent managed-only memberships from authorizing ordinary payload reuse.
 - Reject all query parameters and request bodies on Hub instance DELETE. Local cascade flags are unchanged.
 - Release migration and composition inspection slots even if the request is cancelled while returning or releasing its reservation.

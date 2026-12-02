@@ -261,9 +261,16 @@ def inspect_composition(scratch, spec, deadline):
     if _run(scratch, spec, "composition-root", min(deadline, monotonic() + 15)) != {"root_admitted": True}:
         raise InspectionRefused("Required composition root evidence is unavailable")
     result = _run(scratch, spec, "composition-entries", deadline)
-    if result is None:
-        raise InspectionCapacity("Required composition listing evidence is unavailable")
-    return result
+    if result is not None:
+        return result
+    # No entries output (timeout, crash or malformed output) supplies no listing
+    # evidence: every listed layer is unverified and the report is refused. The
+    # spec is Hub-built and was already validated by the root worker.
+    try:
+        spec = _COMPOSITION_SPEC.validate_python(json.loads(json.dumps(spec)), strict=True, extra="forbid")
+    except ValidationError:
+        raise InspectionRefused("Invalid composition inspection spec") from None
+    return _composition_report(spec, {})
 
 
 def inspect_payloads(scratch, specs, deadline):

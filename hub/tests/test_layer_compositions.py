@@ -540,14 +540,8 @@ async def test_hard_refusals_never_return_acknowledgement(composition, tmp_path,
     assert (await publish_combination(h, creation(selection, report, acknowledgement_digest=WRONG))).status_code == 422
 
 
-@pytest.mark.parametrize(
-    "failure,status,reason",
-    [
-        ("invalid-spec", 422, "composition-root-or-payload-invalid"),
-        ("no-output", 503, "composition-report-budget-exceeded"),
-    ],
-)
-async def test_entries_worker_failure_is_controlled(composition, tmp_path, monkeypatch, failure, status, reason):
+@pytest.mark.parametrize("failure", ["invalid-spec", "no-output"])
+async def test_entries_worker_failure_is_controlled(composition, tmp_path, monkeypatch, failure):
     h = composition
     base = await publish(h, squash(tmp_path / "base", ["base"], b"ubuntu"), "ubuntu")
     leaf = await extend(h, base, squash(tmp_path / "leaf", ["binary"], b"bin"), "leaf")
@@ -562,7 +556,16 @@ async def test_entries_worker_failure_is_controlled(composition, tmp_path, monke
 
     monkeypatch.setattr(migration_inspection, "_run", fail_entries)
     result = await h.client.post(CHECK, json=picks(base, leaf), headers=HUMAN)
-    assert result.status_code == status and result.json()["detail"]["reason"] == reason
+    if failure == "invalid-spec":
+        assert result.status_code == 422 and result.json()["detail"]["reason"] == "composition-root-or-payload-invalid"
+        return
+    # Missing listing output (timeout, crash, malformed output) is no evidence: the
+    # report is a hard refusal with no acknowledgement path, as before reader v4.
+    assert result.status_code == 200
+    body = result.json()
+    assert body["report"]["verdict"] == "refused"
+    assert body["acknowledgement_digest"] is None
+    assert "filesystem-unverified" in {item["code"] for item in body["report"]["findings"]}
 
 
 @pytest.mark.parametrize("case,reason", [("cycle", "cyclic-chain"), ("missing", "incomplete-chain")])
