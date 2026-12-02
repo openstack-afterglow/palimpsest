@@ -24,6 +24,24 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 Release 0.3.34 candidate
+
+- [PR #144](https://github.com/openstack-afterglow/palimpsest/pull/144) targets
+  `dev` from `release/0.3.34`. The source baseline is `75c0786`; `39eaded647`
+  aligns both packages, dependency locks and the Kolla image default. The
+  milestone checklist remains 83/110.
+- Candidate checks passed: release version, Ruff lint and format, lane
+  registration, generated CLI reference and the stamped architecture guard.
+  The two targeted contract files yielded 66 passes and one failure because
+  the shared environment had client 0.3.26 installed. The failing test passed
+  after installing candidate 0.3.34 in a disposable target.
+- The [upgrade notes](install.md#0334-transition-note--2026-12-02-prepared)
+  require offline Hub bootstrap and a guarded downgrade. Historical smoke,
+  MariaDB and reader evidence remains scoped to the runs below. No deployed
+  Hub, real VM or kernel mount was verified for this candidate.
+- Wait for all six hosted checks, then obtain explicit merge approval. Tag,
+  publication and Kolla rollout require separate approval.
+
 ## 2026-12-02 Reader v4 and composition worker input validation
 
 - `cf0d8b4`: SquashFS reader v4 removes kernel-accepted false refusals (ignores `fragment_table_start` when there are no fragments, ignores advisory flag bits, reads directories with `file_size < 3` as empty); index-tail rules unchanged; cached v3 previews are invalidated, registered v1–v3 seals still verify. Composition workers validate spec and digests before payload access (invalid spec 422; missing entries output 503 with no API fallback).
