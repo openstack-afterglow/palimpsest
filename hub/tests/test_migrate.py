@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from palimpsest_hub.git_models import GitContext, GitCredential, GitLink
@@ -1334,12 +1334,19 @@ async def test_migrate_rejects_malformed_longtext_override_limits(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path):
-    from sqlalchemy import inspect
+async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from palimpsest_hub import database
-    from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES, DevcontainerVolume, VolumeQuota
+    from palimpsest_hub.devcontainer_volume_models import (
+        ATTACHMENT_TABLE,
+        EFFECT_TABLE,
+        QUOTA_TABLE,
+        VOLUME_TABLE,
+        VOLUME_TABLES,
+        DevcontainerVolume,
+        VolumeQuota,
+    )
     from palimpsest_hub.services.devcontainer import MountIntent
     from palimpsest_hub.services.devcontainer_volume_ledger import (
         VolumeConflict,
@@ -1457,18 +1464,76 @@ async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path
                 await database.check_volume_downgrade(policy_enabled=False)
         finally:
             await database.close_db()
-        async with source.begin() as connection:
-            await connection.execute(PalimpsestHubInstance.__table__.update().values(created_by="Owner "))
-        with pytest.raises(MigrationError, match="exact owner binding"):
-            await migrate(source_url, destination_url)
-        async with source.begin() as connection:
-            await connection.execute(PalimpsestHubInstance.__table__.update().values(created_by="Owner"))
+        instances = PalimpsestHubInstance.__tablename__
+        for table_name, field, changed, original, error in (
+            (instances, "created_by", "Owner ", "Owner", "exact owner binding"),
+            (instances, "request_id", "9" * 36, bindings["request_id"], "exact instance request"),
+            (instances, "request_digest", "sha256:" + "b" * 64, digest, "exact instance request"),
+            (
+                instances,
+                "spec_json",
+                {"image_job_id": "wrong"},
+                {"image_job_id": bindings["job_id"]},
+                "exact instance request",
+            ),
+            (ATTACHMENT_TABLE, "ordinal", 1, 0, "sealed mount slot"),
+            (ATTACHMENT_TABLE, "target", "/mnt/other", "/mnt/scratch", "sealed mount slot"),
+            (ATTACHMENT_TABLE, "mode", "rw", "ro", "sealed mount slot"),
+            (VOLUME_TABLE, "create_alias", "other", "scratch", "sealed creation slot"),
+            (QUOTA_TABLE, "size_gib", 99, 100, "quota does not bind the exact creation"),
+            (EFFECT_TABLE, "instance_id", "9" * 36, slot.instance_id, "exact owner binding"),
+        ):
+            table = Base.metadata.tables[table_name]
+            async with source.begin() as connection:
+                await connection.execute(table.update().values({field: changed}))
+            with pytest.raises(MigrationError, match=error):
+                await migrate(source_url, destination_url)
+            async with source.begin() as connection:
+                await connection.execute(table.update().values({field: original}))
         copied = await migrate(source_url, destination_url)
         assert {table: copied[table] for table in VOLUME_TABLES} == dict.fromkeys(VOLUME_TABLES, 1)
         async with source.connect() as before, destination.connect() as after:
             for name in VOLUME_TABLES:
                 table = Base.metadata.tables[name]
                 assert (await before.execute(select(table))).all() == (await after.execute(select(table))).all()
+        async with source.begin() as connection:
+            await connection.run_sync(Base.metadata.tables[EFFECT_TABLE].drop)
+        monkeypatch.setattr(database, "_engine", source)
+        with pytest.raises(RuntimeError, match="Incomplete managed volume schema"):
+            await database.create_schema()
+        with pytest.raises(RuntimeError, match="Incomplete managed volume schema"):
+            await database.check_volume_downgrade(policy_enabled=False)
+        with pytest.raises(MigrationError, match="source managed volume schema is incomplete"):
+            await migrate(source_url, destination_url)
     finally:
         await source.dispose()
         await destination.dispose()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_bootstrap_volume_downgrade_option_is_read_only(tmp_path, monkeypatch, enabled):
+    import sqlite3
+    import sys
+    from contextlib import closing, nullcontext
+    from types import SimpleNamespace
+
+    from palimpsest_hub import bootstrap
+
+    database_path = tmp_path / "downgrade.sqlite"
+    settings = SimpleNamespace(
+        database_url=f"sqlite+aiosqlite:///{database_path}",
+        database_pool_size=1,
+        database_max_overflow=1,
+        database_connect_timeout=1,
+        database_read_timeout=1,
+        database_pool_timeout=1,
+        database_unhealthy_seconds=1,
+        palimpsest_hub_devcontainer_volume_policy_enabled=enabled,
+    )
+    monkeypatch.setattr(sys, "argv", ["palimpsest-hub-bootstrap", "--check-volume-downgrade"])
+    monkeypatch.setattr(bootstrap, "get_settings", lambda: settings)
+    with pytest.raises(RuntimeError, match="Disable managed volume import") if enabled else nullcontext():
+        bootstrap.run()
+    if not enabled:
+        with closing(sqlite3.connect(database_path)) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone() == (0,)

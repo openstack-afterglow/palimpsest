@@ -31,8 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from palimpsest_hub.api import builds, hub, image_jobs, published_images
 from palimpsest_hub.api import git_links as git_api
 from palimpsest_hub.api import instances as instances_api
+from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES
 from palimpsest_hub.git_models import GitContext, GitCredential
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob
+from palimpsest_hub.instance_lifecycle_models import PalimpsestHubInstanceLifecycle
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.models import (
@@ -42,14 +44,7 @@ from palimpsest_hub.models import (
     RuntimeBlobReference,
 )
 from palimpsest_hub.rate_limit import limiter
-from palimpsest_hub.services import (
-    devcontainer_volume_ledger,
-    git_credentials,
-    git_links,
-    git_source,
-    instance_lifecycle,
-    instances,
-)
+from palimpsest_hub.services import git_credentials, git_links, git_source, instance_lifecycle, instances
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services import published_images as publications
 from palimpsest_hub.services.blob_references import blob_referenced
@@ -147,6 +142,7 @@ async def images(tmp_path, monkeypatch):
     app.dependency_overrides[hub._legacy_inventory] = identity
     app.dependency_overrides[hub._legacy_download] = identity
     app.dependency_overrides[hub._project_delete] = identity
+    app.dependency_overrides[hub._instance_controller] = identity
     provider = Mock(spec=["_afterglow_project_id", "_afterglow_user_id", "block_storage", "compute"])
     provider._afterglow_project_id = "alpha"
     provider._afterglow_user_id = "caller"
@@ -2703,8 +2699,6 @@ async def test_volume_policy_managed_launch_refuses_before_lookup_quota_or_effec
         (instances, "render_bootstrap"),
         (instance_lifecycle, "admit_trust"),
         (instance_lifecycle, "new_capability"),
-        (devcontainer_volume_ledger, "owned_volume"),
-        (devcontainer_volume_ledger, "stage_launch"),
     ):
         spy = Mock(side_effect=AssertionError(name))
         monkeypatch.setattr(module, name, spy)
@@ -2770,9 +2764,53 @@ async def test_volume_policy_managed_launch_refuses_before_lookup_quota_or_effec
     assert (response.status_code, response.json()["detail"]["code"]) == (422, "devcontainer_policy_denied")
     async with images.factory() as session:
         assert (await session.scalars(select(PalimpsestHubInstance))).all() == []
+        for name in VOLUME_TABLES:
+            assert (await session.execute(select(Base.metadata.tables[name]).limit(1))).first() is None, name
     assert not images.provider.mock_calls
     for spy in spies:
         spy.assert_not_called()
+
+    # Resume a retained managed binding independently of the failed launch.
+    if with_mounts:
+
+        async def fresh_controller(actor, conn, row):
+            assert actor["user_id"] == row.created_by and conn is images.provider
+            return actor
+
+        nova = Mock(side_effect=AssertionError("managed resume reached Nova"))
+        monkeypatch.setattr(instances, "fresh_instance_controller", fresh_controller)
+        monkeypatch.setattr(instance_lifecycle, "NovaShelveProvider", nova)
+        instance_id = str(uuid4())
+        async with images.factory.begin() as session:
+            session.add(
+                PalimpsestHubInstance(
+                    id=instance_id,
+                    project_id=actor["project_id"],
+                    created_by=actor["user_id"],
+                    request_id=body["request_id"],
+                    request_digest=digest(b"resume-fixture"),
+                    name="retained-dev",
+                    spec_json={
+                        "published_image_id": published["id"],
+                        "published_manifest_digest": published["manifest_digest"],
+                        "lifecycle": "dev",
+                    },
+                    server_id=str(uuid4()),
+                    status="stopped",
+                    capability_expires_at=datetime.now(UTC),
+                )
+            )
+            session.add(
+                PalimpsestHubInstanceLifecycle(
+                    instance_id=instance_id,
+                    project_id=actor["project_id"],
+                    machine_json=instance_lifecycle.SessionMachine().to_state(),
+                )
+            )
+        response = await images.client.post(f"/v1/instances/{instance_id}/resume", headers=HUMAN)
+        assert (response.status_code, response.json()["detail"]["code"]) == (409, "devcontainer_runtime_unavailable")
+        nova.assert_not_called()
+        assert not images.provider.mock_calls
 
 
 _LINKED_URL = "https://github.com/owner/source"

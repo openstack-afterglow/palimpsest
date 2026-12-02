@@ -54,6 +54,8 @@ contains a row, do not roll back to incompatible writers. Retain all tables and
 use compatible read/reconciliation tooling. Neither boot disk migration nor
 rollback releases a reservation. The policy flag controls import and admission
 validation only: it does not enable provider operations.
+Immutable intent checks cover ORM writes and sealed replay/migration checks, not
+privileged bulk SQL. Do not edit the ledgers directly.
 
 ### Subject image-quota overrides
 

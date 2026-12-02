@@ -400,12 +400,48 @@ def _validate_volume_bindings(planned: list[tuple[Table, list[dict]]]) -> None:
     for row in attachments.values():
         instance = owned(row, instances.get(row["instance_id"]))
         launch = owned(row, launches.get(row["launch_id"]))
-        owned(row, volumes.get(row["volume_id"]))
+        volume = owned(row, volumes.get(row["volume_id"]))
+        spec = instance["spec_json"]
+        if isinstance(spec, str):
+            try:
+                spec = json.loads(spec)
+            except ValueError:
+                raise MigrationError("source managed volume instance has invalid spec JSON") from None
         if (
             instance["request_id"] != launch["request_id"]
             or instance["request_digest"] != launch["instance_request_digest"]
+            or not isinstance(spec, dict)
+            or spec.get("image_job_id") != launch["job_id"]
         ):
             raise MigrationError("source managed volume attachment does not bind the exact instance request")
+        mounts = launch["mounts"]
+        ordinal = row["ordinal"]
+        if not isinstance(mounts, list) or type(ordinal) is not int or not 0 <= ordinal < len(mounts):
+            raise MigrationError("source managed volume attachment does not bind the sealed mount slot")
+        mount = mounts[ordinal]
+        if (
+            not isinstance(mount, dict)
+            or mount.get("source") != row["alias"]
+            or mount.get("target") != row["target"]
+            or type(mount.get("readonly")) is not bool
+            or row["mode"] != ("ro" if mount["readonly"] else "rw")
+        ):
+            raise MigrationError("source managed volume attachment does not bind the sealed mount slot")
+        selectors = launch["selectors"]
+        selector = selectors.get(row["alias"]) if isinstance(selectors, dict) else None
+        if not isinstance(selector, dict):
+            raise MigrationError("source managed volume attachment has no sealed selector")
+        if selector.keys() == {"create"}:
+            if (
+                volume["origin"] != "hub-created"
+                or volume["launch_id"] != launch["id"]
+                or volume["create_alias"] != row["alias"]
+            ):
+                raise MigrationError("source managed volume attachment does not bind the sealed creation slot")
+        else:
+            selected = volume["provider_id"] if volume["backend"] == "cinder" else volume["id"]
+            if selector.keys() != {"volume_id"} or selected is None or selected != selector["volume_id"]:
+                raise MigrationError("source managed volume attachment does not bind the sealed existing volume")
     for row in data.get(QUOTA_TABLE, ()):
         volume = owned(row, volumes.get(row["volume_id"]))
         if volume["origin"] != "hub-created" or (row["backend"], row["size_gib"]) != (

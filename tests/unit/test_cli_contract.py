@@ -3485,6 +3485,11 @@ def test_cli_volume_selectors_require_exact_job_mount_assertions(monkeypatch, ca
     assert calls[1][1]["volumes"] == {"cache": {"create": {"backend": "cinder", "name": "disk", "size_gib": 20}}}
     assert "volume_intents" not in calls[1][1]
     assert "No backup. Keep your own data copies outside this service." in capsys.readouterr().err
+    calls.clear()
+    job["devcontainer"] = {"version": 2}
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache:ro"]) != 0
+    assert calls == [("detail", _INSTANCE_IMAGE)]
+    assert "Sealed mounts summary unavailable; the linked source may not be visible" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

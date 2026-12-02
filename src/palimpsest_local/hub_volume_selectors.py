@@ -7,6 +7,7 @@ from uuid import UUID
 
 from .volume_names import valid_volume_name
 
+VOLUME_POLICY_VERSION = 2
 MAX_MOUNTS = 8
 MAX_CREATE_GIB = 100
 NO_BACKUP = "No backup. Keep your own data copies outside this service."

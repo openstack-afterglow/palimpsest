@@ -11,10 +11,10 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
 from palimpsest_local.hub_volume_selectors import MAX_MOUNTS
+from palimpsest_local.hub_volume_selectors import VOLUME_POLICY_VERSION as VOLUME_POLICY_VERSION
 from palimpsest_local.runtime_types import RunVolumeIntent
 
 POLICY_VERSION = 1
-VOLUME_POLICY_VERSION = 2
 MOUNT_FIELDS = frozenset(("type", "source", "target", "readonly"))
 MOUNT_ROOTS = frozenset(("workspaces", "mnt", "data", "opt", "srv"))
 MAX_CONFIG_BYTES = 64 * 1024

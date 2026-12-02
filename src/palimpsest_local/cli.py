@@ -55,7 +55,7 @@ from .hub import (
     MEDIA_TYPE_LAYER_SQUASHFS,
     HubClient,
 )
-from .hub_volume_selectors import MAX_MOUNTS, NO_BACKUP, VolumeSelectorError, parse_selectors
+from .hub_volume_selectors import MAX_MOUNTS, NO_BACKUP, VOLUME_POLICY_VERSION, VolumeSelectorError, parse_selectors
 from .inventory import import_cloud_image
 from .oci_image import OCIImageRef
 from .oci_layout import ContentStore, extract_bundle_tar, verify_layout_dir
@@ -3205,7 +3205,10 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
 
 
 def _assert_job_mounts(job: dict, intents: list[RunVolumeIntent]) -> None:
-    mounts = (job.get("devcontainer") or {}).get("mounts")
+    profile = job.get("devcontainer") or {}
+    if profile.get("version") == VOLUME_POLICY_VERSION and "mounts" not in profile:
+        raise PalimpsestError("Sealed mounts summary unavailable; the linked source may not be visible")
+    mounts = profile.get("mounts")
     if not isinstance(mounts, list) or len(mounts) != len(intents):
         raise PalimpsestError("--volume assertions must match the sealed managed job mounts exactly")
     try:
