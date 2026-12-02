@@ -4,6 +4,12 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.34] - 2026-12-02 (prepared)
+
+Hub upgrades require offline bootstrap for the additive schema. Preserve
+migration, composition and volume ledgers; honor the downgrade guard.
+Managed devcontainer volume policy remains disabled by default.
+
 ### Added
 
 - Add opt-in pinned `devcontainer.json` import to `image git-build` for private Hub Dockerfile jobs. Reject unsupported fields and final images carrying `devcontainer.metadata`. Managed VM launch remains unavailable until a confined SSH and console runtime is qualified.

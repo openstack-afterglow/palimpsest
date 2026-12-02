@@ -1,5 +1,20 @@
 # Detailed installation and configuration guide
 
+## 0.3.34 transition note — 2026-12-02 (prepared)
+
+The client, Hub, and Kolla role default target 0.3.34. The Hub adds migration
+and composition records, GitHub links and managed context records, and managed
+devcontainer volume ledgers. The volume policy defaults to disabled; managed
+launch and resume still refuse before contacting providers.
+
+Before upgrading an existing deployment, drain all Hub writers and take a
+paired SQL/CAS backup and configuration backup. Run the new API image's
+`palimpsest-hub-bootstrap` offline before starting any new Hub service. Keep
+API, export and build-worker cohorts on the same release before reopening
+ingress. Before rolling back, run `palimpsest-hub-bootstrap --check-volume-downgrade`.
+Stop on refusal; do not drop ledger tables or bypass the guard. Publication,
+rollout and production acceptance are separate gates.
+
 ## 0.3.33 transition note — 2026-11-23 (prepared)
 
 0.3.33 synchronizes root client and Hub metadata with the Kolla role default.
@@ -782,7 +797,7 @@ image digests in Kolla globals; a Python update does not change running containe
 ### Install the Kolla role from PyPI
 
 In the existing operator project's dependency array, pin
-`palimpsest-client==0.3.33` and remove only the `palimpsest-client` Git entry from
+`palimpsest-client==0.3.34` and remove only the `palimpsest-client` Git entry from
 `[tool.uv.sources]`. Keep Kolla and the other packages' existing pins unchanged.
 Normal release installation does not require GitHub access to Palimpsest and
 does not enable a source-image build.

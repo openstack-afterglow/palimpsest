@@ -3139,6 +3139,12 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-02 0.3.34 release preparation: reviewed client and Hub version
+metadata, the local client dependency pin, lockfiles, and the Kolla image tag.
+Version alignment does not change application architecture or runtime gates.
+The release includes the previously reviewed additive Hub schema; operators
+must bootstrap it offline and honor downgrade checks before rollback.
+
 2026-12-01 M5.3 native-package review: `package_source.snapshot_package`
 passes the selected top-level OCI descriptor platform to the same graph walk
 as nested descriptor constraints, matching the Hub's archive validator.
@@ -4452,9 +4458,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d683bbd551f5824e5e6885d536f83ff81497ba9901288e2c70c2af3b34a49130",
-  "reviewed_at": "2026-12-02T14:32:52Z",
-  "summary": "Composition missing listing output returns the refused filesystem-unverified report again; 503 only for byte-bound capacity."
+  "source_sha256": "84b46c170aa7f314683ed8a320e3b3ec2e8aebd3548c523810e55746f315f3e7",
+  "reviewed_at": "2026-12-02T18:25:43Z",
+  "summary": "Release 0.3.34 version bump"
 }
 ```
 <!-- architecture-review:end -->
