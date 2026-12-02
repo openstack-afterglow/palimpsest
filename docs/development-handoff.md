@@ -24,6 +24,10 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 M52-05 volume design
+
+- Owner fixed the M52-05 volume policy (see `spec.md` M52-05). OpenSpec change `add-devcontainer-volumes` on branch `design/m52-volumes` at `613f8a1` (base `91953c8`, not pushed, strict validation passes; depends on PR #140 being archived first). Independent reviews `M52VolSecReview` and `M52VolContractReview`: round 1 had one P1 (existing-by-ID narrowed to undefined enrollment) and P2s; two revisions resolved them; final delta check `No blocking issues.` Design only: no source, cloud or VM action. Managed launch still fails closed. Open owner questions are listed in the change's `design.md` "Open owner questions".
+
 ## 2026-12-01 Iteration 31: full hub and portable lanes
 
 - Owner approved the rule (ii) directory-merge refinement (2026-12-01); recorded in `spec.md` Iteration 31 as a dated amendment to revision 4.
