@@ -239,10 +239,12 @@ def _bounded_read(checkout, path, limit, selected):
     return data
 
 
-def _prepare_devcontainer(checkout, selector, out, max_members, max_expanded_bytes):
+def _prepare_devcontainer(
+    checkout, selector, out, max_members, max_expanded_bytes, policy_version=devcontainer.POLICY_VERSION
+):
     selected, config = _discover(checkout, selector)
     raw = _bounded_read(checkout, config, devcontainer.MAX_CONFIG_BYTES, selected)
-    plan = devcontainer.convert(raw, selected)
+    plan = devcontainer.convert(raw, selected, policy_version)
     if devcontainer.config_layout(plan.build.dockerfile):
         raise _dev_error("devcontainer_invalid", "A devcontainer config cannot be used as Dockerfile input", selected)
     context = _snapshot_path(checkout, plan.build.context, directory=True, selected=selected)
@@ -295,7 +297,7 @@ def _prepare_devcontainer(checkout, selector, out, max_members, max_expanded_byt
         "context_digest": "sha256:" + digest,
         "ignore_digest": devcontainer.digest_json({"sources": sources, "rules": effective, "version": plan.version}),
         "profile": profile,
-        "profile_digest": devcontainer.digest_json(profile),
+        "profile_digest": devcontainer.profile_digest(plan.version, profile),
         "plan_digest": plan.digest,
         "notices": [asdict(item) for item in plan.notices],
     }
@@ -316,6 +318,7 @@ async def prepare_git_context(
     github_user_token: str | None = None,
     import_devcontainer: bool = False,
     config_selector: str | None = None,
+    policy_version: int = devcontainer.POLICY_VERSION,
 ):
     hosts = tuple(allowed_hosts)
     if not hosts:
@@ -335,7 +338,13 @@ async def prepare_git_context(
         tar_path = scratch / "context.tar"
         if import_devcontainer:
             dockerfile_text, digest, entries, profile, plan = await run_blocking(
-                _prepare_devcontainer, checkout, config_selector, tar_path, max_members, max_expanded_bytes
+                _prepare_devcontainer,
+                checkout,
+                config_selector,
+                tar_path,
+                max_members,
+                max_expanded_bytes,
+                policy_version,
             )
         else:
             context = await run_blocking(_real_dir_inside, checkout, request.context_subdir)

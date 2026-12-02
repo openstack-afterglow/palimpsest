@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
+from palimpsest_local.hub_volume_selectors import VolumeSelectorError
 from sqlalchemy import func, select, update
 
 from palimpsest_hub.auth import package_target_project_id
@@ -22,7 +23,7 @@ from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import PalimpsestWorkerLease, exact_identity
 from palimpsest_hub.services import preflight
 from palimpsest_hub.services.blob_references import retain_blob
-from palimpsest_hub.services.devcontainer_binding import guard_runtime, is_managed
+from palimpsest_hub.services.devcontainer_binding import guard_runtime, is_managed, refuse_selector
 from palimpsest_hub.services.hub_store import MEDIA_TYPE_LAYER_SQUASHFS
 from palimpsest_hub.services.instance_bootstrap import render_bootstrap
 from palimpsest_hub.services.instance_cluster_runtime import (
@@ -389,15 +390,14 @@ def validate_runtime(runtime):
     return runtime
 
 
-async def snapshot(session, req, actor, store):
+async def _snapshot_inputs(session, req, actor, settings):
+    """Resolve and gate managed inputs before provider preflight, and again under admission locks."""
     # Import lazily: API owns visibility and CAS locks, not a second visibility policy.
     from palimpsest_local.image_manifest import manifest_digest
 
     source_id = req.get("source_instance_id")
     source = await owned(session, source_id, package_target_project_id(actor), actor["user_id"]) if source_id else None
     digests = source.spec_json["layer_digests"] if source else req["layer_digests"]
-    if not digests:
-        raise HTTPException(422, "An explicit complete layer stack is required")
     job = None
     if source is None:
         from palimpsest_hub.image_models import PalimpsestHubImageJob
@@ -406,9 +406,11 @@ async def snapshot(session, req, actor, store):
             job = await session.get(PalimpsestHubImageJob, req["image_job_id"])
             if job is None or job.project_id != package_target_project_id(actor) or job.created_by != actor["user_id"]:
                 raise HTTPException(404, "Image job not found")
+            if not digests:
+                digests = job.output_digests
             if job.status != "complete" or job.output_digests != digests:
                 raise HTTPException(422, "Image job must be complete and match the exact ordered layer stack")
-        else:
+        elif digests:
             from palimpsest_hub.models import RuntimeBlobReference
 
             candidates = select(RuntimeBlobReference.resource_id).where(
@@ -454,7 +456,17 @@ async def snapshot(session, req, actor, store):
             actor,
             request=req,
             job=job,
+            settings=settings,
         )
+    if "volumes" in req:
+        refuse_selector(VolumeSelectorError("volumes requires an exact managed devcontainer image job"))
+    if not digests:
+        raise HTTPException(422, "An explicit complete layer stack is required")
+    return source, digests, job, published
+
+
+async def snapshot(session, req, actor, store, settings=None):
+    source, digests, job, published = await _snapshot_inputs(session, req, actor, settings)
     previous = None
     layers = []
     base_digest = None
@@ -527,7 +539,9 @@ async def snapshot(session, req, actor, store):
     return {
         **req,
         **(
-            {key: binding_spec[key] for key in ("published_image_id", "published_manifest_digest")} if published else {}
+            {"published_image_id": published["id"], "published_manifest_digest": published["manifest_digest"]}
+            if published
+            else {}
         ),
         **({"published_visibility": published["visibility"]} if published else {}),
         "layer_digests": list(digests),
@@ -575,6 +589,7 @@ async def create(factory, store, settings, actor, conn, req):
             if old.request_digest != digest:
                 raise HTTPException(409, "request_id is already bound to a different immutable request")
             return projection(old)
+        _, digests, _, published = await _snapshot_inputs(session, req, actor, settings)
         # Replays above stay idempotent; only a new allocation needs the access preflight.
         await run_blocking(
             preflight.require,
@@ -588,46 +603,7 @@ async def create(factory, store, settings, actor, conn, req):
             interface=settings.os_interface,
             region_name=settings.os_region_name,
         )
-        source = (
-            await owned(session, req["source_instance_id"], project, actor["user_id"])
-            if req.get("source_instance_id")
-            else None
-        )
-        digests = source.spec_json["layer_digests"] if source else req["layer_digests"]
-        effective_req = req
-        if not digests and req.get("image_job_id"):
-            from palimpsest_hub.image_models import PalimpsestHubImageJob
-
-            selected_job = await session.get(PalimpsestHubImageJob, req["image_job_id"])
-            if (
-                selected_job is None
-                or selected_job.project_id != project
-                or selected_job.created_by != actor["user_id"]
-            ):
-                raise HTTPException(404, "Image job not found")
-            if selected_job.status != "complete":
-                raise HTTPException(422, "Image job must be complete")
-            digests = selected_job.output_digests
-            effective_req = {**req, "layer_digests": digests}
         lock_digests = list(digests)
-        binding_spec = {"layer_digests": digests}
-        if source and source.spec_json.get("published_image_id"):
-            binding_spec.update(
-                published_image_id=source.spec_json["published_image_id"],
-                published_manifest_digest=source.spec_json["published_manifest_digest"],
-            )
-        elif req.get("image_job_id"):
-            from palimpsest_local.image_manifest import manifest_digest
-
-            from palimpsest_hub.image_models import PalimpsestHubImageJob
-
-            selected = await session.get(PalimpsestHubImageJob, req["image_job_id"])
-            if selected and isinstance((selected.result_json or {}).get("manifest"), dict):
-                binding_spec.update(
-                    published_image_id=selected.id,
-                    published_manifest_digest=manifest_digest(selected.result_json["manifest"]),
-                )
-        published = await _published_layers(session, binding_spec, actor)
         for layer_digest in set(digests):
             layer = await _runtime_layer(session, layer_digest, actor, published)
             base = (layer.config_json or {}).get("base_image_digest")
@@ -656,7 +632,7 @@ async def create(factory, store, settings, actor, conn, req):
         )
         if active >= settings.palimpsest_hub_max_instances_per_project:
             raise HTTPException(429, "Project instance limit reached")
-        spec = await snapshot(session, effective_req, actor, store)
+        spec = await snapshot(session, req, actor, store, settings)
         spec["gpu"] = qualified_gpu(spec, project, settings)
         spec["cluster"] = await cluster_snapshot(session, spec, actor, conn, settings)
         if not set(spec["layer_digests"]) <= set(lock_digests) or (

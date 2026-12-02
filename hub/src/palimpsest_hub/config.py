@@ -247,6 +247,8 @@ class Settings(DatabaseSettings):
     palimpsest_hub_max_context_members: int = Field(default=10000, ge=1, le=250000)
     # Operator allow-list for Git staging; empty means the Git route is off and contacts nothing.
     palimpsest_hub_git_allowed_hosts: tuple[str, ...] = ()
+    # Enables source validation only; it cannot activate the managed runtime.
+    palimpsest_hub_devcontainer_volume_policy_enabled: bool = False
     palimpsest_hub_github_app_id: int = Field(default=0, ge=0)
     palimpsest_hub_github_client_id: str = ""
     palimpsest_hub_git_secret_key: SecretStr = SecretStr("")

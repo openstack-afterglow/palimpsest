@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from palimpsest_local.hub_volume_selectors import VolumeSelectorError, normalize_selectors, unique_members
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import or_, select
 
@@ -26,6 +28,7 @@ from palimpsest_hub.models import exact_identity
 from palimpsest_hub.services import instance_lifecycle as lifecycle
 from palimpsest_hub.services import instance_options
 from palimpsest_hub.services import instances as service
+from palimpsest_hub.services.devcontainer_binding import refuse_selector
 from palimpsest_hub.services.digest import normalize_digest
 from palimpsest_hub.services.instance_cluster_runtime import (
     ClusterErrorCode,
@@ -57,6 +60,8 @@ class InstanceRequest(BaseModel):
     layer_digests: list[str] = Field(default_factory=list, max_length=128)
     source_instance_id: UUID | None = None
     image_job_id: UUID | None = None
+    # Serialize only the canonical value produced from the duplicate-aware request body.
+    volumes: Any = Field(default=None, exclude=True, description="Exact map of sealed mount aliases to volume_id or create")
     command: list[str] = Field(default_factory=list, max_length=128)
     readiness_argv: list[str] = Field(default_factory=list, max_length=128)
     boot_gib: int = Field(ge=1, le=4096, strict=True)
@@ -112,7 +117,17 @@ class InstanceRequest(BaseModel):
 
 
 @router.post("/instances", status_code=202, operation_id="create_hub_instance")
-async def create_instance(req: InstanceRequest, actor: dict = Depends(_legacy_writer), conn=Depends(get_os_conn)):
+async def create_instance(
+    req: InstanceRequest, request: Request, actor: dict = Depends(_legacy_writer), conn=Depends(get_os_conn)
+):
+    payload = req.model_dump(mode="json")
+    if "volumes" in req.model_fields_set:
+        try:
+            # FastAPI's decoded body has already collapsed duplicate members.
+            raw = json.loads(await request.body(), object_pairs_hook=unique_members)
+            payload["volumes"] = normalize_selectors(raw["volumes"])
+        except VolumeSelectorError as exc:
+            refuse_selector(exc)
     settings = get_settings()
     origin = urlsplit(settings.palimpsest_hub_package_public_origin)
     if (
@@ -125,7 +140,7 @@ async def create_instance(req: InstanceRequest, actor: dict = Depends(_legacy_wr
         or origin.path not in ("", "/")
     ):
         raise HTTPException(503, "A canonical HTTPS public origin is required for instance bootstrap")
-    return await service.create(_factory_or_503(), _store_or_503(), settings, actor, conn, req.model_dump(mode="json"))
+    return await service.create(_factory_or_503(), _store_or_503(), settings, actor, conn, payload)
 
 
 @router.get("/instance-options", operation_id="list_hub_instance_options")
@@ -220,7 +235,14 @@ async def instance_connection(
 
 
 @router.delete("/instances/{instance_id}", status_code=202, operation_id="delete_hub_instance")
-async def delete_instance(instance_id: UUID, actor: dict = Depends(_instance_controller), conn=Depends(get_os_conn)):
+async def delete_instance(
+    instance_id: UUID, request: Request, actor: dict = Depends(_instance_controller), conn=Depends(get_os_conn)
+):
+    if request.scope["query_string"]:
+        refuse_selector(VolumeSelectorError("Instance DELETE takes no query parameters or body"))
+    async for chunk in request.stream():
+        if chunk:
+            refuse_selector(VolumeSelectorError("Instance DELETE takes no query parameters or body"))
     return await service.action(_factory_or_503(), actor, conn, str(instance_id), "delete")
 
 

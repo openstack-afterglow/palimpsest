@@ -10,7 +10,13 @@ from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
+from palimpsest_local.hub_volume_selectors import MAX_MOUNTS
+from palimpsest_local.runtime_types import RunVolumeIntent
+
 POLICY_VERSION = 1
+VOLUME_POLICY_VERSION = 2
+MOUNT_FIELDS = frozenset(("type", "source", "target", "readonly"))
+MOUNT_ROOTS = frozenset(("workspaces", "mnt", "data", "opt", "srv"))
 MAX_CONFIG_BYTES = 64 * 1024
 KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -59,7 +65,7 @@ DENIED = frozenset(
         "waitFor",
         "features",
         "overrideFeatureInstallOrder",
-        "mounts",
+        "mounts",  # Recognized but denied by the original converter policy.
         "workspaceMount",
         "privileged",
         "capAdd",
@@ -166,6 +172,13 @@ class BuildInputs:
 
 
 @dataclass(frozen=True, slots=True)
+class MountIntent:
+    source: str
+    target: str
+    readonly: bool
+
+
+@dataclass(frozen=True, slots=True)
 class DevInputs:
     name: str | None = None
     workspace: str | None = None
@@ -173,12 +186,13 @@ class DevInputs:
     session_user: str | None = None
     workload_env: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     session_env: tuple[tuple[str, str | None], ...] = field(default=(), repr=False)
+    mounts: tuple[MountIntent, ...] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict:
         return {
-            key: dict(value) if key.endswith("_env") else value
+            key: dict(value) if key.endswith("_env") else list(value) if key == "mounts" else value
             for key, value in asdict(self).items()
-            if value is not None and value != ()
+            if value is not None and (value != () or key == "mounts")
         }
 
 
@@ -383,10 +397,109 @@ def _env_too_large(workload, session):
     )
 
 
+def mount_policy_enabled(version: int, enabled: bool) -> bool:
+    return type(version) is int and (version == POLICY_VERSION or enabled and version == VOLUME_POLICY_VERSION)
+
+
+def profile_digest(version: int, profile: dict) -> str:
+    return digest_json(profile if version == POLICY_VERSION else {"version": version, "profile": profile})
+
+
+def mount_target_allowed(target: str, cwd: str | None) -> bool:
+    parts = target[1:].split("/")
+    # /home alone is not an allowlist. /home/<account>/<child> is only a
+    # candidate; the trusted guest must prove the verified workload home.
+    return (parts[0] in MOUNT_ROOTS and len(parts) >= 2 or parts[0] == "home" and len(parts) >= 3) and (
+        cwd is None or cwd != target and not cwd.startswith(target + "/")
+    )
+
+
+def _mount_intents(value, cwd, report, literal):
+    if not isinstance(value, list):
+        report("mounts", "Expected an array of mount intents")
+        return ()
+    mounts = []
+    names = set()
+    targets = set()
+    for index, item in enumerate(value):
+        key = ("mounts", str(index))
+        if not literal(item, key):
+            continue
+        if isinstance(item, str):
+            tokens = {}
+            for token in item.split(","):
+                name, separator, argument = token.partition("=")
+                if (
+                    not name
+                    or name in tokens
+                    or name != name.strip()
+                    or (separator and (not argument or "=" in argument or argument != argument.strip()))
+                    or any(char in token for char in ("'", '"', "\\"))
+                    or controls(token)
+                ):
+                    report(key, "Invalid mount token")
+                    break
+                tokens[name] = argument if separator else True
+            else:
+                _append_mount(tokens, key, cwd, mounts, names, targets, report, literal, string=True)
+        elif isinstance(item, dict):
+            _append_mount(item, key, cwd, mounts, names, targets, report, literal)
+        else:
+            report(key, "Expected a mount object or token string")
+    if len(value) > MAX_MOUNTS:
+        report("mounts", "At most eight volumes are permitted", kind="policy_denied")
+    return tuple(mounts)
+
+
+def _append_mount(item, key, cwd, mounts, names, targets, report, literal, *, string=False):
+    kind, source, target = (item.get(field) for field in ("type", "source", "target"))
+    readonly = item.get("readonly", False)
+    if not all(
+        literal(value, key if string else (*key, field))
+        for field, value in (("type", kind), ("source", source), ("target", target), ("readonly", readonly))
+    ):
+        return
+    if (
+        not isinstance(kind, str)
+        or not kind
+        or not isinstance(target, str)
+        or not target
+        or ("source" in item and (not isinstance(source, str) or not source))
+        or type(readonly) is not bool
+    ):
+        report(key, "Expected type and target strings, a named source for volumes and a boolean or bare readonly")
+        return
+    if kind != "volume":
+        report(key, "Only named volume mounts are permitted", kind="policy_denied")
+        return
+    if item.keys() - MOUNT_FIELDS:
+        report(key, "Unsupported mount option", kind="unsupported")
+        return
+    try:
+        intent = RunVolumeIntent(source, target, read_only=readonly)
+    except (TypeError, ValueError) as exc:
+        report(key, str(exc))
+        return
+    if controls(target) or "\\" in target or ":" in target or len(target.encode("utf-8")) > 1024:
+        report(key, "run volume intent has an invalid target")
+        return
+    if source in names:
+        report(key, "--volume cannot repeat a volume name")
+    elif target in targets:
+        report(key, "--volume cannot repeat a guest target", kind="policy_denied")
+    elif not mount_target_allowed(target, cwd):
+        report(key, "Mount target is outside the permitted guest paths or covers the workspace", kind="policy_denied")
+    elif any(target.startswith(path + "/") or path.startswith(target + "/") for path in targets):
+        report(key, "Mount targets cannot overlap", kind="policy_denied")
+    names.add(source)
+    targets.add(target)
+    mounts.append(MountIntent(intent.name, intent.target, intent.read_only))
+
+
 def convert(config_bytes: bytes, selected_path: str, policy_version: int = POLICY_VERSION) -> Plan:
     if not config_path(selected_path):
         raise DevcontainerError([Diagnostic("devcontainer_invalid", "", "Unsupported config path")])
-    if policy_version != POLICY_VERSION:
+    if not mount_policy_enabled(policy_version, True):
         raise DevcontainerError(
             [Diagnostic("devcontainer_policy_denied", "", "Unsupported devcontainer policy")], path=selected_path
         )
@@ -505,7 +618,10 @@ def convert(config_bytes: bytes, selected_path: str, policy_version: int = POLIC
     for key, value in data.items():
         if key in ("build", "dockerFile", "context"):
             continue
-        if key in DENIED:
+        if key == "mounts" and policy_version == VOLUME_POLICY_VERSION:
+            cwd = data.get("workspaceFolder")
+            profile["mounts"] = _mount_intents(value, cwd if workspace(cwd) else None, report, literal)
+        elif key in DENIED:
             report(key, "Field is denied in the managed CPU development lane", kind="policy_denied")
         elif key in UNSUPPORTED:
             report(key, "Unsupported devcontainer field", kind="unsupported")
@@ -571,7 +687,12 @@ def convert(config_bytes: bytes, selected_path: str, policy_version: int = POLIC
 
     if errors:
         raise DevcontainerError(sorted(errors, key=order), path=selected_path)
-    return Plan(BuildInputs(dockerfile, context, args, target), DevInputs(**profile), tuple(sorted(notices, key=order)))
+    return Plan(
+        BuildInputs(dockerfile, context, args, target),
+        DevInputs(**profile),
+        tuple(sorted(notices, key=order)),
+        version=policy_version,
+    )
 
 
 @dataclass(frozen=True, slots=True)

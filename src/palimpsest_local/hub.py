@@ -30,6 +30,7 @@ from typing import Any
 
 from .digest import digest_file, normalize_digest
 from .errors import DigestMismatchError, HubError
+from .hub_volume_selectors import VolumeSelectorError, check_selector_limits, normalize_selectors
 from .state import delete_transfer, fingerprint, read_transfer, write_transfer
 
 HUB_API_PREFIX = "/v1"
@@ -724,11 +725,20 @@ class HubClient:
         request: dict[str, Any],
         *,
         restart: str | None = None,
+        volumes: dict[str, Any] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Create through the Hub API; optionally guard immediately before transport."""
+        """Create through the Hub API with optional exact aliases (these volumes have no backup)."""
         if restart is not None:
             request = {**request, "restart": restart}
+        if volumes is not None and "volumes" in request:
+            raise VolumeSelectorError("Specify volumes only once")
+        if volumes is not None or "volumes" in request:
+            selectors = normalize_selectors(volumes if volumes is not None else request["volumes"])
+            check_selector_limits(selectors)
+            if not request.get("image_job_id") or request.get("lifecycle") != "dev":
+                raise VolumeSelectorError("volumes requires image_job_id and lifecycle=dev")
+            request = {**request, "volumes": selectors}
         return self._json_request("POST", "/instances", request, before_send=before_send)
 
     def list_instances(self, *, limit: int = 50) -> list[dict[str, Any]]:

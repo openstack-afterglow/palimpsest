@@ -50,6 +50,7 @@ from palimpsest_hub.openstack import (
     open_trust_connection,
 )
 from palimpsest_hub.services import instances as instance_service
+from palimpsest_hub.services.devcontainer_binding import guard_runtime
 from palimpsest_hub.services.nova_shelve_provider import SHELVED_OFFLOADED, NovaShelveProvider, ServerState
 from palimpsest_hub.services.session_controller import (
     ObservationError,
@@ -620,10 +621,12 @@ async def run_session_lifecycle(settings, factory=None) -> dict[str, int] | None
 # -- owner requests --------------------------------------------------------------------------------
 
 
-async def _owned_dev(session, actor, conn, instance_id: str):
+async def _owned_dev(session, actor, conn, instance_id: str, *, resume=False):
     project = instance_service.request_project(actor, conn)
     instance = await instance_service.owned(session, instance_id, project, actor["user_id"])
     await instance_service.fresh_instance_controller(actor, conn, instance)
+    if resume and (image_id := instance.spec_json.get("published_image_id")):
+        await guard_runtime(session, image_id, instance.spec_json.get("published_manifest_digest"), actor, resume=True)
     life = await session.get(Lifecycle, instance_id)
     if life is None or life.retired:
         raise HTTPException(409, "Instance has no auto-shelve lifecycle; only lifecycle=dev instances are shelved")
@@ -667,7 +670,7 @@ async def renew_trust(factory, actor, conn, instance_id: str, settings) -> dict:
 async def resume(factory, actor, conn, instance_id: str, settings) -> dict:
     """Unshelve, or start a stopped server, with the owner's own token and begin a new full grace period."""
     async with instance_service.mutation_mutex(factory, actor, conn, instance_id) as session:
-        project, instance, life = await _owned_dev(session, actor, conn, instance_id)
+        project, instance, life = await _owned_dev(session, actor, conn, instance_id, resume=True)
         if not instance.server_id:
             raise HTTPException(409, "Instance has no provider server to resume")
         try:

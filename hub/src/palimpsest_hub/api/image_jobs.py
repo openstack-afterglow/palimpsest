@@ -294,7 +294,7 @@ async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_le
             raise HTTPException(status_code=404, detail="image job not found")
     git = service.linked_git_provenance(row)
     if git is None:
-        return service.serialize_job(row)
+        return service.serialize_job(row, owner_detail=True)
     try:
         link, _ = await git_links.linked_source(
             token_info, git["repo_url"], revision=git["revision"], provenance_repository_id=git["repository_id"]
@@ -303,7 +303,7 @@ async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_le
         if exc.status_code not in (403, 404, 503):
             raise
         return service.serialize_job(row)
-    return service.serialize_job(row, include_linked_git=link.repository_id == git["repository_id"])
+    return service.serialize_job(row, include_linked_git=link.repository_id == git["repository_id"], owner_detail=True)
 
 
 @router.post(

@@ -100,7 +100,7 @@ def _git_provenance(row):
     return {key: git.get(key) for key in ("repo_url", "revision", "context_subdir", "dockerfile_path")}
 
 
-def serialize_job(row, *, worker=False, include_linked_git=False):
+def serialize_job(row, *, worker=False, include_linked_git=False, owner_detail=False):
     result = row.result_json if row.status == "complete" else None
     # Pre-publication-era completed jobs are historical execution receipts, not
     # catalog images. Do not manufacture a reusable image ID for those rows.
@@ -147,6 +147,13 @@ def serialize_job(row, *, worker=False, include_linked_git=False):
                 (key, provenance[key])
                 for key in ("selected_path", "config_digest", "plan_digest", "ignore_digest", "notices")
             )
+            if owner_detail and provenance["version"] == devcontainer.VOLUME_POLICY_VERSION:
+                profile = provenance["profile"]
+                if devcontainer.profile_digest(provenance["version"], profile) == provenance["profile_digest"]:
+                    value["devcontainer"]["mounts"] = [
+                        {key: mount[key] for key in ("source", "target", "readonly")}
+                        for mount in profile.get("mounts", [])
+                    ]
     if linked_git:
         value["registered_git"] = True
         if value["git"] is not None:
@@ -780,6 +787,8 @@ async def admit_git_dockerfile(req, token_info):
                 extra = {"github_user_token": token.value} if token is not None else {}
                 if import_devcontainer:
                     extra.update(import_devcontainer=True, config_selector=req.devcontainer_path)
+                    if settings.palimpsest_hub_devcontainer_volume_policy_enabled:
+                        extra["policy_version"] = devcontainer.VOLUME_POLICY_VERSION
                 async with prepare_git_context(req, **options, **extra) as prepared:
                     return await admit(
                         "dockerfile",

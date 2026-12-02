@@ -55,6 +55,7 @@ from .hub import (
     MEDIA_TYPE_LAYER_SQUASHFS,
     HubClient,
 )
+from .hub_volume_selectors import MAX_MOUNTS, NO_BACKUP, VolumeSelectorError, parse_selectors
 from .inventory import import_cloud_image
 from .oci_image import OCIImageRef
 from .oci_layout import ContentStore, extract_bundle_tar, verify_layout_dir
@@ -909,6 +910,13 @@ def _parse_run_volume(value: str) -> RunVolumeIntent:
         raise argparse.ArgumentTypeError(f"invalid --volume: {exc}") from exc
 
 
+def _validate_volume_assertions(intents, parser: argparse.ArgumentParser) -> None:
+    if len({intent.name for intent in intents}) != len(intents):
+        parser.error("--volume cannot repeat a volume name")
+    if len({intent.target for intent in intents}) != len(intents):
+        parser.error("--volume cannot repeat a guest target")
+
+
 def _parse_run_source_mount(value: str) -> HostDirectoryShare:
     parts = value.split(":")
     if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "ro"):
@@ -1355,6 +1363,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--layer-digest", action="append", default=[], help="SHA-256 layer digest, in order (repeatable)"
     )
     instance_create.add_argument("--image-job-id", help="Hub image job id whose result selects the layer stack")
+    instance_create.add_argument(
+        "--volumes-json", metavar="JSON", help=f"exact managed mount selectors by volume_id or create. {NO_BACKUP}"
+    )
+    instance_create.add_argument(
+        "--volume",
+        dest="volume_intents",
+        metavar="NAME:/guest/path[:ro]",
+        action="append",
+        type=_parse_run_volume,
+        default=[],
+        help="assert each sealed managed job mount with --volumes-json (repeatable); does not select or attach storage",
+    )
     instance_create.add_argument("--source-instance-id", help="retained instance whose exact layer stack is reused")
     instance_create.add_argument(
         "--security-group-id", action="append", default=[], help="Neutron security group id (repeatable)"
@@ -2020,12 +2040,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             parser.error("--memory must be between 256 and 1048576")
         if not 1 <= args.vcpus <= 256:
             parser.error("--vcpus must be between 1 and 256")
-        names = [intent.name for intent in args.volume_intents]
-        targets = [intent.target for intent in args.volume_intents]
-        if len(names) != len(set(names)):
-            parser.error("--volume cannot repeat a volume name")
-        if len(targets) != len(set(targets)):
-            parser.error("--volume cannot repeat a guest target")
+        _validate_volume_assertions(args.volume_intents, parser)
+    if args.operation == "instance" and args.instance_operation == "create":
+        _validate_volume_assertions(args.volume_intents, parser)
     if args.operation == "volume":
         _validate_name(args.name, "volume name")
     if args.operation == "web":
@@ -3170,7 +3187,35 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
         request["readiness_argv"] = _json_argv(args.readiness_json, "--readiness-json")
     if args.restart == "unless-stopped" and args.readiness_json is None:
         raise PalimpsestError("--restart unless-stopped requires --readiness-json")
+    if args.volume_intents and args.volumes_json is None:
+        raise PalimpsestError("--volume requires --volumes-json")
+    if args.volumes_json is not None:
+        if not request.get("image_job_id") or request.get("lifecycle") != "dev":
+            raise PalimpsestError("--volumes-json requires --image-job-id and --lifecycle dev")
+        try:
+            selectors = parse_selectors(args.volumes_json)
+        except VolumeSelectorError as exc:
+            raise PalimpsestError(str(exc)) from None
+        if args.volume_intents and (
+            len(args.volume_intents) > MAX_MOUNTS or selectors.keys() != {item.name for item in args.volume_intents}
+        ):
+            raise PalimpsestError("--volume assertions must match the --volumes-json aliases exactly")
+        request["volumes"] = selectors
     return request
+
+
+def _assert_job_mounts(job: dict, intents: list[RunVolumeIntent]) -> None:
+    mounts = (job.get("devcontainer") or {}).get("mounts")
+    if not isinstance(mounts, list) or len(mounts) != len(intents):
+        raise PalimpsestError("--volume assertions must match the sealed managed job mounts exactly")
+    try:
+        actual = {
+            (mount["source"], mount["target"], mount["readonly"]) for mount in mounts if type(mount["readonly"]) is bool
+        }
+    except (KeyError, TypeError):
+        actual = set()
+    if actual != {(item.name, item.target, item.read_only) for item in intents}:
+        raise PalimpsestError("--volume assertions must match the sealed managed job mounts exactly")
 
 
 def _dispatch_instance(args: argparse.Namespace) -> int:
@@ -3193,6 +3238,10 @@ def _dispatch_instance(args: argparse.Namespace) -> int:
     elif op == "status":
         result = client.get_instance(instance_id)
     elif op == "create":
+        if "volumes" in request:
+            print(NO_BACKUP, file=sys.stderr)
+            if args.volume_intents:
+                _assert_job_mounts(client.get_image_job(request["image_job_id"]), args.volume_intents)
         result = client.create_instance(request, restart=args.restart)
     elif op == "advance":
         request_id, boot_volume_id = advance_ids
