@@ -24,6 +24,11 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 Post-LB sweep, gnocchi fix, real-VM qualification blocked
+
+- Sweep: all 29 external-frontend hosts answer via 172.30.0.254 (no 502/503). c2 ProxySQL restart caused a neutron DHCP-agent RPC timeout (21:56:52Z) and a resync that restarted 37 dnsmasq containers on c2 (21:57:22Z); agents alive since, no further errors. c1 `gnocchi_api` hung from 21:58:41Z (uWSGI listen queue full); owner-approved `docker restart gnocchi_api` on c1 at 22:25:59Z → healthy, healthcheck 200.
+- `VMReal034` (session artifact `vm-real-0334.md`): authenticated as owner `pieroot` in SYSTEM; no resources created. Blockers: no native operator profile on the deployed Hub (503); owner token is administrative → migration/composition 403 `ADMIN_CREDENTIAL_FORBIDDEN`; publication quota full (private 2/2, internal 5/5); GitHub App unset (`git-connect` 503). M51-03/05, M53-04, M54-04, M55-03/04 stay open.
+
 ## 2026-12-02 Palimpsest HAProxy/ProxySQL applied; 0.3.34 serving
 
 - Owner-approved `kolla-ansible reconfigure -i multinode -i <run>/worker.ini --tags palimpsest --limit dms-controller1,dms-controller2,dms-controller3` with the canonical extra vars and without `--skip-tags haproxy` (21:48–21:58Z, failed=0). Kolla's loadbalancer handlers restarted HAProxy and ProxySQL on the backups (c1, c3) first, then on master c2 (HAProxy 21:55:16Z, ProxySQL 21:55:27Z). Keepalived was untouched and the VIP stayed on c2.
