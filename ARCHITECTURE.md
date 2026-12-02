@@ -3139,6 +3139,12 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-02 0.3.34 rollback review: the offline downgrade check refuses
+migration and composition records and non-legacy publication origins, in
+addition to managed volume state. A partial composition schema can resume
+only with empty surviving tables and no composition origin. Keep publication
+ingress blocked throughout rollback; an older writer does not create origin rows.
+
 2026-12-02 0.3.34 release preparation: reviewed client and Hub version
 metadata, the local client dependency pin, lockfiles, and the Kolla image tag.
 Version alignment does not change application architecture or runtime gates.
@@ -4458,9 +4464,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "84b46c170aa7f314683ed8a320e3b3ec2e8aebd3548c523810e55746f315f3e7",
-  "reviewed_at": "2026-12-02T18:25:43Z",
-  "summary": "Release 0.3.34 version bump"
+  "source_sha256": "a0da3bab1f004bd09794dccf32466b0589a09b5372577a930db8c4a81dfc0c4b",
+  "reviewed_at": "2026-12-02T18:34:19Z",
+  "summary": "Release 0.3.34 rollback guards"
 }
 ```
 <!-- architecture-review:end -->

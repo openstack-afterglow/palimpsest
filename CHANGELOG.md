@@ -23,6 +23,7 @@ Managed devcontainer volume policy remains disabled by default.
 
 ### Fixed
 
+- Resume an interrupted composition bootstrap only for empty partial ledgers, and refuse downgrade when migration or composition records or non-legacy image origins exist.
 - Treat identical plain directories in composed layers as merges rather than path conflicts. Exact composition and migration replays now return the stored result without consuming inspection rate limits or slots.
 - Refuse malformed SquashFS ID, xattr, and export index lengths and pointers during migration and composition checks, matching the Linux mount rules. Document the effective per-layer listing limit without changing its budget.
 - Accept kernel-compatible empty SquashFS directories and unused fragment offsets without relaxing real table checks. Require fresh migration previews under reader v4 while preserving registered reports.

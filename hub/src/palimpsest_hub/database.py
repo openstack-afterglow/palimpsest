@@ -234,14 +234,16 @@ async def create_schema() -> None:
         if feature_tables and (ORIGIN_TABLE not in feature_tables or published_images not in existing_tables):
             raise RuntimeError("Incomplete migration schema; recover the drained-writer backup")
         composition_tables = existing_tables & COMPOSITION_TABLES
-        if (
-            composition_tables
-            and composition_tables != COMPOSITION_TABLES
-            or not composition_tables
-            and ORIGIN_TABLE in feature_tables
-            and await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} WHERE kind = 'composition' LIMIT 1"))
-        ):
-            raise RuntimeError("Incomplete composition schema; recover the drained-writer backup")
+        if composition_tables != COMPOSITION_TABLES:
+            # An interrupted MariaDB bootstrap can leave only some tables.
+            # Never recreate missing ledgers for already-classified compositions.
+            if ORIGIN_TABLE in feature_tables and await connection.scalar(
+                text(f"SELECT 1 FROM {ORIGIN_TABLE} WHERE kind = 'composition' LIMIT 1")
+            ):
+                raise RuntimeError("Incomplete composition schema; recover the drained-writer backup")
+            for name in sorted(composition_tables):
+                if await connection.scalar(text(f"SELECT 1 FROM {name} LIMIT 1")):
+                    raise RuntimeError("Incomplete composition schema; recover the drained-writer backup")
         seed_origins = not feature_tables or (
             feature_tables == {ORIGIN_TABLE}
             and not await connection.scalar(text(f"SELECT 1 FROM {ORIGIN_TABLE} LIMIT 1"))
@@ -321,8 +323,9 @@ async def create_schema() -> None:
 
 
 async def check_volume_downgrade(*, policy_enabled: bool) -> None:
-    """Offline rollback precondition only: preserve every ledger row and sealed profile."""
+    """Offline rollback precondition only: refuse ledgers the old Hub cannot enforce."""
     from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES
+    from palimpsest_hub.migration_models import COMPOSITION_RECORD_TABLE, ORIGIN_TABLE, RECORD_TABLE
 
     if policy_enabled:
         raise RuntimeError("Disable managed volume import policy before checking rollback")
@@ -337,6 +340,13 @@ async def check_volume_downgrade(*, policy_enabled: bool) -> None:
                 if partial:
                     raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
                 raise RuntimeError("Managed volume records require compatible read and reconciliation tooling")
+        for table in (RECORD_TABLE, COMPOSITION_RECORD_TABLE):
+            if table in existing and await connection.scalar(text(f"SELECT 1 FROM {table} LIMIT 1")):
+                raise RuntimeError(f"Rollback unsafe: {table} contains records")
+        if ORIGIN_TABLE in existing and await connection.scalar(
+            text(f"SELECT 1 FROM {ORIGIN_TABLE} WHERE kind <> 'legacy' LIMIT 1")
+        ):
+            raise RuntimeError(f"Rollback unsafe: {ORIGIN_TABLE} contains non-legacy origins")
 
 
 async def close_db() -> None:

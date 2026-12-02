@@ -7,13 +7,61 @@ and composition records, GitHub links and managed context records, and managed
 devcontainer volume ledgers. The volume policy defaults to disabled; managed
 launch and resume still refuse before contacting providers.
 
-Before upgrading an existing deployment, drain all Hub writers and take a
-paired SQL/CAS backup and configuration backup. Run the new API image's
-`palimpsest-hub-bootstrap` offline before starting any new Hub service. Keep
-API, export and build-worker cohorts on the same release before reopening
-ingress. Before rolling back, run `palimpsest-hub-bootstrap --check-volume-downgrade`.
-Stop on refusal; do not drop ledger tables or bypass the guard. Publication,
-rollout and production acceptance are separate gates.
+For an existing Kolla deployment, use this offline cutover:
+
+1. Block ingress. Drain and stop every old Hub API, worker/export and build-worker
+   container, and settle any other writer or in-flight effect.
+2. With writers stopped, capture a paired SQL/CAS backup and a configuration backup.
+3. Pull the pinned images. Run the new API image's `palimpsest-hub-bootstrap`
+   offline, then reconfigure the API, worker/export and build-worker cohorts.
+   `reconfigure` does not run bootstrap itself. `kolla-ansible upgrade` runs
+   bootstrap before replacing old containers; do not use it with running writers.
+4. Verify all cohorts are on the same release before reopening ingress.
+
+Before rolling back, stop writers and run the 0.3.34 image's
+`palimpsest-hub-bootstrap --check-volume-downgrade`. Stop on refusal; do not
+drop ledger tables or bypass the guard. Keep publication ingress blocked for
+the entire rollback window. Any image published by 0.3.32 after rollback has
+no origin row. The next 0.3.34 bootstrap refuses with
+`Unclassified publication after migration cutover`.
+
+If publication occurred anyway, stop all writers, preserve paired SQL/CAS and
+configuration backups, and have an operator confirm that both migration and
+composition record tables are empty and every existing origin is `legacy`.
+Also verify that every missing origin belongs to a publication made by 0.3.32
+during the rollback, and that no existing origin has a digest mismatch. If any
+check fails or cannot be proven, stop and recover from the drained-writer backup.
+Start an offline MariaDB transaction and inspect the affected rows:
+
+```sql
+START TRANSACTION;
+
+SELECT COUNT(*) FROM palimpsest_hub_migration_records;
+SELECT COUNT(*) FROM palimpsest_hub_composition_records;
+SELECT COUNT(*) FROM palimpsest_hub_image_origins WHERE kind <> 'legacy';
+SELECT p.id, p.manifest_digest, o.manifest_digest AS origin_digest
+FROM palimpsest_hub_published_images AS p
+LEFT JOIN palimpsest_hub_image_origins AS o ON o.image_id = p.id
+WHERE o.image_id IS NULL OR p.manifest_digest <> o.manifest_digest;
+```
+
+In the same transaction, continue only if all three counts are zero,
+`origin_digest` is `NULL` for every listed row, and each row is proven to
+come from 0.3.32 during the rollback window. Otherwise run `ROLLBACK` and stop.
+If those checks pass, insert only the missing legacy origins:
+
+```sql
+INSERT INTO palimpsest_hub_image_origins (image_id, manifest_digest, kind)
+SELECT p.id, p.manifest_digest, 'legacy'
+FROM palimpsest_hub_published_images AS p
+LEFT JOIN palimpsest_hub_image_origins AS o ON o.image_id = p.id
+WHERE o.image_id IS NULL;
+
+COMMIT;
+```
+
+Rerun the 0.3.34 bootstrap with writers still stopped. Publication, rollout
+and production acceptance remain separate gates.
 
 ## 0.3.33 transition note — 2026-11-23 (prepared)
 
@@ -563,7 +611,8 @@ do not authorize another rollout or native qualification.
    is proven. Unknown creators stop before DDL; no owner/OS/catalog image is
    invented. MariaDB DDL commits implicitly: recovery is paired SQL/CAS restore,
    not transaction rollback or a blind bootstrap replay. `reconfigure` does not
-   bootstrap; `deploy`/`upgrade` do, but neither drains all old writers for you.
+   bootstrap. `deploy` and `upgrade` do, without draining old writers; do not
+   use either to apply schema with writers running.
    Migration into a separate empty initialized database is a distinct operation;
    it copies durable rows, not blob bytes or transient maintenance leases.
 5. **Use the existing image-mode lifecycle.** After the approved operator wheel

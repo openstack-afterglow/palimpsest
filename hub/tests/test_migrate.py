@@ -1532,6 +1532,91 @@ async def test_interrupted_volume_bootstrap_resumes_only_when_partial_tables_are
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_state", ["empty", "composition-record", "composition-origin"])
+async def test_interrupted_composition_bootstrap_resumes_only_without_composition_state(
+    tmp_path, monkeypatch, existing_state
+):
+    from palimpsest_hub import database
+    from palimpsest_hub.migration_models import COMPOSITION_AUDIT_TABLE, COMPOSITION_RECORD_TABLE
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'interrupted-composition.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.tables[COMPOSITION_AUDIT_TABLE].drop)
+            if existing_state != "empty":
+                image, _ = _closure_image("1" * 36, "c" * 32)
+                await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), image)
+                await connection.execute(
+                    Base.metadata.tables[ORIGIN_TABLE].insert(),
+                    {
+                        "image_id": image["id"],
+                        "manifest_digest": image["manifest_digest"],
+                        "kind": "composition" if existing_state == "composition-origin" else "legacy",
+                    },
+                )
+                if existing_state == "composition-record":
+                    await connection.execute(
+                        Base.metadata.tables[COMPOSITION_RECORD_TABLE].insert(),
+                        {"image_id": image["id"], "manifest_digest": image["manifest_digest"], "seal": {}},
+                    )
+        if existing_state == "empty":
+            await database.create_schema()
+        else:
+            with pytest.raises(RuntimeError, match="Incomplete composition schema"):
+                await database.create_schema()
+        async with engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        assert COMPOSITION_RECORD_TABLE in tables
+        assert (COMPOSITION_AUDIT_TABLE in tables) == (existing_state == "empty")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["legacy", "migration-record", "composition-record", "nonlegacy-origin"])
+async def test_downgrade_refuses_publication_state_the_old_hub_cannot_enforce(tmp_path, monkeypatch, state):
+    from palimpsest_hub import database
+    from palimpsest_hub.migration_models import COMPOSITION_RECORD_TABLE, RECORD_TABLE
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'downgrade-publications.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        image, _ = _closure_image("1" * 36, "c" * 32)
+        digest = image["manifest_digest"]
+        async with engine.begin() as connection:
+            await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), image)
+            await connection.execute(
+                Base.metadata.tables[ORIGIN_TABLE].insert(),
+                {
+                    "image_id": image["id"],
+                    "manifest_digest": digest,
+                    "kind": "composition" if state == "nonlegacy-origin" else "legacy",
+                },
+            )
+            table = ORIGIN_TABLE
+            record = {"image_id": image["id"], "manifest_digest": digest, "seal": {}}
+            if state == "migration-record":
+                table = RECORD_TABLE
+                await connection.execute(
+                    Base.metadata.tables[table].insert(),
+                    {**record, "check_id": "2" * 36, "request_fingerprint": digest, "slots": []},
+                )
+            elif state == "composition-record":
+                table = COMPOSITION_RECORD_TABLE
+                await connection.execute(Base.metadata.tables[table].insert(), record)
+        if state == "legacy":
+            await database.check_volume_downgrade(policy_enabled=False)
+        else:
+            with pytest.raises(RuntimeError, match=f"Rollback unsafe: {table}"):
+                await database.check_volume_downgrade(policy_enabled=False)
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_bootstrap_volume_downgrade_option_is_read_only(tmp_path, monkeypatch, enabled):
     import sqlite3
