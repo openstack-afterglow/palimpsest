@@ -353,6 +353,18 @@ async def instance_hub(tmp_path, monkeypatch, request):
     await engine.dispose()
 
 
+@pytest.mark.parametrize(("suffix", "payload"), [("?volumes=true", b""), ("?unknown", b""), ("", b"{}"), ("", b"null")])
+@pytest.mark.asyncio
+async def test_instance_delete_rejects_all_query_parameters_and_bodies(instance_hub, monkeypatch, suffix, payload):
+    from unittest.mock import AsyncMock
+
+    action = AsyncMock(side_effect=AssertionError("malformed DELETE reached service"))
+    monkeypatch.setattr(service, "action", action)
+    response = await instance_hub.client.request("DELETE", f"/v1/instances/{uuid4()}{suffix}", content=payload)
+    assert (response.status_code, response.json()["detail"]["code"]) == (422, "volume_invalid")
+    action.assert_not_awaited()
+
+
 async def advance_instance(h, item, *, operation="create-server", headers=None):
     return await h.client.post(
         "/v1/instances/" + item["id"] + "/advance",

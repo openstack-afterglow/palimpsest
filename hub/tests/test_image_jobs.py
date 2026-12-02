@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import os
 import subprocess
 import tarfile
@@ -13,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -28,8 +30,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from palimpsest_hub.api import builds, hub, image_jobs, published_images
 from palimpsest_hub.api import git_links as git_api
+from palimpsest_hub.api import instances as instances_api
 from palimpsest_hub.git_models import GitContext, GitCredential
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob
+from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.models import (
     Base,
@@ -38,7 +42,14 @@ from palimpsest_hub.models import (
     RuntimeBlobReference,
 )
 from palimpsest_hub.rate_limit import limiter
-from palimpsest_hub.services import git_credentials, git_links, git_source, instances
+from palimpsest_hub.services import (
+    devcontainer_volume_ledger,
+    git_credentials,
+    git_links,
+    git_source,
+    instance_lifecycle,
+    instances,
+)
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services import published_images as publications
 from palimpsest_hub.services.blob_references import blob_referenced
@@ -97,6 +108,9 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_max_context_expanded_bytes=256 * 1024 * 1024,
         palimpsest_hub_max_context_members=10000,
         palimpsest_hub_git_allowed_hosts=(),
+        palimpsest_hub_devcontainer_volume_policy_enabled=False,
+        palimpsest_hub_package_public_origin="https://hub.example.test",
+        palimpsest_hub_instance_max_writable_gib=64,
         palimpsest_hub_github_app_id=0,
         palimpsest_hub_github_client_id="",
         palimpsest_hub_git_secret_key=SecretStr(""),
@@ -107,6 +121,7 @@ async def images(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "get_blob_store", lambda: store)
     for module in (hub, builds, git_links, image_jobs, service, publications, published_images):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(instances_api, "get_settings", lambda: settings)
     app = FastAPI()
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -114,6 +129,7 @@ async def images(tmp_path, monkeypatch):
     app.include_router(git_api.router, prefix="/v1")
     app.include_router(published_images.router, prefix="/v1")
     app.include_router(hub.router, prefix="/v1")
+    app.include_router(instances_api.router, prefix="/v1")
 
     async def identity(request: Request):
         if request.headers.get("X-Identity") != "human":
@@ -131,6 +147,10 @@ async def images(tmp_path, monkeypatch):
     app.dependency_overrides[hub._legacy_inventory] = identity
     app.dependency_overrides[hub._legacy_download] = identity
     app.dependency_overrides[hub._project_delete] = identity
+    provider = Mock(spec=["_afterglow_project_id", "_afterglow_user_id", "block_storage", "compute"])
+    provider._afterglow_project_id = "alpha"
+    provider._afterglow_user_id = "caller"
+    app.dependency_overrides[instances_api.get_os_conn] = lambda: provider
     for dependency in (
         published_images.image_writer,
         published_images.image_inventory,
@@ -154,7 +174,7 @@ async def images(tmp_path, monkeypatch):
         },
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://image.test") as client:
-        yield SimpleNamespace(client=client, factory=factory, store=store, settings=settings)
+        yield SimpleNamespace(client=client, factory=factory, store=store, settings=settings, provider=provider)
     await engine.dispose()
 
 
@@ -2620,6 +2640,139 @@ async def test_devcontainer_completion_binds_private_publication_and_refuses_uns
     async with images.factory() as session:
         origins = (await session.scalars(select(ImageOrigin))).all()
         assert [(origin.image_id, origin.kind) for origin in origins] == [(job["id"], "devcontainer")]
+
+
+@pytest.mark.parametrize("with_mounts", [True, False])
+async def test_volume_policy_managed_launch_refuses_before_lookup_quota_or_effect(images, monkeypatch, with_mounts):
+    images.settings.palimpsest_hub_devcontainer_volume_policy_enabled = True
+    available_id = str(uuid4())
+    mounts = (
+        [
+            {"source": "cache", "target": "/workspaces/private-volume-fixture", "readonly": True},
+            {"source": "data", "target": "/data/scratch", "readonly": False},
+        ]
+        if with_mounts
+        else []
+    )
+    devcontainer_git(
+        images,
+        monkeypatch,
+        **{
+            ".devcontainer/devcontainer.json": json.dumps(
+                {
+                    "build": {"dockerfile": "Devfile", "context": ".."},
+                    "mounts": [{"type": "volume", **mount} for mount in mounts],
+                }
+            )
+        },
+    )
+    accepted = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["devcontainer"]["version"] == 2
+    assert "mounts" not in accepted.json()["devcontainer"]
+    job, headers = await claim(images)
+    assert "mounts" not in str(job) and "private-volume-fixture" not in str(job)
+    payload = b"hsqs-volume-policy"
+    output = descriptor(payload)
+    output["manifest"]["source"]["kind"] = "local"
+    output["devcontainer_config_verified"] = output["source"]["config_digest"]
+    assert (
+        await images.client.post(path(job) + "/publication-intent", headers=headers, json=output)
+    ).status_code == 200
+    downloaded = await images.client.get(path(job) + "/inputs/" + job["request"]["context_digest"], headers=headers)
+    assert downloaded.status_code == 200, downloaded.text
+    with tarfile.open(fileobj=io.BytesIO(downloaded.content)) as archive:
+        assert ".devcontainer/devcontainer.json" not in archive.getnames()
+    assert (await stage(images, job, headers, payload)).status_code == 200
+    done = await images.client.post(path(job) + "/complete", headers=headers, json=output)
+    assert done.status_code == 200, done.text
+    detail_url = "/v1/image-jobs/" + job["id"]
+    detail = await images.client.get(detail_url, headers=HUMAN)
+    assert detail.json()["devcontainer"]["mounts"] == mounts
+    assert (await images.client.get(detail_url, headers={**HUMAN, "X-User": "other"})).status_code == 404
+    assert "mounts" not in (await images.client.get("/v1/image-jobs", headers=HUMAN)).text
+    actor = {"project_id": "alpha", "user_id": "caller"}
+    published = await publications.resolve_image(images.factory, job["id"], actor)
+    assert "private-volume-fixture" not in str(published["manifest"]) and "mounts" not in str(published["manifest"])
+
+    spies = []
+    for module, name in (
+        (instances.preflight, "require"),
+        (instances, "provider_inputs"),
+        (instances, "advance_prepared_boot"),
+        (instances, "render_bootstrap"),
+        (instance_lifecycle, "admit_trust"),
+        (instance_lifecycle, "new_capability"),
+        (devcontainer_volume_ledger, "owned_volume"),
+        (devcontainer_volume_ledger, "stage_launch"),
+    ):
+        spy = Mock(side_effect=AssertionError(name))
+        monkeypatch.setattr(module, name, spy)
+        spies.append(spy)
+
+    body = {
+        "request_id": str(uuid4()),
+        "name": "dev",
+        "image_id": str(uuid4()),
+        "image_job_id": job["id"],
+        "lifecycle": "dev",
+        "network_id": str(uuid4()),
+        "flavor_id": "small",
+        "boot_gib": 12,
+    }
+    valid = dict(body)
+    if with_mounts:
+        selectors = {
+            "cache": {"volume_id": available_id},
+            "data": {"create": {"backend": "manila", "name": "scratch", "size_gib": 100}},
+        }
+        cases = [
+            (body, 422, "volume_invalid"),
+            ({**body, "volumes": {**selectors, "extra": {"volume_id": str(uuid4())}}}, 422, "volume_invalid"),
+            (
+                {
+                    **body,
+                    "volumes": {"cache": {"volume_id": available_id}, "data": {"volume_id": available_id.upper()}},
+                },
+                422,
+                "volume_invalid",
+            ),
+            (
+                {**body, "volumes": {f"slot{i}": {"volume_id": str(uuid4())} for i in range(9)}},
+                422,
+                "devcontainer_policy_denied",
+            ),
+            (
+                {
+                    **body,
+                    "volumes": {
+                        **selectors,
+                        "data": {"create": {"backend": "cinder", "name": "disk", "size_gib": 101}},
+                    },
+                },
+                413,
+                "volume_size_limit",
+            ),
+        ]
+        for request, status, code in cases:
+            response = await images.client.post("/v1/instances", headers=HUMAN, json=request)
+            assert (response.status_code, response.json()["detail"]["code"]) == (status, code), response.text
+        valid["volumes"] = selectors
+        duplicate = json.dumps(valid)[:-1] + ',"volumes": {}}'
+        response = await images.client.post(
+            "/v1/instances", headers={**HUMAN, "Content-Type": "application/json"}, content=duplicate
+        )
+        assert (response.status_code, response.json()["detail"]["code"]) == (422, "volume_invalid")
+    response = await images.client.post("/v1/instances", headers=HUMAN, json=valid)
+    assert (response.status_code, response.json()["detail"]["code"]) == (409, "devcontainer_runtime_unavailable")
+    images.settings.palimpsest_hub_devcontainer_volume_policy_enabled = False
+    response = await images.client.post("/v1/instances", headers=HUMAN, json=valid)
+    assert (response.status_code, response.json()["detail"]["code"]) == (422, "devcontainer_policy_denied")
+    async with images.factory() as session:
+        assert (await session.scalars(select(PalimpsestHubInstance))).all() == []
+    assert not images.provider.mock_calls
+    for spy in spies:
+        spy.assert_not_called()
 
 
 _LINKED_URL = "https://github.com/owner/source"

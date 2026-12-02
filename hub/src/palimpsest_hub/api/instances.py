@@ -61,7 +61,9 @@ class InstanceRequest(BaseModel):
     source_instance_id: UUID | None = None
     image_job_id: UUID | None = None
     # Serialize only the canonical value produced from the duplicate-aware request body.
-    volumes: Any = Field(default=None, exclude=True, description="Exact map of sealed mount aliases to volume_id or create")
+    volumes: Any = Field(
+        default=None, exclude=True, description="Exact map of sealed mount aliases to volume_id or create"
+    )
     command: list[str] = Field(default_factory=list, max_length=128)
     readiness_argv: list[str] = Field(default_factory=list, max_length=128)
     boot_gib: int = Field(ge=1, le=4096, strict=True)

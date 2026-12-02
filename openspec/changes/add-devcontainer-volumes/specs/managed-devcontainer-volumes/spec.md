@@ -153,9 +153,9 @@ Under the conservative default pending the owner's M4-10 decision, the Hub SHALL
 
 The Hub SHALL expose scoped list/show/delete surfaces and SHALL require exact fresh owner/project write authority and explicit volume deletion. Active, pending, suspended or uncertain attachments SHALL block deletion. Only confirmed absence of all conflicting reservations, provider attachments and grants, followed by verified backend deletion, SHALL finalize deletion and release quota. A Manila volume delete SHALL NOT delete the share or another subdirectory.
 
-The Hub SHALL NOT offer departed-owner destruction unless the product owner approves that policy. If approved, cleanup SHALL require target-project `require_admin`, separate destructive approval for the exact ID and an audit receipt. At admission and under the delete fence, require authoritative Keystone proof that the volume owner lacks an effective role in the project or is disabled or deleted. Apply the same attachment and provider absence checks as for explicit owner delete.
+The Hub SHALL NOT offer operators a destruction action for a departed owner's volumes. Operator absence reconciliation SHALL NOT substitute for an explicit authorized owner delete.
 
-Independently of that approval, verified external absence after pending effects and grants settle SHALL tombstone the record as missing and release quota once. Require an exact-ID Cinder 404 under an operator read across all projects, or verified absence within the exact Manila share/root. A tenant 404, transfer, denied read or ambiguous observation SHALL NOT count as absence.
+Verified external absence after pending effects and grants settle SHALL tombstone the record as missing and release quota once. Require an exact-ID Cinder 404 under an operator read across all projects, or verified absence within the exact Manila share/root. A tenant 404, transfer, denied read or ambiguous observation SHALL NOT count as absence.
 
 Hub instance DELETE SHALL reject all query parameters and any request body. It SHALL NOT offer a cascade flag; local `rm --volumes` and `compose down --volumes` SHALL be unchanged and SHALL NOT affect Hub storage.
 
@@ -171,12 +171,12 @@ Hub instance DELETE SHALL reject all query parameters and any request body. It S
 - **THEN** the CLI refuses the flag or the API returns 422 `volume_invalid`, without deleting the instance or volume
 - **AND** normal Hub instance deletion still detaches and preserves independent volumes.
 
-#### Scenario: Departed-owner destruction needs approval and current Keystone proof
+#### Scenario: Operator destruction of departed-owner volumes is not offered
 
-- **GIVEN** the product owner has approved the cleanup policy, the specific volume is approved for destruction and no attachment or grant remains
-- **WHEN** an operator with exact target-project system authority explicitly requests cleanup
-- **THEN** the Hub audits the request and deletes only if Keystone proves departure at admission and again before the effect
-- **AND** no route is offered without policy approval; an active owner with a current project role or an inconclusive recheck blocks deletion.
+- **GIVEN** the recorded owner lost project access, was disabled, or was deleted
+- **WHEN** an operator with exact target-project system authority reconciles that volume
+- **THEN** the Hub offers no operator destruction action and never impersonates the owner
+- **AND** absence reconciliation does not authorize deletion.
 
 #### Scenario: A project-scoped 404 does not settle quota
 

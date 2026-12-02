@@ -313,6 +313,17 @@ test("in-flight mutation survives row refresh and disconnect cannot affect a new
   page.disconnect();
 });
 
+test("instance Delete sends no query or body", async () => {
+  const row = instance();
+  const page = dashboard({ rows: [row], mutate: async () => row });
+  await page.connect();
+  await button(page, "Delete").dispatch("click"); await settled();
+  assert.deepEqual(page.requests.filter((request) => request.method === "DELETE"), [
+    { path: `/instances/${row.id}`, method: "DELETE" },
+  ]);
+  page.disconnect();
+});
+
 test("completed job output selects its playbook and loads launch choices", async () => {
   const page = dashboard();
   await page.connect();

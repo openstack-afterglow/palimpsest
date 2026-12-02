@@ -20,7 +20,22 @@ Native start and retained resume require fresh, explicit composition acknowledge
 
 The existing context/job transaction freezes the private profile, exact source and input digests inside the creator-scoped job receipt; the worker gets only build inputs and the instruction to refuse `devcontainer.metadata`. The worker checks the exact verified final OCI config before writing outputs. The Hub requires the leased worker's matching config proof before accepting staged outputs. Completion atomically binds the job's ordered outputs to an exact private `ImageOrigin` (`devcontainer`) and publication, without embedding the profile or proof in the image manifest.
 
-The managed binding guard rejects service/native and implicit selectors, and refuses otherwise-valid CPU dev launch before allocation with `devcontainer_runtime_unavailable`. Managed publications cannot supply migration inputs or authorize layer reuse in ordinary publications. The ordinary chroot is not a confined SSH or console broker. Before a managed runtime can qualify, it must resolve workload and session account selectors against the guest's account database, reject unknown or ambiguous accounts and any resolved UID or primary GID of zero, and launch under those verified credentials. Hub validation alone cannot detect names such as `toor` that resolve to UID 0. No managed TCP forwarding, selectable volumes, guest writes, attach or retention proof is provided. See [the devcontainer contract](docs/devcontainer.md).
+The managed binding guard rejects service/native and implicit selectors, and refuses otherwise-valid CPU dev launch before allocation with `devcontainer_runtime_unavailable`. Managed publications cannot supply migration inputs or authorize layer reuse in ordinary publications. The ordinary chroot is not a confined SSH or console broker. Before a managed runtime can qualify, it must resolve workload and session account selectors against the guest's account database, reject unknown or ambiguous accounts and any resolved UID or primary GID of zero, and launch under those verified credentials. Hub validation alone cannot detect names such as `toor` that resolve to UID 0. No managed TCP forwarding, live volume attachment, guest writes, or retention proof is provided. See [the devcontainer contract](docs/devcontainer.md).
+
+M52-05 source policy v2 is opt-in and disabled by default. It reuses local logical
+names and lexical mount paths, checks the managed target allowlist and seals up to
+eight ordered named volume intents. Only exact creator job detail exposes their
+normalized summary. Volume data does not enter build claims, OCI metadata or guest
+projection. Launch admission checks closed selectors against that immutable plan
+before the broker gate and runs the gate before provider preflight, quota, credentials
+or allocation. Hub instance DELETE has no cascade, query or body.
+
+The offline schema adds independent launch, volume, attachment, quota and effect
+records with exact owner/project bindings and immutable intent replay. Volume rows
+are not owned by an instance's boot or upper lifecycle. No live ingress uses the
+ledgers while broker and both providers are unqualified. Offline migration copies
+them without inferring any historic custody; rollback retains them and fails closed
+if any contain records. See [managed volume upgrade](docs/install.md#managed-devcontainer-volume-ledgers).
 
 ## M5.4 project-linked GitHub source
 

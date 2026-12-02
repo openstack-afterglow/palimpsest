@@ -36,6 +36,25 @@ admission before reopening. Preserve the table and its audit history for
 roll-forward; never drop it or restore SQL alone. Any data restore still needs
 separate approval and paired SQL/CAS/config recovery.
 
+### Managed devcontainer volume ledgers
+
+With all Hub API and worker writers drained and a paired SQL/CAS/config backup,
+run the selected Hub release's `palimpsest-hub-bootstrap` offline. It adds
+independent launch, volume, attachment, quota, and effect tables and does not
+infer ownership from existing boot disks or published images.
+`palimpsest-hub-migrate-data` accepts an older source without these tables or
+copies the complete set; a partial set is a recovery error. The operational
+backup does not include customer volume data (**No backup**).
+
+Before any old binary runs, disable `PALIMPSEST_HUB_DEVCONTAINER_VOLUME_POLICY_ENABLED`,
+block old mutation ingress, drain all writers, and run
+`palimpsest-hub-bootstrap --check-volume-downgrade` using the new binary.
+The check never rewrites data, profiles, or quota. If any managed volume ledger
+contains a row, do not roll back to incompatible writers. Retain all tables and
+use compatible read/reconciliation tooling. Neither boot disk migration nor
+rollback releases a reservation. The policy flag controls import and admission
+validation only: it does not enable provider operations.
+
 ### Subject image-quota overrides
 
 Bootstrap creates the new independent table without altering tier policies,

@@ -7,6 +7,7 @@ All notable changes to Palimpsest Local are documented here.
 ### Added
 
 - Add opt-in pinned `devcontainer.json` import to `image git-build` for private Hub Dockerfile jobs. Reject unsupported fields and final images carrying `devcontainer.metadata`. Managed VM launch remains unavailable until a confined SSH and console runtime is qualified.
+- Add disabled-by-default managed devcontainer volume declarations, exact SDK/CLI launch selectors with **No backup** disclosure, and additive offline volume ledgers. Managed launch and resume still fail closed before provider preflight or effects.
 - Link a personally owned GitHub repository to a Hub project using a read-only GitHub App device grant. CLI and dashboard submit full-SHA builds and show private provenance; GitHub retains push, clone, source deletion, and recovery.
 - Enforce a 10 GiB per-project cap on managed Git build contexts. The Hub worker releases terminal job and unused upload references after 30 days and collects bytes only when all durable CAS references are gone.
 - Check Ubuntu base migrations against exact published amd64 SquashFS payloads. Register a separate immutable result without changing the original, and keep the original runtime configuration. The authenticated Hub API, CLI and dashboard show structural-only findings, package-state conflicts and incomplete evidence.
@@ -19,6 +20,7 @@ All notable changes to Palimpsest Local are documented here.
 - Treat identical plain directories in composed layers as merges rather than path conflicts. Exact composition and migration replays now return the stored result without consuming inspection rate limits or slots.
 - Refuse malformed SquashFS ID, xattr, and export index lengths and pointers during migration and composition checks, matching the Linux mount rules. Document the effective per-layer listing limit without changing its budget.
 - Refuse managed devcontainer publications as migration inputs and prevent managed-only memberships from authorizing ordinary payload reuse.
+- Reject all query parameters and request bodies on Hub instance DELETE. Local cascade flags are unchanged.
 - Release migration and composition inspection slots even if the request is cancelled while returning or releasing its reservation.
 - Apply shared SQL slots and per-operation rate limits to migration check/register and composition check/create. Check migration acknowledgements before payload work, bind archived reports to the check principal, and hash composition payloads before taking blob locks.
 - Fail closed on Git ignore dialect mismatches and symlink loops. Reserve more managed environment names and enforce the combined environment budget during devcontainer import.

@@ -311,3 +311,142 @@ def test_admission_caps_combined_effective_env_bytes_after_overrides():
     assert "B" not in projected.session_env
     with pytest.raises(dc.DevcontainerError, match="Effective environment exceeds 16 KiB"):
         dc.project(plan.dev.to_dict(), runtime(env=["EXTRA=" + "a" * 2048]))
+
+
+def volume_plan(mounts, **overrides):
+    raw = json.dumps({"build": {"dockerfile": "Dockerfile"}, "mounts": mounts, **overrides}).encode()
+    return dc.convert(raw, PATH, dc.VOLUME_POLICY_VERSION)
+
+
+def test_volume_forms_seal_canonical_intents_without_projecting_them():
+    object_form = {"source": "a.b_c-0", "target": "/workspaces/cache", "type": "volume", "readonly": True}
+    one = volume_plan([object_form, "type=volume,source=other,target=/mnt/results"])
+    two = volume_plan(
+        [
+            "readonly,target=/workspaces/cache,source=a.b_c-0,type=volume",
+            {"type": "volume", "source": "other", "target": "/mnt/results", "readonly": False},
+        ]
+    )
+    assert one.version == 2 and one.digest == two.digest
+    assert one.build == convert().build
+    assert dc.project(one.dev.to_dict(), runtime()) == dc.project({}, runtime())
+    assert one.dev.to_dict() == {
+        "mounts": [
+            {"source": "a.b_c-0", "target": "/workspaces/cache", "readonly": True},
+            {"source": "other", "target": "/mnt/results", "readonly": False},
+        ]
+    }
+    assert "/workspaces/cache" not in repr(one)
+    assert volume_plan([]).dev.to_dict() == {"mounts": []}
+    assert convert().dev.to_dict() == {}
+    refused("devcontainer_policy_denied", "/mounts", mounts=[])
+
+
+@pytest.mark.parametrize(
+    ("element", "code"),
+    [
+        ({}, "invalid"),
+        (None, "invalid"),
+        ({"type": "volume", "target": "/mnt/cache"}, "invalid"),
+        ({"type": "volume", "source": "cache", "target": "/mnt/cache", "readonly": 1}, "invalid"),
+        ("type=volume,source=cache,target=/mnt/cache,readonly=true", "invalid"),
+        ("type=volume,source=cache,source=other,target=/mnt/cache", "invalid"),
+        ("type=volume, source=cache,target=/mnt/cache", "invalid"),
+        ("type=volume,source=cache,target='/mnt/cache'", "invalid"),
+        ("type=volume,source=cache,target=/mnt/cache,", "invalid"),
+        ("type=volume,source=cache,target=/mnt/cache=something", "invalid"),
+        ("type=volume,source=cache,target=/mnt/cache,untrusted-option=secret", "unsupported"),
+        ("type=volume,source=cache,target=/mnt/${secret}", "unsupported"),
+        ({"type": "volume", "source": "${secret}", "target": "/mnt/cache"}, "unsupported"),
+        ("type=bind,source=/etc/secret,target=/mnt/cache", "policy_denied"),
+        ("type=device,source=/dev/null,target=/mnt/cache", "policy_denied"),
+        ("type=tmpfs,target=/mnt/cache", "policy_denied"),
+        ("type=socket,source=/run/docker.sock,target=/mnt/cache", "policy_denied"),
+        ({"type": "bind", "source": 123, "target": "/mnt/cache"}, "invalid"),
+    ],
+)
+def test_volume_shape_type_and_token_refusals(element, code):
+    with pytest.raises(dc.DevcontainerError) as caught:
+        volume_plan([element])
+    assert caught.value.detail["code"] == "devcontainer_" + code
+    assert caught.value.detail["diagnostics"][0]["pointer"].startswith("/mounts/0")
+    assert "secret" not in str(caught.value.detail) and "untrusted-option" not in str(caught.value.detail)
+
+
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [
+        ("/", "invalid"),
+        ("/mnt", "policy_denied"),
+        ("/home", "policy_denied"),
+        ("/home/alice", "policy_denied"),
+        ("/mntx/a", "policy_denied"),
+        ("/tmp/a", "policy_denied"),
+        ("/.palimpsest/private", "policy_denied"),
+        ("/lib64/a", "policy_denied"),
+        ("/run/a", "policy_denied"),
+        ("/var/lib/palimpsest/a", "policy_denied"),
+        ("/etc/a", "policy_denied"),
+        ("/root/a", "policy_denied"),
+        ("/opt/a", None),
+        ("/home/alice/a", None),
+        ("/srv/a", None),
+        ("/mnt/a", None),
+        ("/data/a", None),
+        ("/workspaces/a", None),
+        ("/dev/a", "invalid"),
+        ("/proc/a", "invalid"),
+        ("/sys/a", "invalid"),
+        ("//mnt/a", "invalid"),
+        ("/mnt/a/", "invalid"),
+        ("/mnt/./a", "invalid"),
+        ("/mnt/../a", "invalid"),
+        ("/mnt//a", "invalid"),
+        ("/mnt/a:b", "invalid"),
+        ("/mnt/a\\b", "invalid"),
+        ("/mnt/a\x00b", "invalid"),
+        ("/mnt/" + "é" * 510, "invalid"),
+    ],
+)
+def test_volume_target_boundaries(target, code):
+    mount = {"source": "cache", "target": target, "type": "volume"}
+    if code is None:
+        assert volume_plan([mount]).dev.mounts == (dc.MountIntent("cache", target, False),)
+    else:
+        with pytest.raises(dc.DevcontainerError) as caught:
+            volume_plan([mount])
+        assert caught.value.detail["code"] == "devcontainer_" + code
+
+
+def test_volume_slots_conflicts_and_workspace_cover():
+    mounts = [f"type=volume,source=x{i},target=/mnt/x{i}" for i in range(9)]
+    assert len(volume_plan(mounts[:8]).dev.mounts) == 8
+    for selected, code, message in (
+        (mounts, "policy_denied", "At most eight volumes"),
+        ([mounts[0], mounts[0]], "invalid", "cannot repeat a volume name"),
+        ([mounts[0], "type=volume,source=x1,target=/mnt/x0"], "policy_denied", "cannot repeat a guest target"),
+        ([mounts[0], "type=volume,source=x1,target=/mnt/x0/data"], "policy_denied", "cannot overlap"),
+        ([mounts[0]], "policy_denied", "covers the workspace"),
+    ):
+        cwd = "/mnt/x0/project" if selected == [mounts[0]] else "/workspace"
+        with pytest.raises(dc.DevcontainerError) as caught:
+            volume_plan(selected, workspaceFolder=cwd)
+        assert caught.value.detail["code"] == "devcontainer_" + code
+        assert message in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["foo", "a" * 63, "a.-_00", "A", "-a", "a" * 64, "a/b", " "])
+def test_volume_logical_name_matches_local_cli(name):
+    import argparse
+
+    from palimpsest_local.cli import _parse_run_volume
+
+    try:
+        local = _parse_run_volume(f"{name}:/mnt/cache:ro")
+    except argparse.ArgumentTypeError:
+        with pytest.raises(dc.DevcontainerError, match="invalid name"):
+            volume_plan([{"type": "volume", "source": name, "target": "/mnt/cache", "readonly": True}])
+    else:
+        assert volume_plan([f"type=volume,source={name},target=/mnt/cache,readonly"]).dev.mounts == (
+            dc.MountIntent(local.name, local.target, local.read_only),
+        )

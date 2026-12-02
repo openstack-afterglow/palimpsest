@@ -56,15 +56,15 @@ and denies otherwise-valid launch with `409 devcontainer_runtime_unavailable`.
 - Verify ownership directly on first selection and record exact provider provenance.
   Seal mode in one reservation per volume/instance, held even while stopped.
 - Strict descendant targets, no symlinks or overlap, pre-existing empty mountpoints,
-  and no covering cwd or system/runtime roots. Pending owner clarification, only
-  the verified workload account's home can extend the fixed allowlist.
+  and no covering cwd or system/runtime roots. Only the verified workload account's
+  home can extend the fixed allowlist.
 - Use qualified ext4 for Cinder. Mount `nodev,nosuid,noexec` as a conservative
   default; this excludes direct execution from data volumes. Per-attachment
   CephX keys refine the per-volume rule: each key remains path-scoped to one volume.
 - Initialize only a new, empty volume root at first RW attach. Do not change
   an existing volume's ownership or mode, or initialize on an RO attach.
-- Pending owner approval of the M4-10 exception, disable idle auto-shelve for
-  volume-bound instances. Use provider-only proof for instance delete.
+- Disable idle auto-shelve for volume-bound instances under the approved M4-10
+  exception. Use provider-only proof for instance delete.
 - Create through launch only. Use durable intents and additive exact-identity
   records; retain read/reconcile tooling on rollback. No destructive garbage collection.
 
@@ -304,7 +304,7 @@ another worker acts; a stale epoch cannot publish readiness or release reservati
 | Failure | Roll back exact acquired attachments in reverse order. Definite clean rollback may release slots for failed initial launch; failed resume retains its suspended plan. Unknown evidence holds affected slots, blocks conflicting operations and records reconciliation. |
 | Volume delete | Separately authorized explicit request only; reject any active, pending, suspended or uncertain attachment with 409 `volume_attached`. Fence concurrent selection, verify provider absence of attachments and grants, delete only the exact volume/subdirectory, and confirm absence before tombstone/quota release. |
 
-Default pending the M4-10 owner decision: skip idle-auto-shelve Trust
+Under the approved M4-10 exception, skip idle-auto-shelve Trust
 creation/renewal and make the worker skip volume-bound instances even if a stale
 Trust exists. Expose automatic shelving as disabled; compute quota remains in use
 until an explicit lifecycle action. Non-volume instances keep existing behavior.
@@ -339,16 +339,9 @@ inherit boot-volume deletion. Resume and reconciler never attach an unselected r
 
 ### Departed-owner cleanup and provider absence
 
-By default no operator destruction route is offered. If the product owner approves
-this policy in task 1.4, add `POST /v1/admin/volumes/{id}/cleanup` behind `require_admin`
-(human `system:manage`; target project must equal the recorded and approved project).
-Require explicit destructive approval bound to that volume and project, and audit
-operator, reason and approval reference. At admission and again under the delete
-fence, revalidate the operator and use authoritative Keystone checks to prove the
-owner has no effective project role (including inherited/group roles), is disabled,
-or is deleted. An active owner with a current role blocks deletion; an inconclusive
-lookup fails closed. No owner impersonation or automatic deletion on departure.
-Apply normal attachment/identity checks and settle any residual attachment separately.
+The Hub does not offer operator destruction of a departed owner's volumes. Do not
+impersonate the owner or authorize deletion by role loss, account disablement, or
+an inconclusive identity lookup. Exact read-only reconciliation is separate from deletion.
 
 Observation alone may record `missing`. Require an authoritative exact-ID Cinder
 404 from an operator read across all projects, or proven subdirectory absence under
@@ -454,24 +447,31 @@ read/reconcile path using compatible tooling. Never let old lifecycle code manag
 volume-bound instances as ordinary ones; no destructive down migration, marker stripping,
 cascading delete or rollback-based release of a reservation.
 
+The source-only converter setting `PALIMPSEST_HUB_DEVCONTAINER_VOLUME_POLICY_ENABLED`
+defaults to false. When enabled on the API, new imports seal policy v2; exact import
+replay and owner job reads retain the original seal. The setting does not activate the
+runtime or either backend. The pre-qualification rollback check refuses old writers
+whenever any managed volume ledger contains a row, even a terminal one.
+
+## Owner-approved defaults (2026-12-02)
+
+- Only the verified `containerUser` home counts. Do not grant a different
+  `remoteUser` UID access to a new `0700` workload-owned root.
+- Leave idle auto-shelve off for volume-bound instances (approved M4-10 exception).
+- Leave Manila Hub-create off until a logical project count rule is approved and qualified.
+- Create volumes only inside launches. Do not offer standalone creation.
+- Do not offer operator destruction of departed owners' volumes.
+
 ## Open owner questions
 
 - Which confined SSH/console broker and trusted guest control/delivery path should
   qualify? Until decided and proved, managed launch and resume stay fail-closed.
-- Does “working user's home” mean `containerUser` (default here) or `remoteUser`?
-  Should a different session UID gain access to a new `0700` workload-owned root?
-  Default: no. Do not admit both homes or grant access by inference.
-- Approve the M4-10 exception for idle volume-bound instances, or require idle
-  shelve only once a trusted guest channel can attest quiesce under scoped delegation?
-  The proposed default is off; it does not meet M4-10 for these instances.
 - How should OpenStack project count quota apply to Manila subdirectories when one
   share contains many volumes (decisions 2 and 3)? Approve or amend the candidate
-  share/GiB envelope and define the logical count rule. Manila Hub-create stays off.
-- Should standalone authenticated create ever be offered? Default is create in launch only.
-- Confirm operator-held Manila share/key custody, quota attribution, OSD isolation and
-  eviction/fencing; confirm Cinder RO/microversion, provider fencing, filesystem
-  verification and blank-disk provisioning. Should an operator ever destroy a
-  departed owner's volume? Default: no; approve the policy and exact scope separately.
+  share/GiB envelope and define the logical count rule.
+- Qualify operator-held Manila share/key custody, quota attribution, OSD isolation and
+  eviction/fencing. Qualify Cinder RO/microversion, custody, provider fencing, filesystem
+  verification, blank-disk provisioning and authoritative restore lineage.
 - Authorize deployed Afterglow integration and scoped live budget: reviewed release,
   project, users, volumes, VMs, retention/deletion actions and cleanup evidence.
 

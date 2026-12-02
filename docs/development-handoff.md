@@ -24,6 +24,12 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 M52-05 ungated source
+
+- `feat/m52-volumes-impl`: `5097d04818` adds disabled-by-default converter policy v2, private mount seals, SDK/CLI selectors and **No backup** disclosure. `a3e3e3627d` adds exact-owner ledgers, offline copy and a non-destructive rollback check. Hub instance DELETE now refuses all query parameters and bodies. Local deletion is unchanged.
+- Managed launch and resume still return 409 `devcontainer_runtime_unavailable`; no provider lookup, quota, credentials or allocation runs on the valid managed launch path. Broker choice, Cinder/Manila operator qualification, Manila count policy, dashboard volume controls and live approval remain open.
+- Local evidence: 518 root CLI tests and 31 dashboard contract tests passed. Hub scoped files yielded 1,911 passing cases and nine skips after focused reruns of four corrected cases; the broader auth sweep timed out. Ruff, test-lane inventory, generated CLI reference and strict OpenSpec passed. MySQL volume DDL compiled offline; no live MariaDB rollout, VM or cloud proof ran. Architecture guard reports a stale digest; no stamp was applied by instruction.
+
 ## 2026-12-02 M52-05 volume design
 
 - Owner fixed the M52-05 volume policy (see `spec.md` M52-05). OpenSpec change `add-devcontainer-volumes` on branch `design/m52-volumes` at `613f8a1` (base `91953c8`, not pushed, strict validation passes; depends on PR #140 being archived first). Independent reviews `M52VolSecReview` and `M52VolContractReview`: round 1 had one P1 (existing-by-ID narrowed to undefined enrollment) and P2s; two revisions resolved them; final delta check `No blocking issues.` Design only: no source, cloud or VM action. Managed launch still fails closed. Open owner questions are listed in the change's `design.md` "Open owner questions".

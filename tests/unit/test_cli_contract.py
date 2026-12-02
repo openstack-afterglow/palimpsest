@@ -3461,6 +3461,85 @@ def _instance_create_argv(**overrides):
     return argv
 
 
+def test_cli_volume_selectors_require_exact_job_mount_assertions(monkeypatch, capsys):
+    _instance_env(monkeypatch)
+    calls = []
+    job = {"devcontainer": {"mounts": [{"source": "cache", "target": "/mnt/cache", "readonly": True}]}}
+    monkeypatch.setattr(cli.HubClient, "get_image_job", lambda _, ident: calls.append(("detail", ident)) or job)
+    monkeypatch.setattr(
+        cli.HubClient, "create_instance", lambda _, request, **opts: calls.append(("create", request)) or {}
+    )
+    argv = _instance_create_argv(
+        **{
+            "--image-job-id": _INSTANCE_IMAGE,
+            "--lifecycle": "dev",
+            "--volumes-json": '{"cache":{"create":{"backend":"cinder","name":"disk","size_gib":20}}}',
+        }
+    )
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache"]) != 0
+    assert calls == [("detail", _INSTANCE_IMAGE)]
+    assert "must match the sealed managed job mounts exactly" in capsys.readouterr().err
+    calls.clear()
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache:ro"]) == 0
+    assert [call[0] for call in calls] == ["detail", "create"]
+    assert calls[1][1]["volumes"] == {"cache": {"create": {"backend": "cinder", "name": "disk", "size_gib": 20}}}
+    assert "volume_intents" not in calls[1][1]
+    assert "No backup. Keep your own data copies outside this service." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("selectors", "assertions", "reason"),
+    [
+        ('{"cache":{"volume_id":"bad"}}', [], "volume_id must be a UUID"),
+        ('{"cache":{"volume_id":"bad"},"cache":{}}', [], "JSON object members must be distinct"),
+        ('{"cache":{"create":{"backend":"cinder","name":"disk","size_gib":true}}}', [], "must be a positive integer"),
+        ("{}", ["--volume", "cache:/mnt/cache:ro"], "must match the --volumes-json aliases exactly"),
+        ("{}", ["--volume", "cache:/mnt/cache", "--volume", "cache:/data/cache"], "cannot repeat a volume name"),
+        ("{}", ["--volume", "a:/mnt/cache", "--volume", "b:/mnt/cache"], "cannot repeat a guest target"),
+    ],
+)
+def test_cli_rejects_malformed_volume_inputs_before_credentials(monkeypatch, capsys, selectors, assertions, reason):
+    def unexpected(*args):
+        pytest.fail("invalid local args reached credential lookup")
+
+    monkeypatch.setattr(cli, "hub_client", unexpected)
+    argv = _instance_create_argv(
+        **{
+            "--image-job-id": _INSTANCE_IMAGE,
+            "--lifecycle": "dev",
+            "--volumes-json": selectors,
+        }
+    )
+    try:
+        assert cli.main([*argv, *assertions]) != 0
+    except SystemExit as exc:
+        assert exc.code == 2  # argparse rejects duplicate --volume tokens.
+    assert reason in capsys.readouterr().err
+
+
+def test_sdk_validates_volume_schema_and_sends_parameterless_delete(monkeypatch):
+    from palimpsest_local.hub_volume_selectors import VolumeSelectorError
+
+    client = cli.HubClient("http://localhost:8080", "test-token")
+    calls = []
+    monkeypatch.setattr(client, "_json_request", lambda *args, **kw: calls.append((args, kw)))
+    request = {"image_job_id": _INSTANCE_IMAGE, "lifecycle": "dev"}
+    volumes = {"cache": {"volume_id": "ABCDEF00-0000-4000-8000-000000000000"}}
+    client.create_instance(request, volumes=volumes)
+    assert calls[0][0] == (
+        "POST",
+        "/instances",
+        {
+            **request,
+            "volumes": {"cache": {"volume_id": "abcdef00-0000-4000-8000-000000000000"}},
+        },
+    )
+    with pytest.raises(VolumeSelectorError, match="exactly one"):
+        client.create_instance(request, volumes={"cache": {"volume_id": _INSTANCE_ID, "create": {}}})
+    client.delete_instance(_INSTANCE_ID)
+    assert calls[1:] == [(("DELETE", f"/instances/{_INSTANCE_ID}"), {})]
+
+
 def test_cli_instance_create_posts_only_the_selected_fields(monkeypatch: pytest.MonkeyPatch, capsys):
     _instance_env(monkeypatch)
     sent = []
