@@ -2,7 +2,7 @@
 
 ### Requirement: The converter admits a closed and explicit subset
 
-A versioned pure converter SHALL map only `name`, the modern `build.dockerfile` and `build.context` pair or legacy `dockerFile` and `context` pair, literal `build.args` and `build.target`, `workspaceFolder`, `containerUser`, `remoteUser`, `containerEnv`, `remoteEnv`, an empty `forwardPorts` array, and (in the enabled volume-aware policy version) the bounded named `type=volume` subset of `mounts`. Port forwarding policy remains off: a well-formed non-empty `forwardPorts` is refused with `devcontainer_policy_denied` after malformed values are refused with `devcontainer_invalid`. The converter SHALL return a deterministic typed plan or bounded structured refusals, not a partial executable plan. A valid `$schema` annotation and empty `customizations` are the only ignored fields and SHALL produce notices. All other fields, unsupported values and competing explicit native build inputs SHALL cause clear refusals consistently across CLI, SDK, API and dashboard. No import SHALL execute or accept lifecycle hooks, Features, Docker CLI/API or Compose behavior, image-label metadata, arbitrary mounts, privilege or network overrides, secret inputs, or browser IDE settings.
+A versioned pure converter SHALL map only `name`, the modern `build.dockerfile` and `build.context` pair or legacy `dockerFile` and `context` pair, literal `build.args` and `build.target`, `workspaceFolder`, `containerUser`, `remoteUser`, `containerEnv`, `remoteEnv`, an empty `forwardPorts` array, and (in the enabled volume-aware policy version) the bounded named `type=volume` subset of `mounts` under the design's field, precedence and size rules. Port forwarding policy remains off: a well-formed non-empty `forwardPorts` is refused with `devcontainer_policy_denied` after malformed values are refused with `devcontainer_invalid`. The converter SHALL return a deterministic typed plan or bounded structured refusals, not a partial executable plan. A valid `$schema` annotation and empty `customizations` are the only ignored fields and SHALL produce notices. All other fields, unsupported values and competing explicit native build inputs SHALL cause clear refusals consistently across CLI, SDK, API and dashboard. No import SHALL execute or accept lifecycle hooks, Features, Docker CLI/API or Compose behavior, image-label metadata, arbitrary mounts, privilege or network overrides, secret inputs, or browser IDE settings.
 
 The converter SHALL seal accepted named mount intents in the private dev profile without resolving any resource, allocating, or passing volume settings to the build worker, OCI metadata or public receipt. No previous policy profile SHALL be reinterpreted as a volume-aware profile. `workspaceMount` remains denied on presence. The volume policy SHALL NOT grant host binds, sockets, tmpfs, arbitrary mount options or automatic attachments.
 
@@ -18,6 +18,12 @@ The converter SHALL seal accepted named mount intents in the private dev profile
 - **WHEN** an input supplies `postCreateCommand`, `features`, `workspaceMount`, `runArgs`, a nonempty tool customization, non-permitted port request, or an unknown field
 - **THEN** the API reports a stable refusal with the known field pointer or, for an unknown/untrusted key, the nearest known parent and source position, without echoing that key or the value
 - **AND** no override, generic confirmation or alternate client turns it into a successful conversion.
+
+#### Scenario: Disabled volume policy still denies mounts
+
+- **GIVEN** the volume-aware converter policy is disabled
+- **WHEN** an otherwise-valid config supplies `mounts`, including `mounts: []`
+- **THEN** the converter returns 422 `devcontainer_policy_denied` at `/mounts`, with no converted plan or queued build.
 
 #### Scenario: Mount acceptance and denial matrix
 

@@ -21,8 +21,12 @@ and denies otherwise-valid launch with `409 devcontainer_runtime_unavailable`.
 - `services/migration_payloads.py`, `services/ceph_scoped_store.py` and
   `services/published_images.py` verify existing Manila **publication** bindings.
   Publication shares, directories and credentials are not development storage.
-- `services/image_quota.py` gives examples of exact subject scopes and structured quota
-  errors. Do not copy image tiers, limits, usage or admin overrides into volume policy.
+- `services/preflight.py` uses `PreflightNeed` for launch resource checks and
+  `shared_files` for the Manila catalog check; quota failures use `preflight_failed`.
+  `services/instance_lifecycle.py` uses a Keystone Trust for idle auto-shelve and
+  push-only guest reports, which do not give the worker a trusted quiesce channel.
+  `services/native_instances.py` uses the `ceph-namespace-v1` issuer as a precedent
+  for separating scoped Ceph credentials from tenant Manila access rules.
 - `src/palimpsest_local/cli.py`, `runtime_types.py` (`RunVolumeIntent` and
   `_valid_mount_path`), and `project_volumes.py` define the native named-volume
   grammar, lexical validation, local custody and sizing. Reuse the pure name,
@@ -30,6 +34,8 @@ and denies otherwise-valid launch with `409 devcontainer_runtime_unavailable`.
   or local backend and cleanup behavior.
 
 ## Decisions and scope
+
+### Owner-fixed decisions
 
 | Owner-fixed | Contract |
 | --- | --- |
@@ -41,21 +47,26 @@ and denies otherwise-valid launch with `409 devcontainer_runtime_unavailable`.
 | Lifecycle and disclosure | Reattach on resume; instance deletion detaches and preserves; explicit separate volume deletion; no Hub backup; UI and CLI disclose it. |
 | Managed launch | Owner broker undecided. No workaround or live managed attachment proof before qualification and scoped approvals. |
 
-Design choices, subject to change through review rather than implicit defaults:
+### Design choices
 
 - Closed config object/string forms and familiar CLI `NAME:/guest/path[:ro]` syntax
   for assertions only. Use exact local logical-name grammar, one-to-one selector
   binding, no name lookup, no anonymous sources, no hotplug, no project auto-adoption
   and no public ownership transfer. Hub delete has no local-style cascade flag.
-- Exact human user and project custody; initial support only for enrolled, verifiable
-  provider storage. One lifetime attachment row per volume per instance with a sealed
-  mode, and a logical reservation even while stopped.
-- Strict descendant targets, no symlinks or overlapping mounts, pre-existing empty
-  mountpoints, no covering the cwd or runtime roots; no automatic UID or mode changes.
-- Qualified ext4 for Cinder, provider-enforced RO and guest RO defenses, separate CephX
-  grants per attachment and generation, and fail-closed capability and quota probes.
-- Additive storage tables, indexed exact identity, durable effect intents, and a
-  read-only inventory/cleanup route during rollback. No destructive garbage collection.
+- Verify ownership directly on first selection and record exact provider provenance.
+  Seal mode in one reservation per volume/instance, held even while stopped.
+- Strict descendant targets, no symlinks or overlap, pre-existing empty mountpoints,
+  and no covering cwd or system/runtime roots. Pending owner clarification, only
+  the verified workload account's home can extend the fixed allowlist.
+- Use qualified ext4 for Cinder. Mount `nodev,nosuid,noexec` as a conservative
+  default; this excludes direct execution from data volumes. Per-attachment
+  CephX keys refine the per-volume rule: each key remains path-scoped to one volume.
+- Initialize only a new, empty volume root at first RW attach. Do not change
+  an existing volume's ownership or mode, or initialize on an RO attach.
+- Disable idle auto-shelve for any volume-bound instance. Use provider-only
+  evidence for instance delete, including when a guest cannot cooperate.
+- Create through launch only. Use durable intents and additive exact-identity
+  records; retain read/reconcile tooling on rollback. No destructive garbage collection.
 
 ## Config, selection and user surfaces
 
@@ -68,6 +79,7 @@ This replaces only the combined `workspaceMount`/`mounts` row in PR #140's field
 
 Accepted element forms are `{"type":"volume","source":"cache","target":"/workspaces/cache","readonly":true}`
 and `type=volume,source=cache,target=/workspaces/cache,readonly`. Object `readonly`
+is a Palimpsest extension, not a field in the upstream Mount object schema. Its value
 is a JSON boolean; the only string marker is bare `readonly`; absence means RW.
 String grammar accepts the three `key=value` tokens in any order and optional bare
 `readonly`, with no token trimming, quoting, escaping, empty tokens or extra `=`.
@@ -85,9 +97,9 @@ provider name, UUID, vendor handle or filesystem path. Local KVM/Lima volumes an
 Hub volumes have disjoint identity/custody namespaces. Freeze normalized
 `{source,target,readonly}` entries in the private, versioned profile digest, never
 in OCI metadata, worker claims, an archive, or public image metadata.
-Do not resolve `${...}`, `~`, shell syntax or environment variables. A non-allowlisted absolute path
-may be a literal home descendant; the converter can record that intent but cannot
-approve the home condition. Hard-denied paths fail even if the image claims them as home.
+Do not resolve `${...}`, `~`, shell syntax or environment variables. A target outside
+the fixed roots is only a potential home descendant if it is below `/home`; the guest
+must prove the actual home condition. Hard-denied paths cannot qualify as home.
 
 `POST /v1/instances` extends the exact managed job launch with an optional `volumes`
 object, for example:
@@ -101,12 +113,12 @@ object, for example:
 
 Each alias must match exactly one sealed config source; launch provides neither target
 nor mode. Reject missing/extra aliases, mixed selector arms and duplicate resolved
-volumes. UUIDs refer to Hub-owned records or to existing Cinder UUIDs enrolled as
-Hub record IDs, not arbitrary provider lookup tokens. Use an opaque Hub UUID for
-Manila subdirectories; the project share ID is not a volume ID. Cinder enrollment and
-Manila historical enrollment are trusted custody operations, not public adoption or a
-new user privilege. Existing resources may be deleted through Hub only after enrollment
-has proven exact owner and covered provider deletion authority.
+volumes. A Cinder UUID can identify the caller's existing provider volume directly;
+no separate registration applies. Manila uses an opaque ID from an existing owned
+subdirectory record in the configured project share; the share ID is not a volume ID.
+For a previously unseen ID, record the verified binding as `origin: existing` under
+the selection fence and expose it in owner inventory. Preserve the origin of volumes
+already recorded as Hub-created. Names are never a lookup or a substitute for proof.
 
 Create `name` follows the same logical-name grammar but labels the volume independently
 of its alias; it is not a path or a unique key. Use integer `size_gib`, not bool or string.
@@ -117,15 +129,14 @@ or repeating effects; a changed descriptor conflicts. Never bind a new ID at res
 
 | Hub API | Proposed CLI | Outcome |
 | --- | --- | --- |
-| `POST /v1/volumes` (`request_id`, `backend`, `name`, `size_gib`) | `palimpsest instance volume create NAME --request-id UUID --backend cinder\|manila --size 20GiB` | 202, owned provisioning receipt; poll by ID. |
 | `GET /v1/volumes` | `palimpsest instance volume ls` | 200, bounded owner-scoped cursor page. |
 | `GET /v1/volumes/{id}` | `palimpsest instance volume inspect ID` | 200, owner-visible status, safe failure code and attachment summary. |
 | `DELETE /v1/volumes/{id}` | `palimpsest instance volume rm ID` | 202 on delete admission or pending replay; 204 for a proven deleted owner tombstone. |
 | `POST /v1/instances` with `volumes` | `palimpsest instance create --volumes-json JSON` | 202 on qualified launch admission; CLI uses the same JSON selectors. |
 
-Keep existing local `palimpsest volume create|inspect|rm` unchanged. The Hub
-`instance volume create` reuses `--size` MiB/GiB parsing but accepts only whole
-GiB after conversion, with no rounding and the Hub's 1–100 GiB limits.
+Creation is part of `POST /v1/instances`, not standalone `POST /v1/volumes`.
+Keep local `palimpsest volume create|inspect|rm` and local `--size` MiB/GiB parsing
+unchanged. Hub launch selectors specify integer `size_gib`; do not round local sizes.
 On `instance create`, optional repeatable `--volume NAME:/guest/path[:ro]` reuses the
 local parser's token grammar, exact duplicate-name and duplicate-target checks, and
 messages. When present it asserts the exact tuple set against the immutable mount
@@ -141,30 +152,43 @@ identities. Show `backup: "none"` in JSON. Show **No backup** on CLI and dashboa
 create, selection, inventory and detail; explicitly explain user responsibility for data
 copies outside this service. `instance volume rm` is an explicit destructive operation;
 the dashboard requests confirmation of the exact ID separately from instance delete.
-Hub `instance rm`/DELETE never offers `--volumes`, an equivalent cascade parameter,
-or broad delete. Local `palimpsest rm --volumes` and `palimpsest compose down --volumes`
-remain local opt-in behavior and do not reach Hub resources.
+Hub `instance rm` has no `--volumes`. Hub instance DELETE takes no query parameters
+or body in any lane; reject any such input with 422 `volume_invalid` before an effect.
+This only tightens validation for ordinary instances. Local `palimpsest rm --volumes`
+and `palimpsest compose down --volumes` cannot affect Hub resources.
 
 ## Authority, validation and errors
 
-Use the existing original human project token, exact user/project and project write
-checks for create, select, attachment effects and delete. Require owner-scoped read
-permission for inventory and details. Refresh write/ownership at provider mutation
-boundaries under the current scoped connection, including asynchronous work and resume;
-no API-key, blanket project-admin or cross-project inference. If original authority is
-lost, stop readiness and retain exact reconciliation state; use only separately scoped
-cleanup authority to fence/revoke already recorded grants. Do not grant new access.
+Use existing `_legacy_writer` / `fresh_writer` on launch; their project-write 403
+is unchanged and precedes lookup. Require exact original human user/project authority
+for effects and owner-scoped read permission for inventory/detail. For volume routes
+use `volume_forbidden` when that action is missing. Refresh authority at each provider
+mutation and resume; no API key or blanket project-admin override. If authority is lost,
+withhold readiness and use only separately scoped cleanup authority for recorded effects.
 
-Verify existing Cinder IDs by exact scoped lookup and trustworthy user provenance
-(e.g. verified provider creator plus current custody with transfer history, or a
-trusted enrollment with equivalent proof); neither an editable label nor `project_id`
-alone proves user ownership. Verify non-bootable, not the instance root, supported
-filesystem/custody and provider attachment state. Manila checks exact project share,
-managed subdirectory identity, authoritative owner/size record and qualified storage
-policy; no raw path, arbitrary existing share, or arbitrary `cephx` principal is selectable.
-If another subsystem can attach or change the same object without enforcement, require
-provider fencing and exact rechecks or reject that object/backend. All alternatives stay
-out of ordinary service/native lanes and cannot bypass managed origin binding.
+On Cinder selection, do an exact ID lookup under the requested project and require
+provider project and `user_id` to match the caller. Missing, foreign or mismatched
+ownership is not found; missing required provider fields fail closed. Require
+`available`, non-bootable, not multiattach, no attachments and a supported filesystem.
+Verify filesystem before guest use through the qualified storage path, not editable
+metadata; repeat custody/attach checks under the provider fence. Record provider
+ID, user/project, observed state, size and trusted provenance on first use; a stored
+receipt alone never replaces fresh proof. A volume held by any other VM conflicts.
+
+On Manila selection, resolve the ID from the trusted storage adapter's subdirectory
+registry. Require exact owner user/project, configured share ID, subdirectory identity
+and size. Prove that directory and its isolation; no caller-supplied path, share, owner
+metadata or key substitutes for proof. Record observed provider provenance on first use
+and check per-mode reservations under the fence.
+
+Require operator/service custody of each Manila project share and use a Hub-held
+scoped Ceph authority following the `ceph-namespace-v1` pattern. Ordinary project
+members must not be able to create/list/read access rules or keys, use a parent grant,
+or bypass subdirectory custody. Qualify effective policy, not just our client route.
+Cinder/Nova policy must similarly fence direct attach/detach, transfer and delete
+of a managed resource through the entire custody interval, not just among Hub workers.
+Retain the customer's project identity and quota; refuse the backend/object if
+out-of-band effects or authority changes cannot be fenced and observed.
 
 Validation order:
 
@@ -174,14 +198,14 @@ Validation order:
 2. Launch verifies the exact private managed job/publication/profile, CPU dev, restart
    and immutable replay binding. Accept the retained original policy for profiles
    without mounts and the new version only when enabled. No policy reinterpretation.
-3. For a well-formed new managed launch, test the qualified runtime gate before any
-   volume lookup, quota reservation, provisioning, credential issue or VM allocation.
-   No broker means the existing 409. This gate also covers managed resume; ordinary
-   chroot, console logs and provider connection metadata are not evidence of qualification.
-4. Check selection completeness and projected count, then exact ownership and backend
-   profiles. Under durable fences, recheck provider state, conflicts, quota and mutation
-   authority before any effect. Resolve replay before quota consumption. Standalone
-   volume CRUD does not require the broker, but requires its own qualified backend.
+3. Before any resource lookup, enforce at most eight entries (policy denied), then
+   exact alias completeness and duplicate explicit IDs (invalid). Nine entries against
+   eight sealed aliases is a limit refusal. Structural errors from step 1 still win.
+4. For a well-formed new launch, require the qualified broker before resource lookup,
+   quota or any effect. No broker means the existing 409 for otherwise-valid input.
+   Gate managed resume too; carrier chroot, logs and addresses are not qualification.
+   Then verify ownership and backend; recheck conflicts, quota and mutation authority
+   under durable fences. Resolve exact replay before new quota use.
 5. In a qualified private guest before sessions/readiness or data grants/attach, verify
    workload/session identities, cwd and all target paths. Guest-dependent failure is a
    terminal instance receipt, not a late HTTP error on the admitted request.
@@ -189,25 +213,27 @@ Validation order:
 | Status | Stable code | Meaning |
 | --- | --- | --- |
 | 401 | Existing auth failure | Missing/invalid token. |
-| 403 | `volume_forbidden` | Authenticated actor lacks required action for own/current project. |
+| 403 | Existing writer 403 / `volume_forbidden` | Existing writer denial for launch; `volume_forbidden` for a volume-route action denial. |
 | 404 | `volume_not_found` | Absent or not owned/visible, including cross-project and other-user IDs; not an ownership oracle. |
-| 422 | `devcontainer_invalid` | Malformed mount shape, syntax or missing required field. |
+| 422 | `devcontainer_invalid` | Malformed mount shape, lexical target syntax, or missing required field. |
 | 422 | `devcontainer_unsupported` | Substitution or unsupported option/field; existing pointers and redaction. |
-| 422 | `devcontainer_policy_denied` | Forbidden mount type, unsafe target/overlap, more than eight; selectors on a disallowed lane use the same policy error. |
-| 422 | `volume_invalid` | Malformed volume request, missing/extra selector alias, duplicate volume or nonpositive/non-integer size. |
+| 422 | `devcontainer_policy_denied` | Forbidden mount type, prohibited target/overlap, more than eight or disallowed lane. |
+| 422 | `volume_invalid` | Malformed volume request, missing/extra selector alias, duplicate volume, bad size shape or parameters/body on instance DELETE. |
 | 409 | `devcontainer_runtime_unavailable` | Exact otherwise-valid managed request without qualified runtime. |
 | 409 | `devcontainer_binding_invalid` / `devcontainer_conflict` | Bad managed binding / conflicting instance replay. |
 | 409 | `volume_conflict` / `volume_attached` | Conflicting volume replay or verified incompatible custody / attachment or retained reservation conflicts. |
 | 413 | `volume_size_limit` | A new volume exceeds 100 GiB. Does not resize or disqualify an existing volume of greater size. |
-| 403 | `volume_quota_exceeded` | Definite OpenStack project count or total quota denial at preflight or provider call. |
-| 503 | `volume_backend_unavailable` | Backend unqualified or authoritative usage, provider identity, capability or fencing cannot be proved. |
+| 409 | `preflight_failed` | Existing preflight failure envelope; `failures[].check="quota"` for project count/space denial or quota usage unreadable at preflight. |
+| 503 | `volume_backend_unavailable` | Backend unqualified; required provider identity, capability, Manila quota policy or fencing cannot be proved. |
 
 Keep the existing devcontainer diagnostic envelope for converter and binding errors;
-use structured `detail.code` for volume API errors. Return quotas with safe
-`backend`, `dimension`, `limit`, `used`, and `requested` where authoritative. After
-202, report the stable code on the authorized operation receipt, e.g.
-`devcontainer_policy_denied` for guest target refusal or `volume_attach_failed` for
-proved mount/attachment failure. An indeterminate effect is `volume_reconcile_required`,
+use structured `detail.code` for volume API errors. Preserve the existing
+`preflight_failed` envelope and overall status rules for combined checks. A definite
+provider quota rejection before admission maps to the quota result; after HTTP 202,
+use `error_code: "preflight_failed"` with the safe quota check on the operation
+receipt. Use `devcontainer_policy_denied` for guest target refusal and
+`volume_attach_failed` for a proved mount/attachment failure.
+An indeterminate effect is `volume_reconcile_required`,
 not safe to replay. Do not echo provider exceptions, paths supplied by another user,
 unknown field names or keys; use known field pointers and positions when available.
 
@@ -215,10 +241,10 @@ unknown field names or keys; use known field pointers and positions when availab
 
 - Volume: Hub UUID, backend, exact original `owner_user_id`/`project_id`, name, origin
   `existing|hub-created`, size in GiB, original request/digest when Hub-created, state
-  `provisioning|available|deleting|deleted|error|reconcile_required`, backend identity,
-  operation generation and timestamps. Cinder binds exact provider volume ID and
-  immutable custody proof; Manila binds project share ID, subdirectory identity/path,
-  quota reservation, and CephX identity family, never a secret key.
+  `provisioning|available|deleting|deleted|missing|error|reconcile_required`, backend
+  identity, operation generation, timestamps and one-time root initialization receipt.
+  Cinder binds exact provider volume ID and custody proof; Manila binds project share
+  ID, subdirectory identity/path, quota reservation and CephX identity family, never a key.
 - Attachment: volume/instance UUID, sealed alias, target, `ro|rw`, desired and observed
   state, provider attachment/device identity or scoped CephX grant ID and generation,
   operation ID, lease/fence epoch, timestamps and last safe code. Keep one current
@@ -227,24 +253,25 @@ unknown field names or keys; use known field pointers and positions when availab
   provider object identity across Hub records, exact owner filters, and immutable owner,
   provider binding and scope. No volume is an instance-owned child with cascade delete.
 
-Preflight aggregate **all** Hub-created selectors by backend and dimension before any
-allocation; include in-flight reservations and count one volume and its requested GiB.
-Cinder uses authoritative OpenStack project volume/gigabyte limits and applicable type
-limits, usage and backend enforcement. When combining usage with pending reservations,
-count provider-reserved/allocated entries once. A definitive racing provider rejection
-is quota denial, not a reason to create a smaller object or retry behind the user's back.
+Build one launch preflight with `PreflightNeed.volumes = 1 + new_cinder_count` and
+`volume_gib = boot_gib + sum(new_cinder_gib)`. Set `shared_files=true` when any
+selector uses Manila; this verifies catalog access, not quota. Extend preflight
+quota checks to include the approved Manila policy and applicable Cinder type limits.
+Check the full boot/data plan and reserve all new volumes in one project transaction
+before allocation. Include in-flight reservations; count anything the provider
+already charged once. Later provider phases recheck outstanding unspent demand under
+the same reservation, not the original total a second time. No automatic retry or
+smaller allocation on a racing provider denial. Do not charge existing volume selection again.
 
-For Manila, ordinary share-count/GiB quotas count the share, not its subdirectories.
-Reserve the share once under project Manila quota. Require an OpenStack-operator-backed
-quota authority to expose the project's **logical** dev volume count and GiB entitlement
-within that share, bounded by its allocated capacity. Atomically reserve count and
-bytes against that authoritative entitlement; apply and verify a hard CephFS directory
-quota at provisioning. A plain directory, assumed share count, or Hub-chosen default
-is not an implementation of this requirement. Every writer to the quota scope must
-participate in the authority or be fenced out. A deployment without this contract
-refuses Manila creates; no second share per volume or hidden fallback. Charge debits
-through provider-confirmed delete/absence, including retained failed-launch volumes.
-Do not re-charge an existing admitted provider volume on attach.
+Owner decisions (2) and (3) leave a Manila accounting conflict: OpenStack quota
+counts shares and share GiB, not subdirectories. Candidate: charge the project for its
+one share, bound aggregate directory reservations by that share size and project quota,
+and obtain an owner-approved logical volume count rule. The operator must account for the
+exact customer project even if the share is service-owned, atomically reserve count/GiB,
+and verify hard CephFS directory quotas. All writers participate or are fenced out.
+Until the owner resolves the count rule and the operator qualifies it, Manila Hub-create
+stays unavailable. No default derived from share count, second share or fallback.
+Keep confirmed allocations charged through provider-confirmed deletion/absence.
 
 ## Attachment and lifecycle
 
@@ -259,19 +286,29 @@ another worker acts; a stale epoch cannot publish readiness or release reservati
 | --- | --- |
 | Admit | Reserve every selected slot as one transaction, including new volume records and quota. Cinder admits one reservation regardless of mode; Manila admits one RW plus RO reservations subject to each VM's slot cap. |
 | Attach | `reserved → attaching → attached` only after exact provider mode/identity and guest target proofs. Publish readiness only when every required volume is mounted with its sealed mode. |
-| Stop/shelve | Quiesce workload and sessions, flush writes, unmount and detach/revoke; prove absence before `suspended`. Hold logical reservations and the sealed desired plan. No other VM steals a stopped writer's slot. |
+| Stop/shelve | Manual only. Quiesce workload/sessions and flush/unmount before detaching or revoking. Prove absence before `suspended`. Hold the sealed plan and all reservations. |
 | Resume | Rerun authority, guest target and provider checks; reacquire physical attachment/grants for the same IDs and modes. No new config read, substitution, fallback volume, format or quota re-charge. |
-| Instance delete | Quiesce and prove exact unmount/detach/revocation, then release reservations. Proceed with existing authorized boot/upper cleanup only when safe. Preserve both origins of volume and content. |
+| Instance delete | Use provider cleanup proof below, not a guest acknowledgement. Release reservations only after exact detach/fencing; preserve both data-volume origins. |
 | Failure | Roll back exact acquired attachments in reverse order. Definite clean rollback may release slots for failed initial launch; failed resume retains its suspended plan. Unknown evidence holds affected slots, blocks conflicting operations and records reconciliation. |
 | Volume delete | Separately authorized explicit request only; reject any active, pending, suspended or uncertain attachment with 409 `volume_attached`. Fence concurrent selection, verify provider absence of attachments and grants, delete only the exact volume/subdirectory, and confirm absence before tombstone/quota release. |
 
-Reconcile against exact provider observations, using verified identities and operation
-markers; no blind POST, attach or delete after a timeout. For Cinder cross-check Nova
-and Cinder's attachment identities, single-attach state and `delete_on_termination=false`.
-Block delete on unexplained attachments; do not detach unknown foreign resources. For
-Manila prove revocation/session fencing, not merely that the Hub stopped tracking a VM.
-If a mount cannot be cleanly unmounted, block readiness/settlement; do not count a lazy
-unmount or revoke-in-progress as absent. Preserve recoverable receipts across restart.
+For volume-bound instances, skip idle-auto-shelve Trust creation/renewal and make the
+worker skip them even if a stale Trust exists. Do not use push-only session reports
+as quiesce proof. Expose automatic shelving as disabled; non-volume instances keep
+existing policy. Only manual stop/shelve requires flush/unmount attestation. If it
+fails, do not report `suspended`; keep sessions/readiness fenced until reconciliation.
+
+Instance delete works even for an unreachable guest. Under the lifecycle fence, prove
+exact server/boot ownership, enumerate all data attachments and verify
+`delete_on_termination=false` on each. Unknown or auto-delete data bindings block the
+operation; never detach foreign resources. Revoke each exact Manila grant, evict its
+MDS sessions and blocklist its corresponding OSD client without affecting other
+attachments. Destroy the exact Nova server; verify server absence and no remaining
+Nova/Cinder attachment to it. Verify Manila revocation/eviction/blocklist settlement.
+Only then release reservations and settle normal boot/upper cleanup; never delete
+data volumes. A graceful guest unmount may help but is not required for delete.
+Reconcile unknown outcomes against exact provider observations, never blindly replay
+a mutating call. A failed proof holds the affected reservations.
 
 A Hub-created volume that materialized before launch failed is still an owned volume:
 show its ID and status in inventory and the terminal safe receipt. Do not delete it on
@@ -281,27 +318,47 @@ finish a confirmed explicit delete, never invent one. Manila delete touches only
 verified subdirectory and its grants, not the project share. Cinder data disks never
 inherit boot-volume deletion. Resume and reconciler never attach an unselected resource.
 
+### Departed-owner cleanup and provider absence
+
+`POST /v1/admin/volumes/{id}/cleanup` is a distinct, audited operator action. Require
+current human operator authority, the exact approved project/volume ID, documented
+departure and explicit destruction approval for that ID, and a reason/approval
+reference in the receipt. No wildcard, owner impersonation, project-member authority
+or auto-delete on departure. Use normal reservation/attachment absence and provider
+identity checks; handle any residual instance/attachment with its separately approved
+cleanup first. Return 202 only after admission to the same fenced delete operation.
+
+An authoritative exact Cinder 404 under qualified scope, or proven subdirectory
+absence beneath a successfully verified immutable Manila share/root, can move a
+record to `missing` (or `deleted` if settling an explicit delete). First resolve
+all pending intents and prove attachment/grant absence, including relevant client
+fencing. Then tombstone and release the Hub debit once. Block resume for old plans
+that referenced the missing ID; never substitute or reprovision. A denied/partial
+read, missing share identity or unresolved grant leaves `reconcile_required`
+and preserves quota and reservations. Record the observed absence, not presumed deletion.
+
 ## Guest mount boundary and secrets
 
 Mount into the verified workload overlay **inside the guest**, not the carrier, host,
 builder or base layer. Run a trusted bootstrap mount helper with no untrusted shell
 interpolation. Resolve the non-root workload and session accounts as in M52-01/02;
 use only the verified workload account's canonical home, not `$HOME`, `remoteUser`
-or config metadata. A missing, ambiguous, root-like or protected home cannot grant
-additional targets. Protect both the workload and session readiness boundaries.
+or config metadata. A home can expand the allowlist only if it resolves without
+links to a strict descendant of `/home` or of a fixed root and is outside protected
+paths. A missing, ambiguous or ineligible home confers no extra targets.
 
 Reuse the native `_valid_mount_path` lexical baseline: canonical absolute POSIX,
-no root, `.` or `..`, repeated/empty separators, trailing slash or `/dev`, `/proc`,
-`/sys` subtree. Add the managed UTF-8 1,024-byte limit, prohibit NUL/control,
-backslash and `:` (reserved by the CLI grammar), and apply managed path policy before
-any guest check. Use the existing safe `run volume intent has an invalid name` and
-`run volume intent has an invalid target` reasons for corresponding lexical refusals.
-Only a **strict** descendant of the fixed roots or the verified home is allowed; compare path components,
-not string prefixes. Reject `/`, `/dev`, `/proc`, `/sys`, `/run`, `/etc`, `/root`,
-`/tmp`, `/var/lib/cloud` and trusted identity, bootstrap/agent/control paths and their
-ancestor/descendant intersections, even under a claimed home. Reject equal/nested
-mount targets and any target equal to or above the verified workspace cwd. Keep baked
-cwd and mountpoint precedence explicit; never hide required workspace/runtime files.
+no `.` or `..`, repeated/empty separators or trailing slash. Add the managed UTF-8
+1,024-byte limit, prohibit NUL/control, backslash and `:`. Lexical errors use
+422 `devcontainer_invalid` with the safe local invalid-name/invalid-target reason.
+After lexical checks, deny `/`, the fixed roots themselves and `/home` itself, and
+any target intersecting `/dev`, `/proc`, `/sys`, `/run`, `/etc`, `/root`, `/tmp`,
+`/usr`, `/bin`, `/sbin`, `/boot`, `/var`, top-level `/lib*` trees, or trusted identity,
+bootstrap/agent/control trees. `/home` is not a blanket allowlist; only the eligible
+home subtree qualifies. Compare path components, not string prefixes (except the
+top-level `lib*` component). Reject targets equal to/above the verified workspace cwd
+or equal/nested mount targets. These policy violations and symlink escapes use
+`devcontainer_policy_denied`, as 422 on import or the terminal code in the guest.
 
 Before exposing a workload, pin the overlay root and traverse descriptor-relative
 with kernel-enforced no-follow/no-escape (including magic links). Require an existing
@@ -315,6 +372,14 @@ host path or transient FD; verify afresh on resume. Check accessible search perm
 under the intended guest identities. Mount with `nodev,nosuid,noexec`; expose no raw
 device or privileged mount/remount interfaces. Exclude these mounts from capture and
 any commit or image output, including during stop; writable upper remains independent.
+
+On the first RW attach of a Hub-created volume only, the trusted helper verifies its
+exact identity and empty filesystem root, then sets that root to the verified workload
+UID/GID and mode `0700`. Do not change the guest mountpoint. Persist completion
+before workload exposure; after interruption, reconcile exact ownership/mode and
+emptiness before settling, not a blind chown. Never initialize on RO, on an existing
+volume, on a nonempty root, or after successful initialization. RO before first RW
+gets no bypass of normal filesystem permissions; explain this in the owner view.
 
 Cinder requires a separately qualified Nova/Cinder adapter that proves exclusive
 attach and actual hypervisor/device RO for `readonly`, not merely a guest `ro` mount
@@ -331,7 +396,7 @@ CephX grants tied to that volume path and to each VM's attachment generation. An
 attachment gets server-enforced read caps and never receives an RW key. MDS path caps
 alone are not proof of isolation: qualify MON/filesystem restrictions plus compatible
 OSD namespace/layout restrictions preventing direct access to other volumes, and
-verify equivalent isolation for enrolled existing directories. No shared writable key,
+verify equivalent isolation for existing directories. No shared writable key,
 publication credential, parent grant or full-share fallback is delivered to a guest.
 
 Deliver key material only over the qualified private guest channel, bound to verified
@@ -366,16 +431,23 @@ read/reconcile path using compatible tooling. Never let old lifecycle code manag
 volume-bound instances as ordinary ones; no destructive down migration, marker stripping,
 cascading delete or rollback-based release of a reservation.
 
-## Open questions and qualification
+## Open owner questions
 
-- Owner must decide the confined SSH/console broker and its trusted guest delivery,
-  confinement and identity evidence. This change chooses no broker and leaves the gate.
-- Cloud operator/owner must approve the Manila quota authority, single-share binding,
-  enrollment evidence, namespace/OSD isolation and grant-session fencing capabilities.
-- Cloud operator/owner must confirm the Cinder RO/microversion/provider support and
-  isolated provisioning and enrollment custody for each allowed volume type.
-- Owner must authorize deployed Afterglow dashboard integration and exact live budget:
-  project, test users, volumes, VMs, retention/deletion actions and cleanup evidence.
+- Which confined SSH/console broker and trusted guest control/delivery path should
+  qualify? Until decided and proved, managed launch and resume stay fail-closed.
+- Does “working user's home” mean `containerUser` (default here) or `remoteUser`?
+  Do not admit both homes or broaden the canonical-home policy by inference.
+- How should OpenStack project count quota apply to Manila subdirectories when one
+  share contains many volumes (decisions 2 and 3)? Approve or amend the candidate
+  share/GiB envelope and define the logical count rule. Manila Hub-create stays off.
+- Should standalone authenticated create ever be offered? Default is create in launch only.
+- Confirm operator-held Manila share/key custody, quota attribution, OSD isolation and
+  eviction/fencing; confirm Cinder RO/microversion, provider fencing, filesystem
+  verification and blank-disk provisioning; approve exact departed-owner cleanup scope.
+- Authorize deployed Afterglow integration and scoped live budget: reviewed release,
+  project, users, volumes, VMs, retention/deletion actions and cleanup evidence.
+
+## Qualification
 
 Do not start managed live proof without the qualified broker, prerequisite M4/M5.1
 clearance and explicit scoped cloud/VM approval. Local contract tests or backend-only
