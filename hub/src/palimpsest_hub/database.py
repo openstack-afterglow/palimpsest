@@ -203,6 +203,7 @@ async def create_schema() -> None:
         raise RuntimeError("database is not initialized")
     # Register the independent image-job and instance ledgers before cold bootstrap.
     from palimpsest_hub import (  # noqa: F401
+        devcontainer_volume_models,
         git_models,
         image_key_models,
         image_models,
@@ -210,6 +211,7 @@ async def create_schema() -> None:
         instance_models,
         native_models,
     )
+    from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES
     from palimpsest_hub.migration_models import COMPOSITION_TABLES, MIGRATION_TABLES, ORIGIN_TABLE
     from palimpsest_hub.models import Base
 
@@ -218,6 +220,9 @@ async def create_schema() -> None:
             # pysqlite/aiosqlite legacy transaction mode does not BEGIN for DDL.
             await connection.execute(text("BEGIN IMMEDIATE"))
         existing_tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        volume_tables = existing_tables.intersection(VOLUME_TABLES)
+        if volume_tables and volume_tables != set(VOLUME_TABLES):
+            raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
         feature_tables = existing_tables & MIGRATION_TABLES
         published_images = "palimpsest_hub_published_images"
         origin = Base.metadata.tables[ORIGIN_TABLE]
@@ -308,6 +313,24 @@ async def create_schema() -> None:
             # Existing key references and FK constraints remain intact; only real
             # human administrator uploads may persist a null credential audit ID.
             await connection.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {column} CHAR(32) NULL"))
+
+
+async def check_volume_downgrade(*, policy_enabled: bool) -> None:
+    """Offline rollback precondition only: preserve every ledger row and sealed profile."""
+    from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES
+
+    if policy_enabled:
+        raise RuntimeError("Disable managed volume import policy before checking rollback")
+    if _engine is None:
+        raise RuntimeError("database is not initialized")
+    async with _engine.connect() as connection:
+        existing = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        volume_tables = existing.intersection(VOLUME_TABLES)
+        if volume_tables and volume_tables != set(VOLUME_TABLES):
+            raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
+        for table in VOLUME_TABLES:
+            if table in volume_tables and await connection.scalar(text(f"SELECT 1 FROM {table} LIMIT 1")):
+                raise RuntimeError("Managed volume records require compatible read and reconciliation tooling")
 
 
 async def close_db() -> None:

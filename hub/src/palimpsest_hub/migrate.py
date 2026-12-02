@@ -19,6 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 # Keep the complete destination metadata available to offline migration callers.
 from palimpsest_hub import git_models, image_key_models, image_models, instance_models, native_models  # noqa: F401
 from palimpsest_hub.config import validate_keystone_id
+from palimpsest_hub.devcontainer_volume_models import (
+    ATTACHMENT_TABLE,
+    EFFECT_TABLE,
+    LAUNCH_TABLE,
+    QUOTA_TABLE,
+    VOLUME_TABLE,
+    VOLUME_TABLES,
+)
 from palimpsest_hub.image_key_models import IMAGE_ACTIONS, MAX_EXPIRY_DAYS
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY
 from palimpsest_hub.migration_models import (
@@ -32,6 +40,7 @@ from palimpsest_hub.migration_models import (
     ORIGIN_TABLE,
     RECORD_TABLE,
 )
+from palimpsest_hub.models import Base
 from palimpsest_hub.services.image_quota import LIMIT_FIELDS, MAX_BIGINT, SUBJECT_KINDS, TIERS, VISIBILITIES, scope_of
 from palimpsest_hub.services.published_images import normalize_source_closure
 
@@ -66,6 +75,7 @@ _TABLES = (
     "palimpsest_native_resume_requests",
     "palimpsest_hub_instances",
     "palimpsest_hub_instance_lifecycle",
+    *VOLUME_TABLES,
     "palimpsest_runtime_blob_references",
     "palimpsest_package_namespaces",
     "palimpsest_packages",
@@ -365,6 +375,50 @@ def _validate_image_key_rows(rows: list[dict]) -> None:
         raise MigrationError(f"source {_IMAGE_KEYS} row is invalid; correct it in the source before migrating")
 
 
+def _validate_volume_bindings(planned: list[tuple[Table, list[dict]]]) -> None:
+    """Check all exact account bindings even when the source did not enforce foreign keys."""
+    data = {table.name: rows for table, rows in planned}
+    if not any(data.get(name) for name in VOLUME_TABLES):
+        return
+    instances = {row["id"]: row for row in data.get("palimpsest_hub_instances", ())}
+    launches = {row["id"]: row for row in data.get(LAUNCH_TABLE, ())}
+    volumes = {row["id"]: row for row in data.get(VOLUME_TABLE, ())}
+    attachments = {(row["instance_id"], row["volume_id"]): row for row in data.get(ATTACHMENT_TABLE, ())}
+
+    def owned(row, target):
+        if (
+            target is None
+            or row["project_id"] != target["project_id"]
+            or row["owner_user_id"] != target.get("owner_user_id", target.get("created_by"))
+        ):
+            raise MigrationError("source managed volume ledger has an inconsistent exact owner binding")
+        return target
+
+    for row in volumes.values():
+        if row["launch_id"] is not None:
+            owned(row, launches.get(row["launch_id"]))
+    for row in attachments.values():
+        instance = owned(row, instances.get(row["instance_id"]))
+        launch = owned(row, launches.get(row["launch_id"]))
+        owned(row, volumes.get(row["volume_id"]))
+        if (
+            instance["request_id"] != launch["request_id"]
+            or instance["request_digest"] != launch["instance_request_digest"]
+        ):
+            raise MigrationError("source managed volume attachment does not bind the exact instance request")
+    for row in data.get(QUOTA_TABLE, ()):
+        volume = owned(row, volumes.get(row["volume_id"]))
+        if volume["origin"] != "hub-created" or (row["backend"], row["size_gib"]) != (
+            volume["backend"],
+            volume["size_gib"],
+        ):
+            raise MigrationError("source managed volume quota does not bind the exact creation")
+    for row in data.get(EFFECT_TABLE, ()):
+        owned(row, volumes.get(row["volume_id"]))
+        if row["instance_id"] is not None:
+            owned(row, attachments.get((row["instance_id"], row["volume_id"])))
+
+
 async def migrate(
     source_url: str,
     destination_url: str,
@@ -394,6 +448,9 @@ async def migrate(
     try:
         async with source_engine.connect() as source, destination_engine.begin() as destination:
             source_names = set(await source.run_sync(lambda connection: inspect(connection).get_table_names()))
+            present_volumes = source_names.intersection(VOLUME_TABLES)
+            if present_volumes and present_volumes != set(VOLUME_TABLES):
+                raise MigrationError("source managed volume schema is incomplete")
             native_names = {name for name in _TABLES if name.startswith(("palimpsest_package_", "palimpsest_packages"))}
             present_native = source_names & native_names
             if present_native and present_native != native_names:
@@ -451,11 +508,15 @@ async def migrate(
                         }
                         and table_name not in MIGRATION_TABLES
                         and table_name not in COMPOSITION_TABLES
+                        and table_name not in VOLUME_TABLES
                         and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX))
                     ):
                         raise
                     copied[table_name] = 0
                     continue
+                # Declarative types preserve exact identities and JSON across SQLite/MariaDB.
+                if table_name in VOLUME_TABLES:
+                    source_table = destination_table = Base.metadata.tables[table_name]
                 rows = [dict(row) for row in (await source.execute(select(source_table))).mappings()]
                 rows = _reviewed_image_rows(source_table, rows, mapping, used)
                 if table_name == "palimpsest_hub_image_memberships" and not isinstance(
@@ -500,6 +561,7 @@ async def migrate(
                 planned.append((destination_table, rows))
             if len(used) != len(mapping):
                 raise MigrationError("reviewed mapping contains unused or unknown-table records")
+            _validate_volume_bindings(planned)
             for destination_table, rows in planned:
                 if rows and not dry_run:
                     await destination.execute(destination_table.insert(), rows)

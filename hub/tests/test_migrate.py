@@ -1331,3 +1331,144 @@ async def test_migrate_rejects_malformed_longtext_override_limits(tmp_path, monk
             await migrate(source_url, destination_url)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path):
+    from sqlalchemy import inspect
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from palimpsest_hub import database
+    from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES, DevcontainerVolume, VolumeQuota
+    from palimpsest_hub.services.devcontainer import MountIntent
+    from palimpsest_hub.services.devcontainer_volume_ledger import (
+        VolumeConflict,
+        owned_volume,
+        stage_attachment,
+        stage_effect,
+        stage_launch,
+    )
+
+    source_url = f"sqlite+aiosqlite:///{tmp_path / 'volume-old.sqlite'}"
+    destination_url = f"sqlite+aiosqlite:///{tmp_path / 'volume-new.sqlite'}"
+    source = create_async_engine(source_url)
+    destination = create_async_engine(destination_url)
+    digest = "sha256:" + "a" * 64
+    bindings = {
+        "project_id": "project",
+        "owner_user_id": "Owner",
+        "request_id": "1" * 36,
+        "request_digest": digest,
+        "job_id": "2" * 36,
+        "profile_digest": digest,
+        "mounts": (MountIntent("scratch", "/mnt/scratch", True),),
+        "selectors": {"scratch": {"create": {"backend": "cinder", "name": "new-disk", "size_gib": 100}}},
+    }
+    try:
+        async with source.begin() as connection:
+            await connection.run_sync(
+                lambda sync: Base.metadata.create_all(
+                    sync, tables=[table for table in Base.metadata.sorted_tables if table.name not in VOLUME_TABLES]
+                )
+            )
+        async with destination.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        database.init_db(
+            source_url,
+            pool_size=1,
+            max_overflow=1,
+            connect_timeout=1,
+            read_timeout=1,
+            pool_timeout=1,
+            unhealthy_seconds=1,
+        )
+        try:
+            await database.check_volume_downgrade(policy_enabled=False)
+            await database.create_schema()
+            await database.check_volume_downgrade(policy_enabled=False)
+            with pytest.raises(RuntimeError, match="Disable"):
+                await database.check_volume_downgrade(policy_enabled=True)
+            async with source.connect() as connection:
+                tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+                assert set(VOLUME_TABLES) <= tables
+            factory = async_sessionmaker(source, expire_on_commit=False)
+            async with factory.begin() as session:
+                launch, fresh = await stage_launch(session, **bindings)
+                assert fresh
+                volume = (await session.scalars(select(DevcontainerVolume))).one()
+                volume_id = volume.id
+                assert (volume.origin, volume.state, volume.provider_id) == ("hub-created", "provisioning", None)
+                quota = await session.get(VolumeQuota, volume_id)
+                assert quota.size_gib == 100 and quota.state == "reserved"
+                now = datetime.now(UTC)
+                session.add(
+                    PalimpsestHubInstance(
+                        id="3" * 36,
+                        project_id="project",
+                        created_by="Owner",
+                        request_id=bindings["request_id"],
+                        request_digest=digest,
+                        name="dev",
+                        spec_json={"image_job_id": bindings["job_id"]},
+                        status="stopped",
+                        capability_expires_at=now,
+                    )
+                )
+                launch_id = launch.id
+            async with factory.begin() as session:
+                launch, fresh = await stage_launch(session, **bindings)
+                assert not fresh and launch.id == launch_id
+                assert (await session.scalars(select(DevcontainerVolume))).one().id == volume_id
+                assert len((await session.scalars(select(VolumeQuota))).all()) == 1
+                assert await owned_volume(session, volume_id, project_id="project", owner_user_id="owner") is None
+                with pytest.raises(VolumeConflict, match="another volume intent"):
+                    await stage_launch(session, **{**bindings, "mounts": (MountIntent("scratch", "/mnt/other", True),)})
+                attach = {"instance_id": "3" * 36, "alias": "scratch", "volume_id": volume_id}
+                slot, fresh = await stage_attachment(session, launch, **attach)
+                assert fresh and (slot.target, slot.mode, slot.ordinal) == ("/mnt/scratch", "ro", 0)
+                assert await stage_attachment(session, launch, **attach) == (slot, False)
+                effect_args = {
+                    "project_id": "project",
+                    "owner_user_id": "Owner",
+                    "operation_id": "4" * 36,
+                    "volume_id": volume_id,
+                    "instance_id": slot.instance_id,
+                    "operation": "create",
+                    "generation": 1,
+                    "fence_epoch": 1,
+                    "intent_digest": digest,
+                }
+                effect, fresh = await stage_effect(session, **effect_args)
+                assert fresh and effect.state == "intent"
+                assert await stage_effect(session, **effect_args) == (effect, False)
+                with pytest.raises(VolumeConflict, match="another volume effect"):
+                    await stage_effect(session, **{**effect_args, "operation": "attach"})
+                with pytest.raises(VolumeConflict, match="no exact owner"):
+                    await stage_effect(session, **{**effect_args, "owner_user_id": "owner"})
+                effect.state = "reconcile_required"
+                with pytest.raises(VolumeConflict, match="unresolved"):
+                    await stage_effect(session, **{**effect_args, "operation_id": "5" * 36, "generation": 2})
+            async with factory() as session:
+                volume = await session.get(DevcontainerVolume, volume_id)
+                volume.owner_user_id = "another"
+                with pytest.raises(ValueError, match="immutable"):
+                    await session.flush()
+            with pytest.raises(RuntimeError, match="compatible read and reconciliation"):
+                await database.check_volume_downgrade(policy_enabled=False)
+        finally:
+            await database.close_db()
+        async with source.begin() as connection:
+            await connection.execute(PalimpsestHubInstance.__table__.update().values(created_by="Owner "))
+        with pytest.raises(MigrationError, match="exact owner binding"):
+            await migrate(source_url, destination_url)
+        async with source.begin() as connection:
+            await connection.execute(PalimpsestHubInstance.__table__.update().values(created_by="Owner"))
+        copied = await migrate(source_url, destination_url)
+        assert {table: copied[table] for table in VOLUME_TABLES} == dict.fromkeys(VOLUME_TABLES, 1)
+        async with source.connect() as before, destination.connect() as after:
+            for name in VOLUME_TABLES:
+                table = Base.metadata.tables[name]
+                assert (await before.execute(select(table))).all() == (await after.execute(select(table))).all()
+    finally:
+        await source.dispose()
+        await destination.dispose()
