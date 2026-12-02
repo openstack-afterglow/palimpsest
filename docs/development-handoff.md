@@ -24,6 +24,11 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 Release 0.3.34 published; Kolla rollout on HOLD (live faults)
+
+- Merged PR #144 → `f5d32c88a5b112b380c5a7cddaf383048b35c098`; tag `0.3.34` (annotated). Release run `46948802702` and Hub images run `46948803241` succeeded. PyPI `palimpsest-client==0.3.34` wheel `98404930ae099f1c998e530121f14e63d136525fb90f166ba8cc99a89ac0a9ca`, sdist `c9e49dcc271a334587eb481131ab8b6d6b92f9cf704935990c56aa668be65be9`; `palimpsest-hub` is not on PyPI (expected 404). GHCR `linux/amd64` manifests: api `sha256:529a4d2c1c57cef174a2cd6a81830bb66b06b018d3895bf844ce19784c05d89a`, worker `sha256:f01e268b4ce3c5934f8c6e9b6467c968da5662f87d6c46a0dd9befd0dd06f33d`, build-worker `sha256:f41af6b8a51ee69c6d1ae549a762f9e808433de2457bc185197328b5f4751044` (index digests in `memory:1480`/`1481`). dev Test run `46948229016` failed only because four macOS arm64 shards never acquired hosted runners.
+- Read-only rollout preflight (2026-12-02 19:08–19:18Z, `memory:1470`/`1471`): controller2 strict SSH rejected a changed ED25519 host key (not bypassed); controller1 has no Palimpsest containers; controller3 0.3.32 API `/v1/ready` 503 with app DB login SQL 1045; build worker 0.3.32 crash-looping (16,308 restarts); configured pins in `globals.d/99-palimpsest.yml` differ from the running 0.3.32 digests (not rollback-safe pins); operator client and installed role are 0.3.33. c1/c3 Valkey 24 h sample had zero warnings; c2 unobserved. No server change was made. Rollout runbook drafted (session artifact `rollout-0.3.34-plan.md`), HOLD until the live faults are repaired under separate authority, then fresh preflight and an explicit execution GO.
+
 ## 2026-12-02 Release 0.3.34 candidate
 
 - [PR #144](https://github.com/openstack-afterglow/palimpsest/pull/144) targets
