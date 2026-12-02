@@ -24,6 +24,11 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 Reader v4 and composition worker input validation
+
+- `cf0d8b4`: SquashFS reader v4 removes kernel-accepted false refusals (ignores `fragment_table_start` when there are no fragments, ignores advisory flag bits, reads directories with `file_size < 3` as empty); index-tail rules unchanged; cached v3 previews are invalidated, registered v1–v3 seals still verify. Composition workers validate spec and digests before payload access (invalid spec 422; missing entries output 503 with no API fallback).
+- Checks on `52142d6`: 51-image mksquashfs matrix complete; FuzzCompose index-tail repros refused; hub `test_migration_squashfs` 56, `test_base_migrations` 33, `test_layer_compositions` 41, `test_hub_api` 192, `test_migrate` 101; ruff/format/lanes; `M51Smoke` and `M55Smoke` full matrices PASS (`memory:1413`, `memory:1415`). FuzzSquash source review found nothing; its runtime campaign did not run (macOS sandbox limit). No kernel mount.
+
 ## 2026-12-02 M52-05 ungated source
 
 - `feat/m52-volumes-impl`: `5097d04818` adds disabled-by-default converter policy v2, private mount seals, SDK/CLI selectors and **No backup** disclosure. `a3e3e3627d` adds exact-owner ledgers, offline copy and a non-destructive rollback check. Hub instance DELETE now refuses all query parameters and bodies. Local deletion is unchanged.
