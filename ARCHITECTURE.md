@@ -4452,9 +4452,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "429ed1638f3283fbc524c98fae979f3f0890ed06251e09e3edfa36e2963ad884",
-  "reviewed_at": "2026-12-01T20:24:32Z",
-  "summary": "Owner approved the M5.5 rule (ii) directory-merge refinement; experimental OCI VM test double carries source_type like ResolvedRunSource."
+  "source_sha256": "e6a6a79be4d96cd0d6c07bff2f22c59798f4e4877978074381b77500baa818e7",
+  "reviewed_at": "2026-12-02T11:40:42Z",
+  "summary": "M52-05 ungated volume implementation: disabled-by-default converter policy v2 with sealed mount intents, offline exact-owner volume ledgers, strict instance DELETE, CLI/SDK selectors and No backup disclosure; managed launch remains fail-closed."
 }
 ```
 <!-- architecture-review:end -->
