@@ -41,7 +41,10 @@ separate approval and paired SQL/CAS/config recovery.
 With all Hub API and worker writers drained and a paired SQL/CAS/config backup,
 run the selected Hub release's `palimpsest-hub-bootstrap` offline. It adds
 independent launch, volume, attachment, quota, and effect tables and does not
-infer ownership from existing boot disks or published images.
+infer ownership from existing boot disks or published images. On MariaDB each
+`CREATE TABLE` commits, so an interrupted bootstrap can leave some of the five
+tables. Rerunning the same bootstrap resumes when every existing volume table is
+empty; a partial set containing any row is a recovery error.
 `palimpsest-hub-migrate-data` accepts an older source without these tables or
 copies the complete set; a partial set is a recovery error. The operational
 backup does not include customer volume data (**No backup**).

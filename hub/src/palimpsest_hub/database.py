@@ -222,7 +222,12 @@ async def create_schema() -> None:
         existing_tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         volume_tables = existing_tables.intersection(VOLUME_TABLES)
         if volume_tables and volume_tables != set(VOLUME_TABLES):
-            raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
+            # Each MariaDB CREATE TABLE commits, so an interrupted bootstrap can leave
+            # a partial set. Only an all-empty partial set may resume; create_all below
+            # adds the missing tables.
+            for name in sorted(volume_tables):
+                if await connection.scalar(text(f"SELECT 1 FROM {name} LIMIT 1")):
+                    raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
         feature_tables = existing_tables & MIGRATION_TABLES
         published_images = "palimpsest_hub_published_images"
         origin = Base.metadata.tables[ORIGIN_TABLE]
@@ -326,10 +331,11 @@ async def check_volume_downgrade(*, policy_enabled: bool) -> None:
     async with _engine.connect() as connection:
         existing = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         volume_tables = existing.intersection(VOLUME_TABLES)
-        if volume_tables and volume_tables != set(VOLUME_TABLES):
-            raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
+        partial = bool(volume_tables) and volume_tables != set(VOLUME_TABLES)
         for table in VOLUME_TABLES:
             if table in volume_tables and await connection.scalar(text(f"SELECT 1 FROM {table} LIMIT 1")):
+                if partial:
+                    raise RuntimeError("Incomplete managed volume schema; recover the drained-writer backup")
                 raise RuntimeError("Managed volume records require compatible read and reconciliation tooling")
 
 

@@ -4452,9 +4452,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "e6a6a79be4d96cd0d6c07bff2f22c59798f4e4877978074381b77500baa818e7",
-  "reviewed_at": "2026-12-02T11:40:42Z",
-  "summary": "M52-05 ungated volume implementation: disabled-by-default converter policy v2 with sealed mount intents, offline exact-owner volume ledgers, strict instance DELETE, CLI/SDK selectors and No backup disclosure; managed launch remains fail-closed."
+  "source_sha256": "120f82003166dc96076fef3df789a29d943a5213bf8dece50aa3c7f026922729",
+  "reviewed_at": "2026-12-02T11:48:30Z",
+  "summary": "Managed volume bootstrap resumes an all-empty partial ledger set after an interrupted MariaDB DDL; verified on disposable loopback MariaDB 10.11."
 }
 ```
 <!-- architecture-review:end -->

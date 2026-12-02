@@ -1510,6 +1510,28 @@ async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path
         await destination.dispose()
 
 
+@pytest.mark.asyncio
+async def test_interrupted_volume_bootstrap_resumes_only_when_partial_tables_are_empty(tmp_path, monkeypatch):
+    from palimpsest_hub import database
+    from palimpsest_hub.devcontainer_volume_models import ATTACHMENT_TABLE, EFFECT_TABLE, VOLUME_TABLES
+    from palimpsest_hub.models import Base
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'interrupted.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        async with engine.begin() as connection:
+            for name in (ATTACHMENT_TABLE, EFFECT_TABLE):
+                await connection.run_sync(Base.metadata.tables[name].drop)
+        await database.check_volume_downgrade(policy_enabled=False)
+        await database.create_schema()
+        async with engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        assert set(VOLUME_TABLES) <= tables
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_bootstrap_volume_downgrade_option_is_read_only(tmp_path, monkeypatch, enabled):
     import sqlite3
