@@ -4452,9 +4452,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "120f82003166dc96076fef3df789a29d943a5213bf8dece50aa3c7f026922729",
-  "reviewed_at": "2026-12-02T11:48:30Z",
-  "summary": "Managed volume bootstrap resumes an all-empty partial ledger set after an interrupted MariaDB DDL; verified on disposable loopback MariaDB 10.11."
+  "source_sha256": "4131b76ab7ae12027caa58f8db319ee5689020f4e744f9eb25e640f95f9f0069",
+  "reviewed_at": "2026-12-02T14:27:06Z",
+  "summary": "SquashFS reader v4 removes kernel-accepted false refusals; composition workers validate specs before payload access."
 }
 ```
 <!-- architecture-review:end -->
