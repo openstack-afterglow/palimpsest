@@ -24,6 +24,13 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-02 Palimpsest HAProxy/ProxySQL applied; 0.3.34 serving
+
+- Owner-approved `kolla-ansible reconfigure -i multinode -i <run>/worker.ini --tags palimpsest --limit dms-controller1,dms-controller2,dms-controller3` with the canonical extra vars and without `--skip-tags haproxy` (21:48–21:58Z, failed=0). Kolla's loadbalancer handlers restarted HAProxy and ProxySQL on the backups (c1, c3) first, then on master c2 (HAProxy 21:55:16Z, ProxySQL 21:55:27Z). Keepalived was untouched and the VIP stayed on c2.
+- Config deltas: c1/c2 gained `palimpsest-hub-api.cfg`, `palimpsest-public.cfg`, `proxysql/users/palimpsest.yaml`; `external-frontend.cfg` regenerated on all three (plus `external-frontend-map` on c1/c2); c2 `haproxy.pem` replaced by the operator copy (all three serve `*.dmslab.re.kr` until 2027-02-25).
+- Verification: `/v1/ready` ready on all three nodes and VIP:8021; public `https://palimpsest.dmslab.re.kr/v1/ready` 200; Keystone/Nova/Neutron/Glance VIP 200/200/200/300. One minute after the restart: zero non-INFO lines, zero 5xx, zero restarts on all Hub containers. The c2 ProxySQL Access-denied entries all predate its restart. The 0.3.34 build worker settled its claim and is polling (sequence 600004→600078).
+- Next: real-VM checklist items against the deployed Hub.
+
 ## 2026-12-02 0.3.34 Palimpsest redeploy executed; shared ProxySQL/HAProxy entries pending
 
 - Owner context: host disk change kept DB data; only Kolla base services and Afterglow were redeployed. Owner approved a Palimpsest-only redeploy and chose not to touch ProxySQL/HAProxy. Run dir `wireguard-dmslab:~/palimpsest-redeploy-0.3.34-20261202T212457Z`.
