@@ -198,15 +198,11 @@ def _assess(store, images, spec):
             deadline=deadline - 40,
         )
         try:
-            result = migration_inspection.inspect_composition(scratch, spec, deadline)
+            return migration_inspection.inspect_composition(scratch, spec, deadline)
         except migration_inspection.InspectionRefused:
             raise _refuse("composition-root-or-payload-invalid") from None
         except migration_inspection.InspectionCapacity:
             raise _refuse("composition-report-budget-exceeded", 503) from None
-        if result is None:
-            # No worker output (time/CPU/memory exhaustion) supplies no listing evidence.
-            result = migration_inspection.composition_report(spec)
-        return result
 
 
 def _input_pins(request):

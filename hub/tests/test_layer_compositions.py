@@ -1,7 +1,7 @@
 """Exercise real Hub routes, SQL, and stored SquashFS with fake native effects."""
 
 from contextlib import asynccontextmanager
-from time import time
+from time import monotonic, time
 from uuid import uuid4
 
 import pytest
@@ -37,6 +37,53 @@ CHECK = "/v1/layer-compositions/check"
 CREATE = "/v1/layer-compositions"
 NATIVE = "/v1/native-instances"
 WRONG = "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("mode", ["composition-root", "composition-entries"])
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"ordered": []},
+        {"ordered": WRONG},
+        {"ordered": [None]},
+        {"ordered": ["sha256:" + "A" * 64]},
+        {"ordered": [WRONG + "\n"]},
+        {"base_layers": []},
+        {"base_layers": ["invalid"]},
+        {"base": {}},
+        {"records": {WRONG: []}},
+        {"audiences": [None]},
+    ],
+)
+def test_composition_worker_validates_before_inspecting_payloads(tmp_path, monkeypatch, mode, patch):
+    audience = {"visibility": "public", "owner": None, "project": None}
+    spec = {
+        "base": {
+            "digest": WRONG,
+            "arch": "linux/amd64",
+            "os_family": "ubuntu",
+            "os_release": "24.04",
+            "audience": audience,
+        },
+        "base_layers": [WRONG],
+        "ordered": [WRONG],
+        "records": {},
+        "audiences": [audience],
+        **patch,
+    }
+
+    def unexpected_inspection(*args):
+        pytest.fail("worker inspected a payload before validating the spec")
+
+    monkeypatch.setattr(migration_inspection, "inspect_root", unexpected_inspection)
+    monkeypatch.setattr(migration_inspection, "inspect_layer", unexpected_inspection)
+    with pytest.raises(migration_inspection.InspectionRefused, match="Invalid composition inspection spec"):
+        migration_inspection._worker(tmp_path, mode, spec)
+
+
+def test_inspection_worker_refuses_unknown_mode(tmp_path):
+    with pytest.raises(migration_inspection.InspectionRefused):
+        migration_inspection._run(tmp_path, {}, "unknown", monotonic() + 10)
 
 
 @pytest.fixture
@@ -464,7 +511,7 @@ async def test_conflict_requires_exact_ack_for_create_start_and_each_resume(comp
         ("duplicate", {"duplicate-digest"}),
     ],
 )
-async def test_hard_refusals_never_return_acknowledgement(composition, tmp_path, monkeypatch, case, findings):
+async def test_hard_refusals_never_return_acknowledgement(composition, tmp_path, case, findings):
     h = composition
     base = await publish(h, squash(tmp_path / "base", ["base"], b"ubuntu"), "ubuntu")
     alternate = base
@@ -477,20 +524,45 @@ async def test_hard_refusals_never_return_acknowledgement(composition, tmp_path,
             platform="linux/arm64" if case == "architecture" else "linux/amd64",
         )
     a = await extend(h, alternate, squash(tmp_path / "a", ["etc/.wh.machine-id"], b"nothing"), "first")
-    b = await extend(
-        h, a, squash(tmp_path / "b", ["etc/machine-id" if case == "identity" else "binary"], b"two"), "second"
-    )
-    selection = picks(base, b, a) if case == "order" else picks(base, a, a if case == "duplicate" else b)
     if case == "incomplete-listing":
-        run = migration_inspection._run
-        monkeypatch.setattr(
-            migration_inspection, "_run", lambda *args: None if args[2] == "composition-entries" else run(*args)
-        )
+        maker = _Image(tmp_path / "b")
+        attrs = maker.xattrs([(1, b"overlay.redirect", b"/other")])
+        child = maker.directory([], xattr=attrs)
+        payload = maker.finish(maker.directory([(b"redirected", child)])[0]).read_bytes()
+    else:
+        payload = squash(tmp_path / "b", ["etc/machine-id" if case == "identity" else "binary"], b"two")
+    b = await extend(h, a, payload, "second")
+    selection = picks(base, b, a) if case == "order" else picks(base, a, a if case == "duplicate" else b)
     report = await assess(h, selection)
     assert report["report"]["verdict"] == "refused"
     assert findings <= {item["code"] for item in report["report"]["findings"] if item["severity"] == "refusal"}
     assert report["acknowledgement_digest"] is None
     assert (await publish_combination(h, creation(selection, report, acknowledgement_digest=WRONG))).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "failure,status,reason",
+    [
+        ("invalid-spec", 422, "composition-root-or-payload-invalid"),
+        ("no-output", 503, "composition-report-budget-exceeded"),
+    ],
+)
+async def test_entries_worker_failure_is_controlled(composition, tmp_path, monkeypatch, failure, status, reason):
+    h = composition
+    base = await publish(h, squash(tmp_path / "base", ["base"], b"ubuntu"), "ubuntu")
+    leaf = await extend(h, base, squash(tmp_path / "leaf", ["binary"], b"bin"), "leaf")
+    run = migration_inspection._run
+
+    def fail_entries(scratch, spec, mode, deadline):
+        if mode == "composition-entries":
+            if failure == "no-output":
+                return None
+            spec = {**spec, "records": {next(iter(spec["records"])): {"audience": None}}}
+        return run(scratch, spec, mode, deadline)
+
+    monkeypatch.setattr(migration_inspection, "_run", fail_entries)
+    result = await h.client.post(CHECK, json=picks(base, leaf), headers=HUMAN)
+    assert result.status_code == status and result.json()["detail"]["reason"] == reason
 
 
 @pytest.mark.parametrize("case,reason", [("cycle", "cyclic-chain"), ("missing", "incomplete-chain")])

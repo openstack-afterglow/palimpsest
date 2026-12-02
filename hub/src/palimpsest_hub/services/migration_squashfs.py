@@ -23,7 +23,7 @@ from pathlib import Path
 import zstandard
 from palimpsest_local.base_migration import Entry, MigrationInputError, report_digest
 
-READER_VERSION = "palimpsest.squashfs-layer-listing.v3"
+READER_VERSION = "palimpsest.squashfs-layer-listing.v4"
 
 _SUPER = struct.Struct("<5I6H8Q")
 _MAGIC = 0x73717368
@@ -190,10 +190,11 @@ class _Reader:
         self.data_start = _SUPER.size
         if flags & (1 << 10):
             _, self.data_start = self.metadata(_SUPER.size, self.inode_table)
+        # Linux uses table offsets and counts, not the packer's table flags.
         self.xattr_index = None
         after_ids = used
         if xattr_table != _NO_TABLE:
-            if not id_table < xattr_table < used or flags & (1 << 9):
+            if not id_table < xattr_table < used:
                 raise InspectionError("invalid SquashFS xattr table")
             xattr_start, count, _ = struct.unpack("<QII", self.read(xattr_table, 16, used))
             self.xattr_index = self.index(
@@ -205,8 +206,6 @@ class _Reader:
         # With xattrs, the ID index ends at the xattr metadata, not at the later xattr header.
         self.ids = self.index(id_table, ids, 4, self.directory_table, after_ids, exact=True, kernel_tail=True)
         boundary = self.ids.data_start
-        if bool(flags & (1 << 7)) != (export_table != _NO_TABLE):
-            raise InspectionError("invalid SquashFS export table")
         if export_table != _NO_TABLE:
             # The kernel requires the lookup index to end exactly at the first ID metadata block.
             boundary = self.index(
@@ -214,14 +213,9 @@ class _Reader:
             ).data_start
         self.fragments = None
         if fragments:
-            if flags & (1 << 4):
-                raise InspectionError("invalid SquashFS fragment count")
             self.fragments = self.index(fragment_table, fragments, 16, self.directory_table, boundary)
             boundary = self.fragments.data_start
-        elif fragment_table != _NO_TABLE:
-            if not self.directory_table <= fragment_table <= boundary:
-                raise InspectionError("invalid empty SquashFS fragment table")
-            boundary = fragment_table
+        # With no fragments the offset is unused; keep the next actual table boundary.
         self.directory_end = boundary
 
     def checkpoint(self) -> None:
@@ -486,9 +480,10 @@ class _Reader:
                     indexes.append((relative, block, _name(cursor.take(name_size + 1))))
             else:
                 start, _, length, offset, _ = cursor.unpack("<IIHHI")
-            if length < 3 or offset >= _META_BYTES:
+            if offset >= _META_BYTES:
                 raise InspectionError("invalid SquashFS directory inode")
-            directory = _Directory((start << 16) | offset, length - 3, tuple(indexes))
+            # Linux accounts for the implicit "." and ".." before reading stored names.
+            directory = _Directory((start << 16) | offset, max(0, length - 3), tuple(indexes))
         elif kind == "file":
             if extended:
                 start, size, _, _, fragment, offset, xattr = cursor.unpack("<QQQIIII")

@@ -49,6 +49,7 @@ _PREVIOUS_READERS = frozenset(
     (
         "palimpsest.squashfs-layer-listing.v1:worker-v1",
         "palimpsest.squashfs-layer-listing.v2:worker-v1",
+        "palimpsest.squashfs-layer-listing.v3:worker-v1",
     )
 )
 _CHECK_TTL = timedelta(minutes=30)

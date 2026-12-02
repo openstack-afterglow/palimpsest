@@ -8,9 +8,12 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
+from typing import Annotated, Literal
 
 from palimpsest_local import base_migration as structure
 from palimpsest_local import layer_composition as composition
+from pydantic import Field, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from palimpsest_hub.services.migration_squashfs import READER_VERSION as SQUASHFS_VERSION
 from palimpsest_hub.services.migration_squashfs import InspectionError, inspect_layer, inspect_root
@@ -20,6 +23,46 @@ MAX_OUTPUT = 4 * 1024 * 1024
 _CPU_SECONDS = 30
 _MAX_MEMORY = 768 * 1024 * 1024
 _MAX_OCCURRENCE_ENTRIES = 600_000
+
+_Digest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
+_LayerDigests = Annotated[list[_Digest], Field(min_length=1)]
+
+
+class _CompositionAudience(TypedDict):
+    visibility: composition.Visibility
+    owner: str | None
+    project: str | None
+
+
+class _CompositionBase(TypedDict):
+    digest: _Digest
+    arch: str | None
+    os_family: str | None
+    os_release: str | None
+    audience: _CompositionAudience
+
+
+class _CompositionLayer(TypedDict):
+    digest: _Digest
+    arch: str | None
+    audience: _CompositionAudience
+    parent: _Digest | None
+    base: _CompositionBase | None
+    complete_chain: bool
+    # Only the worker may supply listing evidence.
+    listing: Annotated[list[object], Field(max_length=0)]
+    lister_available: Literal[False]
+
+
+class _CompositionSpec(TypedDict):
+    base: _CompositionBase
+    ordered: _LayerDigests
+    records: dict[_Digest, _CompositionLayer]
+    audiences: list[_CompositionAudience]
+    base_layers: _LayerDigests
+
+
+_COMPOSITION_SPEC = TypeAdapter(_CompositionSpec)
 
 
 class InspectionRefused(ValueError):
@@ -37,8 +80,10 @@ def _limit():
         resource.setrlimit(resource.RLIMIT_AS, (_MAX_MEMORY, _MAX_MEMORY))
 
 
-def composition_report(spec, listings=None):
+def _composition_report(spec, listings):
     def base_identity(item):
+        if item is None:
+            return None
         return composition.BaseIdentity(
             **{**item, "audience": composition.Audience(**item["audience"])},
         )
@@ -50,7 +95,7 @@ def composition_report(spec, listings=None):
         )
         for digest, record in spec["records"].items()
     }
-    for digest, entries in (listings or {}).items():
+    for digest, entries in listings.items():
         records[digest] = replace(records[digest], listing=entries, lister_available=True)
     report = composition.check(
         base,
@@ -72,6 +117,10 @@ def composition_report(spec, listings=None):
 
 
 def _composition_worker(scratch, mode, spec):
+    try:
+        spec = _COMPOSITION_SPEC.validate_python(spec, strict=True, extra="forbid")
+    except ValidationError:
+        raise InspectionRefused("Invalid composition inspection spec") from None
     if mode == "composition-root":
         roots = {
             digest: inspect_root(scratch / digest[7:])
@@ -92,12 +141,14 @@ def _composition_worker(scratch, mode, spec):
             break
         if result.complete:
             listings[digest] = result.entries
-    return composition_report(spec, listings)
+    return _composition_report(spec, listings)
 
 
 def _worker(scratch, mode, specs):
     if mode in ("composition-root", "composition-entries"):
         return _composition_worker(scratch, mode, specs)
+    if mode not in ("root", "entries"):
+        raise InspectionRefused("Unknown inspection mode")
 
     def payload(item):
         return scratch / item["digest"][7:]
@@ -209,7 +260,10 @@ def _run(scratch, specs, mode, deadline):
 def inspect_composition(scratch, spec, deadline):
     if _run(scratch, spec, "composition-root", min(deadline, monotonic() + 15)) != {"root_admitted": True}:
         raise InspectionRefused("Required composition root evidence is unavailable")
-    return _run(scratch, spec, "composition-entries", deadline)
+    result = _run(scratch, spec, "composition-entries", deadline)
+    if result is None:
+        raise InspectionCapacity("Required composition listing evidence is unavailable")
+    return result
 
 
 def inspect_payloads(scratch, specs, deadline):
@@ -239,7 +293,12 @@ def inspect_payloads(scratch, specs, deadline):
 if __name__ == "__main__":
     _limit()
     try:
-        value = _worker(Path(sys.argv[1]), sys.argv[2], json.load(sys.stdin))
+        try:
+            scratch, mode = sys.argv[1:]
+            specs = json.load(sys.stdin)
+        except (ValueError, RecursionError):
+            raise InspectionRefused("Invalid inspection worker request") from None
+        value = _worker(Path(scratch), mode, specs)
         result = json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     except (InspectionRefused, InspectionError, structure.MigrationInputError):
         sys.exit(2)

@@ -187,8 +187,12 @@ class _Image:
         return self.path
 
 
-@pytest.mark.parametrize("compressor", [1, 6], ids=["gzip", "zstd"])
-def test_full_payload_as_stored(tmp_path, compressor):
+@pytest.mark.parametrize(
+    "compressor,flags,exports",
+    [(1, 0, False), (6, 0, False), (6, (1 << 4) | (1 << 7) | (1 << 9), False), (6, 1 << 7, True)],
+    ids=["gzip", "zstd", "misleading-table-flags", "unmarked-export-table"],
+)
+def test_full_payload_as_stored(tmp_path, compressor, flags, exports):
     maker = _Image(tmp_path / "layer.sqfs", compressor=compressor)
     root_attrs = maker.xattrs([(0, b"caf\xc3\xa9", b"\x00\xff"), (2, b"selinux", b"label\0")], out_of_line=True)
     files_attrs = maker.xattrs([(0, b"overlay.opaque", b"y"), (2, b"capability", b"\0\xff")])
@@ -236,7 +240,12 @@ def test_full_payload_as_stored(tmp_path, compressor):
         ("é".encode(), newer),
     ]
     root, _, _ = maker.directory(sorted(rows), xattr=root_attrs, mode=0o1750, owner=1, group=2)
-    path = maker.finish(root)
+    path = maker.finish(root, exports=exports)
+    if flags:
+        image = bytearray(path.read_bytes())
+        (original_flags,) = struct.unpack_from("<H", image, 0x18)
+        struct.pack_into("<H", image, 0x18, original_flags ^ flags)
+        path.write_bytes(image)
 
     listing = squashfs.inspect_layer(path)
     expected_root = (0o1750, 503, 720, _digest(b'{"security.selinux":"bGFiZWwA","user.caf\\u00e9":"AP8="}'))
@@ -302,6 +311,48 @@ def test_empty_root_and_trailing_padding(tmp_path):
     listing = squashfs.inspect_layer(path)
     assert squashfs.inspect_root(path) == listing.root == (0o755, 720, 503, _EMPTY_XATTRS)
     assert listing.entries == () and listing.complete
+
+
+@pytest.mark.parametrize("exports", [False, True])
+@pytest.mark.parametrize("offset_kind", ["directory-start", "past-end"])
+def test_zero_fragments_ignore_offset_and_use_next_table(tmp_path, exports, offset_kind):
+    maker = _Image(tmp_path / "no-fragments.sqfs", compress_metadata=False)
+    root, _, _ = maker.directory([(b"child", maker.file(b"contents"))])
+    path = maker.finish(root, exports=exports)
+    image = bytearray(path.read_bytes())
+    directory_start = struct.unpack_from("<Q", image, 0x48)[0]
+    struct.pack_into("<Q", image, 0x50, directory_start if offset_kind == "directory-start" else len(image) + 1)
+    path.write_bytes(image)
+    listing = squashfs.inspect_layer(path)
+    assert listing.complete
+    assert [(entry.path, entry.content) for entry in listing.entries] == [("child", _digest(b"contents"))]
+
+    lookup_or_id_index = struct.unpack_from("<Q", image, 0x58 if exports else 0x30)[0]
+    next_table = struct.unpack_from("<Q", image, lookup_or_id_index)[0]
+    # Extend the raw directory block one byte into the next table.
+    struct.pack_into("<H", image, directory_start, 0x8000 | (next_table - directory_start - 1))
+    path.write_bytes(image)
+    with pytest.raises(squashfs.InspectionError, match="outside its table"):
+        squashfs.inspect_root(path)
+
+
+@pytest.mark.parametrize("length", [0, 1, 2])
+@pytest.mark.parametrize("extended", [False, True])
+def test_short_directory_length_is_empty(tmp_path, length, extended):
+    maker = _Image(tmp_path / "short-dir.sqfs")
+    body = (
+        struct.pack("<IIIIHHI", 2, length, 0, 1, 0, 0, _NO_ID)
+        if extended
+        else struct.pack("<IIHHI", 0, 2, length, 0, 1)
+    )
+    empty = maker.inode(8 if extended else 1, body)
+    listing = squashfs.inspect_layer(maker.finish(empty[0]))
+    assert listing.complete and listing.entries == ()
+
+    root, _, _ = maker.directory([(b"empty", empty), (b"sibling", maker.file(b"contents"))])
+    listing = squashfs.inspect_layer(maker.finish(root))
+    assert listing.complete
+    assert [(entry.path, entry.kind) for entry in listing.entries] == [("empty", "dir"), ("sibling", "file")]
 
 
 @pytest.mark.parametrize(
@@ -550,6 +601,50 @@ def test_lookup_index_must_end_at_id_metadata_but_fragment_index_may_have_slack(
     with pytest.raises(squashfs.InspectionError, match="index table length"):
         squashfs.inspect_root(_gap_image(tmp_path, "after-lookup", 8))
     assert squashfs.inspect_layer(_gap_image(tmp_path, "after-fragment", 8)).complete
+
+
+def test_mksquashfs_zero_fragments_with_unused_offset(tmp_path):
+    pack, unpack = shutil.which("mksquashfs"), shutil.which("unsquashfs")
+    if not pack or not unpack:
+        pytest.skip("optional mksquashfs and unsquashfs CLIs not installed")
+    source = tmp_path / "source"
+    source.mkdir()
+    content = b"real image\n"
+    (source / "file").write_bytes(content)
+    path = tmp_path / "real.sqfs"
+    subprocess.run(
+        [
+            pack,
+            str(source),
+            str(path),
+            "-noI",
+            "-noD",
+            "-no-fragments",
+            "-no-exports",
+            "-no-xattrs",
+            "-no-progress",
+            "-processors",
+            "1",
+        ],
+        check=True,
+        timeout=10,
+        capture_output=True,
+    )
+    expected = squashfs.inspect_layer(path)
+    assert expected.complete
+    image = bytearray(path.read_bytes())
+    directory_start, fragment_table = struct.unpack_from("<QQ", image, 0x48)
+    assert fragment_table != directory_start
+    struct.pack_into("<Q", image, 0x50, directory_start)
+    path.write_bytes(image)
+    independently_read = subprocess.run(
+        [unpack, "-processors", "1", "-cat", str(path), "file"],
+        check=True,
+        timeout=10,
+        capture_output=True,
+    )
+    assert independently_read.stdout == content
+    assert squashfs.inspect_layer(path) == expected
 
 
 def test_mksquashfs_metadata_crosses_blocks(tmp_path):

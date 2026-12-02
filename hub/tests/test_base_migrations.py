@@ -413,7 +413,7 @@ async def test_invalid_squashfs_index_is_a_hard_root_refusal(migration, tmp_path
     assert response.json()["detail"] == "Invalid stored SquashFS structure or root metadata"
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
 async def test_reader_revision_requires_fresh_preview_but_preserves_registered_report(
     migration, tmp_path, monkeypatch, version
 ):
