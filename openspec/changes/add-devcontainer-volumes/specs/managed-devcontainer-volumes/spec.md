@@ -6,6 +6,8 @@ The Hub SHALL require a fresh authorized human project writer and exact private 
 
 For existing Cinder IDs, the Hub SHALL verify exact provider ID, caller project and provider `user_id`, an available non-bootable single-attach volume without attachments, and supported filesystem. For Manila it SHALL verify an existing owned subdirectory record and exact configured project share. It SHALL record provider provenance on first use and require no separate registration. A backend that cannot fence competing provider operations SHALL NOT attach a volume. In particular, ordinary project members SHALL NOT be able to create/read Manila rules or keys for the share or bypass Cinder attachment fencing via direct APIs.
 
+First use SHALL prove the caller owns any Cinder `source_volid`, snapshot or backup and its source chain. Cinder/Nova fencing SHALL cover attach/detach, transfer, delete, snapshot, clone, backup creation, upload-to-image, retype/migrate and extend. If proof or effective fencing is unavailable, the backend SHALL refuse the selection.
+
 The CLI SHALL reuse the existing logical name and `NAME:/guest/path[:ro]` grammar for optional launch assertions against the immutable creator-owned mount summary. An assertion SHALL NOT provide or replace a selector, target or mode. Existing local volume operations and their identities remain separate from Hub operations.
 
 #### Scenario: Existing by ID requires exact owner and project
@@ -14,6 +16,13 @@ The CLI SHALL reuse the existing logical name and `NAME:/guest/path[:ro]` gramma
 - **WHEN** a caller with project write selects an ID for an exact managed launch
 - **THEN** first selection succeeds without enrollment only for the exact owner and only after positive custody checks
 - **AND** absent, other-user and cross-project IDs return 404 `volume_not_found`; launch authorization failures keep the existing project-writer 403.
+
+#### Scenario: An apparently owned clone has a foreign source
+
+- **GIVEN** a Cinder volume identifies the caller as owner but has an authoritative source chain owned by another user
+- **WHEN** the caller selects it for the first time
+- **THEN** the Hub returns 404 `volume_not_found` without attachment
+- **AND** if the lineage cannot be proved instead, it fails closed as `volume_backend_unavailable`.
 
 #### Scenario: The launch must bind all names within eight distinct slots
 
@@ -63,14 +72,17 @@ The qualified runtime SHALL mount volumes only into the verified workload overla
 
 Cinder SHALL enforce single VM attachment regardless of mode. Manila SHALL allow at most one RW VM and multiple RO VMs at once, with separate path-scoped grants per attachment. `readonly` SHALL be enforced at the hypervisor/device attachment or storage authorization boundary as appropriate, as well as in the guest mount. The Hub SHALL NOT issue RW authority for a read-only attachment or fall back to a weaker backend or shared key. Credentials SHALL travel only over the qualified trusted guest channel and SHALL NOT appear in an API/CLI/dashboard response, bootstrap envelope, log or workload environment. Revoke and fence the exact Manila grant and its sessions on detach; rotate it on resume.
 
-The trusted helper SHALL initialize ownership and permissions only on an empty Hub-created volume root at first RW attach, using the verified workload UID/GID. It SHALL NOT initialize an existing volume, a mountpoint, a nonempty root, or any RO attachment.
+The Manila issuer SHALL keep its keyring outside request workers, limit MON auth commands to the managed entity prefix, and restrict issued capabilities to the configured volumes root and per-volume OSD namespace. The backend SHALL refuse if these constraints cannot be qualified.
+
+The trusted helper SHALL initialize ownership and `0700` mode only on an empty Hub-created volume root at first RW attach, using the verified workload UID/GID. A Manila root SHALL have no entries; ext4 MAY contain only its provisioning-created empty `lost+found`. The helper SHALL NOT initialize an existing volume, a mountpoint, a nonempty root, or any RO attachment. A different `remoteUser` SHALL NOT receive automatic access to the workload-owned root.
 
 #### Scenario: Target allowlist uses verified path components
 
 - **GIVEN** an overlay with valid empty directories below each fixed root and a verified non-root workload account with home `/home/dev`
 - **WHEN** an owner explicitly selects volumes at those disjoint targets or `/home/dev/cache`
 - **THEN** each otherwise-valid target is eligible
-- **AND** `/data/../elsewhere` returns 422 `devcontainer_invalid`; `/mnt`, `/mnt-other/cache`, `/home`, `/usr/lib/cache` even under a claimed home, `/etc/cache`, a session-only home, a symlink escape, overlapping targets and a target covering the cwd are refused with `devcontainer_policy_denied` at the applicable validation stage, without readiness.
+- **AND** `/`, `/dev`, `/proc`, `/sys`, any descendant of those three system trees, and lexical traversal such as `/data/../elsewhere` return 422 `devcontainer_invalid`
+- **AND** `/mnt`, `/mnt-other/cache`, `/home`, `/usr/lib/cache` even under a claimed home, `/etc/cache`, a session-only home, a symlink escape, overlapping targets and a target covering the cwd are refused with `devcontainer_policy_denied` at the applicable validation stage, without readiness.
 
 #### Scenario: A readonly attachment cannot write at either boundary
 
@@ -84,7 +96,8 @@ The trusted helper SHALL initialize ownership and permissions only on an empty H
 - **GIVEN** an empty Hub-created root with no initialization receipt
 - **WHEN** the trusted helper first attaches it RW for a verified workload user
 - **THEN** it sets the root's owner/mode for that user and records completion before exposing the mount
-- **AND** existing volumes, nonempty roots and RO attachments are not modified.
+- **AND** existing volumes, nonempty roots and RO attachments are not modified
+- **AND** a separate session UID cannot traverse the initialized `0700` root; the owner view explains the denial without offering a bypass.
 
 #### Scenario: Cinder is always single attach
 
@@ -101,7 +114,7 @@ The trusted helper SHALL initialize ownership and permissions only on an empty H
 
 ### Requirement: Reattach sealed selections and preserve data on instance settlement
 
-The Hub SHALL disable idle auto-shelve for volume-bound instances and SHALL NOT use a lifecycle Trust or guest push report as authority to quiesce or detach. Manual stop/shelve SHALL prove quiesce, flush/unmount and physical detach or session fencing; reservations remain sealed while stopped. Resume SHALL reattach the same volumes and modes and verify all mounts before readiness. Instance delete SHALL preserve both data-volume origins and SHALL NOT require guest cooperation: verify every data attachment has delete-on-termination false before server deletion, then verify Nova server and Cinder attachment absence and exact Manila grant revocation, MDS session eviction and OSD-client fencing before releasing reservations. No failed launch, expiry, retry, or rollback SHALL silently delete allocated data volumes. Reconciliation SHALL use durable exact effect intents and treat unknown outcomes as held, never as absence.
+Under the conservative default pending the owner's M4-10 decision, the Hub SHALL disable idle auto-shelve for volume-bound instances and SHALL NOT use a lifecycle Trust or guest push report as authority to quiesce or detach. Manual stop/shelve SHALL prove quiesce, flush/unmount and physical detach or session fencing; reservations remain sealed while stopped. Resume SHALL reattach the same volumes and modes and verify all mounts before readiness. Instance delete SHALL preserve both data-volume origins and SHALL NOT require guest cooperation: verify every data attachment has delete-on-termination false before server deletion, then verify Nova server and Cinder attachment absence and exact Manila grant revocation, MDS session eviction and OSD-client fencing before releasing reservations. No failed launch, expiry, retry, or rollback SHALL silently delete allocated data volumes. Reconciliation SHALL use durable exact effect intents and treat unknown outcomes as held, never as absence.
 
 #### Scenario: Resume retains data and rotates only the affected grants
 
@@ -112,7 +125,7 @@ The Hub SHALL disable idle auto-shelve for volume-bound instances and SHALL NOT 
 
 #### Scenario: Idle timer cannot shelve a volume-bound instance
 
-- **GIVEN** a volume-bound development instance is idle beyond the normal threshold
+- **GIVEN** the conservative default is in force and a volume-bound development instance is idle beyond the normal threshold
 - **WHEN** the lifecycle worker observes the timeout
 - **THEN** it performs no Trust-backed shelve or detach and reports auto-shelve disabled for that instance.
 
@@ -122,6 +135,12 @@ The Hub SHALL disable idle auto-shelve for volume-bound instances and SHALL NOT 
 - **WHEN** its owner deletes the instance
 - **THEN** the Hub verifies safe attachment flags and completes using provider-only server/attachment absence and revocation/fencing proof
 - **AND** both volume IDs and their committed data remain available for a separately selected eligible attachment.
+
+#### Scenario: A stale Cinder attachment survives server deletion
+
+- **GIVEN** exact Nova server absence is proved but Cinder still shows the recorded attachment
+- **WHEN** separately approved operator reconciliation proves the exact attachment is fenced from the datapath
+- **THEN** it settles only that attachment, preserves the volume and releases the reservation only after attachment absence is confirmed.
 
 #### Scenario: Failed launch preserves allocated data and exposes reconciliation
 
@@ -134,7 +153,9 @@ The Hub SHALL disable idle auto-shelve for volume-bound instances and SHALL NOT 
 
 The Hub SHALL expose scoped list/show/delete surfaces and SHALL require exact fresh owner/project write authority and explicit volume deletion. Active, pending, suspended or uncertain attachments SHALL block deletion. Only confirmed absence of all conflicting reservations, provider attachments and grants, followed by verified backend deletion, SHALL finalize deletion and release quota. A Manila volume delete SHALL NOT delete the share or another subdirectory.
 
-The Hub SHALL offer a separate audited operator cleanup action for a departed user's exact resource, requiring explicit destruction approval and the same absence checks. Verified external backend absence, after settling pending effects and fencing grants, SHALL tombstone the record as missing and release quota once; ambiguous or unauthorized reads SHALL NOT count as absence.
+The Hub SHALL NOT offer departed-owner destruction unless the product owner approves that policy. If approved, cleanup SHALL require target-project `require_admin`, separate destructive approval for the exact ID and an audit receipt. At admission and under the delete fence, require authoritative Keystone proof that the volume owner lacks an effective role in the project or is disabled or deleted. Apply the same attachment and provider absence checks as for explicit owner delete.
+
+Independently of that approval, verified external absence after pending effects and grants settle SHALL tombstone the record as missing and release quota once. Require an exact-ID Cinder 404 under an operator read across all projects, or verified absence within the exact Manila share/root. A tenant 404, transfer, denied read or ambiguous observation SHALL NOT count as absence.
 
 Hub instance DELETE SHALL reject all query parameters and any request body. It SHALL NOT offer a cascade flag; local `rm --volumes` and `compose down --volumes` SHALL be unchanged and SHALL NOT affect Hub storage.
 
@@ -150,12 +171,19 @@ Hub instance DELETE SHALL reject all query parameters and any request body. It S
 - **THEN** the CLI refuses the flag or the API returns 422 `volume_invalid`, without deleting the instance or volume
 - **AND** normal Hub instance deletion still detaches and preserves independent volumes.
 
-#### Scenario: Departed owner cleanup or proven absence settles quota once
+#### Scenario: Departed-owner destruction needs approval and current Keystone proof
 
-- **GIVEN** an owner has departed and the exact volume has no conflicting reservation, attachment or grant
-- **WHEN** an approved operator explicitly requests cleanup for that ID
-- **THEN** the Hub audits the approval and releases quota only after exact provider absence is proved
-- **AND** a proven external absence without a delete request settles as `missing`, while an inconclusive observation retains the debit and reconciliation state.
+- **GIVEN** the product owner has approved the cleanup policy, the specific volume is approved for destruction and no attachment or grant remains
+- **WHEN** an operator with exact target-project system authority explicitly requests cleanup
+- **THEN** the Hub audits the request and deletes only if Keystone proves departure at admission and again before the effect
+- **AND** no route is offered without policy approval; an active owner with a current project role or an inconclusive recheck blocks deletion.
+
+#### Scenario: A project-scoped 404 does not settle quota
+
+- **GIVEN** the exact Cinder UUID is no longer visible to its original tenant
+- **WHEN** an operator searches all projects for the exact ID
+- **THEN** transfer or ambiguity preserves the debit and reconciliation state
+- **AND** verified external absence and settled effects record `missing` and release quota only once.
 
 ### Requirement: Disclose no backup and require actual managed attachment evidence
 

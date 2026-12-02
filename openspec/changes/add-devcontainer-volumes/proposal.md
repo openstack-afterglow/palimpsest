@@ -6,7 +6,7 @@ M52-05 owns the selectable-volume obligation transferred out of M52-02. A baked 
 
 - Extend the closed managed `devcontainer.json` subset with named `type=volume` intents only. The launch caller explicitly binds every name to an existing owned ID or to a backend, name and size for Hub creation.
 - Specify creation in launch, private list/show/delete, combined boot/data quota admission, Cinder single attachment, and Manila CephFS path-scoped access with one writer and multiple readers. Enforce `readonly` at the attachment boundary and a maximum of eight volumes per VM.
-- Reattach the same sealed selections on manual stop/resume and disable idle auto-shelve for volume-bound instances. Instance delete detaches and preserves even without guest cooperation. Destroy volumes only on separate authorized requests. Disclose **No backup** on CLI and dashboard.
+- Reattach sealed selections on manual stop/resume; propose disabling idle auto-shelve for volume-bound instances pending the M4-10 owner decision. Instance delete detaches and preserves even without guest cooperation. Destroy volumes only on separate authorized requests. Disclose **No backup** on CLI and dashboard.
 - Preserve the exact private job/publication binding, non-root verified workspace, forwarding denial, and the managed runtime-unavailable gate.
 
 ## Capabilities
