@@ -272,6 +272,11 @@ The client snapshots a local source before upload, calculates its archive transp
 
 The server independently verifies tar/layout structure, path/member/size bounds, selected root, all reachable descriptor sizes/digests, layer DiffIDs, config platform/process metadata and Palimpsest bundle parent/base invariants. OCI source manifests/config/layers retain their original bytes/digests. Build provenance is explicitly **client-reported**, not Hub attestation of a build run. A completed upload is not evidence of bootability, service readiness, signature trust or Cinder/Manila parity.
 
+Both validators check the selected top-level layout descriptor's platform
+against the selected graph, even when `--manifest` pins a single manifest.
+Tag spelling is not platform metadata. A tag resolves only its current root;
+use the verified version platform list and immutable digest for stable selection.
+
 Reuse the existing CAS, digest locks, resumable upload offset/fsync ordering and bounded bundle parsing. Add ordinary OCI validation; do not feed ordinary OCI images into `HubLayerMeta` as SquashFS/cache or relax that validator to make them fit.
 
 Publication steps:

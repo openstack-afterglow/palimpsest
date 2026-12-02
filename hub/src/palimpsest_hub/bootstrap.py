@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 
 from palimpsest_hub.config import get_settings
-from palimpsest_hub.database import close_db, create_schema, init_db
+from palimpsest_hub.database import check_volume_downgrade, close_db, create_schema, init_db
 
 
-async def main() -> None:
+async def main(*, volume_downgrade: bool = False) -> None:
     settings = get_settings()
     init_db(
         settings.database_url,
@@ -18,13 +19,20 @@ async def main() -> None:
         unhealthy_seconds=settings.database_unhealthy_seconds,
     )
     try:
-        await create_schema()
+        if volume_downgrade:
+            await check_volume_downgrade(policy_enabled=settings.palimpsest_hub_devcontainer_volume_policy_enabled)
+        else:
+            await create_schema()
     finally:
         await close_db()
 
 
 def run() -> None:
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description="Offline Hub schema maintenance; drain all writers and back up first.")
+    parser.add_argument(
+        "--check-volume-downgrade", action="store_true", help="check rollback safety without changing SQL"
+    )
+    asyncio.run(main(volume_downgrade=parser.parse_args().check_volume_downgrade))
 
 
 if __name__ == "__main__":

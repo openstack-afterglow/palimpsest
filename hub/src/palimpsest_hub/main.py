@@ -25,14 +25,17 @@ from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from palimpsest_hub.api.base_migrations import router as base_migration_router
 from palimpsest_hub.api.builds import router as build_router
 from palimpsest_hub.api.catalog import router as catalog_router
+from palimpsest_hub.api.git_links import router as git_router
 from palimpsest_hub.api.hub import configure_blocking_operations
 from palimpsest_hub.api.hub import router as hub_router
 from palimpsest_hub.api.image_admin import router as image_admin_router
 from palimpsest_hub.api.image_jobs import router as image_job_router
 from palimpsest_hub.api.image_keys import router as image_key_router
 from palimpsest_hub.api.instances import router as instance_router
+from palimpsest_hub.api.layer_compositions import router as layer_composition_router
 from palimpsest_hub.api.native_instances import router as native_instance_router
 from palimpsest_hub.api.packages import router as package_router
 from palimpsest_hub.api.policy import router as policy_router
@@ -120,8 +123,11 @@ app.include_router(package_router, prefix="/v1", tags=["packages"])
 app.include_router(policy_router, prefix="/v1")
 app.include_router(catalog_router, prefix="/v1")
 app.include_router(image_job_router, prefix="/v1", tags=["image-jobs"])
+app.include_router(git_router, prefix="/v1", tags=["git"])
 app.include_router(instance_router, prefix="/v1", tags=["instances"])
 app.include_router(published_image_router, prefix="/v1", tags=["published-images"])
+app.include_router(base_migration_router, prefix="/v1", tags=["base-migrations"])
+app.include_router(layer_composition_router, prefix="/v1", tags=["layer-compositions"])
 app.include_router(native_instance_router, prefix="/v1", tags=["native-instances"])
 app.include_router(image_admin_router, prefix="/v1", tags=["image-quota"])
 app.include_router(image_key_router, prefix="/v1", tags=["image-keys"])
@@ -139,11 +145,14 @@ def _execution_path(request: Request) -> bool:
         "/v1/registry-imports",
         "/v1/dockerfile-builds",
         "/v1/git-builds",
+        "/v1/git-repositories",
+        "/v1/git-credentials",
         "/v1/image-jobs",
         "/v1/image-worker",
         "/v1/instances",
         "/v1/instance-bootstrap",
         "/v1/published-images",
+        "/v1/base-migrations",
         "/v1/layer-nodes",
         "/v1/native-instances",
         "/v1/admin/image-quota",
@@ -281,7 +290,15 @@ async def hub_console() -> FileResponse:
 
 @app.get("/app/{asset}", include_in_schema=False)
 async def hub_console_asset(asset: str) -> FileResponse:
-    if asset not in {"hub.css", "hub.js", "hub-packages.js", "hub-playbooks.js", "hub-image-jobs.js"}:
+    if asset not in {
+        "hub.css",
+        "hub.js",
+        "hub-packages.js",
+        "hub-playbooks.js",
+        "hub-image-jobs.js",
+        "hub-base-migrations.js",
+        "hub-layer-compositions.js",
+    }:
         raise HTTPException(status_code=404)
     return FileResponse(_APP_FILES / asset, headers=_APP_HEADERS)
 

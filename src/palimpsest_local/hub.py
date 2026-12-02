@@ -30,6 +30,7 @@ from typing import Any
 
 from .digest import digest_file, normalize_digest
 from .errors import DigestMismatchError, HubError
+from .hub_volume_selectors import VolumeSelectorError, check_selector_limits, normalize_selectors
 from .state import delete_transfer, fingerprint, read_transfer, write_transfer
 
 HUB_API_PREFIX = "/v1"
@@ -235,18 +236,20 @@ class HubClient:
 
     def _wrap_http_error(self, exc: urllib.error.HTTPError, method: str, path: str) -> HubError:
         try:
-            detail = exc.read(4096).decode("utf-8", errors="replace")
+            detail = exc.read(16 * 1024).decode("utf-8", errors="replace")
         except OSError:
             detail = ""
-        error = HubError(self._redact(f"{method} {path} failed (HTTP {exc.code}): {detail[:300]}"))
-        error.http_status = exc.code
-        # Structured server detail (for example quota codes) for callers that map
-        # errors without re-parsing the redacted message text.
         try:
             parsed = json.loads(detail)
         except (ValueError, RecursionError):
             parsed = None
-        error.detail = parsed.get("detail") if isinstance(parsed, dict) else None
+        structured = parsed.get("detail") if isinstance(parsed, dict) else None
+        message = detail[:300]
+        if isinstance(structured, dict) and str(structured.get("code", "")).startswith("devcontainer_"):
+            message = json.dumps(structured, ensure_ascii=True)
+        error = HubError(self._redact(f"{method} {path} failed (HTTP {exc.code}): {message}"))
+        error.http_status = exc.code
+        error.detail = structured
         retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
         error.retry_after = int(retry_after) if isinstance(retry_after, str) and retry_after.isdigit() else None
         return error
@@ -496,6 +499,27 @@ class HubClient:
     def get_published_image(self, image_id: str) -> dict:
         return self._json_request("GET", "/published-images/" + urllib.parse.quote(image_id, safe=""))
 
+    def check_layer_composition(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Check exact publication and payload pins in caller order without publishing."""
+        return self._json_request("POST", "/layer-compositions/check", request)
+
+    def create_layer_composition(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Publish from exact reviewed pins without inferring acknowledgement or retrying."""
+        return self._json_request("POST", "/layer-compositions", request)
+
+    def check_base_migration(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Check exact published inputs and store the structure report without registering an image."""
+        return self._json_request("POST", "/base-migrations/check", request)
+
+    def get_base_migration_report(self, report_id: str) -> dict[str, Any]:
+        return self._json_request("GET", "/base-migrations/" + urllib.parse.quote(report_id, safe=""))
+
+    def register_base_migration(self, report_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Register from a reviewed report without choosing or retrying any acknowledgement."""
+        return self._json_request(
+            "POST", "/base-migrations/" + urllib.parse.quote(report_id, safe="") + "/register", request
+        )
+
     def open_published_image_blob(self, image_id: str, digest: str):
         """Open one payload stream authorized by its exact image; caller verifies bytes."""
         if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
@@ -538,6 +562,12 @@ class HubClient:
     def create_native_instance(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run a finite native workload through an explicitly approved server profile."""
         return self._json_request("POST", "/native-instances", request)
+
+    def resume_native_instance(self, instance_id: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Resume only through the operator-native API, carrying the exact request and risk acknowledgement."""
+        return self._json_request(
+            "POST", "/native-instances/" + urllib.parse.quote(instance_id, safe="") + "/resume", request
+        )
 
     def list_native_instances(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return self._json_request("GET", "/native-instances", query={"limit": limit})
@@ -663,8 +693,26 @@ class HubClient:
         return self._json_request("POST", "/dockerfile-builds", request)
 
     def build_git(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Submit a pinned Git checkout (URL, full commit SHA, Dockerfile and context paths) for a server-side build."""
+        """Build a pinned Git Dockerfile or explicitly import a devcontainer config on the Hub."""
         return self._json_request("POST", "/git-builds", request)
+
+    def github_device_authorization(self, request_id: str | None = None) -> dict[str, Any]:
+        path = "/git-credentials/device"
+        if request_id is not None:
+            path += "/" + urllib.parse.quote(request_id, safe="") + "/poll"
+        return self._json_request("POST", path)
+
+    def forget_github_credential(self) -> None:
+        self._json_request("DELETE", "/git-credentials")
+
+    def link_github_repository(self, repo_url: str) -> dict[str, Any]:
+        return self._json_request("POST", "/git-repositories", {"repo_url": repo_url})
+
+    def resolve_github_repository(self, repo_url: str) -> dict[str, Any]:
+        return self._json_request("POST", "/git-repositories/resolve", {"repo_url": repo_url})
+
+    def unlink_github_repository(self, link_id: str) -> None:
+        self._json_request("DELETE", "/git-repositories/" + urllib.parse.quote(link_id, safe=""))
 
     def list_image_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return self._json_request("GET", "/image-jobs", query={"limit": limit})
@@ -677,11 +725,20 @@ class HubClient:
         request: dict[str, Any],
         *,
         restart: str | None = None,
+        volumes: dict[str, Any] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Create through the Hub API; optionally guard immediately before transport."""
+        """Create through the Hub API with optional exact aliases (these volumes have no backup)."""
         if restart is not None:
             request = {**request, "restart": restart}
+        if volumes is not None and "volumes" in request:
+            raise VolumeSelectorError("Specify volumes only once")
+        if volumes is not None or "volumes" in request:
+            selectors = normalize_selectors(volumes if volumes is not None else request["volumes"])
+            check_selector_limits(selectors)
+            if not request.get("image_job_id") or request.get("lifecycle") != "dev":
+                raise VolumeSelectorError("volumes requires image_job_id and lifecycle=dev")
+            request = {**request, "volumes": selectors}
         return self._json_request("POST", "/instances", request, before_send=before_send)
 
     def list_instances(self, *, limit: int = 50) -> list[dict[str, Any]]:

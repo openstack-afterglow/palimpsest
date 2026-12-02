@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis.asyncio.connection import SSLConnection, parse_url
 
+from palimpsest_hub.services.git_context_retention import DEFAULT_STAGED_ARCHIVE_BYTES
+
 # Never delegated through an export Trust, whatever the operator configures.
 FORBIDDEN_DELEGATED_ROLES = frozenset({"admin", "manager", "service"})
 
@@ -228,6 +230,7 @@ class Settings(DatabaseSettings):
     palimpsest_hub_local_path: str
     palimpsest_hub_max_blob_bytes: int = Field(default=107374182400, ge=1)
     palimpsest_hub_max_bundle_expanded_bytes: int = Field(default=107374182400, ge=1)
+    palimpsest_hub_migration_max_input_bytes: int = Field(default=16 * 1024**3, ge=1, le=100 * 1024**3)
     # Staged-but-unregistered publication payloads: per user and project aggregate bytes and idle lifetime.
     palimpsest_hub_staged_max_bytes: int = Field(default=200 * 1024**3, ge=1)
     palimpsest_hub_staged_ttl_seconds: int = Field(default=24 * 3600, ge=60)
@@ -239,11 +242,16 @@ class Settings(DatabaseSettings):
     palimpsest_hub_image_source_policy: dict = Field(default_factory=lambda: dict(EMPTY_IMAGE_SOURCE_POLICY))
     palimpsest_hub_image_run_network: Literal["none", "default"] = "none"
     palimpsest_hub_image_cgroup_root: str = "/sys/fs/cgroup"
-    palimpsest_hub_max_context_bytes: int = Field(default=16 * 1024**2, ge=1, le=1024**3)
+    palimpsest_hub_max_context_bytes: int = Field(default=DEFAULT_STAGED_ARCHIVE_BYTES, ge=1, le=1024**3)
     palimpsest_hub_max_context_expanded_bytes: int = Field(default=256 * 1024**2, ge=1, le=32 * 1024**3)
     palimpsest_hub_max_context_members: int = Field(default=10000, ge=1, le=250000)
     # Operator allow-list for Git staging; empty means the Git route is off and contacts nothing.
     palimpsest_hub_git_allowed_hosts: tuple[str, ...] = ()
+    # Enables source validation only; it cannot activate the managed runtime.
+    palimpsest_hub_devcontainer_volume_policy_enabled: bool = False
+    palimpsest_hub_github_app_id: int = Field(default=0, ge=0)
+    palimpsest_hub_github_client_id: str = ""
+    palimpsest_hub_git_secret_key: SecretStr = SecretStr("")
     palimpsest_hub_instance_bootstrap_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     palimpsest_hub_max_instances_per_project: int = Field(default=16, ge=1, le=1000)
     palimpsest_hub_instance_max_boot_gib: int = Field(default=256, ge=1, le=4096)

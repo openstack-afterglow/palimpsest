@@ -2,9 +2,10 @@
 
 // Image admission only. The isolated worker builds and publishes; this page polls job receipts.
 (() => {
-  const { node, action, empty, message, json, bodyOptions, guard, report, connection, identity } = window.Hub;
+  const { node, action, empty, message, api, json, bodyOptions, guard, report, connection, identity } = window.Hub;
   const $ = (id) => document.getElementById(id);
   let pending = null, sending = false, timer = null, retryTimer = null, requestVersion = 0, quietRounds = 0, lastSeen = "", retryAt = 0;
+  let githubChallenge = null, githubBusy = false;
 
   function controls() {
     const kind = $("image-job-kind").value;
@@ -15,6 +16,11 @@
       group.disabled = name !== kind || sending || !identity()?.capabilities.upload;
     }
     $("image-job-submit").disabled = sending || !identity()?.capabilities.upload || Date.now() < retryAt;
+    const githubDisabled = githubBusy || !identity()?.capabilities.upload;
+    for (const id of ["git-link-start", "git-link-disconnect", "git-link-submit", "git-link-resolve"]) {
+      $(id).disabled = githubDisabled;
+    }
+    $("git-link-poll").disabled = githubDisabled || !githubChallenge;
   }
 
   async function listJobs(automatic = false) {
@@ -31,6 +37,17 @@
         left.append(node("strong", job.name), node("span", job.status, `status ${job.status}`));
         left.append(node("div", `${job.kind} · ${job.visibility}${job.error_code ? ` · ${job.error_code}` : ""}`, "meta"));
         left.append(node("code", job.id), node("div", `Request: ${job.request_id}`, "meta"));
+        if (job.registered_git) {
+          buttons.append(action("Show Git provenance", async () => {
+            try {
+              const receipt = await json(`/image-jobs/${job.id}`); check();
+              const git = receipt.git;
+              message("image-job-message", git
+                ? `Job ${receipt.id}: ${git.repo_url} at ${git.revision} · ${git.dockerfile_path} · context ${git.context_digest} · image ${receipt.published_image_id || "not published"}`
+                : "Git provenance is not available to this identity. Check current Hub and GitHub access.");
+            } catch (error) { report(version, "image-job-message", error); }
+          }));
+        }
         if (job.status === "complete" && job.output_digests?.length) {
           left.append(node("div", `${job.output_digests.length} output layers${job.published_image_id ? ` · Published image: ${job.published_image_id}` : ""}`, "meta"));
           buttons.append(action("Select output", async () => {
@@ -67,8 +84,7 @@
         repo_url: $("image-job-repo").value.trim(), revision: $("image-job-revision").value.trim(),
         dockerfile_path: $("image-job-path").value.trim(), context_subdir: $("image-job-context").value.trim(),
       });
-      const credential = $("image-job-credential").value.trim();
-      if (credential) body.credential_ref = credential;
+      if ($("image-job-registered").checked) body.registered = true;
     } else if (kind === "registry") {
       path = "/registry-imports";
       body.reference = $("image-job-reference").value.trim();
@@ -100,6 +116,62 @@
       }
     } finally { if (version === connection()) { sending = false; controls(); } }
   });
+  async function githubTask(task) {
+    if (githubBusy || !identity()?.capabilities.upload) return;
+    const version = connection(), check = guard(version);
+    githubBusy = true; controls();
+    try { await task(check); }
+    catch (error) { report(version, "git-link-message", error); }
+    finally { if (version === connection()) { githubBusy = false; controls(); } }
+  }
+
+  $("git-link-start").addEventListener("click", () => githubTask(async (check) => {
+    const result = await json("/git-credentials/device", bodyOptions("POST", {})); check();
+    githubChallenge = result.request_id;
+    message("git-link-message", `Enter ${result.user_code} at GitHub device verification, then check authorization. Code expires in ${result.expires_in} seconds.`);
+  }));
+  $("git-link-poll").addEventListener("click", () => githubTask(async (check) => {
+    let result;
+    try {
+      result = await json(`/git-credentials/device/${githubChallenge}/poll`, bodyOptions("POST", {})); check();
+    } catch (error) {
+      if (error.status === 404) {
+        check();
+        githubChallenge = null;
+      }
+      throw error;
+    }
+    if (result.status === "connected") {
+      githubChallenge = null;
+      message("git-link-message", `GitHub connected until ${result.expires_at}.`);
+    } else {
+      message("git-link-message", `GitHub approval is pending. Wait ${result.interval} seconds, then check again.`);
+    }
+  }));
+  $("git-link-disconnect").addEventListener("click", () => githubTask(async (check) => {
+    await api("/git-credentials", { method: "DELETE" }); check();
+    githubChallenge = null;
+    message("git-link-message", "Hub forgot your GitHub credential.");
+  }));
+  async function submitLink(resolve) {
+    const form = $("git-link-form");
+    if (!form.reportValidity()) return;
+    await githubTask(async (check) => {
+      const repo_url = $("git-link-repository").value.trim();
+      const result = await json(`/git-repositories${resolve ? "/resolve" : ""}`, bodyOptions("POST", { repo_url })); check();
+      $("image-job-kind").value = "git";
+      $("image-job-repo").value = result.repo_url;
+      $("image-job-revision").value = "";
+      $("image-job-registered").checked = true;
+      const status = resolve ? "Link access confirmed." : "Repository linked.";
+      message("git-link-message", `${status} Clone directly: ${result.clone_url}. Enter a full commit SHA above to build.`);
+    });
+  }
+  $("git-link-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    return submitLink(false);
+  });
+  $("git-link-resolve").addEventListener("click", () => submitLink(true));
   $("image-job-kind").addEventListener("change", controls);
   $("refresh-image-jobs").addEventListener("click", () => listJobs());
   window.Hub.onConnect.push(() => { controls(); return listJobs(); });
@@ -107,6 +179,13 @@
     window.clearTimeout(timer); requestVersion++;
     window.clearTimeout(retryTimer);
     pending = null; sending = false; quietRounds = 0; lastSeen = ""; retryAt = 0;
+    githubChallenge = null; githubBusy = false; $("git-link-form").reset();
+    if ($("image-job-registered").checked) {
+      $("image-job-registered").checked = false;
+      $("image-job-repo").value = "";
+      $("image-job-revision").value = "";
+    }
+    message("git-link-message", "");
     $("image-job-list").replaceChildren(); message("image-job-message", ""); controls();
   });
   controls();

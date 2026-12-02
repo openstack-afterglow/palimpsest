@@ -20,6 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .errors import LifecycleError, PalimpsestError
 from .refs import RunSpec
+from .volume_names import valid_volume_name
 
 _RUN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.+\-]{0,63}$")
@@ -556,7 +557,7 @@ class RunVolumeIntent:
     read_only: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or _SUMMARY_LOGICAL_NAME_RE.fullmatch(self.name) is None:
+        if not valid_volume_name(self.name):
             raise ValueError("run volume intent has an invalid name")
         if not _valid_mount_path(self.target):
             raise ValueError("run volume intent has an invalid target")
@@ -1228,7 +1229,6 @@ _SUMMARY_DETAIL_KEYS = frozenset(
     }
 )
 _SUMMARY_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_SUMMARY_LOGICAL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _SUMMARY_NETWORK_RE = re.compile(r"^(?:none|default|vzNAT|lima:[a-z0-9][a-z0-9-]{0,62}|[a-z0-9][a-z0-9_.-]{0,62})$")
 _SUMMARY_TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$")
 
@@ -1363,8 +1363,7 @@ def _validate_summary_details(details: Mapping[str, Any]) -> None:
             or isinstance(volume, dict)
             or "name" not in volume
             or not set(volume).issubset(allowed_volume_fields)
-            or not isinstance(volume["name"], str)
-            or _SUMMARY_LOGICAL_NAME_RE.fullmatch(volume["name"]) is None
+            or not valid_volume_name(volume["name"])
         ):
             raise ValueError("run summary has an invalid volume")
         if "mount_path" in volume and not _valid_mount_path(volume["mount_path"]):
@@ -1459,7 +1458,7 @@ class InspectVolume:
     target_dev: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or _SUMMARY_LOGICAL_NAME_RE.fullmatch(self.name) is None:
+        if not valid_volume_name(self.name):
             raise ValueError("inspect volume has an invalid name")
         if self.mount_path is not None and not _valid_mount_path(self.mount_path):
             raise ValueError("inspect volume has an invalid mount path")

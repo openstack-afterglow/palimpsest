@@ -835,9 +835,19 @@ class NativeCloud:
         self._save()
 
     def _grant(
-        self, path: Path, action: str, tag: str | None = None, image: dict | None = None, *, phase: str | None = None
+        self,
+        path: Path,
+        action: str,
+        tag: str | None = None,
+        image: dict | None = None,
+        *,
+        phase: str | None = None,
+        recorded_only: bool = False,
     ) -> tuple[dict, dict]:
         grant = _private_json(path)
+        expected = getattr(self.env, "_native_approval_digest", None)
+        if expected is not None and _digest(grant) != expected:
+            raise CloudEnvError("native approval differs from the accepted Hub intent; HOLD")
         required = {
             "schema",
             "grant_id",
@@ -979,6 +989,8 @@ class NativeCloud:
         if ledger and ledger["digest"] != fingerprint:
             raise CloudEnvError("native grant ID was already bound to different approval bytes")
         if ledger is None:
+            if recorded_only:
+                raise CloudEnvError("native retained consumer has no recorded original grant; HOLD")
             ledger = {"digest": fingerprint, "used": {key: 0 for key in grant["limits"]}, "gpu_seconds": 0}
             self.state["grants"][grant["grant_id"]] = ledger
             self._save()
@@ -1955,8 +1967,12 @@ class NativeCloud:
         if port.device_id not in (None, "", run.get("server_id")) or (attached and port.device_id != run["server_id"]):
             raise CloudEnvError("native port is not attached to the exact consumer; HOLD")
 
-    def _bind_server(self, role: str, run: dict, *, deleting: bool = False) -> dict:
-        server = self.env.conn.compute.get_server(run["server_id"])
+    def _bind_server(self, role: str, run: dict, *, deleting: bool = False, server=None) -> dict:
+        resuming = server is not None
+        if server is None:
+            server = self.env.conn.compute.get_server(run["server_id"])
+        if server.id != run["server_id"]:
+            raise CloudEnvError("native server UUID differs from its exact request; HOLD")
         self.env._owned(server, role=role)
         if any((server.metadata or {}).get(k) != v for k, v in self._metadata(role, run).items()):
             raise CloudEnvError("native server metadata differs; HOLD")
@@ -1968,17 +1984,146 @@ class NativeCloud:
         if attachments != [boot_id] and (not deleting or attachments):
             raise CloudEnvError("native server does not have the exact prepared boot volume; HOLD")
         volume = self.env.conn.block_storage.get_volume(boot_id)
+        if volume.id != boot_id:
+            raise CloudEnvError("native Cinder UUID differs from its exact request; HOLD")
         self._check_volume(role, run, volume)
+        if resuming and volume.status != "in-use":
+            raise CloudEnvError("native Cinder volume is not in use by the consumer; HOLD")
         if (not deleting and not volume.attachments) or any(
             item.get("server_id") != server.id for item in volume.attachments or []
         ):
             raise CloudEnvError("Cinder did not confirm the exact consumer attachment")
-        port = self.env.conn.network.get_port(self.env.resource("native_ports", role)["id"])
+        port_id = self.env.resource("native_ports", role)["id"]
+        port = self.env.conn.network.get_port(port_id)
+        if port.id != port_id:
+            raise CloudEnvError("native Neutron UUID differs from its exact request; HOLD")
         self._check_port(role, run, port, attached=not deleting)
         network = self._network(port)
         if network != run["plan"]["network"]:
             raise CloudEnvError("fresh consumer network differs from the carrier policy")
         return {**run["plan"], "server_id": server.id, "network": network}
+
+    def verify_retained_resume(
+        self, *, grant_path: Path, image: dict, run_id: str, server_id: str, request_id: str, approval_digest: str
+    ) -> dict:
+        """Read-only admission for memory-preserving resume, not a cold boot."""
+        run = self.state["runs"].get(run_id)
+        if (
+            run is None
+            or run.get("run_id") != run_id
+            or run.get("server_id") != server_id
+            or run.get("status") != "retained"
+            or run.get("outcome") != "success"
+            or run.get("keep") is not True
+            or run.get("enrolled") is not True
+            or run.get("budget_exceeded")
+            or run.get("phase") not in ("cpu", "gpu")
+            or not self._successful(run, run.get("verified_result"))
+        ):
+            raise CloudEnvError("native retained consumer has no verified exact run; HOLD")
+        prior = run.get("last_resume", {"status": "confirmed"})
+        if not isinstance(prior, dict) or prior.get("status") != "confirmed" or prior.get("request_id") == request_id:
+            raise CloudEnvError("native resume already issued or outcome uncertain; HOLD, never replay")
+        grant, ledger = self._grant(grant_path, "run", image=image, phase=run["phase"], recorded_only=True)
+        if (
+            _digest(grant) != approval_digest
+            or grant.get("allow_retained") is not True
+            or run.get("grant_id") != grant["grant_id"]
+            or not self._run_source_matches(grant, run)
+            or run.get("source_digest") != image["source"]["manifest_digest"]
+            or run.get("package_sha256") != grant["source_package_sha256"]
+            or run.get("flavor_id") != grant["flavors"][run["phase"]]
+            or run.get("boot_gib") != grant["boot_gib"]
+            or run["plan"].get("image") != image
+        ):
+            raise CloudEnvError("native retained run diverged from its original operator approval; HOLD")
+        used = ledger.get("used", {})
+        post = run.get("nova_post_unix")
+        allocation_deadline = run.get("allocation_deadline")
+        now = time.time()
+        if (
+            any(
+                type(used.get(kind)) is not int or used[kind] < 0 or used[kind] > limit
+                for kind, limit in grant["limits"].items()
+            )
+            or any(used[kind] < 1 for kind in (*KINDS, run["phase"] + "_servers"))
+            or type(ledger.get("gpu_seconds")) is not int
+            or not 0 <= ledger["gpu_seconds"] <= grant["max_gpu_seconds"]
+            or type(run.get("allocation_seconds")) is not int
+            or not 1 <= run["allocation_seconds"] <= grant["max_seconds"]
+            or (run["phase"] == "gpu" and ledger["gpu_seconds"] < run["allocation_seconds"])
+            or type(post) not in (int, float)
+            or type(allocation_deadline) not in (int, float)
+            or allocation_deadline != post + run["allocation_seconds"]
+            or not 0 < post <= now < allocation_deadline <= grant["expires_unix"]
+            or run.get("cleanup_reserve_seconds") != grant.get("cleanup_reserve_seconds", 0)
+            or type(run.get("deadline")) is not int
+            or not now < run["deadline"] == int(allocation_deadline) - run["cleanup_reserve_seconds"]
+        ):
+            raise CloudEnvError("native retained resume exceeds the original grant budget; HOLD")
+        self.active_deadline = run["deadline"]
+        for kind in ("native_servers", "native_ports", "native_volumes", "native_images"):
+            record = self.env._confirmed(kind, run_id)
+            if (
+                record is None
+                or record["status"] != "confirmed"
+                or record.get("project_id") != self.env.state["project_id"]
+                or (kind == "native_servers" and record["id"] != server_id)
+            ):
+                raise CloudEnvError("native retained resource intent is missing or uncertain; HOLD")
+        carrier_id = self.env.resource("native_images", run_id)["id"]
+        carrier = self.env.conn.image.get_image(carrier_id)
+        if carrier.id != carrier_id or carrier.status != "active":
+            raise CloudEnvError("native carrier is not the exact active retained image; HOLD")
+        self._check_image(run_id, run, carrier)
+        self.env.native_ceph_access(run)  # Verify the existing read-only key; never issue a replacement.
+        self._resume_server_state(run, "SUSPENDED")
+        return run
+
+    def _resume_server_state(self, run: dict, expected: str | None = None):
+        server = self.env.conn.compute.get_server(run["server_id"])
+        if server.id != run["server_id"]:
+            raise CloudEnvError("native resume read another Nova server; HOLD")
+        self.env._owned(server, role=run["run_id"])
+        task = getattr(server, "task_state", "")
+        status = server.status
+        if expected is not None:
+            if status != expected or task is not None or getattr(server, "vm_state", None) != expected.lower():
+                raise CloudEnvError("native resume requires an idle exact Nova SUSPENDED consumer; HOLD")
+            self._bind_server(run["run_id"], run, server=server)
+        elif status not in {"SUSPENDED", "ACTIVE"} or task not in (None, "resuming"):
+            raise CloudEnvError("native resume provider state is uncertain; HOLD, never replay")
+        return status, task
+
+    def resume_retained(
+        self, *, grant_path: Path, image: dict, run_id: str, server_id: str, request_id: str, approval_digest: str
+    ) -> dict:
+        run = self.verify_retained_resume(
+            grant_path=grant_path,
+            image=image,
+            run_id=run_id,
+            server_id=server_id,
+            request_id=request_id,
+            approval_digest=approval_digest,
+        )
+        self._check_time(self.effect_grant)
+        self.env.native_authorize_image()
+        run["last_resume"] = {"request_id": request_id, "status": "pending"}
+        self._save()  # Private and SQL one-shot intent precedes Nova; exceptions never trigger retries.
+        self._resume_server_state(run, "SUSPENDED")
+        self.env.native_authorize_image()
+        self._check_time(self.effect_grant)
+        self.env.conn.compute.resume_server(server_id)
+        while time.time() < self.active_deadline:
+            if self._resume_server_state(run) == ("ACTIVE", None):
+                self._resume_server_state(run, "ACTIVE")
+                if time.time() >= self.active_deadline:
+                    break
+                run["last_resume"] = {"request_id": request_id, "status": "confirmed"}
+                self._save()
+                return self._public(run)
+            time.sleep(min(2, max(0, self.active_deadline - time.time())))
+        raise CloudEnvError("native resume outcome not confirmed; HOLD, never replay")
 
     def run(
         self,

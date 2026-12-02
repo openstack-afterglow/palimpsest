@@ -283,6 +283,61 @@ class _Response:
         return False
 
 
+@pytest.mark.parametrize(
+    ("operation", "suffix"),
+    [("check_layer_composition", "/check"), ("create_layer_composition", "")],
+)
+def test_layer_composition_sdk_posts_exact_ordered_request(monkeypatch, operation, suffix):
+    client = HubClient("https://hub.example", "original-token")
+    pins = {
+        "base": {"id": "11111111-1111-4111-8111-111111111111", "digest": "sha256:" + "a" * 64},
+        "layers": [
+            {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "digest": "sha256:" + "b" * 64,
+                "layer_digest": "sha256:" + "e" * 64,
+            },
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "digest": "sha256:" + "c" * 64,
+                "layer_digest": "sha256:" + "d" * 64,
+            },
+        ],
+    }
+    report_digest = "sha256:" + "f" * 64
+    acknowledgement_digest = "sha256:" + "0" * 64
+    response = {
+        "report": {"verdict": "acknowledgement-required"},
+        "report_digest": report_digest,
+        "acknowledgement_digest": acknowledgement_digest,
+    }
+    if not suffix:
+        pins.update(
+            request_id="44444444-4444-4444-8444-444444444444",
+            name="composed",
+            report_digest=report_digest,
+            acknowledgement_digest=acknowledgement_digest,
+        )
+        response = {
+            "id": "55555555-5555-4555-8555-555555555555",
+            "composition": {
+                "verdict": "acknowledgement-required",
+                "ordered_digests": [layer["layer_digest"] for layer in pins["layers"]],
+                "report_digest": report_digest,
+                "acknowledgement_digest": acknowledgement_digest,
+            },
+        }
+    calls = []
+
+    def opened(request, *, timeout):
+        calls.append((request.get_method(), request.full_url, json.loads(request.data)))
+        return _Response(response)
+
+    monkeypatch.setattr(client._opener, "open", opened)
+    assert getattr(client, operation)(pins) == response
+    assert calls == [("POST", "https://hub.example/v1/layer-compositions" + suffix, pins)]
+
+
 def _http_conflict(offset: int) -> HTTPError:
     headers = Message()
     headers["Upload-Offset"] = str(offset)
@@ -716,6 +771,73 @@ def test_build_git_posts_the_pinned_request_to_the_git_builds_contract(monkeypat
     request = {"repo_url": "https://github.com/o/r.git", "revision": "a" * 40, "name": "git-app"}
     assert client.build_git(request) == {"id": "job-1"}
     assert sent == [("POST", "/git-builds", request)]
+
+
+def test_linked_git_sdk_uses_hub_routes_without_handling_github_tokens(monkeypatch):
+    client = HubClient("https://hub.invalid", "original-hub-token")
+    sent = []
+    monkeypatch.setattr(client, "_json_request", lambda *args: sent.append(args) or {})
+    url = "https://github.com/o/r"
+    client.github_device_authorization()
+    client.github_device_authorization("challenge")
+    client.link_github_repository(url)
+    client.resolve_github_repository(url)
+    client.unlink_github_repository("link")
+    client.forget_github_credential()
+    assert sent == [
+        ("POST", "/git-credentials/device"),
+        ("POST", "/git-credentials/device/challenge/poll"),
+        ("POST", "/git-repositories", {"repo_url": url}),
+        ("POST", "/git-repositories/resolve", {"repo_url": url}),
+        ("DELETE", "/git-repositories/link"),
+        ("DELETE", "/git-credentials"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "verb", "path", "args"),
+    [
+        ("check_base_migration", "POST", "/base-migrations/check", ({"existing_image_id": "original"},)),
+        ("get_base_migration_report", "GET", "/base-migrations/report%2Fid", ("report/id",)),
+        (
+            "register_base_migration",
+            "POST",
+            "/base-migrations/report%2Fid/register",
+            ("report/id", {"request_id": "registration", "acknowledge_compatibility_risk": True}),
+        ),
+        ("create_native_instance", "POST", "/native-instances", ({"request_id": "create"},)),
+        (
+            "resume_native_instance",
+            "POST",
+            "/native-instances/native%2Fid/resume",
+            ("native/id", {"request_id": "resume", "acknowledge_compatibility_risk": True}),
+        ),
+    ],
+)
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_migration_sdk_uses_exact_routes_without_automatic_replay(monkeypatch, method, verb, path, args, lost_response):
+    client = HubClient("https://hub.example", "project-token")
+    sent = []
+
+    def opened(request, timeout):
+        sent.append(request)
+        if lost_response:
+            raise HubError("uncertain response")
+        return _Response({"id": "result"})
+
+    monkeypatch.setattr(client._opener, "open", opened)
+    if lost_response:
+        with pytest.raises(HubError, match="uncertain response"):
+            getattr(client, method)(*args)
+    else:
+        assert getattr(client, method)(*args) == {"id": "result"}
+    (request,) = sent
+    assert request.method == verb
+    assert request.full_url == f"https://hub.example/v1{path}"
+    if verb == "POST":
+        assert json.loads(request.data) == args[-1]
+    else:
+        assert request.data is None
 
 
 @pytest.mark.parametrize(

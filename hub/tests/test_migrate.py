@@ -4,12 +4,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from palimpsest_hub.git_models import GitContext, GitCredential, GitLink
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob, PalimpsestHubImageQuotaTier
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.migrate import MigrationError, migrate
+from palimpsest_hub.migration_models import COMPOSITION_TABLES, MIGRATION_TABLES, ORIGIN_TABLE
 from palimpsest_hub.models import (
     Base,
     PalimpsestHubBuild,
@@ -330,6 +332,11 @@ async def test_migrate_copies_source_closure_rows_or_rejects_incoherent_ones(tmp
     source = create_async_engine(source_url)
     try:
         async with source.begin() as connection:
+            await connection.run_sync(
+                lambda sync: Base.metadata.drop_all(
+                    sync, tables=[Base.metadata.tables[name] for name in MIGRATION_TABLES | COMPOSITION_TABLES]
+                )
+            )
             await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), [image])
             await connection.execute(Base.metadata.tables["palimpsest_hub_image_source_blobs"].insert(), blobs)
     finally:
@@ -345,6 +352,10 @@ async def test_migrate_copies_source_closure_rows_or_rejects_incoherent_ones(tmp
         copied = await migrate(source_url, destination_url)
         assert copied["palimpsest_hub_image_source_blobs"] == 3
         async with destination.connect() as connection:
+            origin = (
+                await connection.execute(text(f"SELECT image_id, manifest_digest, kind FROM {ORIGIN_TABLE}"))
+            ).one()
+            assert tuple(origin) == (image_id, image["manifest_digest"], "legacy")
             rows = (
                 await connection.execute(
                     text("SELECT role, blob_digest, size_bytes FROM palimpsest_hub_image_source_blobs ORDER BY role")
@@ -777,6 +788,66 @@ async def test_migrate_preserves_real_image_instance_and_runtime_reference_rows(
             assert instance["boot_volume_id"] == "00000000-0000-4000-8000-000000000006"
         async with async_sessionmaker(destination)() as session:
             assert await runtime_blob_referenced(session, digest)
+    finally:
+        await source.dispose()
+        await destination.dispose()
+
+
+async def test_migrate_copies_linked_git_state_but_not_credential_ciphertext(tmp_path):
+    source_url = f"sqlite+aiosqlite:///{tmp_path / 'git-source.sqlite'}"
+    destination_url = f"sqlite+aiosqlite:///{tmp_path / 'git-destination.sqlite'}"
+    source = create_async_engine(source_url)
+    destination = create_async_engine(destination_url)
+    project, user, digest = "a" * 32, "b" * 32, "sha256:" + "c" * 64
+    job_id = "00000000-0000-4000-8000-000000000001"
+    repo_url = "https://github.com/owner/source"
+    link, context, credential = GitLink.__table__, GitContext.__table__, GitCredential.__table__
+    jobs, refs = PalimpsestHubImageJob.__table__, RuntimeBlobReference.__table__
+    try:
+        await create_database(source_url, with_rows=False)
+        await create_database(destination_url, with_rows=False)
+        async with source.begin() as conn:
+            await conn.execute(
+                link.insert().values(
+                    id="00000000-0000-4000-8000-000000000002",
+                    project_id=project,
+                    created_by=user,
+                    repo_url=repo_url,
+                    repository_id=17,
+                )
+            )
+            await conn.execute(
+                jobs.insert().values(
+                    id=job_id,
+                    project_id=project,
+                    created_by=user,
+                    request_id="00000000-0000-4000-8000-000000000003",
+                    kind="dockerfile",
+                    name="linked-image",
+                    request_digest="sha256:" + "d" * 64,
+                    context_digest=digest,
+                    request_json={"git": {"repository_id": 17, "repo_url": repo_url, "revision": "a" * 40}},
+                )
+            )
+            await conn.execute(
+                context.insert().values(
+                    id=job_id,
+                    project_id=project,
+                    created_by=user,
+                    digest=digest,
+                    size_bytes=1234,
+                )
+            )
+            for kind in ("image-job", "git-context"):
+                await conn.execute(refs.insert().values(resource_id=job_id, resource_kind=kind, digest=digest))
+            await conn.execute(credential.insert().values(user_id=user, provider="github", token=b"fixture-ciphertext"))
+        counts = await migrate(source_url, destination_url)
+        assert counts[link.name] == counts[context.name] == counts[jobs.name] == 1
+        assert counts[refs.name] == 2 and credential.name not in counts
+        async with source.connect() as original, destination.connect() as migrated:
+            for table in (link, context, jobs, refs):
+                assert (await original.execute(select(table))).all() == (await migrated.execute(select(table))).all()
+            assert (await migrated.execute(select(credential))).all() == []
     finally:
         await source.dispose()
         await destination.dispose()
@@ -1260,3 +1331,316 @@ async def test_migrate_rejects_malformed_longtext_override_limits(tmp_path, monk
             await migrate(source_url, destination_url)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_managed_volume_bootstrap_migration_and_guarded_downgrade(tmp_path, monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from palimpsest_hub import database
+    from palimpsest_hub.devcontainer_volume_models import (
+        ATTACHMENT_TABLE,
+        EFFECT_TABLE,
+        QUOTA_TABLE,
+        VOLUME_TABLE,
+        VOLUME_TABLES,
+        DevcontainerVolume,
+        VolumeQuota,
+    )
+    from palimpsest_hub.services.devcontainer import MountIntent
+    from palimpsest_hub.services.devcontainer_volume_ledger import (
+        VolumeConflict,
+        owned_volume,
+        stage_attachment,
+        stage_effect,
+        stage_launch,
+    )
+
+    source_url = f"sqlite+aiosqlite:///{tmp_path / 'volume-old.sqlite'}"
+    destination_url = f"sqlite+aiosqlite:///{tmp_path / 'volume-new.sqlite'}"
+    source = create_async_engine(source_url)
+    destination = create_async_engine(destination_url)
+    digest = "sha256:" + "a" * 64
+    bindings = {
+        "project_id": "project",
+        "owner_user_id": "Owner",
+        "request_id": "1" * 36,
+        "request_digest": digest,
+        "job_id": "2" * 36,
+        "profile_digest": digest,
+        "mounts": (MountIntent("scratch", "/mnt/scratch", True),),
+        "selectors": {"scratch": {"create": {"backend": "cinder", "name": "new-disk", "size_gib": 100}}},
+    }
+    try:
+        async with source.begin() as connection:
+            await connection.run_sync(
+                lambda sync: Base.metadata.create_all(
+                    sync, tables=[table for table in Base.metadata.sorted_tables if table.name not in VOLUME_TABLES]
+                )
+            )
+        async with destination.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        database.init_db(
+            source_url,
+            pool_size=1,
+            max_overflow=1,
+            connect_timeout=1,
+            read_timeout=1,
+            pool_timeout=1,
+            unhealthy_seconds=1,
+        )
+        try:
+            await database.check_volume_downgrade(policy_enabled=False)
+            await database.create_schema()
+            await database.check_volume_downgrade(policy_enabled=False)
+            with pytest.raises(RuntimeError, match="Disable"):
+                await database.check_volume_downgrade(policy_enabled=True)
+            async with source.connect() as connection:
+                tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+                assert set(VOLUME_TABLES) <= tables
+            factory = async_sessionmaker(source, expire_on_commit=False)
+            async with factory.begin() as session:
+                launch, fresh = await stage_launch(session, **bindings)
+                assert fresh
+                volume = (await session.scalars(select(DevcontainerVolume))).one()
+                volume_id = volume.id
+                assert (volume.origin, volume.state, volume.provider_id) == ("hub-created", "provisioning", None)
+                quota = await session.get(VolumeQuota, volume_id)
+                assert quota.size_gib == 100 and quota.state == "reserved"
+                now = datetime.now(UTC)
+                session.add(
+                    PalimpsestHubInstance(
+                        id="3" * 36,
+                        project_id="project",
+                        created_by="Owner",
+                        request_id=bindings["request_id"],
+                        request_digest=digest,
+                        name="dev",
+                        spec_json={"image_job_id": bindings["job_id"]},
+                        status="stopped",
+                        capability_expires_at=now,
+                    )
+                )
+                launch_id = launch.id
+            async with factory.begin() as session:
+                launch, fresh = await stage_launch(session, **bindings)
+                assert not fresh and launch.id == launch_id
+                assert (await session.scalars(select(DevcontainerVolume))).one().id == volume_id
+                assert len((await session.scalars(select(VolumeQuota))).all()) == 1
+                assert await owned_volume(session, volume_id, project_id="project", owner_user_id="owner") is None
+                with pytest.raises(VolumeConflict, match="another volume intent"):
+                    await stage_launch(session, **{**bindings, "mounts": (MountIntent("scratch", "/mnt/other", True),)})
+                attach = {"instance_id": "3" * 36, "alias": "scratch", "volume_id": volume_id}
+                slot, fresh = await stage_attachment(session, launch, **attach)
+                assert fresh and (slot.target, slot.mode, slot.ordinal) == ("/mnt/scratch", "ro", 0)
+                assert await stage_attachment(session, launch, **attach) == (slot, False)
+                effect_args = {
+                    "project_id": "project",
+                    "owner_user_id": "Owner",
+                    "operation_id": "4" * 36,
+                    "volume_id": volume_id,
+                    "instance_id": slot.instance_id,
+                    "operation": "create",
+                    "generation": 1,
+                    "fence_epoch": 1,
+                    "intent_digest": digest,
+                }
+                effect, fresh = await stage_effect(session, **effect_args)
+                assert fresh and effect.state == "intent"
+                assert await stage_effect(session, **effect_args) == (effect, False)
+                with pytest.raises(VolumeConflict, match="another volume effect"):
+                    await stage_effect(session, **{**effect_args, "operation": "attach"})
+                with pytest.raises(VolumeConflict, match="no exact owner"):
+                    await stage_effect(session, **{**effect_args, "owner_user_id": "owner"})
+                effect.state = "reconcile_required"
+                with pytest.raises(VolumeConflict, match="unresolved"):
+                    await stage_effect(session, **{**effect_args, "operation_id": "5" * 36, "generation": 2})
+            async with factory() as session:
+                volume = await session.get(DevcontainerVolume, volume_id)
+                volume.owner_user_id = "another"
+                with pytest.raises(ValueError, match="immutable"):
+                    await session.flush()
+            with pytest.raises(RuntimeError, match="compatible read and reconciliation"):
+                await database.check_volume_downgrade(policy_enabled=False)
+        finally:
+            await database.close_db()
+        instances = PalimpsestHubInstance.__tablename__
+        for table_name, field, changed, original, error in (
+            (instances, "created_by", "Owner ", "Owner", "exact owner binding"),
+            (instances, "request_id", "9" * 36, bindings["request_id"], "exact instance request"),
+            (instances, "request_digest", "sha256:" + "b" * 64, digest, "exact instance request"),
+            (
+                instances,
+                "spec_json",
+                {"image_job_id": "wrong"},
+                {"image_job_id": bindings["job_id"]},
+                "exact instance request",
+            ),
+            (ATTACHMENT_TABLE, "ordinal", 1, 0, "sealed mount slot"),
+            (ATTACHMENT_TABLE, "target", "/mnt/other", "/mnt/scratch", "sealed mount slot"),
+            (ATTACHMENT_TABLE, "mode", "rw", "ro", "sealed mount slot"),
+            (VOLUME_TABLE, "create_alias", "other", "scratch", "sealed creation slot"),
+            (QUOTA_TABLE, "size_gib", 99, 100, "quota does not bind the exact creation"),
+            (EFFECT_TABLE, "instance_id", "9" * 36, slot.instance_id, "exact owner binding"),
+        ):
+            table = Base.metadata.tables[table_name]
+            async with source.begin() as connection:
+                await connection.execute(table.update().values({field: changed}))
+            with pytest.raises(MigrationError, match=error):
+                await migrate(source_url, destination_url)
+            async with source.begin() as connection:
+                await connection.execute(table.update().values({field: original}))
+        copied = await migrate(source_url, destination_url)
+        assert {table: copied[table] for table in VOLUME_TABLES} == dict.fromkeys(VOLUME_TABLES, 1)
+        async with source.connect() as before, destination.connect() as after:
+            for name in VOLUME_TABLES:
+                table = Base.metadata.tables[name]
+                assert (await before.execute(select(table))).all() == (await after.execute(select(table))).all()
+        async with source.begin() as connection:
+            await connection.run_sync(Base.metadata.tables[EFFECT_TABLE].drop)
+        monkeypatch.setattr(database, "_engine", source)
+        with pytest.raises(RuntimeError, match="Incomplete managed volume schema"):
+            await database.create_schema()
+        with pytest.raises(RuntimeError, match="Incomplete managed volume schema"):
+            await database.check_volume_downgrade(policy_enabled=False)
+        with pytest.raises(MigrationError, match="source managed volume schema is incomplete"):
+            await migrate(source_url, destination_url)
+    finally:
+        await source.dispose()
+        await destination.dispose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_volume_bootstrap_resumes_only_when_partial_tables_are_empty(tmp_path, monkeypatch):
+    from palimpsest_hub import database
+    from palimpsest_hub.devcontainer_volume_models import ATTACHMENT_TABLE, EFFECT_TABLE, VOLUME_TABLES
+    from palimpsest_hub.models import Base
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'interrupted.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        async with engine.begin() as connection:
+            for name in (ATTACHMENT_TABLE, EFFECT_TABLE):
+                await connection.run_sync(Base.metadata.tables[name].drop)
+        await database.check_volume_downgrade(policy_enabled=False)
+        await database.create_schema()
+        async with engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        assert set(VOLUME_TABLES) <= tables
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_state", ["empty", "composition-record", "composition-origin"])
+async def test_interrupted_composition_bootstrap_resumes_only_without_composition_state(
+    tmp_path, monkeypatch, existing_state
+):
+    from palimpsest_hub import database
+    from palimpsest_hub.migration_models import COMPOSITION_AUDIT_TABLE, COMPOSITION_RECORD_TABLE
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'interrupted-composition.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.tables[COMPOSITION_AUDIT_TABLE].drop)
+            if existing_state != "empty":
+                image, _ = _closure_image("1" * 36, "c" * 32)
+                await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), image)
+                await connection.execute(
+                    Base.metadata.tables[ORIGIN_TABLE].insert(),
+                    {
+                        "image_id": image["id"],
+                        "manifest_digest": image["manifest_digest"],
+                        "kind": "composition" if existing_state == "composition-origin" else "legacy",
+                    },
+                )
+                if existing_state == "composition-record":
+                    await connection.execute(
+                        Base.metadata.tables[COMPOSITION_RECORD_TABLE].insert(),
+                        {"image_id": image["id"], "manifest_digest": image["manifest_digest"], "seal": {}},
+                    )
+        if existing_state == "empty":
+            await database.create_schema()
+        else:
+            with pytest.raises(RuntimeError, match="Incomplete composition schema"):
+                await database.create_schema()
+        async with engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: set(inspect(sync).get_table_names()))
+        assert COMPOSITION_RECORD_TABLE in tables
+        assert (COMPOSITION_AUDIT_TABLE in tables) == (existing_state == "empty")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["legacy", "migration-record", "composition-record", "nonlegacy-origin"])
+async def test_downgrade_refuses_publication_state_the_old_hub_cannot_enforce(tmp_path, monkeypatch, state):
+    from palimpsest_hub import database
+    from palimpsest_hub.migration_models import COMPOSITION_RECORD_TABLE, RECORD_TABLE
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'downgrade-publications.sqlite'}")
+    monkeypatch.setattr(database, "_engine", engine)
+    try:
+        await database.create_schema()
+        image, _ = _closure_image("1" * 36, "c" * 32)
+        digest = image["manifest_digest"]
+        async with engine.begin() as connection:
+            await connection.execute(Base.metadata.tables["palimpsest_hub_published_images"].insert(), image)
+            await connection.execute(
+                Base.metadata.tables[ORIGIN_TABLE].insert(),
+                {
+                    "image_id": image["id"],
+                    "manifest_digest": digest,
+                    "kind": "composition" if state == "nonlegacy-origin" else "legacy",
+                },
+            )
+            table = ORIGIN_TABLE
+            record = {"image_id": image["id"], "manifest_digest": digest, "seal": {}}
+            if state == "migration-record":
+                table = RECORD_TABLE
+                await connection.execute(
+                    Base.metadata.tables[table].insert(),
+                    {**record, "check_id": "2" * 36, "request_fingerprint": digest, "slots": []},
+                )
+            elif state == "composition-record":
+                table = COMPOSITION_RECORD_TABLE
+                await connection.execute(Base.metadata.tables[table].insert(), record)
+        if state == "legacy":
+            await database.check_volume_downgrade(policy_enabled=False)
+        else:
+            with pytest.raises(RuntimeError, match=f"Rollback unsafe: {table}"):
+                await database.check_volume_downgrade(policy_enabled=False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_bootstrap_volume_downgrade_option_is_read_only(tmp_path, monkeypatch, enabled):
+    import sqlite3
+    import sys
+    from contextlib import closing, nullcontext
+    from types import SimpleNamespace
+
+    from palimpsest_hub import bootstrap
+
+    database_path = tmp_path / "downgrade.sqlite"
+    settings = SimpleNamespace(
+        database_url=f"sqlite+aiosqlite:///{database_path}",
+        database_pool_size=1,
+        database_max_overflow=1,
+        database_connect_timeout=1,
+        database_read_timeout=1,
+        database_pool_timeout=1,
+        database_unhealthy_seconds=1,
+        palimpsest_hub_devcontainer_volume_policy_enabled=enabled,
+    )
+    monkeypatch.setattr(sys, "argv", ["palimpsest-hub-bootstrap", "--check-volume-downgrade"])
+    monkeypatch.setattr(bootstrap, "get_settings", lambda: settings)
+    with pytest.raises(RuntimeError, match="Disable managed volume import") if enabled else nullcontext():
+        bootstrap.run()
+    if not enabled:
+        with closing(sqlite3.connect(database_path)) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone() == (0,)

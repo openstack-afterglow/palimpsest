@@ -92,6 +92,10 @@ def validate_claim(value: dict, settings) -> dict:
         worker._size(context["size_bytes"], settings.palimpsest_hub_max_context_bytes)
     elif request.get("context_digest") is not None:
         raise ValueError("missing context descriptor")
+    if "reject_devcontainer_metadata" in value and (
+        value["reject_devcontainer_metadata"] is not True or value["kind"] != "dockerfile" or context is None
+    ):
+        raise ValueError("invalid managed devcontainer build claim")
     return {
         **value,
         "request": request,
@@ -108,6 +112,8 @@ def build(instance, claim: dict, record: dict, deadline: float) -> dict:
         for key in ("kind", "name", "platform", "request", "max_output_bytes", "source_policy", "source_policy_digest")
     }
     manifest["context"] = claim.get("context")
+    if claim.get("reject_devcontainer_metadata") is True:
+        manifest["reject_devcontainer_metadata"] = True
     settings = instance.settings
     manifest.update(
         registry_hosts=list(settings.palimpsest_hub_registry_hosts),
@@ -144,6 +150,8 @@ def build(instance, claim: dict, record: dict, deadline: float) -> dict:
     if len(raw) > worker.JSON_LIMIT:
         raise worker.BuildFailed("image result exceeds limit")
     result = validate_result(json.loads(raw), claim["max_output_bytes"])
+    if ("devcontainer_config_verified" in result) != (claim.get("reject_devcontainer_metadata") is True):
+        raise ValueError("managed image result requires exact config verification")
     metadata = result["manifest"]["source"].get("metadata", {})
     if any(metadata.get(key) != claim[key] for key in ("source_policy", "source_policy_digest")):
         raise ValueError("image result source policy binding changed")
@@ -194,8 +202,13 @@ def retain_failure(instance, record: dict, exc: Exception | None = None) -> None
 
 
 def validate_result(result: dict, maximum: int) -> dict:
-    if not isinstance(result, dict) or set(result) != {"layers", "source", "runtime", "manifest"}:
+    required = {"layers", "source", "runtime", "manifest"}
+    if not isinstance(result, dict) or set(result) - {"devcontainer_config_verified"} != required:
         raise ValueError("invalid image result")
+    if "devcontainer_config_verified" in result and (
+        result["devcontainer_config_verified"] != result["source"]["config_digest"]
+    ):
+        raise ValueError("managed config proof does not bind source")
     layers = result["layers"]
     if not isinstance(layers, list) or not 0 < len(layers) <= 128:
         raise ValueError("invalid ordered image layers")

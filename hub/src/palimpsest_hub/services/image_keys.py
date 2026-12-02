@@ -266,6 +266,12 @@ async def _current_actor(session, row: PalimpsestImageKey) -> dict:
         "project_id": row.project_id,
         "user_id": row.owner_user_id,
         "image_actions": frozenset(set(row.actions) & available_image_actions(owner["package_actions"])),
+        "migration_actions": frozenset(
+            action for action in owner["package_actions"] if action.startswith("images:migration_")
+        ),
+        "composition_actions": frozenset(
+            action for action in owner["package_actions"] if action.startswith("images:composition_")
+        ),
         "is_package_system_admin": False,
     }
     current = now()

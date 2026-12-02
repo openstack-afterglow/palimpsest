@@ -2975,3 +2975,182 @@ def test_namespace_recovery_dispatches_exact_record_to_read_only_absence_check(s
     controller._prior_runs(grant, check_absence=True)
     absence.assert_called_once_with(record)
     conn.shared_file_system.access_rules.assert_not_called()
+
+
+@pytest.fixture
+def retained_resume(setup, monkeypatch):
+    controller, env, conn, grant, path = setup
+    image = delivery_image()
+    grant.update(
+        source_digest=image["source"]["manifest_digest"],
+        allow_retained=True,
+        allow_path_scoped_ceph=True,
+    )
+    private_json(path, grant)
+    auth = Mock()
+    monkeypatch.setattr(env, "native_authorize_image", auth, raising=False)
+    monkeypatch.setattr(env, "native_ceph_access", Mock(), raising=False)
+    role = "native-" + "7" * 32
+    network = {"address": "192.168.0.20"}
+    monkeypatch.setattr(controller, "_network", lambda port: network)
+    started = int(time.time()) - 1
+    run = {
+        "run_id": role,
+        "phase": "cpu",
+        "status": "retained",
+        "outcome": "success",
+        "server_id": SERVER,
+        "source_digest": grant["source_digest"],
+        "package_sha256": PACKAGE,
+        "grant_id": grant["grant_id"],
+        "keep": True,
+        "enrolled": True,
+        "allocation_seconds": 300,
+        "nova_post_unix": started,
+        "allocation_deadline": started + 300,
+        "deadline": started + 300,
+        "cleanup_reserve_seconds": 0,
+        "boot_gib": grant["boot_gib"],
+        "flavor_id": FLAVOR,
+        "command": ["/bin/true"],
+        "plan": native._native_plan(image, ["/bin/true"], "cpu", PROJECT, role, network),
+        "qcow2": {"size": 20, "sha256": "6" * 64},
+    }
+    run["plan"]["server_id"] = SERVER
+    run["verified_result"] = proof(run)
+    run["verified_result"]["command"]["runtime_user"] = "0"
+    controller.state["runs"][role] = run
+    ledger = {
+        "digest": native._digest(grant),
+        "used": {**dict.fromkeys(native.KINDS, 1), "cpu_servers": 1, "gpu_servers": 0},
+        "gpu_seconds": 0,
+    }
+    controller.state["grants"][grant["grant_id"]] = ledger
+    port = Obj(
+        id=PORT,
+        project_id=PROJECT,
+        device_id=SERVER,
+        network_id="network",
+        description="exact private port",
+        fixed_ips=[],
+        security_group_ids=["exact-group"],
+    )
+    for kind, identity, extra in (
+        ("native_servers", SERVER, {}),
+        ("native_images", IMAGE, {}),
+        ("native_volumes", VOLUME, {"image_id": IMAGE}),
+        ("native_ports", PORT, {key: getattr(port, key) for key in ("description", "fixed_ips", "security_group_ids")}),
+    ):
+        env.record(kind, role, {"id": identity, "status": "confirmed", "project_id": PROJECT, **extra})
+    metadata = controller._metadata(role, run)
+    server = Obj(
+        id=SERVER,
+        project_id=PROJECT,
+        metadata=metadata,
+        flavor={"id": FLAVOR},
+        attached_volumes=[{"id": VOLUME}],
+        status="SUSPENDED",
+        vm_state="suspended",
+        task_state=None,
+    )
+    conn.compute.get_server.return_value = server
+    conn.block_storage.get_volume.return_value = Obj(
+        id=VOLUME,
+        project_id=PROJECT,
+        metadata=metadata,
+        status="in-use",
+        size=grant["boot_gib"],
+        attachments=[{"server_id": SERVER}],
+        volume_image_metadata={"image_id": IMAGE},
+    )
+    conn.network.get_port.return_value = port
+    conn.image.get_image.return_value = Obj(
+        id=IMAGE,
+        owner_id=PROJECT,
+        visibility="private",
+        disk_format="qcow2",
+        container_format="bare",
+        architecture="x86_64",
+        hw_disk_bus="virtio",
+        hw_vif_model="virtio",
+        status="active",
+        properties={**metadata, "hw_firmware_type": "bios"},
+        size=20,
+        hash_algo="sha256",
+        hash_value="6" * 64,
+    )
+    args = {
+        "grant_path": path,
+        "image": image,
+        "run_id": role,
+        "server_id": SERVER,
+        "request_id": "c1ac61bb-4a46-46e7-9c75-47a39968feac",
+        "approval_digest": native._digest(grant),
+    }
+    return controller, env, conn, run, ledger, args
+
+
+def test_native_retained_resume_checkpoints_once_without_new_allocations(retained_resume):
+    controller, env, conn, run, ledger, args = retained_resume
+    budget = copy.deepcopy(ledger)
+    resources = copy.deepcopy(env.state["resources"])
+
+    def resume(identity):
+        assert identity == SERVER
+        persisted = native._private_state_json(env.state_path)["native"]["runs"][run["run_id"]]
+        assert persisted["last_resume"] == {"request_id": args["request_id"], "status": "pending"}
+        env.native_authorize_image.assert_called()
+        conn.compute.get_server.return_value.status = "ACTIVE"
+        conn.compute.get_server.return_value.vm_state = "active"
+
+    conn.compute.resume_server.side_effect = resume
+    assert controller.verify_retained_resume(**args) is run
+    assert "last_resume" not in run
+    assert controller.resume_retained(**args)["status"] == "retained"
+    assert run["last_resume"] == {"request_id": args["request_id"], "status": "confirmed"}
+    assert ledger == budget and env.state["resources"] == resources
+    with pytest.raises(CloudEnvError, match="already issued"):
+        controller.resume_retained(**args)
+    conn.compute.resume_server.assert_called_once_with(SERVER)
+    conn.compute.create_server.assert_not_called()
+    conn.block_storage.create_volume.assert_not_called()
+    conn.network.create_port.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["cold", "busy", "unreported", "foreign", "expired", "uncertain", "no-grant"])
+def test_native_retained_resume_refuses_ambiguous_or_unowned_state(retained_resume, reason):
+    controller, env, conn, run, _, args = retained_resume
+    server = conn.compute.get_server.return_value
+    if reason == "cold":
+        server.status = "SHUTOFF"
+    elif reason == "busy":
+        server.task_state = "resuming"
+    elif reason == "unreported":
+        del server.vm_state
+    elif reason == "foreign":
+        server.project_id = "another-project"
+    elif reason == "expired":
+        run["deadline"] = 0
+    elif reason == "uncertain":
+        run["last_resume"] = {"request_id": "old-operation", "status": "pending"}
+    else:
+        controller.state["grants"].clear()
+    earlier = copy.deepcopy(env.state)
+    with pytest.raises(CloudEnvError, match="HOLD"):
+        controller.resume_retained(**args)
+    assert env.state == earlier
+    conn.compute.resume_server.assert_not_called()
+    conn.compute.start_server.assert_not_called()
+    conn.compute.create_server.assert_not_called()
+
+
+def test_native_resume_provider_timeout_leaves_one_shot_private_intent(retained_resume):
+    controller, env, conn, run, _, args = retained_resume
+    conn.compute.resume_server.side_effect = TimeoutError("unknown provider outcome")
+    with pytest.raises(TimeoutError):
+        controller.resume_retained(**args)
+    state = native._private_state_json(env.state_path)
+    assert state["native"]["runs"][run["run_id"]]["last_resume"]["status"] == "pending"
+    with pytest.raises(CloudEnvError, match="outcome uncertain"):
+        controller.resume_retained(**{**args, "request_id": "another-request"})
+    conn.compute.resume_server.assert_called_once_with(SERVER)

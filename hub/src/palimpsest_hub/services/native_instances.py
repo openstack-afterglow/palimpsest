@@ -36,10 +36,14 @@ from sqlalchemy import select
 
 from palimpsest_hub.auth import package_target_project_id, validate_token
 from palimpsest_hub.models import RuntimeBlobReference, exact_identity
-from palimpsest_hub.native_models import PalimpsestNativeInstance
+from palimpsest_hub.native_models import PalimpsestNativeInstance, PalimpsestNativeResumeRequest
 from palimpsest_hub.services import preflight
 from palimpsest_hub.services.hub_store import HubStoreError
 from palimpsest_hub.services.worker_leases import run_blocking, sql_mutex
+
+# Create and resume share the project request-ID namespace. Delete also uses
+# this fence so the retained row cannot move while resume admission is pending.
+_ADMISSION_MUTEX = "build-api:native-admission"
 
 
 def _digest(value):
@@ -63,12 +67,16 @@ def _profile(settings, name):
     return result
 
 
-def _native_preflight_need(approval, request):
+def _native_preflight_need(approval, request, *, resuming=False):
     boot_gib = approval.get("boot_gib")
     flavors = approval.get("flavors")
     flavor_id = flavors.get(request.get("phase")) if isinstance(flavors, dict) else None
     if type(boot_gib) is not int or boot_gib <= 0 or not isinstance(flavor_id, str) or not flavor_id:
         raise HTTPException(409, "Native operator grant lacks boot volume or flavor sizing")
+    if resuming:
+        # A memory-preserving resume uses allocations charged to this same
+        # server. Do not require quota headroom for a second server or volume.
+        return preflight.PreflightNeed(shared_files=True, instances=0, volumes=0)
     return preflight.PreflightNeed(
         shared_files=True,
         volume_gib=boot_gib,
@@ -263,10 +271,65 @@ def _journal(value):
     return value
 
 
-def projection(row):
+def _native_snapshot(state, run_id):
+    native = state.get("native", {})
+    return _journal(
+        {
+            "run": native.get("runs", {}).get(run_id),
+            "resources": {
+                kind: records[run_id] for kind, records in state.get("resources", {}).items() if run_id in records
+            },
+            "grant": native.get("grants", {}),
+        }
+    )
+
+
+def _retained_candidate(row, run):
+    deadline = run.get("deadline")
+    last_resume = run.get("last_resume", {"status": "confirmed"})
+    return (
+        row.status == "retained"
+        and row.spec_json["request"]["keep"] is True
+        and bool(row.server_id)
+        and run.get("run_id") == row.run_id
+        and run.get("server_id") == row.server_id
+        and run.get("source_digest") == row.manifest_digest
+        and run.get("status") == "retained"
+        and run.get("outcome") == "success"
+        and run.get("keep") is True
+        and run.get("enrolled") is True
+        and not run.get("budget_exceeded")
+        and type(deadline) is int
+        and deadline > time.time()
+        and isinstance(last_resume, dict)
+        and last_resume.get("status") == "confirmed"
+    )
+
+
+async def _projection_for_actor(factory, row, actor, *, resume_request_id=None):
+    published = row.spec_json["published"]
+    snapshots = {key: published[key] for key in ("migration", "composition") if key in published}
+    authorized = {}
+    if snapshots:
+        from palimpsest_hub.services.published_images import resolve_image
+
+        # Native instance ownership does not confer continuing access to the
+        # input images. Re-read the current authorized migration projection.
+        try:
+            fresh = await resolve_image(factory, row.image_id, actor)
+        except HTTPException as error:
+            if error.status_code not in (403, 404, 409):
+                raise
+        else:
+            if fresh["manifest_digest"] == row.manifest_digest:
+                authorized = {key: value for key, value in snapshots.items() if fresh.get(key) == value}
+    return projection(row, **authorized, resume_request_id=resume_request_id)
+
+
+def projection(row, *, migration=None, composition=None, resume_request_id=None):
     run = _journal(row.journal_json).get("run") or {}
     result = _result_projection(run.get("verified_result"))
-    return {
+    response = {
         "id": row.id,
         "request_id": row.request_id,
         "name": row.spec_json["request"]["name"],
@@ -276,6 +339,8 @@ def projection(row):
         "status": row.status,
         "server_id": row.server_id,
         "run_id": row.run_id,
+        "resume_eligible": _retained_candidate(row, run),
+        "restart_policy": "no",
         "error_code": row.error_code,
         "keep": row.spec_json["request"]["keep"],
         "command_exit_code": (result.get("command") or {}).get("exit_code"),
@@ -285,6 +350,14 @@ def projection(row):
         "updated_at": row.updated_at,
         "semantics": "bounded-command-then-idle-pid1; not long-lived readiness or attestation",
     }
+    for key, summary in (("migration", migration), ("composition", composition)):
+        if summary is not None:
+            response[key] = summary
+        elif row.spec_json["published"].get(key) is not None:
+            response["resume_eligible"] = False
+    if resume_request_id is not None:
+        response["resume_request_id"] = resume_request_id
+    return response
 
 
 def _result_projection(result):
@@ -367,14 +440,15 @@ async def list_instances(factory, actor, limit):
                 .limit(limit)
             )
         ).all()
-        return [projection(row) for row in rows]
+    return [await _projection_for_actor(factory, row, actor) for row in rows]
 
 
 async def get(factory, actor, identity):
     # Deliberately SQL-only. NativeCloud.status can publish newly read results,
     # so it must not be used from an observation-only public GET.
     async with factory() as session:
-        return projection(await _owned(session, identity, actor))
+        row = await _owned(session, identity, actor)
+    return await _projection_for_actor(factory, row, actor)
 
 
 @contextmanager
@@ -493,18 +567,42 @@ class _CallerEnvironment(CloudEnv):
         self._checkpoint()
 
 
-async def _checkpoint(factory, identity, actor, profile_digest, state, *, resuming=False):
+async def _checkpoint(factory, identity, actor, profile_digest, state, *, resuming=False, resume_request_id=None):
     async with factory() as session:
         row = await _owned(session, identity, actor)
         if row.profile_digest != profile_digest or row.status == "deleted":
             raise CloudEnvError("native SQL ownership/lifecycle changed; HOLD")
-        run = state.get("native", {}).get("runs", {}).get(row.run_id)
-        resources = {
-            kind: records[row.run_id] for kind, records in state.get("resources", {}).items() if row.run_id in records
-        }
-        grants = state.get("native", {}).get("grants", {})
-        _journal({"run": run, "resources": resources, "grant": grants})
+        snapshot = _native_snapshot(state, row.run_id)
+        run, resources, grants = snapshot["run"], snapshot["resources"], snapshot["grant"]
         previous = _journal(row.journal_json)
+        if resume_request_id is not None:
+            if row.status != "resuming" or row.spec_json.get("resume_request_id") != resume_request_id:
+                raise CloudEnvError("native durable resume intent changed; HOLD")
+            before = previous.get("run")
+            if (
+                before is None
+                or run is None
+                or resources != previous.get("resources")
+                or grants != previous.get("grant")
+            ):
+                raise CloudEnvError("native resume cannot change original allocation or grant identities; HOLD")
+            if resuming:
+                if run != before:
+                    raise CloudEnvError("native retained run diverged at first resume checkpoint; HOLD")
+            else:
+                if {k: v for k, v in run.items() if k != "last_resume"} != {
+                    k: v for k, v in before.items() if k != "last_resume"
+                }:
+                    raise CloudEnvError("native resume changed original run binding; HOLD")
+                if run != before:
+                    last = run.get("last_resume")
+                    prior = before.get("last_resume") or {}
+                    was_pending = prior == {"request_id": resume_request_id, "status": "pending"}
+                    next_status = "confirmed" if was_pending else "pending"
+                    if prior.get("request_id") == resume_request_id and next_status == "pending":
+                        raise CloudEnvError("native resume already confirmed; HOLD, never replay")
+                    if last != {"request_id": resume_request_id, "status": next_status}:
+                        raise CloudEnvError("native resume lacks the exact original one-shot checkpoint; HOLD")
         if previous.get("run") is not None and run is None:
             raise CloudEnvError("native durable run disappeared from operator journal; HOLD")
         if run and previous.get("run"):
@@ -577,11 +675,7 @@ async def _checkpoint(factory, identity, actor, profile_digest, state, *, resumi
                 raise CloudEnvError("native durable provider identity changed; HOLD, never adopt")
         if run and run.get("status") == "cleaned" and resources:
             raise CloudEnvError("native resources remain behind a claimed cleanup; HOLD")
-        row.journal_json = {
-            "run": run,
-            "resources": resources,
-            "grant": grants,
-        }
+        row.journal_json = snapshot
         if run:
             row.server_id = run.get("server_id")
         row.updated_at = datetime.now(UTC)
@@ -589,14 +683,51 @@ async def _checkpoint(factory, identity, actor, profile_digest, state, *, resumi
 
 
 class _PreflightRefused(CloudEnvError):
-    """Preflight failed before any native allocation; the intent ends without a HOLD."""
+    """Preflight failed before dispatch; the intent ends without a HOLD."""
+
+
+def _select_published(env, profile, approval, published):
+    _published_storage_admission(profile, approval, env, published)
+    env._native_approval_digest = _digest(approval)
+    env._hub_published_image = {
+        "project_id": profile["project_id"],
+        "image_id": published["id"],
+        "manifest_digest": published["manifest_digest"],
+        "storage_binding": copy.deepcopy(published["storage_binding"]),
+    }
+
+
+def _verify_resume(profile, actor, conn, published, request, row, approval_digest):
+    env = _CallerEnvironment(profile, actor, conn, None)
+    if env.state.get("project_id") != actor["project_id"] or env.state.get("user_id") != actor["user_id"]:
+        raise CloudEnvError("native retained environment belongs to another original caller; HOLD")
+    snapshot = _native_snapshot(env.state, row.run_id)
+    if snapshot != _journal(row.journal_json):
+        raise CloudEnvError("native retained SQL and private journal disagree; HOLD")
+    approval = _operator_paths(profile)
+    if _digest(approval) != approval_digest:
+        raise CloudEnvError("native original approval bytes changed; HOLD")
+    env._connection = conn  # Read-only preflight; the driver authenticates before mutation.
+    share = env._confirmed("shares", "layers")
+    if not share or share["id"] != profile["share_id"] or share.get("export") != profile["export"]:
+        raise CloudEnvError("native operator share binding differs; HOLD")
+    _select_published(env, profile, approval, published)
+    NativeCloud(env).verify_retained_resume(
+        grant_path=Path(profile["grant_path"]),
+        image=native_image_projection(published["manifest"]),
+        run_id=row.run_id,
+        server_id=row.server_id,
+        request_id=request["request_id"],
+        approval_digest=approval_digest,
+    )
 
 
 def _execute(profile, actor, conn, checkpoint, identity, published, request, approval_digest, deleting):
     with _operation_lock(profile):
         # Recheck after flock: a competing terminal commit may have become
         # visible before its acknowledgement, leaving a durable HOLD fence.
-        if _digest(_operator_paths(profile)) != approval_digest:
+        approval = _operator_paths(profile)
+        if _digest(approval) != approval_digest:
             raise CloudEnvError("native original approval bytes changed; HOLD")
         env = _CallerEnvironment(profile, actor, conn, checkpoint)
         env._authenticate(env.state["cloud"])
@@ -609,8 +740,8 @@ def _execute(profile, actor, conn, checkpoint, identity, published, request, app
             if identity not in controller.state["runs"]:
                 raise CloudEnvError("native journal run missing; HOLD, no reconstruction")
             return controller.cleanup(grant_path=grant_path, run_id=identity)
-        _published_storage_admission(profile, _operator_paths(profile), env, published)
-        approval = _operator_paths(profile)
+        resume_request_id = getattr(checkpoint, "resume_request_id", None)
+        _select_published(env, profile, approval, published)
         _approval_source(profile, approval, request["phase"], published["manifest_digest"])
         settings = getattr(checkpoint, "settings", None)
         if settings is None:
@@ -619,23 +750,25 @@ def _execute(profile, actor, conn, checkpoint, identity, published, request, app
             preflight.require(
                 conn,
                 actor,
-                _native_preflight_need(approval, request),
+                _native_preflight_need(approval, request, resuming=resume_request_id is not None),
                 interface=settings.os_interface,
                 region_name=settings.os_region_name,
             )
         except HTTPException as exc:
-            # Nothing was allocated and no native run exists yet: end terminally, never HOLD.
-            raise _PreflightRefused("native preflight refused before any allocation") from exc
+            raise _PreflightRefused("native preflight refused before provider dispatch") from exc
         env._native_authorize = getattr(checkpoint, "authorize", None)
-        env._hub_published_image = {
-            "project_id": profile["project_id"],
-            "image_id": published["id"],
-            "manifest_digest": published["manifest_digest"],
-            "storage_binding": copy.deepcopy(published["storage_binding"]),
-        }
         image = native_image_projection(published["manifest"])
         if profile.get("manifest_digest") is not None and published["manifest_digest"] != profile["manifest_digest"]:
             raise CloudEnvError("native profile approves another image manifest; HOLD")
+        if resume_request_id is not None:
+            return controller.resume_retained(
+                grant_path=grant_path,
+                image=image,
+                run_id=identity,
+                server_id=checkpoint.server_id,
+                request_id=resume_request_id,
+                approval_digest=approval_digest,
+            )
         return controller.run(
             grant_path=grant_path,
             image=image,
@@ -647,19 +780,27 @@ def _execute(profile, actor, conn, checkpoint, identity, published, request, app
         )
 
 
-async def _commit_settlement(factory, actor, identity, held, refused=False):
+async def _commit_settlement(factory, actor, identity, held, refused=False, *, resume_request_id=None):
     async with factory() as session:
         row = await _owned(session, identity, actor)
-        if row.status not in {"creating", "deleting"}:
+        if resume_request_id is None:
+            if row.status not in {"creating", "deleting"}:
+                return
+        elif row.status != "resuming" or row.spec_json.get("resume_request_id") != resume_request_id:
             return
         run = _journal(row.journal_json).get("run") or {}
         status = run.get("status")
         if refused:
-            row.status = "deleted"
+            row.status = "retained" if resume_request_id is not None else "deleted"
             row.error_code = "preflight_failed"
             row.updated_at = datetime.now(UTC)
             await session.commit()
             return
+        if resume_request_id is not None and run.get("last_resume") != {
+            "request_id": resume_request_id,
+            "status": "confirmed",
+        }:
+            held = True
         row.status = "held" if held else {"cleaned": "deleted", "retained": "retained"}.get(status, "held")
         row.error_code = "native_operation_held" if row.status == "held" else None
         row.updated_at = datetime.now(UTC)
@@ -690,34 +831,43 @@ def _settle_locked(profile, commit):
             raise
 
 
-async def _settle(factory, actor, identity, profile, *, held=False, refused=False):
+async def _settle(factory, actor, identity, profile, *, held=False, refused=False, resume_request_id=None):
     loop = asyncio.get_running_loop()
     extra = (True,) if refused else ()
+    resume = {"resume_request_id": resume_request_id} if resume_request_id is not None else {}
 
     def commit():
-        asyncio.run_coroutine_threadsafe(_commit_settlement(factory, actor, identity, held, *extra), loop).result()
+        asyncio.run_coroutine_threadsafe(
+            _commit_settlement(factory, actor, identity, held, *extra, **resume), loop
+        ).result()
 
     await run_blocking(_settle_locked, profile, commit)
 
 
-async def _run(factory, actor, conn, profile, row, settings, deleting=False):
+async def _run(factory, actor, conn, profile, row, settings, deleting=False, *, resume_intent=None):
     loop = asyncio.get_running_loop()
     identity, run_id, spec, profile_digest = row.id, row.run_id, copy.deepcopy(row.spec_json), row.profile_digest
     first_checkpoint = True
+    resume = {"resume_request_id": resume_intent.request_id} if resume_intent is not None else {}
 
     def checkpoint(state):
         nonlocal first_checkpoint
         asyncio.run_coroutine_threadsafe(
-            _checkpoint(factory, identity, actor, profile_digest, state, resuming=first_checkpoint), loop
+            _checkpoint(factory, identity, actor, profile_digest, state, resuming=first_checkpoint, **resume), loop
         ).result()
         first_checkpoint = False
 
-    async def authorize_selected():
+    async def verify_selected(current):
         from palimpsest_hub.services.published_images import resolve_image
 
-        fresh = await resolve_image(factory, spec["published"]["id"], actor)
+        fresh = await resolve_image(factory, spec["published"]["id"], current)
         if fresh != spec["published"]:
             raise CloudEnvError("native published image snapshot or authorization changed; HOLD")
+
+    async def authorize_selected():
+        from palimpsest_hub.services.instances import fresh_writer
+
+        await verify_selected(await fresh_writer(actor, conn))
 
     def authorize():
         asyncio.run_coroutine_threadsafe(authorize_selected(), loop).result()
@@ -725,7 +875,12 @@ async def _run(factory, actor, conn, profile, row, settings, deleting=False):
     async def authorize_actor():
         from palimpsest_hub.services.instances import fresh_instance_controller, fresh_writer
 
-        await (fresh_instance_controller(actor, conn, row) if deleting else fresh_writer(actor, conn))
+        if deleting:
+            await fresh_instance_controller(actor, conn, row)
+        else:
+            current = await fresh_writer(actor, conn)
+            if "migration_launch" in spec or "composition" in spec["published"]:
+                await verify_selected(current)
 
     def check_actor():
         asyncio.run_coroutine_threadsafe(authorize_actor(), loop).result()
@@ -734,6 +889,9 @@ async def _run(factory, actor, conn, profile, row, settings, deleting=False):
 
     checkpoint.authorize = authorize
     checkpoint.settings = settings
+    if resume_intent is not None:
+        checkpoint.resume_request_id = resume_intent.request_id
+        checkpoint.server_id = row.server_id
 
     try:
         await run_blocking(
@@ -745,27 +903,28 @@ async def _run(factory, actor, conn, profile, row, settings, deleting=False):
             run_id,
             spec["published"],
             spec["request"],
-            spec["approval_digest"],
+            resume_intent.approval_digest if resume_intent is not None else spec["approval_digest"],
             deleting,
         )
     except asyncio.CancelledError:
         # run_blocking has drained the driver before reaching this branch.
-        await _settle(factory, actor, identity, profile)
+        await _settle(factory, actor, identity, profile, **resume)
         raise
     except _PreflightRefused:
-        await _settle(factory, actor, identity, profile, refused=True)
+        await _settle(factory, actor, identity, profile, refused=True, **resume)
     except Exception:
-        await _settle(factory, actor, identity, profile, held=True)
+        await _settle(factory, actor, identity, profile, held=True, **resume)
     else:
-        await _settle(factory, actor, identity, profile)
+        await _settle(factory, actor, identity, profile, **resume)
     return await get(factory, actor, identity)
 
 
-async def _background_run(factory, settings, original, identity, profile_digest, deleting):
+async def _background_run(factory, settings, original, identity, profile_digest, deleting, resume_request_id=None):
     """One accepted intent, one fresh caller connection; never a restart queue."""
     from palimpsest_hub.auth import get_os_conn, get_package_manager_info
 
     profile = None
+    resume = {"resume_request_id": resume_request_id} if resume_request_id is not None else {}
     try:
         fresh = await run_blocking(validate_token, original["token"], original["project_id"])
         if fresh["project_id"] != original["project_id"] or fresh["user_id"] != original["user_id"]:
@@ -780,8 +939,15 @@ async def _background_run(factory, settings, original, identity, profile_digest,
                 from palimpsest_hub.services.instances import require_instance_control
 
                 require_instance_control(actor, row)
-            if row.status != ("deleting" if deleting else "creating"):
+            expected = "resuming" if resume else ("deleting" if deleting else "creating")
+            if row.status != expected or (resume and row.spec_json.get("resume_request_id") != resume_request_id):
                 return
+            resume_intent = None
+            if resume:
+                resume_intent = await session.get(PalimpsestNativeResumeRequest, (row.project_id, resume_request_id))
+                if resume_intent is None or resume_intent.instance_id != identity:
+                    raise CloudEnvError("native durable resume request binding is missing; HOLD")
+                session.expunge(resume_intent)
             if row.profile_digest != profile_digest:
                 raise CloudEnvError("native background intent changed; HOLD, never replay")
             candidate = _profile(settings, row.profile)
@@ -793,7 +959,7 @@ async def _background_run(factory, settings, original, identity, profile_digest,
         try:
             conn = await anext(connection)
             _scope(actor, conn, profile)
-            await _run(factory, actor, conn, profile, row, settings, deleting=deleting)
+            await _run(factory, actor, conn, profile, row, settings, deleting=deleting, resume_intent=resume_intent)
         finally:
             await connection.aclose()
     except Exception:
@@ -801,37 +967,54 @@ async def _background_run(factory, settings, original, identity, profile_digest,
             directory = Path(profile["root"]) / profile["environment"]
             if any(os.path.lexists(directory / name) for name in ("hub-settlement-pending.json", "hub-sql-hold.json")):
                 return  # Preserve the original commit-unknown fence; never submit a second terminal COMMIT.
-            await _settle(factory, original, identity, profile, held=True)
+            await _settle(factory, original, identity, profile, held=True, **resume)
         else:
-            await _commit_settlement(factory, original, identity, True)
+            await _commit_settlement(factory, original, identity, True, **resume)
 
 
-def _schedule(background, factory, settings, actor, profile, row, deleting=False):
+def _schedule(background, factory, settings, actor, profile, row, deleting=False, *, resume_intent=None):
     original = {key: actor[key] for key in ("token", "project_id", "user_id")}
-    background.add_task(_background_run, factory, settings, original, row.id, _digest(profile), deleting)
+    extra = (resume_intent.request_id,) if resume_intent is not None else ()
+    background.add_task(_background_run, factory, settings, original, row.id, _digest(profile), deleting, *extra)
 
 
-async def create(factory, store, settings, actor, conn, request, *, background=None):
+def _request_conflict():
+    return HTTPException(409, "Native request ID is already bound to another immutable request")
+
+
+async def _created_request(session, project, request_id):
+    return await session.scalar(
+        select(PalimpsestNativeInstance).where(
+            exact_identity(PalimpsestNativeInstance.project_id, project),
+            PalimpsestNativeInstance.request_id == request_id,
+        )
+    )
+
+
+async def _create_replay(session, project, user, request_id, fingerprint):
+    existing = await _created_request(session, project, request_id)
+    if existing is not None:
+        if existing.created_by != user or existing.request_digest != fingerprint:
+            raise _request_conflict()
+    elif await session.get(PalimpsestNativeResumeRequest, (project, request_id)) is not None:
+        raise _request_conflict()
+    return existing
+
+
+async def _resume_replay(session, row, request_id, fingerprint):
+    existing = await session.get(PalimpsestNativeResumeRequest, (row.project_id, request_id))
+    if existing is not None:
+        if existing.instance_id != row.id or existing.request_digest != fingerprint:
+            raise _request_conflict()
+    elif await _created_request(session, row.project_id, request_id) is not None:
+        raise _request_conflict()
+    return existing
+
+
+async def _admit_source(factory, store, settings, actor, conn, profile, request, *, resuming=False):
     from palimpsest_hub.services.published_images import resolve_image
 
-    project = package_target_project_id(actor)
-    _scope(actor, conn, {"project_id": project, "user_id": actor["user_id"]})
-    fingerprint = _digest(request)
-    async with factory() as session:
-        existing = await session.scalar(
-            select(PalimpsestNativeInstance).where(
-                exact_identity(PalimpsestNativeInstance.project_id, project),
-                PalimpsestNativeInstance.request_id == request["request_id"],
-            )
-        )
-        if existing is not None:
-            if existing.created_by != actor["user_id"] or existing.request_digest != fingerprint:
-                raise HTTPException(409, "Native request ID is already bound to another immutable request")
-            return projection(existing)
-    # Replays stay idempotent; new requests validate operator grant before preflight.
-
-    profile = _profile(settings, request["profile"])
-    project, user = _scope(actor, conn, profile)
+    project, _ = _scope(actor, conn, profile)
     try:
         approval = await run_blocking(_operator_paths, profile)
     except CloudEnvError:
@@ -847,11 +1030,15 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
     if request["keep"] and approval.get("allow_retained") is not True:
         raise HTTPException(409, "Native retained instance requires explicit allow_retained operator approval")
     published = await resolve_image(factory, request["image_id"], actor)
+    from palimpsest_hub.services.devcontainer_binding import guard_runtime
+
+    async with factory() as session:
+        await guard_runtime(session, published["id"], published["manifest_digest"], actor)
     try:
         _approval_source(profile, approval, request["phase"], published["manifest_digest"])
     except CloudEnvError:
         raise HTTPException(409, "Native original operator approval does not bind this image selection") from None
-    native_need = _native_preflight_need(approval, request)
+    native_need = _native_preflight_need(approval, request, resuming=resuming)
     await run_blocking(
         preflight.require,
         conn,
@@ -882,18 +1069,51 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
         await run_blocking(_published_storage_admission, profile, approval, environment_state, published)
     except (CloudEnvError, ValueError, OSError):
         raise HTTPException(409, "Published native images require an approved secure storage boundary") from None
-    environment = _environment(profile)
-    async with sql_mutex(factory, "build-api:native-env:" + environment[7:]) as session:
-        existing = await session.scalar(
-            select(PalimpsestNativeInstance).where(
-                exact_identity(PalimpsestNativeInstance.project_id, project),
-                PalimpsestNativeInstance.request_id == request["request_id"],
-            )
-        )
+    return published, _digest(approval)
+
+
+async def _admit_launch(session, store, actor, published, request, *, action, instance_id, prepared):
+    from palimpsest_hub.services.base_migrations import admit_launch
+    from palimpsest_hub.services.layer_compositions import admit_launch as admit_composition
+
+    decision = await admit_launch(
+        session, store, actor, published, request, action=action, instance_id=instance_id, prepared=prepared[0]
+    )
+    summary = published.get("migration")
+    if (decision is None and summary is not None) or (
+        decision is not None and (summary is None or summary["verdict"] != decision.effective_risk)
+    ):
+        raise HTTPException(409, "Native migration report binding changed; HOLD")
+    if request.get("restart_policy") == "unless-stopped":
+        raise HTTPException(409, "Native execution does not support automatic workload restart")
+    await admit_composition(
+        session, store, actor, published, request, action=action, instance_id=instance_id, prepared=prepared[1]
+    )
+    return decision
+
+
+async def create(factory, store, settings, actor, conn, request, *, background=None):
+    from palimpsest_hub.services.base_migrations import prepare_launch
+    from palimpsest_hub.services.layer_compositions import prepare_launch as prepare_composition
+
+    project, user = package_target_project_id(actor), actor["user_id"]
+    _scope(actor, conn, {"project_id": project, "user_id": user})
+    request_id, fingerprint = request["request_id"], _digest(request)
+    async with factory() as session:
+        existing = await _create_replay(session, project, user, request_id, fingerprint)
         if existing is not None:
-            if existing.created_by != user or existing.request_digest != fingerprint:
-                raise HTTPException(409, "Native request ID is already bound to another immutable request")
-            return projection(existing)
+            return await _projection_for_actor(factory, existing, actor)
+    profile = _profile(settings, request["profile"])
+    published, approval_digest = await _admit_source(factory, store, settings, actor, conn, profile, request)
+    prepared = (
+        await prepare_launch(factory, store, actor, published),
+        await prepare_composition(factory, store, actor, published),
+    )
+    environment = _environment(profile)
+    async with sql_mutex(factory, _ADMISSION_MUTEX) as session:
+        existing = await _create_replay(session, project, user, request_id, fingerprint)
+        if existing is not None:
+            return await _projection_for_actor(factory, existing, actor)
         active = await session.scalar(
             select(PalimpsestNativeInstance.id)
             .where(
@@ -905,6 +1125,16 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
         if active is not None:
             raise HTTPException(409, "Native environment retains an active or uncertain consumer; HOLD")
         identity = str(uuid.uuid4())
+        decision = await _admit_launch(
+            session, store, actor, published, request, action="start", instance_id=identity, prepared=prepared
+        )
+        spec = {"request": request, "published": published, "approval_digest": approval_digest}
+        if decision is not None:
+            spec["migration_launch"] = {
+                "report_digest": published["migration"]["report_digest"],
+                "effective_verdict": decision.effective_risk,
+                "restart_policy": "no",
+            }
         row = PalimpsestNativeInstance(
             id=identity,
             project_id=project,
@@ -917,7 +1147,7 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
             image_id=published["id"],
             manifest_digest=published["manifest_digest"],
             run_id="native-" + uuid.uuid4().hex,
-            spec_json={"request": request, "published": published, "approval_digest": _digest(approval)},
+            spec_json=spec,
             status="creating",
             journal_json=None,
         )
@@ -930,8 +1160,88 @@ async def create(factory, store, settings, actor, conn, request, *, background=N
         session.expunge(row)
     if background is not None:
         _schedule(background, factory, settings, actor, profile, row)
-        return projection(row)
+        return projection(row, migration=published.get("migration"), composition=published.get("composition"))
     return await _run(factory, actor, conn, profile, row, settings)
+
+
+async def resume(factory, store, settings, actor, conn, identity, request, *, background=None):
+    from palimpsest_hub.services.base_migrations import prepare_launch
+    from palimpsest_hub.services.layer_compositions import prepare_launch as prepare_composition
+
+    request_id, fingerprint = request["request_id"], _digest(request)
+    async with factory() as session:
+        row = await _owned(session, identity, actor)
+        _scope(actor, conn, {"project_id": row.project_id, "user_id": row.created_by})
+        if await _resume_replay(session, row, request_id, fingerprint) is not None:
+            return await _projection_for_actor(factory, row, actor, resume_request_id=request_id)
+        if not _retained_candidate(row, _journal(row.journal_json).get("run") or {}):
+            raise HTTPException(409, "Native instance has no exact resumable retained state; HOLD")
+        session.expunge(row)
+    profile = _profile(settings, row.profile)
+    if _digest(profile) != row.profile_digest or _environment(profile) != row.environment_digest:
+        raise HTTPException(409, "Native operator profile or environment changed; HOLD")
+    launch = row.spec_json["request"]
+    published, approval_digest = await _admit_source(
+        factory, store, settings, actor, conn, profile, launch, resuming=True
+    )
+    if (
+        approval_digest != row.spec_json["approval_digest"]
+        or published != row.spec_json["published"]
+        or published["id"] != row.image_id
+        or published["manifest_digest"] != row.manifest_digest
+    ):
+        raise HTTPException(409, "Native retained publication or original grant changed; HOLD")
+    prepared = (
+        await prepare_launch(factory, store, actor, published),
+        await prepare_composition(factory, store, actor, published),
+    )
+    async with sql_mutex(factory, _ADMISSION_MUTEX) as session:
+        current = await _owned(session, identity, actor)
+        if await _resume_replay(session, current, request_id, fingerprint) is not None:
+            return await _projection_for_actor(factory, current, actor, resume_request_id=request_id)
+        if (
+            not _retained_candidate(current, _journal(current.journal_json).get("run") or {})
+            or current.spec_json != row.spec_json
+            or current.journal_json != row.journal_json
+            or current.profile_digest != row.profile_digest
+            or current.environment_digest != row.environment_digest
+            or current.server_id != row.server_id
+        ):
+            raise HTTPException(409, "Native retained state changed during resume admission; HOLD")
+        try:
+            await run_blocking(_verify_resume, profile, actor, conn, published, request, current, approval_digest)
+        except Exception:
+            raise HTTPException(409, "Native instance has no exact resumable retained provider state; HOLD") from None
+        await _admit_launch(
+            session, store, actor, published, request, action="resume", instance_id=identity, prepared=prepared
+        )
+        intent = PalimpsestNativeResumeRequest(
+            project_id=current.project_id,
+            request_id=request_id,
+            instance_id=identity,
+            request_digest=fingerprint,
+            approval_digest=approval_digest,
+        )
+        session.add(intent)
+        current.spec_json = {**current.spec_json, "resume_request_id": request_id}
+        current.status = "resuming"
+        current.error_code = None
+        current.updated_at = datetime.now(UTC)
+        await session.commit()
+        await session.refresh(current)
+        await session.refresh(intent)
+        session.expunge(current)
+        session.expunge(intent)
+    if background is not None:
+        _schedule(background, factory, settings, actor, profile, current, resume_intent=intent)
+        return projection(
+            current,
+            migration=published.get("migration"),
+            composition=published.get("composition"),
+            resume_request_id=request_id,
+        )
+    result = await _run(factory, actor, conn, profile, current, settings, resume_intent=intent)
+    return {**result, "resume_request_id": request_id}
 
 
 async def delete(factory, settings, actor, conn, identity, *, background=None):
@@ -944,14 +1254,14 @@ async def delete(factory, settings, actor, conn, identity, *, background=None):
     _scope(actor, conn, profile)
     if _environment(profile) != environment:
         raise HTTPException(409, "Native operator environment changed; HOLD")
-    async with sql_mutex(factory, "build-api:native-env:" + environment[7:]) as session:
+    async with sql_mutex(factory, _ADMISSION_MUTEX) as session:
         row = await _owned(session, identity, actor)
         await fresh_instance_controller(actor, conn, row)
         if row.profile_digest != _digest(profile):
             raise HTTPException(409, "Native operator profile changed; HOLD")
         if row.status == "deleted":
             return projection(row)
-        if row.status in {"creating", "deleting"}:
+        if row.status in {"creating", "deleting", "resuming"}:
             raise HTTPException(409, "Native operation outcome uncertain or in progress; HOLD")
         row.status = "deleting"
         row.updated_at = datetime.now(UTC)

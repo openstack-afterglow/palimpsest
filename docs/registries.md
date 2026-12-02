@@ -237,6 +237,13 @@ Native builds export `type=oci`, freeze verified archive bytes, and write owner-
 
 Native `push --input PATH` accepts a regular OCI-layout tar archive or layout directory instead of a build receipt. Use `--manifest sha256:...` to select a root when the index has several roots. Archive input preserves transport bytes; directory input creates a deterministic archive without rewriting OCI blobs. Push requires a tag and uses compare-and-set publication. Pull accepts a tag or digest, resolves a tag once, downloads the original archive and checks digest, size and the selected graph before publication to `--output PATH`. Its default destination is `state/package-artifacts/<sha256(canonical-reference)>.oci.tar`, and its receipt uses the immutable digest reference.
 
+Native tags name one current immutable root, not one version per architecture.
+To keep selecting an amd64 publication after a tag moves, pull by the root
+digest from its amd64 publication receipt and check that receipt's `platforms`.
+`run` on a retained native package reference cannot override its bound root
+with `--manifest`; use an explicit local archive path to intentionally select
+another root from a multi-root archive.
+
 Native transfers preserve the complete selected graph and reject `--all-tags` and `--platform`. Native builds permit multiple tags only for one exact namespace/package and reject `--load` and Docker cache exporters. `build --push` publishes through the native package API after export/cache refresh, not Buildx `type=registry`. Native pull never runs `docker load`; native `tag` is rejected. Docker inventory, inspect/history/save/load/remove and generic passthrough remain Docker operations, not native package inventory.
 
 The dependency-free client can verify raw and gzip OCI layers on its Python 3.11+ floor. Zstd OCI layer DiffID verification specifically requires Python 3.14's `compression.zstd`; older interpreters fail closed rather than skipping verification. The Hub's separate zstd dependency does not remove this client-side limitation.

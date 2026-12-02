@@ -35,3 +35,18 @@ class PalimpsestNativeInstance(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=lambda: datetime.now(UTC))
     updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=lambda: datetime.now(UTC))
+
+
+class PalimpsestNativeResumeRequest(Base):
+    """Immutable replay binding for a separately admitted retained resume."""
+
+    __tablename__ = "palimpsest_native_resume_requests"
+
+    project_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("palimpsest_native_instances.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    request_digest: Mapped[str] = mapped_column(String(71), nullable=False)
+    approval_digest: Mapped[str] = mapped_column(String(71), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=lambda: datetime.now(UTC))

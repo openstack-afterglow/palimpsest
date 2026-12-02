@@ -2,15 +2,15 @@
 
 The same tree always produces the same bytes and sha256: entries are sorted, timestamps and
 ownership are zeroed, and modes are reduced to 0644 (file) / 0755 (directory or executable).
-Symlinks are stored as links, never followed, and a link whose target leaves the context is
-refused. Special files (FIFOs, devices, sockets) are refused.
+Git fetch checks symlink containment after checkout. The tar writer stores contained
+relative symlinks as links, never follows them, and refuses escaping links or special files.
 
 Ignore rules come from `.dockerignore` lines. Supported: exact paths, `*`/`?` globs (matched
 with `fnmatch`, where `*` also crosses `/`, so it can ignore more than Docker would), and
 directory prefixes (ignoring `tmp` drops everything under `tmp/`). Rules that Docker interprets
 differently are refused rather than guessed and fail closed: negated rules (`!pattern`), `**`
 (Docker's `**/` matches zero or more directories, so `**/.env` also covers a root `.env`, which
-`fnmatch` cannot express), and any rule that climbs with `..`.
+`fnmatch` cannot express), backslash escapes, `[^` and `[!` bracket expressions, and rules with `..`.
 
 The rules come from the repository, so their cost is bounded: at most `MAX_IGNORE_RULES` rules of
 at most `MAX_NAME_BYTES` bytes, each compiled once and tried once per entry (an ignored directory
@@ -25,7 +25,7 @@ import hashlib
 import os
 import re
 import tarfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
@@ -70,6 +70,8 @@ def parse_ignore(lines: Sequence[str]) -> tuple[str, ...]:
             raise ContextError("negated ignore rules are not supported")
         if "**" in line:
             raise ContextError("'**' ignore rules are not supported; they could leave secrets in the context")
+        if "\\" in line or "[^" in line or "[!" in line:
+            raise ContextError("backslashes, '[^' and '[!' are not supported in ignore rules")
         line = line.removeprefix("./").strip("/")
         if not line or ".." in line.split("/"):
             raise ContextError("ignore rule must stay inside the context")
@@ -104,7 +106,9 @@ class _Rules:
         return any(match(rel) for match in self._matchers)
 
 
-def _walk(root: Path, rules: _Rules, rel_dir: str = "") -> Iterator[tuple[str, os.DirEntry]]:
+def _walk(
+    root: Path, rules: _Rules, exclude: Callable[[str], bool] | None, rel_dir: str = ""
+) -> Iterator[tuple[str, os.DirEntry]]:
     base = root / rel_dir if rel_dir else root
     with os.scandir(base) as scan:
         entries = sorted(scan, key=lambda entry: entry.name)
@@ -114,14 +118,14 @@ def _walk(root: Path, rules: _Rules, rel_dir: str = "") -> Iterator[tuple[str, o
             rel.encode("utf-8")
         except UnicodeEncodeError:
             raise ContextError("file name is not valid UTF-8") from None
-        if rules.ignored(rel):
+        if (exclude is not None and exclude(rel)) or rules.ignored(rel):
             continue
         # The worker's extract_context refuses these; refuse at staging so the job fails here.
         if "\\" in rel or len(rel.encode()) > MAX_NAME_BYTES:
             raise ContextError("file name cannot be extracted by the build worker")
         yield rel, entry
         if entry.is_dir(follow_symlinks=False):
-            yield from _walk(root, rules, rel)
+            yield from _walk(root, rules, exclude, rel)
 
 
 def _info(name: str, kind: bytes, mode: int) -> tarfile.TarInfo:
@@ -135,7 +139,12 @@ def _info(name: str, kind: bytes, mode: int) -> tarfile.TarInfo:
 
 
 def write_context_tar(
-    root: Path, out: BinaryIO, *, ignore_lines: Sequence[str] = (), max_entries: int | None = None
+    root: Path,
+    out: BinaryIO,
+    *,
+    ignore_lines: Sequence[str] = (),
+    max_entries: int | None = None,
+    exclude: Callable[[str], bool] | None = None,
 ) -> tuple[str, int]:
     """Write the context to `out` and return (sha256 hex of the emitted bytes, entry count).
 
@@ -148,7 +157,7 @@ def write_context_tar(
     hashing = _Hashing(out)
     count = 0
     with tarfile.open(fileobj=hashing, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-        for rel, entry in _walk(real_root, rules):
+        for rel, entry in _walk(real_root, rules, exclude):
             if max_entries is not None and count >= max_entries:
                 raise ContextTooLarge("build context has too many entries")
             path = Path(entry.path)
@@ -156,9 +165,20 @@ def write_context_tar(
                 target = os.readlink(path)
                 if os.path.isabs(target):
                     raise ContextError("symlink target must be relative")
-                resolved = (path.parent / target).resolve(strict=False)
+                try:
+                    try:
+                        resolved = (path.parent / target).resolve(strict=True)
+                    except FileNotFoundError:
+                        resolved = (path.parent / target).resolve(strict=False)
+                except (OSError, RuntimeError):
+                    raise ContextError("context symlink target cannot be resolved") from None
                 if not resolved.is_relative_to(real_root):
                     raise ContextError("symlink escapes the context")
+                if exclude is not None:
+                    relative_target = resolved.relative_to(real_root)
+                    for component in (relative_target, *relative_target.parents):
+                        if component.parts and (exclude(component.as_posix()) or rules.ignored(component.as_posix())):
+                            raise ContextError("context symlink resolves into an excluded input")
                 info = _info(rel, tarfile.SYMTYPE, 0o777)
                 info.linkname = target
                 tar.addfile(info)

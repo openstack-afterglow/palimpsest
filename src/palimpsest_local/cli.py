@@ -47,7 +47,7 @@ from .buildkit import (
     resolve_named_oci_contexts,
 )
 from .digest import digest_file, digest_hex, require_digest
-from .errors import ArtifactValidationError, PalimpsestError
+from .errors import ArtifactValidationError, HubError, PalimpsestError
 from .hub import (
     DEFAULT_HUB_URL,
     DISK_FORMAT_MEDIA_TYPES,
@@ -55,6 +55,7 @@ from .hub import (
     MEDIA_TYPE_LAYER_SQUASHFS,
     HubClient,
 )
+from .hub_volume_selectors import MAX_MOUNTS, NO_BACKUP, VOLUME_POLICY_VERSION, VolumeSelectorError, parse_selectors
 from .inventory import import_cloud_image
 from .oci_image import OCIImageRef
 from .oci_layout import ContentStore, extract_bundle_tar, verify_layout_dir
@@ -379,6 +380,13 @@ _CLOUD_CONSUMERS = frozenset(
         ("image", "push"),
         ("image", "git-build"),
         ("image", "git-job"),
+        ("image", "git-connect"),
+        ("image", "git-disconnect"),
+        ("image", "git-link"),
+        ("image", "git-resolve"),
+        ("image", "git-unlink"),
+        ("image", "migrate"),
+        ("image", "compose"),
         ("layer", "ls"),
         ("layer", "check"),
         ("layer", "pull"),
@@ -395,6 +403,8 @@ _CLOUD_CONSUMERS = frozenset(
         ("instance", "advance"),
         ("instance", "stop"),
         ("instance", "resume"),
+        ("instance", "native-create"),
+        ("instance", "native-resume"),
         ("instance", "renew"),
         ("instance", "connection"),
         ("instance", "rm"),
@@ -900,6 +910,13 @@ def _parse_run_volume(value: str) -> RunVolumeIntent:
         raise argparse.ArgumentTypeError(f"invalid --volume: {exc}") from exc
 
 
+def _validate_volume_assertions(intents, parser: argparse.ArgumentParser) -> None:
+    if len({intent.name for intent in intents}) != len(intents):
+        parser.error("--volume cannot repeat a volume name")
+    if len({intent.target for intent in intents}) != len(intents):
+        parser.error("--volume cannot repeat a guest target")
+
+
 def _parse_run_source_mount(value: str) -> HostDirectoryShare:
     parts = value.split(":")
     if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "ro"):
@@ -923,6 +940,40 @@ def _parse_volume_size(value: str) -> int:
         return _memory_mib(raw_size, "--size", minimum=16) * 1024 * 1024
     except PalimpsestError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _add_migration_admission_options(parser: argparse.ArgumentParser, *, require_report: bool = False) -> None:
+    parser.add_argument("--report-digest", required=require_report, help="exact reviewed migration report SHA-256")
+    parser.add_argument(
+        "--request-id",
+        help="UUID of the original request for exact transport replay; omit for a fresh operation",
+    )
+    parser.add_argument(
+        "--yes-i-understand-the-risk",
+        dest="acknowledge_compatibility_risk",
+        action="store_true",
+        help="acknowledge migration compatibility risk; verify that the result runs yourself",
+    )
+
+
+def _add_composition_inputs(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-id", required=True, help="published base image UUID")
+    parser.add_argument("--base-manifest-digest", required=True, help="exact published base manifest SHA-256")
+    parser.add_argument(
+        "--layer",
+        required=True,
+        action="append",
+        nargs=3,
+        metavar=("PUBLICATION_ID", "MANIFEST_DIGEST", "LAYER_DIGEST"),
+        help="pin a published layer by image UUID, manifest SHA-256 and payload SHA-256; repeat from bottom to top",
+    )
+
+
+def _add_native_composition_admission(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--composition-acknowledgement-digest",
+        help="exact reviewed composition acknowledgement SHA-256; supply explicitly for each risky start or resume",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -969,21 +1020,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hub boot images and local Docker image operations",
         description=(
             "ls/pull/push manage Hub cloud boot images; import/verify use local cloud-image files. "
+            "migrate checks and registers new combinations of published OCI-root images. "
+            "compose checks and creates new images from an explicitly ordered set of published layers. "
             "inspect/history/rm/save/load operate on Docker images. "
             "Use store ls for locally stored boot images/layers, or images for local Docker inventory."
         ),
     )
     image_commands = image.add_subparsers(dest="image_operation", required=True)
+    migration = image_commands.add_parser("migrate", help="check or register a published OCI-root base migration")
+    migration_commands = migration.add_subparsers(dest="migration_operation", required=True)
+    migration_check = migration_commands.add_parser(
+        "check", allow_abbrev=False, help="compare pinned published images and store the structure report"
+    )
+    for role, name in (("existing-image", "existing image"), ("old-base", "old base"), ("new-base", "new base")):
+        migration_check.add_argument(f"--{role}-id", required=True, help=f"published {name} UUID")
+        migration_check.add_argument(
+            f"--{role}-manifest-digest", required=True, help=f"exact published {name} manifest SHA-256"
+        )
+    migration_report = migration_commands.add_parser(
+        "report", allow_abbrev=False, help="read a saved structure report without registering an image"
+    )
+    migration_report.add_argument("report_id", help="Hub migration report UUID")
+    migration_register = migration_commands.add_parser(
+        "register",
+        allow_abbrev=False,
+        help="register from a reviewed report with the original runtime config; keep the original image",
+    )
+    migration_register.add_argument("report_id", help="Hub migration report UUID")
+    migration_register.add_argument("--name", required=True, help="name of the new published image")
+    migration_register.add_argument("--visibility", choices=("private", "internal", "public"), help="Hub audience")
+    _add_migration_admission_options(migration_register, require_report=True)
+    image_compose = image_commands.add_parser("compose", help="check or create an ordered published layer composition")
+    composition_commands = image_compose.add_subparsers(dest="composition_operation", required=True)
+    composition_check = composition_commands.add_parser(
+        "check", allow_abbrev=False, help="inspect pinned layers in order and show the report without publishing"
+    )
+    _add_composition_inputs(composition_check)
+    composition_create = composition_commands.add_parser(
+        "create", allow_abbrev=False, help="publish a new immutable composition from reviewed pins and report"
+    )
+    _add_composition_inputs(composition_create)
+    composition_create.add_argument("--name", required=True, help="name of the new published image")
+    composition_create.add_argument("--report-digest", required=True, help="exact reviewed composition report SHA-256")
+    composition_create.add_argument(
+        "--acknowledgement-digest",
+        help="explicitly acknowledge reviewed composition risks using the exact acknowledgement SHA-256",
+    )
+    composition_create.add_argument(
+        "--request-id",
+        help="UUID of the original request for exact transport replay; omit for a fresh operation",
+    )
     image_git_build = image_commands.add_parser(
         "git-build",
         help="submit a pinned Git checkout for a server-side Dockerfile build (Hub POST /git-builds)",
-        description="Build a Dockerfile from a pinned Git commit on the Hub. Only allow-listed hosts are used; "
-        "private-Git credentials are not supported yet.",
+        description="Build a Dockerfile from a pinned Git commit on the Hub. Linked GitHub repositories require "
+        "current access on both the Hub and GitHub.",
     )
     image_git_build.add_argument("--repo-url", required=True, help="https Git URL on an allow-listed host")
+    image_git_build.add_argument("--registered", action="store_true", help="use a project-linked GitHub repository")
     image_git_build.add_argument("--revision", required=True, help="full 40-character commit SHA")
-    image_git_build.add_argument("--dockerfile-path", default="Dockerfile", help="Dockerfile path in the checkout")
-    image_git_build.add_argument("--context-subdir", default=".", help="build context directory in the checkout")
+    image_git_build.add_argument("--dockerfile-path", help="Dockerfile path in checkout (default: Dockerfile)")
+    image_git_build.add_argument("--context-subdir", help="context directory in checkout (default: .)")
+    image_git_build.add_argument(
+        "--devcontainer", action="store_true", help="import devcontainer.json from the pinned commit"
+    )
+    image_git_build.add_argument(
+        "--devcontainer-path", help="select one supported config path; requires --devcontainer"
+    )
     image_git_build.add_argument("--request-id", required=True, help="UUID; retrying the same request replays its job")
     image_git_build.add_argument("--name", required=True, help="image name (lowercase, digits, . + -)")
     image_git_build.add_argument("--os-family", required=True, help="operating-system family declared for the image")
@@ -995,6 +1098,19 @@ def build_parser() -> argparse.ArgumentParser:
         "git-job", help="show a Hub image job, including the commit a Git build used"
     )
     image_git_job.add_argument("job_id", help="Hub image job id")
+    git_connect = image_commands.add_parser("git-connect", help="start or poll a GitHub App device authorization")
+    git_connect.add_argument("--request-id", type=uuid.UUID, help="poll this device authorization after approving it")
+    image_commands.add_parser("git-disconnect", help="forget your Hub-stored GitHub credential")
+    for operation, help_text in (
+        ("git-link", "link a GitHub repository you own to this Hub project"),
+        ("git-resolve", "check access to a linked GitHub repository and show its native clone URL"),
+    ):
+        command = image_commands.add_parser(operation, help=help_text)
+        command.add_argument("repo_url", help="canonical HTTPS GitHub repository URL without .git")
+    git_unlink = image_commands.add_parser(
+        "git-unlink", help="remove a GitHub link you created without deleting source"
+    )
+    git_unlink.add_argument("link_id", type=uuid.UUID, help="GitHub repository link ID")
     image_ls = image_commands.add_parser(
         "ls",
         help="list boot images available from Hub (not local inventory)",
@@ -1179,10 +1295,43 @@ def build_parser() -> argparse.ArgumentParser:
             "Hub API instance lifecycle. create reserves the boot volume; advance submits the one explicit "
             "provider effect bound to that volume (create-server or delete-volume); stop and rm act on the "
             "instance's server and are never retried automatically. rm is the only command that deletes an "
-            "instance and its guest-private upper layer. Requires PALIMPSEST_TOKEN or --cloud."
+            "instance and its guest-private upper layer. Requires PALIMPSEST_TOKEN or --cloud. "
+            "Operator-authorized native-create and native-resume use a separate native route."
         ),
     )
     instance_commands = instance.add_subparsers(dest="instance_operation", required=True)
+    native_create = instance_commands.add_parser(
+        "native-create", allow_abbrev=False, help="launch a finite workload through an operator-approved native profile"
+    )
+    native_create.add_argument("--name", required=True, help="native instance name")
+    native_create.add_argument("--image-id", required=True, help="published Hub image UUID")
+    native_create.add_argument("--profile", required=True, help="exact operator-approved native profile")
+    native_create.add_argument("--phase", choices=("cpu", "gpu"), help="native execution phase (Hub default: cpu)")
+    native_create.add_argument("--timeout", type=int, required=True, help="workload timeout in seconds (1-3600)")
+    native_create.add_argument("--command-json", required=True, help="JSON array of strings: native workload argv")
+    native_create.add_argument(
+        "--keep", action=argparse.BooleanOptionalAction, help="retain the instance if operator-approved (Hub default)"
+    )
+    native_create.add_argument(
+        "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
+    )
+    _add_migration_admission_options(native_create)
+    _add_native_composition_admission(native_create)
+    native_resume = instance_commands.add_parser(
+        "native-resume",
+        allow_abbrev=False,
+        help="resume an operator-suspended native instance under its original grant",
+        description=(
+            "Resume only an exact retained native VM that an operator has suspended in Nova. "
+            "The original operator grant and workload deadline must still be valid. This does not start a shut-off VM."
+        ),
+    )
+    native_resume.add_argument("instance_id", help="Hub native instance UUID")
+    native_resume.add_argument(
+        "--restart-policy", choices=("no", "unless-stopped"), help="operator-native execution supports only no"
+    )
+    _add_migration_admission_options(native_resume)
+    _add_native_composition_admission(native_resume)
     instance_ls = instance_commands.add_parser("ls", help="list Hub instances in the caller's project")
     instance_ls.add_argument("--limit", type=int, default=50, help="maximum results (1-100; default: 50)")
     instance_status = instance_commands.add_parser("status", help="show one Hub instance (point-in-time state)")
@@ -1214,6 +1363,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--layer-digest", action="append", default=[], help="SHA-256 layer digest, in order (repeatable)"
     )
     instance_create.add_argument("--image-job-id", help="Hub image job id whose result selects the layer stack")
+    instance_create.add_argument(
+        "--volumes-json", metavar="JSON", help=f"exact managed mount selectors by volume_id or create. {NO_BACKUP}"
+    )
+    instance_create.add_argument(
+        "--volume",
+        dest="volume_intents",
+        metavar="NAME:/guest/path[:ro]",
+        action="append",
+        type=_parse_run_volume,
+        default=[],
+        help="assert each sealed managed job mount with --volumes-json (repeatable); does not select or attach storage",
+    )
     instance_create.add_argument("--source-instance-id", help="retained instance whose exact layer stack is reused")
     instance_create.add_argument(
         "--security-group-id", action="append", default=[], help="Neutron security group id (repeatable)"
@@ -1879,12 +2040,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             parser.error("--memory must be between 256 and 1048576")
         if not 1 <= args.vcpus <= 256:
             parser.error("--vcpus must be between 1 and 256")
-        names = [intent.name for intent in args.volume_intents]
-        targets = [intent.target for intent in args.volume_intents]
-        if len(names) != len(set(names)):
-            parser.error("--volume cannot repeat a volume name")
-        if len(targets) != len(set(targets)):
-            parser.error("--volume cannot repeat a guest target")
+        _validate_volume_assertions(args.volume_intents, parser)
+    if args.operation == "instance" and args.instance_operation == "create":
+        _validate_volume_assertions(args.volume_intents, parser)
     if args.operation == "volume":
         _validate_name(args.name, "volume name")
     if args.operation == "web":
@@ -2805,6 +2963,198 @@ def _json_argv(value: str, flag: str) -> list[str]:
     return parsed
 
 
+def _migration_admission_request(args: argparse.Namespace) -> dict[str, object]:
+    request: dict[str, object] = {
+        "request_id": str(uuid.uuid4()) if args.request_id is None else _uuid_arg(args.request_id, "--request-id"),
+    }
+    if args.report_digest is not None:
+        request["report_digest"] = require_digest(args.report_digest)
+    if args.acknowledge_compatibility_risk:
+        request["acknowledge_compatibility_risk"] = True
+    return request
+
+
+def _print_migration_result(
+    details: dict, *, comparison_verdict: str, effective_verdict: str, package_state_conflicts: int
+) -> None:
+    print(details["statement"], file=sys.stderr)
+    print(f"Comparison verdict: {comparison_verdict}; effective risk verdict: {effective_verdict}", file=sys.stderr)
+    if details["inherited_risks"]:
+        print("Inherited migration risk is included in the effective verdict; see JSON for bindings.", file=sys.stderr)
+    old_os, new_os = details["old_base_os"], details["new_base_os"]
+    transition = "changed" if details["os_release_changed"] else "unchanged"
+    print(
+        f"Base OS release {transition}: {old_os['family']} {old_os['version']} to {new_os['family']} {new_os['version']}",
+        file=sys.stderr,
+    )
+    if details["coverage"]:
+        print("Inspection coverage has gaps; see JSON for excluded or incomplete layers.", file=sys.stderr)
+    if details["findings_truncated"]:
+        print("Findings are truncated; counts include findings before truncation.", file=sys.stderr)
+    print(f"Observed package-state conflicts: {package_state_conflicts}", file=sys.stderr)
+    if comparison_verdict == "incomplete":
+        print("Incomplete comparison: the observed count may omit package-state conflicts.", file=sys.stderr)
+    print(
+        "A clean verdict is not a compatibility guarantee. You must verify that the migrated image runs.",
+        file=sys.stderr,
+    )
+
+
+def _print_registered_migration(migration: dict) -> None:
+    _print_migration_result(
+        migration,
+        comparison_verdict=migration["comparison_verdict"],
+        effective_verdict=migration["verdict"],
+        package_state_conflicts=migration["package_state_conflict"],
+    )
+    original_id = migration["original_image_id"]
+    print(f"Original publication: {original_id} ({migration['original_image_manifest_digest']})", file=sys.stderr)
+    print(f"Read the report: plm image migrate report {migration['report_id']}", file=sys.stderr)
+    print(
+        f"Reuse the original under its existing access and launch rules: plm published pull {original_id}; "
+        f"for operator-authorized launch, use plm instance native-create --image-id {original_id} "
+        "with its required options.",
+        file=sys.stderr,
+    )
+
+
+def _emit_migration_response(result: dict, operation: str) -> int:
+    if not isinstance(result, dict):
+        raise HubError("Hub returned a malformed migration response")
+    try:
+        if operation in ("check", "report"):
+            report = result["report"]
+            _print_migration_result(
+                report,
+                comparison_verdict=report["verdict"],
+                effective_verdict=report["effective_risk_verdict"],
+                package_state_conflicts=report["counts"]["package_state_conflict"],
+            )
+        elif operation == "register" or result.get("migration") is not None:
+            if operation == "register":
+                print(f"New publication: {result['id']} ({result['manifest_digest']})", file=sys.stderr)
+            _print_registered_migration(result["migration"])
+    except (KeyError, TypeError):
+        raise HubError("Hub migration response omitted required evidence") from None
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _dispatch_image_migration(args: argparse.Namespace) -> int:
+    op = args.migration_operation
+    if op == "check":
+        request: dict[str, object] = {
+            "existing_image_id": _uuid_arg(args.existing_image_id, "--existing-image-id"),
+            "existing_image_manifest_digest": require_digest(args.existing_image_manifest_digest),
+            "old_base_id": _uuid_arg(args.old_base_id, "--old-base-id"),
+            "old_base_manifest_digest": require_digest(args.old_base_manifest_digest),
+            "new_base_id": _uuid_arg(args.new_base_id, "--new-base-id"),
+            "new_base_manifest_digest": require_digest(args.new_base_manifest_digest),
+        }
+        result = hub_client(args.url, args.hub_cloud).check_base_migration(request)
+    else:
+        report_id = _uuid_arg(args.report_id, "report_id")
+        if op == "register":
+            request = _migration_admission_request(args)
+            request["name"] = args.name
+            if args.visibility is not None:
+                request["visibility"] = args.visibility
+            client = hub_client(args.url, args.hub_cloud)
+            print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+            result = client.register_base_migration(report_id, request)
+        else:
+            result = hub_client(args.url, args.hub_cloud).get_base_migration_report(report_id)
+    return _emit_migration_response(result, op)
+
+
+def _dispatch_image_composition(args: argparse.Namespace) -> int:
+    request: dict[str, object] = {
+        "base": {
+            "id": _uuid_arg(args.base_id, "--base-id"),
+            "digest": require_digest(args.base_manifest_digest),
+        },
+        "layers": [
+            {
+                "id": _uuid_arg(publication_id, "--layer PUBLICATION_ID"),
+                "digest": require_digest(manifest_digest),
+                "layer_digest": require_digest(layer_digest),
+            }
+            for publication_id, manifest_digest, layer_digest in args.layer
+        ],
+    }
+    creating = args.composition_operation == "create"
+    if creating:
+        request.update(
+            request_id=str(uuid.uuid4()) if args.request_id is None else _uuid_arg(args.request_id, "--request-id"),
+            name=args.name,
+            report_digest=require_digest(args.report_digest),
+        )
+        if args.acknowledgement_digest is not None:
+            request["acknowledgement_digest"] = require_digest(args.acknowledgement_digest)
+    client = hub_client(args.url, args.hub_cloud)
+    if creating:
+        print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+        result = client.create_layer_composition(request)
+        # A successful Hub write must remain visible even if its summary cannot be rendered.
+        print(json.dumps(result, indent=2))
+    else:
+        result = client.check_layer_composition(request)
+    try:
+        summary = result["composition"] if creating else result
+        verdict = summary["verdict"] if creating else summary["report"]["verdict"]
+        report_digest = summary["report_digest"]
+        acknowledgement_digest = summary["acknowledgement_digest"]
+        if creating:
+            print(f"New publication: {result['id']} ({result['manifest_digest']})", file=sys.stderr)
+    except (KeyError, TypeError):
+        if creating:
+            print("warning: Hub composition response omitted required evidence", file=sys.stderr)
+            return 0
+        raise HubError("Hub composition response omitted required evidence") from None
+    print(f"Composition verdict: {verdict}", file=sys.stderr)
+    print(f"Report digest: {report_digest}", file=sys.stderr)
+    if acknowledgement_digest is not None:
+        print(f"Acknowledgement digest: {acknowledgement_digest}", file=sys.stderr)
+    print("A composition report does not verify ABI, kernel/device, or runtime compatibility.", file=sys.stderr)
+    if not creating:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+def _dispatch_native_instance(args: argparse.Namespace) -> int:
+    request = _migration_admission_request(args)
+    if args.composition_acknowledgement_digest is not None:
+        request["composition_acknowledgement_digest"] = require_digest(args.composition_acknowledgement_digest)
+    instance_id = None if args.instance_operation == "native-create" else _uuid_arg(args.instance_id, "instance_id")
+    if instance_id is None:
+        command = _json_argv(args.command_json, "--command-json")
+        if not command or not command[0]:
+            raise PalimpsestError("--command-json must include a nonempty executable")
+        if not 1 <= args.timeout <= 3600:
+            raise PalimpsestError("--timeout must be between 1 and 3600 seconds")
+        request.update(
+            name=args.name,
+            image_id=_uuid_arg(args.image_id, "--image-id"),
+            profile=args.profile,
+            timeout=args.timeout,
+            command=command,
+        )
+        for field in ("keep", "phase"):
+            value = getattr(args, field)
+            if value is not None:
+                request[field] = value
+    if args.restart_policy is not None:
+        request["restart_policy"] = args.restart_policy
+    client = hub_client(args.url, args.hub_cloud)
+    print(f"Request ID: {request['request_id']}", file=sys.stderr, flush=True)
+    result = (
+        client.create_native_instance(request)
+        if instance_id is None
+        else client.resume_native_instance(instance_id, request)
+    )
+    return _emit_migration_response(result, args.instance_operation)
+
+
 def _instance_create_request(args: argparse.Namespace) -> dict:
     request: dict = {
         "request_id": _uuid_arg(args.request_id, "--request-id"),
@@ -2837,11 +3187,44 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
         request["readiness_argv"] = _json_argv(args.readiness_json, "--readiness-json")
     if args.restart == "unless-stopped" and args.readiness_json is None:
         raise PalimpsestError("--restart unless-stopped requires --readiness-json")
+    if args.volume_intents and args.volumes_json is None:
+        raise PalimpsestError("--volume requires --volumes-json")
+    if args.volumes_json is not None:
+        if not request.get("image_job_id") or request.get("lifecycle") != "dev":
+            raise PalimpsestError("--volumes-json requires --image-job-id and --lifecycle dev")
+        try:
+            selectors = parse_selectors(args.volumes_json)
+        except VolumeSelectorError as exc:
+            raise PalimpsestError(str(exc)) from None
+        if args.volume_intents and (
+            len(args.volume_intents) > MAX_MOUNTS or selectors.keys() != {item.name for item in args.volume_intents}
+        ):
+            raise PalimpsestError("--volume assertions must match the --volumes-json aliases exactly")
+        request["volumes"] = selectors
     return request
+
+
+def _assert_job_mounts(job: dict, intents: list[RunVolumeIntent]) -> None:
+    profile = job.get("devcontainer") or {}
+    if profile.get("version") == VOLUME_POLICY_VERSION and "mounts" not in profile:
+        raise PalimpsestError("Sealed mounts summary unavailable; the linked source may not be visible")
+    mounts = profile.get("mounts")
+    if not isinstance(mounts, list) or len(mounts) != len(intents):
+        raise PalimpsestError("--volume assertions must match the sealed managed job mounts exactly")
+    try:
+        actual = {
+            (mount["source"], mount["target"], mount["readonly"]) for mount in mounts if type(mount["readonly"]) is bool
+        }
+    except (KeyError, TypeError):
+        actual = set()
+    if actual != {(item.name, item.target, item.read_only) for item in intents}:
+        raise PalimpsestError("--volume assertions must match the sealed managed job mounts exactly")
 
 
 def _dispatch_instance(args: argparse.Namespace) -> int:
     op = args.instance_operation
+    if op in {"native-create", "native-resume"}:
+        return _dispatch_native_instance(args)
     # Validate every local argument before any credential lookup or Hub call.
     request = _instance_create_request(args) if op == "create" else None
     advance_ids = (
@@ -2858,6 +3241,10 @@ def _dispatch_instance(args: argparse.Namespace) -> int:
     elif op == "status":
         result = client.get_instance(instance_id)
     elif op == "create":
+        if "volumes" in request:
+            print(NO_BACKUP, file=sys.stderr)
+            if args.volume_intents:
+                _assert_job_mounts(client.get_image_job(request["image_job_id"]), args.volume_intents)
         result = client.create_instance(request, restart=args.restart)
     elif op == "advance":
         request_id, boot_volume_id = advance_ids
@@ -2882,6 +3269,10 @@ def dispatch_args(args: argparse.Namespace) -> int:
     op = args.operation
     if op == "instance":
         return _dispatch_instance(args)
+    if op == "image" and args.image_operation == "migrate":
+        return _dispatch_image_migration(args)
+    if op == "image" and args.image_operation == "compose":
+        return _dispatch_image_composition(args)
     if op == "admin":
         return _dispatch_image_quota(args)
     if op == "published" and args.published_operation == "quota":
@@ -3446,19 +3837,47 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 {
                     "repo_url": args.repo_url,
                     "revision": args.revision,
-                    "dockerfile_path": args.dockerfile_path,
-                    "context_subdir": args.context_subdir,
+                    **(
+                        {"dockerfile_path": args.dockerfile_path if args.dockerfile_path is not None else "Dockerfile"}
+                        if args.dockerfile_path is not None or not args.devcontainer
+                        else {}
+                    ),
+                    **(
+                        {"context_subdir": args.context_subdir if args.context_subdir is not None else "."}
+                        if args.context_subdir is not None or not args.devcontainer
+                        else {}
+                    ),
+                    **({"source_mode": "devcontainer"} if args.devcontainer else {}),
+                    **({"devcontainer_path": args.devcontainer_path} if args.devcontainer_path is not None else {}),
                     "request_id": request_id,
                     "name": args.name,
                     "os_family": args.os_family,
                     "os_version": args.os_version,
                     "visibility": args.visibility,
+                    **({"registered": True} if args.registered else {}),
                 }
             )
             print(json.dumps(job, indent=2))
+            if job.get("status") == "error" and job.get("devcontainer") is not None:
+                return 1
         elif img_op == "git-job":
             client = hub_client(args.url, args.hub_cloud)
-            print(json.dumps(client.get_image_job(args.job_id), indent=2))
+            job = client.get_image_job(args.job_id)
+            print(json.dumps(job, indent=2))
+            if job.get("status") == "error" and job.get("devcontainer") is not None:
+                return 1
+        elif img_op == "git-connect":
+            client = hub_client(args.url, args.hub_cloud)
+            request_id = str(args.request_id) if args.request_id is not None else None
+            print(json.dumps(client.github_device_authorization(request_id), indent=2))
+        elif img_op == "git-disconnect":
+            hub_client(args.url, args.hub_cloud).forget_github_credential()
+        elif img_op in {"git-link", "git-resolve"}:
+            client = hub_client(args.url, args.hub_cloud)
+            handler = client.link_github_repository if img_op == "git-link" else client.resolve_github_repository
+            print(json.dumps(handler(args.repo_url), indent=2))
+        elif img_op == "git-unlink":
+            hub_client(args.url, args.hub_cloud).unlink_github_repository(str(args.link_id))
         elif img_op == "pull":
             norm_digest = require_digest(args.digest)
             client = hub_client(args.url, args.hub_cloud)
@@ -4027,11 +4446,19 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 raise PalimpsestError(
                     "OCI-root run networking accepts --network nat, --network host-only, or --network none"
                 )
-            manifest_to_use = getattr(args, "manifest", None) or resolved_source.manifest_digest
+            explicit_manifest = getattr(args, "manifest", None)
+            manifest_to_use = (
+                require_digest(explicit_manifest) if explicit_manifest else resolved_source.manifest_digest
+            )
+            if (
+                resolved_source.source_type == "package-reference"
+                and manifest_to_use != resolved_source.manifest_digest
+            ):
+                raise PalimpsestError("--manifest cannot override the root of a native package reference")
             request = resolve_local_oci_run_request(
                 source,
                 name=args.name,
-                manifest_digest=require_digest(manifest_to_use) if manifest_to_use is not None else None,
+                manifest_digest=manifest_to_use,
                 user_override=OCIUserSpec.from_override_value(args.user) if args.user is not None else None,
                 command_override=getattr(args, "command_override", None),
                 detached=args.detach,

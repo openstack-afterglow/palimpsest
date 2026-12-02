@@ -17,10 +17,30 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 # Keep the complete destination metadata available to offline migration callers.
-from palimpsest_hub import image_key_models, image_models, instance_models, native_models  # noqa: F401
+from palimpsest_hub import git_models, image_key_models, image_models, instance_models, native_models  # noqa: F401
 from palimpsest_hub.config import validate_keystone_id
+from palimpsest_hub.devcontainer_volume_models import (
+    ATTACHMENT_TABLE,
+    EFFECT_TABLE,
+    LAUNCH_TABLE,
+    QUOTA_TABLE,
+    VOLUME_TABLE,
+    VOLUME_TABLES,
+)
 from palimpsest_hub.image_key_models import IMAGE_ACTIONS, MAX_EXPIRY_DAYS
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY
+from palimpsest_hub.migration_models import (
+    ATTEMPT_TABLE,
+    AUDIT_TABLE,
+    CHECK_TABLE,
+    COMPOSITION_AUDIT_TABLE,
+    COMPOSITION_RECORD_TABLE,
+    COMPOSITION_TABLES,
+    MIGRATION_TABLES,
+    ORIGIN_TABLE,
+    RECORD_TABLE,
+)
+from palimpsest_hub.models import Base
 from palimpsest_hub.services.image_quota import LIMIT_FIELDS, MAX_BIGINT, SUBJECT_KINDS, TIERS, VISIBILITIES, scope_of
 from palimpsest_hub.services.published_images import normalize_source_closure
 
@@ -33,6 +53,8 @@ _TABLES = (
     "palimpsest_hub_builds",
     "palimpsest_worker_claims",
     "palimpsest_hub_build_contexts",
+    "palimpsest_hub_git_links",
+    "palimpsest_hub_git_contexts",
     "palimpsest_hub_image_jobs",
     "palimpsest_hub_publication_payloads",
     "palimpsest_hub_layer_nodes",
@@ -42,9 +64,18 @@ _TABLES = (
     "palimpsest_hub_image_quota_policies",
     "palimpsest_hub_image_quota_tiers",
     "palimpsest_hub_image_quota_overrides",
+    ORIGIN_TABLE,
+    CHECK_TABLE,
+    ATTEMPT_TABLE,
+    RECORD_TABLE,
+    AUDIT_TABLE,
+    COMPOSITION_RECORD_TABLE,
+    COMPOSITION_AUDIT_TABLE,
     "palimpsest_native_instances",
+    "palimpsest_native_resume_requests",
     "palimpsest_hub_instances",
     "palimpsest_hub_instance_lifecycle",
+    *VOLUME_TABLES,
     "palimpsest_runtime_blob_references",
     "palimpsest_package_namespaces",
     "palimpsest_packages",
@@ -344,6 +375,86 @@ def _validate_image_key_rows(rows: list[dict]) -> None:
         raise MigrationError(f"source {_IMAGE_KEYS} row is invalid; correct it in the source before migrating")
 
 
+def _validate_volume_bindings(planned: list[tuple[Table, list[dict]]]) -> None:
+    """Check all exact account bindings even when the source did not enforce foreign keys."""
+    data = {table.name: rows for table, rows in planned}
+    if not any(data.get(name) for name in VOLUME_TABLES):
+        return
+    instances = {row["id"]: row for row in data.get("palimpsest_hub_instances", ())}
+    launches = {row["id"]: row for row in data.get(LAUNCH_TABLE, ())}
+    volumes = {row["id"]: row for row in data.get(VOLUME_TABLE, ())}
+    attachments = {(row["instance_id"], row["volume_id"]): row for row in data.get(ATTACHMENT_TABLE, ())}
+
+    def owned(row, target):
+        if (
+            target is None
+            or row["project_id"] != target["project_id"]
+            or row["owner_user_id"] != target.get("owner_user_id", target.get("created_by"))
+        ):
+            raise MigrationError("source managed volume ledger has an inconsistent exact owner binding")
+        return target
+
+    for row in volumes.values():
+        if row["launch_id"] is not None:
+            owned(row, launches.get(row["launch_id"]))
+    for row in attachments.values():
+        instance = owned(row, instances.get(row["instance_id"]))
+        launch = owned(row, launches.get(row["launch_id"]))
+        volume = owned(row, volumes.get(row["volume_id"]))
+        spec = instance["spec_json"]
+        if isinstance(spec, str):
+            try:
+                spec = json.loads(spec)
+            except ValueError:
+                raise MigrationError("source managed volume instance has invalid spec JSON") from None
+        if (
+            instance["request_id"] != launch["request_id"]
+            or instance["request_digest"] != launch["instance_request_digest"]
+            or not isinstance(spec, dict)
+            or spec.get("image_job_id") != launch["job_id"]
+        ):
+            raise MigrationError("source managed volume attachment does not bind the exact instance request")
+        mounts = launch["mounts"]
+        ordinal = row["ordinal"]
+        if not isinstance(mounts, list) or type(ordinal) is not int or not 0 <= ordinal < len(mounts):
+            raise MigrationError("source managed volume attachment does not bind the sealed mount slot")
+        mount = mounts[ordinal]
+        if (
+            not isinstance(mount, dict)
+            or mount.get("source") != row["alias"]
+            or mount.get("target") != row["target"]
+            or type(mount.get("readonly")) is not bool
+            or row["mode"] != ("ro" if mount["readonly"] else "rw")
+        ):
+            raise MigrationError("source managed volume attachment does not bind the sealed mount slot")
+        selectors = launch["selectors"]
+        selector = selectors.get(row["alias"]) if isinstance(selectors, dict) else None
+        if not isinstance(selector, dict):
+            raise MigrationError("source managed volume attachment has no sealed selector")
+        if selector.keys() == {"create"}:
+            if (
+                volume["origin"] != "hub-created"
+                or volume["launch_id"] != launch["id"]
+                or volume["create_alias"] != row["alias"]
+            ):
+                raise MigrationError("source managed volume attachment does not bind the sealed creation slot")
+        else:
+            selected = volume["provider_id"] if volume["backend"] == "cinder" else volume["id"]
+            if selector.keys() != {"volume_id"} or selected is None or selected != selector["volume_id"]:
+                raise MigrationError("source managed volume attachment does not bind the sealed existing volume")
+    for row in data.get(QUOTA_TABLE, ()):
+        volume = owned(row, volumes.get(row["volume_id"]))
+        if volume["origin"] != "hub-created" or (row["backend"], row["size_gib"]) != (
+            volume["backend"],
+            volume["size_gib"],
+        ):
+            raise MigrationError("source managed volume quota does not bind the exact creation")
+    for row in data.get(EFFECT_TABLE, ()):
+        owned(row, volumes.get(row["volume_id"]))
+        if row["instance_id"] is not None:
+            owned(row, attachments.get((row["instance_id"], row["volume_id"])))
+
+
 async def migrate(
     source_url: str,
     destination_url: str,
@@ -373,6 +484,9 @@ async def migrate(
     try:
         async with source_engine.connect() as source, destination_engine.begin() as destination:
             source_names = set(await source.run_sync(lambda connection: inspect(connection).get_table_names()))
+            present_volumes = source_names.intersection(VOLUME_TABLES)
+            if present_volumes and present_volumes != set(VOLUME_TABLES):
+                raise MigrationError("source managed volume schema is incomplete")
             native_names = {name for name in _TABLES if name.startswith(("palimpsest_package_", "palimpsest_packages"))}
             present_native = source_names & native_names
             if present_native and present_native != native_names:
@@ -380,6 +494,14 @@ async def migrate(
             present_quota = source_names & _QUOTA_TABLES
             if present_quota and present_quota != _QUOTA_TABLES:
                 raise MigrationError("source image quota schema is incomplete")
+            present_migrations = source_names & MIGRATION_TABLES
+            if present_migrations and present_migrations != MIGRATION_TABLES:
+                raise MigrationError("source base-migration schema is incomplete")
+            present_compositions = source_names & COMPOSITION_TABLES
+            if present_compositions and present_compositions != COMPOSITION_TABLES:
+                raise MigrationError("source composition schema is incomplete")
+            if present_compositions and present_migrations != MIGRATION_TABLES:
+                raise MigrationError("source composition origin schema is incomplete")
             published: dict[str, dict] = {}
             for table_name in _TABLES:
                 destination_table = await _reflect(destination, table_name)
@@ -389,27 +511,48 @@ async def migrate(
                 try:
                     source_table = await _reflect(source, table_name)
                 except NoSuchTableError:
-                    if table_name not in {
-                        "palimpsest_hub_layer_access",
-                        "palimpsest_hub_builds",
-                        "palimpsest_worker_claims",
-                        "palimpsest_image_export_delegations",
-                        "palimpsest_hub_build_contexts",
-                        "palimpsest_hub_image_jobs",
-                        "palimpsest_hub_publication_payloads",
-                        "palimpsest_hub_layer_nodes",
-                        "palimpsest_hub_published_images",
-                        "palimpsest_hub_image_memberships",
-                        "palimpsest_native_instances",
-                        "palimpsest_hub_instances",
-                        "palimpsest_hub_instance_lifecycle",
-                        "palimpsest_runtime_blob_references",
-                        _IMAGE_KEYS,
-                        _SOURCE_BLOBS,
-                    } and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX)):
+                    if table_name == ORIGIN_TABLE:
+                        legacy = [
+                            {"image_id": identity, "manifest_digest": row["manifest_digest"], "kind": "legacy"}
+                            for identity, row in published.items()
+                        ]
+                        copied[table_name] = len(legacy)
+                        planned.append((destination_table, legacy))
+                        continue
+                    if (
+                        table_name
+                        not in {
+                            "palimpsest_hub_layer_access",
+                            "palimpsest_hub_builds",
+                            "palimpsest_worker_claims",
+                            "palimpsest_image_export_delegations",
+                            "palimpsest_hub_build_contexts",
+                            "palimpsest_hub_git_links",
+                            "palimpsest_hub_git_contexts",
+                            "palimpsest_hub_image_jobs",
+                            "palimpsest_hub_publication_payloads",
+                            "palimpsest_hub_layer_nodes",
+                            "palimpsest_hub_published_images",
+                            "palimpsest_hub_image_memberships",
+                            "palimpsest_native_instances",
+                            "palimpsest_native_resume_requests",
+                            "palimpsest_hub_instances",
+                            "palimpsest_hub_instance_lifecycle",
+                            "palimpsest_runtime_blob_references",
+                            _IMAGE_KEYS,
+                            _SOURCE_BLOBS,
+                        }
+                        and table_name not in MIGRATION_TABLES
+                        and table_name not in COMPOSITION_TABLES
+                        and table_name not in VOLUME_TABLES
+                        and not table_name.startswith(("palimpsest_package_", "palimpsest_packages", _QUOTA_PREFIX))
+                    ):
                         raise
                     copied[table_name] = 0
                     continue
+                # Declarative types preserve exact identities and JSON across SQLite/MariaDB.
+                if table_name in VOLUME_TABLES:
+                    source_table = destination_table = Base.metadata.tables[table_name]
                 rows = [dict(row) for row in (await source.execute(select(source_table))).mappings()]
                 rows = _reviewed_image_rows(source_table, rows, mapping, used)
                 if table_name == "palimpsest_hub_image_memberships" and not isinstance(
@@ -427,6 +570,19 @@ async def migrate(
                     _validate_quota_rows(table_name, rows, source_table)
                 if table_name == "palimpsest_hub_published_images":
                     published = {row["id"]: row for row in rows}
+                if table_name == ORIGIN_TABLE and {row["image_id"]: row["manifest_digest"] for row in rows} != {
+                    identity: row["manifest_digest"] for identity, row in published.items()
+                }:
+                    raise MigrationError("source image origin classifications are incomplete or inconsistent")
+                if table_name in {CHECK_TABLE, RECORD_TABLE}:
+                    for row in rows:
+                        for field in ("seal", "slots") if table_name == RECORD_TABLE else ("seal",):
+                            if isinstance(row[field], str) and isinstance(destination_table.c[field].type, JSON):
+                                row[field] = json.loads(row[field])
+                            elif not isinstance(row[field], str) and not isinstance(
+                                destination_table.c[field].type, JSON
+                            ):
+                                row[field] = json.dumps(row[field])
                 if table_name == _SOURCE_BLOBS:
                     _validate_source_blob_rows(rows, published)
                 if table_name == _OVERRIDES:
@@ -441,6 +597,7 @@ async def migrate(
                 planned.append((destination_table, rows))
             if len(used) != len(mapping):
                 raise MigrationError("reviewed mapping contains unused or unknown-table records")
+            _validate_volume_bindings(planned)
             for destination_table, rows in planned:
                 if rows and not dry_run:
                     await destination.execute(destination_table.insert(), rows)

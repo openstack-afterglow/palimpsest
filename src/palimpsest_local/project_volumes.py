@@ -32,9 +32,9 @@ from .oci_guest_filesystems import (
     verify_ext4_superblock,
 )
 from .state import StatePaths
+from .volume_names import valid_volume_name
 from .web_job_client import defer_web_cancellation, run_preparation_tool
 
-_LOGICAL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _LIMA_BACKEND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _LIMA_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b")
 _MIB = 1024 * 1024
@@ -127,7 +127,7 @@ def _run_required(runner: CommandRunner, argv: list[str], action: str) -> subpro
 
 
 def _validate_name(value: str, field: str) -> str:
-    if not isinstance(value, str) or _LOGICAL_NAME_RE.fullmatch(value) is None:
+    if not valid_volume_name(value):
         raise StateError(f"invalid {field}; expected ^[a-z0-9][a-z0-9_.-]{{0,62}}$")
     return value
 

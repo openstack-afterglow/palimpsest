@@ -684,6 +684,10 @@ def _hash(path: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+class DevcontainerImageMetadata(ValueError):
+    """Verified final image carries devcontainer.metadata."""
+
+
 def materialized_result(materialized: dict, directory: Path, maximum: int, publication: dict | None = None) -> dict:
     receipt = materialized["receipt"]
     paths = materialized["blob_paths"]
@@ -703,6 +707,13 @@ def materialized_result(materialized: dict, directory: Path, maximum: int, publi
     if _hash(config_path) != config_descriptor["digest"] or config_path.stat().st_size != config_descriptor["size"]:
         raise ValueError("config descriptor mismatch")
     config = strict_json_object(config_path.read_bytes(), "verified image config").get("config") or {}
+    reject_metadata = (publication or {}).get("reject_devcontainer_metadata") is True
+    if reject_metadata:
+        labels = config.get("Labels")
+        if labels is not None and not isinstance(labels, dict):
+            raise ValueError("invalid verified image labels")
+        if labels is not None and "devcontainer.metadata" in labels:
+            raise DevcontainerImageMetadata("verified image contains forbidden devcontainer metadata")
     result = {
         "layers": [],
         "source": {
@@ -718,6 +729,8 @@ def materialized_result(materialized: dict, directory: Path, maximum: int, publi
             "user": config.get("User") or "0",
         },
     }
+    if reject_metadata:
+        result["devcontainer_config_verified"] = config_descriptor["digest"]
     total = 0
     for ordinal, source in enumerate(paths):
         path = Path(source)
@@ -1005,6 +1018,8 @@ def main() -> None:
         manifest = _load_manifest(path)
         stage = "execution"
         run_image(manifest, path.parent)
+    except DevcontainerImageMetadata:
+        raise SystemExit(65) from None
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
         print(_failure_summary(exc, stage), file=sys.stderr)
         raise SystemExit(124) from None

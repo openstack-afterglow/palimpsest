@@ -65,6 +65,10 @@ class BuildTimeout(BuildFailed):
     pass
 
 
+class DevcontainerImageMetadata(BuildFailed):
+    """Managed executor refused verified image metadata."""
+
+
 def _safe_error_class(exc: Exception) -> str:
     # Fixed labels only: even a custom exception class name is untrusted data.
     for kind in (
@@ -580,6 +584,8 @@ def run_executor(
                     os.close(log_fd)
         if child.returncode == 124:
             raise BuildTimeout("executor deadline exceeded")
+        if module == "palimpsest_local.hub_image_builder" and child.returncode == 65:
+            raise DevcontainerImageMetadata("verified image contains forbidden devcontainer metadata")
         if child.returncode != 0:
             raise BuildFailed("executor failed")
         return bytes(output)
@@ -956,6 +962,12 @@ class BuildWorker:
             if record.get("protocol") == "image":
                 image_executor.retain_failure(self, record, exc)
             raise
+        except DevcontainerImageMetadata as exc:
+            self._cleanup(record)
+            image_executor.retain_failure(self, record, exc)
+            self._fail(
+                record, "devcontainer_image_metadata" if claim.get("reject_devcontainer_metadata") else "build_failed"
+            )
         except Exception as exc:
             self._cleanup(record)
             if record.get("protocol") == "image":

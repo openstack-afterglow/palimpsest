@@ -3140,6 +3140,56 @@ def test_cli_dispatch_image_git_build_posts_the_exact_pinned_request(monkeypatch
     assert '"job-1"' in capsys.readouterr().out
 
 
+def test_cli_build_can_select_registered_github_repository(monkeypatch, capsys):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    monkeypatch.setattr(cli.HubClient, "build_git", lambda _, request: sent.append(request) or {"id": "linked-job"})
+    assert cli.main([*_git_build_argv(**{"--repo-url": "https://github.com/o/r"}), "--registered"]) == 0
+    assert sent[0]["registered"] is True and sent[0]["revision"] == _GIT_SHA
+    assert "linked-job" in capsys.readouterr().out
+
+
+def test_cli_devcontainer_import_omits_default_native_flags_and_prints_terminal_error(monkeypatch, capsys):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    job = {
+        "id": "job-1",
+        "status": "error",
+        "error_code": "devcontainer_image_metadata",
+        "devcontainer": {"version": 1},
+    }
+    monkeypatch.setattr(cli.HubClient, "build_git", lambda _, request: sent.append(request) or job)
+    monkeypatch.setattr(cli.HubClient, "get_image_job", lambda _, identity: job)
+    config = ".devcontainer/one/devcontainer.json"
+    assert cli.main([*_git_build_argv(), "--devcontainer", "--devcontainer-path", config]) == 1
+    assert sent[0]["source_mode"] == "devcontainer" and sent[0]["devcontainer_path"] == config
+    assert not {"dockerfile_path", "context_subdir"}.intersection(sent[0])
+    assert cli.main(["image", "git-job", "job-1"]) == 1
+    assert "devcontainer_image_metadata" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("operation", "args", "method", "expected"),
+    [
+        ("git-connect", [], "github_device_authorization", (None,)),
+        ("git-connect", ["--request-id", _REQUEST_ID], "github_device_authorization", (_REQUEST_ID,)),
+        ("git-disconnect", [], "forget_github_credential", ()),
+        ("git-link", ["https://github.com/o/r"], "link_github_repository", ("https://github.com/o/r",)),
+        ("git-resolve", ["https://github.com/o/r"], "resolve_github_repository", ("https://github.com/o/r",)),
+        ("git-unlink", [_REQUEST_ID], "unlink_github_repository", (_REQUEST_ID,)),
+    ],
+)
+def test_cli_linked_git_operations_dispatch_through_hub_client(monkeypatch, operation, args, method, expected):
+    monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
+    monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
+    sent = []
+    monkeypatch.setattr(cli.HubClient, method, lambda self, *value: sent.append(value) or {})
+    assert cli.main(["image", operation, *args]) == 0
+    assert sent == [expected]
+
+
 def test_cli_image_git_build_refuses_a_non_uuid_request_id_before_any_hub_call(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PALIMPSEST_URL", "http://localhost:8080")
     monkeypatch.setenv("PALIMPSEST_TOKEN", "test-token")
@@ -3409,6 +3459,90 @@ def _instance_create_argv(**overrides):
     for key, value in values.items():
         argv += [key, value]
     return argv
+
+
+def test_cli_volume_selectors_require_exact_job_mount_assertions(monkeypatch, capsys):
+    _instance_env(monkeypatch)
+    calls = []
+    job = {"devcontainer": {"mounts": [{"source": "cache", "target": "/mnt/cache", "readonly": True}]}}
+    monkeypatch.setattr(cli.HubClient, "get_image_job", lambda _, ident: calls.append(("detail", ident)) or job)
+    monkeypatch.setattr(
+        cli.HubClient, "create_instance", lambda _, request, **opts: calls.append(("create", request)) or {}
+    )
+    argv = _instance_create_argv(
+        **{
+            "--image-job-id": _INSTANCE_IMAGE,
+            "--lifecycle": "dev",
+            "--volumes-json": '{"cache":{"create":{"backend":"cinder","name":"disk","size_gib":20}}}',
+        }
+    )
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache"]) != 0
+    assert calls == [("detail", _INSTANCE_IMAGE)]
+    assert "must match the sealed managed job mounts exactly" in capsys.readouterr().err
+    calls.clear()
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache:ro"]) == 0
+    assert [call[0] for call in calls] == ["detail", "create"]
+    assert calls[1][1]["volumes"] == {"cache": {"create": {"backend": "cinder", "name": "disk", "size_gib": 20}}}
+    assert "volume_intents" not in calls[1][1]
+    assert "No backup. Keep your own data copies outside this service." in capsys.readouterr().err
+    calls.clear()
+    job["devcontainer"] = {"version": 2}
+    assert cli.main([*argv, "--volume", "cache:/mnt/cache:ro"]) != 0
+    assert calls == [("detail", _INSTANCE_IMAGE)]
+    assert "Sealed mounts summary unavailable; the linked source may not be visible" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("selectors", "assertions", "reason"),
+    [
+        ('{"cache":{"volume_id":"bad"}}', [], "volume_id must be a UUID"),
+        ('{"cache":{"volume_id":"bad"},"cache":{}}', [], "JSON object members must be distinct"),
+        ('{"cache":{"create":{"backend":"cinder","name":"disk","size_gib":true}}}', [], "must be a positive integer"),
+        ("{}", ["--volume", "cache:/mnt/cache:ro"], "must match the --volumes-json aliases exactly"),
+        ("{}", ["--volume", "cache:/mnt/cache", "--volume", "cache:/data/cache"], "cannot repeat a volume name"),
+        ("{}", ["--volume", "a:/mnt/cache", "--volume", "b:/mnt/cache"], "cannot repeat a guest target"),
+    ],
+)
+def test_cli_rejects_malformed_volume_inputs_before_credentials(monkeypatch, capsys, selectors, assertions, reason):
+    def unexpected(*args):
+        pytest.fail("invalid local args reached credential lookup")
+
+    monkeypatch.setattr(cli, "hub_client", unexpected)
+    argv = _instance_create_argv(
+        **{
+            "--image-job-id": _INSTANCE_IMAGE,
+            "--lifecycle": "dev",
+            "--volumes-json": selectors,
+        }
+    )
+    try:
+        assert cli.main([*argv, *assertions]) != 0
+    except SystemExit as exc:
+        assert exc.code == 2  # argparse rejects duplicate --volume tokens.
+    assert reason in capsys.readouterr().err
+
+
+def test_sdk_validates_volume_schema_and_sends_parameterless_delete(monkeypatch):
+    from palimpsest_local.hub_volume_selectors import VolumeSelectorError
+
+    client = cli.HubClient("http://localhost:8080", "test-token")
+    calls = []
+    monkeypatch.setattr(client, "_json_request", lambda *args, **kw: calls.append((args, kw)))
+    request = {"image_job_id": _INSTANCE_IMAGE, "lifecycle": "dev"}
+    volumes = {"cache": {"volume_id": "ABCDEF00-0000-4000-8000-000000000000"}}
+    client.create_instance(request, volumes=volumes)
+    assert calls[0][0] == (
+        "POST",
+        "/instances",
+        {
+            **request,
+            "volumes": {"cache": {"volume_id": "abcdef00-0000-4000-8000-000000000000"}},
+        },
+    )
+    with pytest.raises(VolumeSelectorError, match="exactly one"):
+        client.create_instance(request, volumes={"cache": {"volume_id": _INSTANCE_ID, "create": {}}})
+    client.delete_instance(_INSTANCE_ID)
+    assert calls[1:] == [(("DELETE", f"/instances/{_INSTANCE_ID}"), {})]
 
 
 def test_cli_instance_create_posts_only_the_selected_fields(monkeypatch: pytest.MonkeyPatch, capsys):
@@ -3707,6 +3841,8 @@ def test_cli_instance_lifecycle_completion_candidates():
         "advance",
         "stop",
         "resume",
+        "native-create",
+        "native-resume",
         "renew",
         "connection",
         "rm",
@@ -3718,6 +3854,497 @@ def test_cli_instance_lifecycle_completion_candidates():
     }
     assert completion.resolve_candidates(parser, ["instance", "create", "--lifecycle", ""]) == ["dev", "service"]
     assert completion.resolve_candidates(parser, ["instance", "create", "--restart", ""]) == ["no", "unless-stopped"]
+    assert set(completion.resolve_candidates(parser, ["image", "migrate", ""])) >= {"check", "register", "report"}
+    assert set(completion.resolve_candidates(parser, ["image", "compose", ""])) >= {"check", "create"}
+    assert "--layer" in completion.resolve_candidates(parser, ["image", "compose", "check", "--"])
+    for operation in ("native-create", "native-resume"):
+        assert "--composition-acknowledgement-digest" in completion.resolve_candidates(
+            parser, ["instance", operation, "--"]
+        )
+
+
+_MIGRATION_ACK = "--yes-i-understand-the-risk"
+_MIGRATION_DIGEST = "sha256:" + "d" * 64
+_MIGRATION_MANIFESTS = tuple("sha256:" + char * 64 for char in "abc")
+_MIGRATION_CHECK = [
+    "image",
+    "migrate",
+    "check",
+    "--existing-image-id",
+    _INSTANCE_IMAGE,
+    "--existing-image-manifest-digest",
+    _MIGRATION_MANIFESTS[0],
+    "--old-base-id",
+    _INSTANCE_NETWORK,
+    "--old-base-manifest-digest",
+    _MIGRATION_MANIFESTS[1],
+    "--new-base-id",
+    _INSTANCE_VOLUME,
+    "--new-base-manifest-digest",
+    _MIGRATION_MANIFESTS[2],
+]
+_MIGRATION_REGISTER = [
+    "image",
+    "migrate",
+    "register",
+    _INSTANCE_ID,
+    "--name",
+    "migrated",
+    "--report-digest",
+    _MIGRATION_DIGEST,
+]
+_NATIVE_CREATE = [
+    "instance",
+    "native-create",
+    "--name",
+    "native-run",
+    "--image-id",
+    _INSTANCE_IMAGE,
+    "--profile",
+    "approved",
+    "--timeout",
+    "60",
+    "--command-json",
+    '["/bin/app", "--serve"]',
+]
+_NATIVE_RESUME = ["instance", "native-resume", _INSTANCE_ID]
+
+_COMPOSITION_ACK_FLAG = "--composition-acknowledgement-digest"
+_COMPOSITION_REPORT_DIGEST = "sha256:" + "e" * 64
+_COMPOSITION_ACK_DIGEST = "sha256:" + "f" * 64
+_COMPOSITION_BASE = {"id": _INSTANCE_IMAGE, "digest": "sha256:" + "a" * 64}
+_COMPOSITION_LAYERS = [
+    {"id": _INSTANCE_VOLUME, "digest": "sha256:" + "b" * 64, "layer_digest": "sha256:" + "d" * 64},
+    {"id": _INSTANCE_NETWORK, "digest": "sha256:" + "c" * 64, "layer_digest": "sha256:" + "b" * 64},
+]
+_COMPOSITION_BASE_ARGS = [
+    "--base-id",
+    _COMPOSITION_BASE["id"],
+    "--base-manifest-digest",
+    _COMPOSITION_BASE["digest"],
+]
+_COMPOSITION_INPUT_ARGS = [
+    *_COMPOSITION_BASE_ARGS,
+    *(arg for layer in _COMPOSITION_LAYERS for arg in ("--layer", layer["id"], layer["digest"], layer["layer_digest"])),
+]
+_COMPOSITION_CREATE_ARGS = [
+    "image",
+    "compose",
+    "create",
+    *_COMPOSITION_INPUT_ARGS,
+    "--name",
+    "composed",
+    "--report-digest",
+    _COMPOSITION_REPORT_DIGEST,
+]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "acknowledgement"),
+    [("clean", None), ("refused", None), ("acknowledgement-required", _COMPOSITION_ACK_DIGEST)],
+)
+def test_cli_composition_check_posts_ordered_pins_and_preserves_report(monkeypatch, capsys, verdict, acknowledgement):
+    observed = []
+    report = {
+        "verdict": verdict,
+        "ordered_digests": [layer["layer_digest"] for layer in _COMPOSITION_LAYERS],
+        "stages": {"smoke_test": "unverified"},
+        "findings": [{"code": "path-conflict", "path": "etc/example"}] if acknowledgement else [],
+    }
+    response = {
+        "report": report,
+        "report_digest": _COMPOSITION_REPORT_DIGEST,
+        "acknowledgement_digest": acknowledgement,
+    }
+
+    def request(self, method, path, body):
+        observed.append((self._project_id, method, path, body))
+        return response
+
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    monkeypatch.setattr("palimpsest_local.cloud_cli.hub_credentials", lambda name: ("cloud-token", "p" * 32))
+    prefix = ["--url", "https://hub.example", "--cloud", "mycloud"]
+    assert cli.main([*prefix, "image", "compose", "check", *_COMPOSITION_INPUT_ARGS]) == 0
+    assert observed == [
+        ("p" * 32, "POST", "/layer-compositions/check", {"base": _COMPOSITION_BASE, "layers": _COMPOSITION_LAYERS}),
+    ]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert f"Composition verdict: {verdict}" in captured.err
+    assert f"Report digest: {_COMPOSITION_REPORT_DIGEST}" in captured.err
+    assert "does not verify ABI, kernel/device, or runtime compatibility" in captured.err
+    if acknowledgement is None:
+        assert "Acknowledgement digest:" not in captured.err
+    else:
+        assert f"Acknowledgement digest: {acknowledgement}" in captured.err
+
+
+@pytest.mark.parametrize("acknowledgement", [None, _COMPOSITION_ACK_DIGEST])
+def test_cli_composition_create_posts_only_explicit_review_binding(monkeypatch, capsys, acknowledgement):
+    observed = []
+    response = {
+        "id": _INSTANCE_ID,
+        "manifest_digest": "sha256:" + "0" * 64,
+        "visibility": "internal",
+        "composition": {
+            "verdict": "clean" if acknowledgement is None else "acknowledgement-required",
+            "ordered_digests": [layer["layer_digest"] for layer in _COMPOSITION_LAYERS],
+            "report_digest": _COMPOSITION_REPORT_DIGEST,
+            "acknowledgement_digest": acknowledgement,
+        },
+    }
+
+    def request(self, method, path, body):
+        observed.append((method, path, body))
+        return response
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    argv = [*_COMPOSITION_CREATE_ARGS, "--request-id", _REQUEST_ID]
+    expected = {
+        "base": _COMPOSITION_BASE,
+        "layers": _COMPOSITION_LAYERS,
+        "name": "composed",
+        "report_digest": _COMPOSITION_REPORT_DIGEST,
+        "request_id": _REQUEST_ID,
+    }
+    if acknowledgement is not None:
+        argv.extend(("--acknowledgement-digest", acknowledgement))
+        expected["acknowledgement_digest"] = acknowledgement
+    assert cli.main(argv) == 0
+    assert observed == [("POST", "/layer-compositions", expected)]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert f"Request ID: {_REQUEST_ID}" in captured.err
+    assert f"New publication: {_INSTANCE_ID} ({response['manifest_digest']})" in captured.err
+
+
+def test_cli_composition_create_refusal_does_not_preview_or_retry_with_consent(monkeypatch, capsys):
+    calls = []
+
+    def request(self, method, path, body):
+        calls.append((method, path, body))
+        raise cli.HubError("HTTP 409: composition acknowledgement is required")
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert cli.main(_COMPOSITION_CREATE_ARGS) == 1
+    [(method, path, body)] = calls
+    assert (method, path) == ("POST", "/layer-compositions")
+    assert "acknowledgement_digest" not in body
+    assert uuid.UUID(body["request_id"]).version == 4
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert f"Request ID: {body['request_id']}" in captured.err
+    assert "composition acknowledgement is required" in captured.err
+
+
+def test_cli_composition_create_preserves_publication_when_summary_is_missing(monkeypatch, capsys):
+    response = {"id": _INSTANCE_ID, "manifest_digest": "sha256:" + "0" * 64}
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path, body: response)
+    assert cli.main(_COMPOSITION_CREATE_ARGS) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == response
+    assert "Hub composition response omitted required evidence" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("argv", "exit_code"),
+    [
+        (["image", "compose", "check", *_COMPOSITION_BASE_ARGS], 2),
+        (["image", "compose", "check", *_COMPOSITION_INPUT_ARGS[:-1]], 2),
+        (["image", "compose", "check", *_COMPOSITION_INPUT_ARGS[:-1], "not-a-digest"], 1),
+        (_COMPOSITION_CREATE_ARGS[:-2], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--acknowledgement-digest", "not-a-digest"], 1),
+        ([*_COMPOSITION_CREATE_ARGS, "--ack", _COMPOSITION_ACK_DIGEST], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--yes"], 2),
+        ([*_COMPOSITION_CREATE_ARGS, "--visibility", "public"], 2),
+        ([*_NATIVE_CREATE, _COMPOSITION_ACK_FLAG, "not-a-digest"], 1),
+        ([*_NATIVE_RESUME, "--acknowledgement-digest", _COMPOSITION_ACK_DIGEST], 2),
+        ([*_instance_create_argv(), _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST], 2),
+        (["instance", "resume", _INSTANCE_ID, _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST], 2),
+    ],
+)
+def test_cli_composition_invalid_inputs_fail_before_hub(monkeypatch, argv, exit_code):
+    monkeypatch.setattr(
+        cli, "hub_client", lambda *_: pytest.fail("invalid composition arguments reached Hub credentials")
+    )
+    assert cli.main(argv) == exit_code
+
+
+@pytest.mark.parametrize("argv", [_NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_native_composition_acknowledgement_never_substitutes_for_migration(monkeypatch, argv):
+    observed = []
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path, body: observed.append(body) or {})
+    assert cli.main([*argv, _COMPOSITION_ACK_FLAG, _COMPOSITION_ACK_DIGEST]) == 0
+    [request] = observed
+    assert request["composition_acknowledgement_digest"] == _COMPOSITION_ACK_DIGEST
+    assert "report_digest" not in request
+    assert "acknowledge_compatibility_risk" not in request
+
+
+def _migration_details(**overrides):
+    from palimpsest_local.base_migration import STATEMENT
+
+    return {
+        "statement": STATEMENT,
+        "inherited_risks": [],
+        "old_base_os": {"family": "ubuntu", "version": "22.04"},
+        "new_base_os": {"family": "ubuntu", "version": "24.04"},
+        "os_release_changed": True,
+        "coverage": [],
+        "findings_truncated": False,
+        **overrides,
+    }
+
+
+def _migration_summary():
+    return _migration_details(
+        report_id=_INSTANCE_ID,
+        report_digest=_MIGRATION_DIGEST,
+        original_image_id=_INSTANCE_IMAGE,
+        original_image_manifest_digest=_MIGRATION_MANIFESTS[0],
+        comparison_verdict="clean",
+        verdict="clean",
+        package_state_conflict=0,
+        requires_risk_acknowledgement=False,
+    )
+
+
+@pytest.mark.parametrize(("comparison", "effective"), [("clean", "conflict"), ("incomplete", "incomplete")])
+def test_cli_migration_check_and_report_preserve_authoritative_evidence(monkeypatch, capsys, comparison, effective):
+    received = []
+    inherited = [{"role": "existing", "report_digest": _MIGRATION_DIGEST, "verdict": "conflict"}]
+    coverage = [{"role": "old_base", "index": 0, "layer": _MIGRATION_MANIFESTS[1], "reason": "identity-unavailable"}]
+    report = _migration_details(
+        verdict=comparison,
+        requires_risk_acknowledgement=comparison != "clean",
+        effective_risk_verdict=effective,
+        inherited_risks=inherited if comparison == "clean" else [],
+        coverage=coverage if comparison == "incomplete" else [],
+        findings_truncated=comparison == "incomplete",
+        counts={"package_state_conflict": 0},
+    )
+    result = {
+        "id": _INSTANCE_ID,
+        "report_digest": _MIGRATION_DIGEST,
+        "report": report,
+        "effective_verdict": effective,
+        "requires_risk_acknowledgement": True,
+    }
+
+    def request(self, method, path, body=None):
+        received.append((method, path, body))
+        return result
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    for argv in (_MIGRATION_CHECK, ["image", "migrate", "report", _INSTANCE_ID]):
+        assert cli.main(argv) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == result
+        assert report["statement"] in captured.err
+        assert f"Comparison verdict: {comparison}; effective risk verdict: {effective}" in captured.err
+        assert "Base OS release changed: ubuntu 22.04 to ubuntu 24.04" in captured.err
+        assert "Observed package-state conflicts: 0" in captured.err
+        assert "A clean verdict is not a compatibility guarantee." in captured.err
+        if report["coverage"]:
+            assert "Inspection coverage has gaps" in captured.err
+            assert "Findings are truncated" in captured.err
+            assert "may omit package-state conflicts" in captured.err
+        if report["inherited_risks"]:
+            assert "Inherited migration risk" in captured.err
+    assert received == [
+        (
+            "POST",
+            "/base-migrations/check",
+            {
+                "existing_image_id": _INSTANCE_IMAGE,
+                "existing_image_manifest_digest": _MIGRATION_MANIFESTS[0],
+                "old_base_id": _INSTANCE_NETWORK,
+                "old_base_manifest_digest": _MIGRATION_MANIFESTS[1],
+                "new_base_id": _INSTANCE_VOLUME,
+                "new_base_manifest_digest": _MIGRATION_MANIFESTS[2],
+            },
+        ),
+        ("GET", f"/base-migrations/{_INSTANCE_ID}", None),
+    ]
+
+
+def test_cli_migration_register_posts_exact_opt_in_and_shows_original_reuse(monkeypatch, capsys):
+    received = []
+    migration = _migration_summary()
+    migration.update(verdict="conflict", requires_risk_acknowledgement=True, package_state_conflict=2)
+    result = {"id": _INSTANCE_VOLUME, "manifest_digest": _MIGRATION_MANIFESTS[2], "migration": migration}
+
+    def request(self, method, path, body):
+        received.append((method, path, body))
+        return result
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert (
+        cli.main([*_MIGRATION_REGISTER, "--request-id", _REQUEST_ID, "--visibility", "internal", _MIGRATION_ACK]) == 0
+    )
+    assert received == [
+        (
+            "POST",
+            f"/base-migrations/{_INSTANCE_ID}/register",
+            {
+                "request_id": _REQUEST_ID,
+                "name": "migrated",
+                "report_digest": _MIGRATION_DIGEST,
+                "visibility": "internal",
+                "acknowledge_compatibility_risk": True,
+            },
+        ),
+    ]
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == result
+    assert f"New publication: {_INSTANCE_VOLUME} ({_MIGRATION_MANIFESTS[2]})" in captured.err
+    assert f"Original publication: {_INSTANCE_IMAGE} ({_MIGRATION_MANIFESTS[0]})" in captured.err
+    assert f"plm published pull {_INSTANCE_IMAGE}" in captured.err
+    assert f"plm image migrate report {_INSTANCE_ID}" in captured.err
+    assert migration["statement"] in captured.err
+    assert "Observed package-state conflicts: 2" in captured.err
+
+
+def test_cli_native_create_and_resume_post_exact_operator_bound_requests(monkeypatch, capsys):
+    def request(self, method, path, body):
+        received.append((method, path, body))
+        return {"id": _INSTANCE_ID, "migration": _migration_summary()}
+
+    received = []
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    monkeypatch.setattr("palimpsest_local.cloud_cli.hub_credentials", lambda name: ("cloud-token", "p" * 32))
+    monkeypatch.delenv("PALIMPSEST_TOKEN", raising=False)
+    prefix = ["--url", "https://hub.example", "--cloud", "mycloud"]
+    risk = [
+        "--request-id",
+        _REQUEST_ID,
+        "--report-digest",
+        _MIGRATION_DIGEST,
+        _MIGRATION_ACK,
+        _COMPOSITION_ACK_FLAG,
+        _COMPOSITION_ACK_DIGEST,
+    ]
+    assert cli.main([*prefix, *_NATIVE_CREATE, *risk, "--phase", "gpu", "--no-keep", "--restart-policy", "no"]) == 0
+    assert cli.main([*prefix, *_NATIVE_RESUME, *risk, "--restart-policy", "no"]) == 0
+    binding = {
+        "request_id": _REQUEST_ID,
+        "report_digest": _MIGRATION_DIGEST,
+        "acknowledge_compatibility_risk": True,
+        "composition_acknowledgement_digest": _COMPOSITION_ACK_DIGEST,
+        "restart_policy": "no",
+    }
+    assert received == [
+        (
+            "POST",
+            "/native-instances",
+            {
+                **binding,
+                "name": "native-run",
+                "image_id": _INSTANCE_IMAGE,
+                "profile": "approved",
+                "timeout": 60,
+                "command": ["/bin/app", "--serve"],
+                "phase": "gpu",
+                "keep": False,
+            },
+        ),
+        ("POST", f"/native-instances/{_INSTANCE_ID}/resume", binding),
+    ]
+    captured = capsys.readouterr()
+    assert captured.err.count(_migration_summary()["statement"]) == 2
+    assert captured.err.count("A clean verdict is not a compatibility guarantee.") == 2
+    assert captured.err.count("You must verify that the migrated image runs.") == 2
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_migration_operations_generate_new_request_ids_without_implicit_acknowledgement(monkeypatch, capsys, argv):
+    received = []
+
+    def request(self, method, path, body):
+        received.append(body)
+        if path.startswith("/base-migrations/"):
+            return {
+                "id": _INSTANCE_VOLUME,
+                "manifest_digest": _MIGRATION_MANIFESTS[2],
+                "migration": _migration_summary(),
+            }
+        return {"id": _INSTANCE_ID}
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    assert cli.main(argv) == 0
+    assert cli.main(argv) == 0
+    request_ids = {body["request_id"] for body in received}
+    assert len(request_ids) == 2
+    captured = capsys.readouterr()
+    for request_id in request_ids:
+        assert uuid.UUID(request_id).version == 4
+        assert f"Request ID: {request_id}" in captured.err
+    assert all("acknowledge_compatibility_risk" not in body for body in received)
+    assert all("composition_acknowledgement_digest" not in body for body in received)
+    if argv == _NATIVE_RESUME:
+        assert all(set(body) == {"request_id"} for body in received)
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+@pytest.mark.parametrize(
+    "substitute", ["--yes", "--force", "--confirm", "--yes-i-understand-the-ris", _MIGRATION_ACK + "=true"]
+)
+def test_cli_migration_acknowledgement_has_no_generic_abbreviated_or_value_substitute(monkeypatch, argv, substitute):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid flag reached Hub credentials"))
+    assert cli.main([*argv, substitute]) == 2
+
+
+@pytest.mark.parametrize("argv", [_instance_create_argv(), ["instance", "resume", _INSTANCE_ID], _MIGRATION_CHECK])
+def test_cli_accepts_acknowledgement_only_on_operator_native_or_registration(monkeypatch, argv):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid flag reached Hub credentials"))
+    assert cli.main([*argv, _MIGRATION_ACK]) == 2
+
+
+@pytest.mark.parametrize("argv", [_MIGRATION_REGISTER, _NATIVE_CREATE, _NATIVE_RESUME])
+def test_cli_migration_requests_reject_malformed_replay_ids_before_hub(monkeypatch, capsys, argv):
+    monkeypatch.setattr(cli, "hub_client", lambda *_: pytest.fail("invalid request ID reached Hub credentials"))
+    assert cli.main([*argv, "--request-id", _BAD_UUID]) == 1
+    assert "--request-id must be a UUID" in capsys.readouterr().err
+
+
+def test_cli_native_refusal_does_not_retry_or_replace_the_original_request(monkeypatch, capsys):
+    sent = []
+
+    def request(self, method, path, body):
+        sent.append((method, path, body))
+        raise cli.HubError("HTTP 409: compatibility risk acknowledgement is required")
+
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", request)
+    argv = [*_NATIVE_RESUME, "--request-id", _REQUEST_ID, "--report-digest", _MIGRATION_DIGEST]
+    assert cli.main(argv) == 1
+    assert sent == [
+        (
+            "POST",
+            f"/native-instances/{_INSTANCE_ID}/resume",
+            {"request_id": _REQUEST_ID, "report_digest": _MIGRATION_DIGEST},
+        ),
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Request ID: {_REQUEST_ID}" in captured.err
+    assert "compatibility risk acknowledgement is required" in captured.err
+
+
+def test_cli_migration_report_with_missing_evidence_fails_without_emitting_a_result(monkeypatch, capsys):
+    _instance_env(monkeypatch)
+    monkeypatch.setattr(cli.HubClient, "_json_request", lambda self, method, path: {"report": {}})
+    assert cli.main(["image", "migrate", "report", _INSTANCE_ID]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "omitted required evidence" in captured.err
 
 
 @pytest.mark.parametrize(

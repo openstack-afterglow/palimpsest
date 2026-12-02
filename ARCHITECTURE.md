@@ -1,5 +1,70 @@
 # Palimpsest Architecture
 
+## M5.5 stored layer composition
+
+The Hub composes an ordinary or legacy published `linux/amd64` Ubuntu OCI root with ordered, distinct payloads selected from recorded image extensions. Each selector pins a source publication UUID and manifest digest, plus the payload digest at an unambiguous logical slot. The service follows exact extension origins to the terminal recorded base, validates every prefix and graph membership, checks access to all cited publications, and includes every ancestor's audience. Matching bytes alone do not establish ancestry. Managed results cannot act as ordinary extension or migration inputs.
+
+The M5.1 store reader verifies exact namespace-bound bytes and snapshots the assessed lowers privately. Its bounded subprocess admits SquashFS roots and enumerates stored selected layers. The M5.5 core checks ordered layer-vs-layer effects; the chosen base is an ancestry and root-metadata anchor, not a filesystem conflict input. Missing listings, identity restoration, contradictory platform/base/release, and inverted ancestry are refusals. An omitted parent, overlapping paths and package-state overlap need the composition-specific acknowledgement. The topmost entry wins; package metadata is not merged. Filesystem assessment proves neither ABI, kernel/device behavior, nor a successful run.
+
+The shared reader's per-layer listing budget is described under M5.1. Exhausting it produces an incomplete listing and a composition refusal, not an acknowledgement option.
+
+Two plain directories at the same path merge without a finding when the M5.1 attribute comparison (`kind`, mode, uid, gid and xattrs identity; xattrs present on both sides) is equal. Later layers compare against the topmost visible directory. Different attributes, kind changes, whiteouts, opaque directories, entries under a same-layer opaque parent, identity rules and package-state overlap keep their existing results. Exact replays of composition create and migration registration return the stored receipt before slot reservation or rate accounting; authorization and request-binding checks still apply.
+
+A successful create recomputes the report and hashes destination payloads before taking blob locks or the global image mutex. Under those locks it rechecks the input graph, storage identity and file stamps, then records a server-owned seal, exact source slots, report and ordered digests. It retains the base runtime configuration and uses the ordinary publication quota transaction at the strictest source visibility. Publishing creates metadata and references only; all resulting payloads must already exist and verify in the destination scope. No publication bytes are copied into another Manila/Ceph namespace. Inputs, including the default linear parent chain, remain unchanged. Composition check and create share the SQL admission slots described under M5.1 and reserve them before resolving graphs.
+
+Native start and retained resume require fresh, explicit composition acknowledgement when risky. Both reauthorize source publications, pin exact output payloads, and record separate operation, actor, time, report and acknowledgement evidence. Instance admission still requires the existing original operator approval, storage and quota gates. Ordinary Hub instances do not launch compositions. New deployment bootstrap creates the additive composition record and audit tables; the offline database copy retains them.
+
+## M5.2 pinned devcontainer import (local source; managed launch unavailable)
+
+`POST /v1/git-builds` uses `source_mode: "devcontainer"` only on explicit selection. The Git adapter opens one bounded config from the pinned checkout, selects the effective `.dockerignore` and `.plmignore`, and applies extra tar exclusions before context custody. `services/devcontainer.py` parses bounded JSONC and produces separate build and development inputs. Ordinary Git jobs do not discover configs. Managed `PATH` precedence keeps verified OCI image `PATH` but denies config overrides; other reserved OCI keys are dropped and duplicate or oversized keys are refused in the managed projection only.
+
+The existing context/job transaction freezes the private profile, exact source and input digests inside the creator-scoped job receipt; the worker gets only build inputs and the instruction to refuse `devcontainer.metadata`. The worker checks the exact verified final OCI config before writing outputs. The Hub requires the leased worker's matching config proof before accepting staged outputs. Completion atomically binds the job's ordered outputs to an exact private `ImageOrigin` (`devcontainer`) and publication, without embedding the profile or proof in the image manifest.
+
+The managed binding guard rejects service/native and implicit selectors, and refuses otherwise-valid CPU dev launch before allocation with `devcontainer_runtime_unavailable`. Managed publications cannot supply migration inputs or authorize layer reuse in ordinary publications. The ordinary chroot is not a confined SSH or console broker. Before a managed runtime can qualify, it must resolve workload and session account selectors against the guest's account database, reject unknown or ambiguous accounts and any resolved UID or primary GID of zero, and launch under those verified credentials. Hub validation alone cannot detect names such as `toor` that resolve to UID 0. No managed TCP forwarding, live volume attachment, guest writes, or retention proof is provided. See [the devcontainer contract](docs/devcontainer.md).
+
+M52-05 source policy v2 is opt-in and disabled by default. It reuses local logical
+names and lexical mount paths, checks the managed target allowlist and seals up to
+eight ordered named volume intents. Only exact creator job detail exposes their
+normalized summary. Volume data does not enter build claims, OCI metadata or guest
+projection. Launch admission checks closed selectors against that immutable plan
+before the broker gate and runs the gate before provider preflight, quota, credentials
+or allocation. Hub instance DELETE has no cascade, query or body.
+
+The offline schema adds independent launch, volume, attachment, quota and effect
+records with exact owner/project bindings and immutable intent replay. Volume rows
+are not owned by an instance's boot or upper lifecycle. No live ingress uses the
+ledgers while broker and both providers are unqualified. Offline migration copies
+them without inferring any historic custody; rollback retains them and fails closed
+if any contain records. See [managed volume upgrade](docs/install.md#managed-devcontainer-volume-ledgers).
+
+## M5.4 project-linked GitHub source
+
+GitHub remains canonical for source writes, clone, deletion, and recovery. Hub `/v1/git-repositories` registers an exact canonical URL and immutable GitHub repository ID in the caller's project. The GitHub account must own the repository to register it. The exact Hub creator can unlink it without mutating GitHub or deleting existing jobs or images. Collaborators use their own GitHub credential and the Hub's existing human `packages:write` permission; an image API key or public image is not Git authority.
+
+`/v1/git-credentials/device` starts a user-authorized GitHub App device grant. The API stores only a bounded device challenge and a short-lived access token, never a refresh token. AES-256-GCM binds ciphertext to the exact Hub user, provider, App, and record type. `SecretStr` supplies the operator-managed key, separate from SQL/CAS. The adapter verifies current access through the caller's intersection with a non-suspended installation for the configured App with Contents:read and implicit Metadata:read. It admits a full SHA only with repository branch/tag reachability evidence, not a bare commit-object lookup that could resolve in a fork. Provider failures or exhausted proof bounds deny access.
+
+`POST /v1/git-builds` with `registered: true` reuses pinned `git_source` and `git_staging`; `credential_ref` remains unavailable. The App credential enters only Git HTTPS fetch via an exact URL-scoped subprocess environment header (not argv, Git config files, the staged archive, or the worker). Git redirects, private addresses and revision mismatches still fail closed. Images are published by the existing isolated job executor. The private job receipt links repository, full commit SHA, Dockerfile/context paths and digest, job ID, and publication ID. Linked Git provenance is absent from public image metadata and job list responses. Job detail rechecks access before returning it.
+
+The Hub requires Git 2.37 or newer for DNS pinning. An anonymous allow-list entry `host` permits HTTPS on port 443 only; `host:port` permits that exact port. After the shallow fetch, the Hub verifies `FETCH_HEAD` and streams its NUL-delimited tree listing under output, record, and time bounds. Before checkout it admits only regular and executable files, symlinks, and submodule gitlinks, with a total of up to 256 MiB of blob data and 50,000 entries. Symlink targets count as blob bytes; gitlinks count only as entries and submodules are never initialized. The Hub rejects escaping symlinks when it checks the materialized tree before packing. At most two fetch/checkouts run per API process; new fetches receive 503 when both slots are occupied. This bounds checkout, not the size of the pack Git receives while fetching.
+
+Linked GitHub builds require the same normalized match for `github.com:443` as the fetch allow-list; either `github.com` or `github.com:443` permits that endpoint. The Git ignore matcher rejects backslash escapes, `[^` and `[!` bracket rules rather than choosing between Docker and Python semantics.
+
+Job detail is limited to 30 requests per minute per remote IP. On linked Git provenance reads, the API still verifies job ownership, the current project link, Hub permission, and the current GitHub credential. Only the provider verdict is cached: at most 1,024 entries per process, each keyed by user, project link, immutable repository ID, SHA and credential identity. Grants and explicit denials last at most 30 seconds and never beyond the checked token's expiry. Builds do not consume cached verdicts. Blocking GitHub API calls use four dedicated workers per process; cancelled awaiters do not release slots before their worker finishes.
+
+Managed context registration, quota admission, job, and both durable references are serialized together under the CAS digest and project SQL locks. A registered job cannot reuse another user's context, and ordinary Dockerfile builds cannot borrow managed contexts by digest. The project cap counts distinct managed context digests (10 GiB); the staged archive default is 16 MiB. The Hub maintenance worker uses `git_context_retention` after 30 days from the terminal job. It commits release of job and unused upload references first, rechecks all other CAS references under the digest lock, and collects only eligible bytes. Retry tickets survive an interrupted file deletion. Released input bytes are not a backup; the GitHub author can restore a ref and the Hub user can submit a new build. Expiry preserves provenance and published image payloads.
+
+Anonymous Git admission also holds the digest lock from publication through durable registration. The linked-context expiry worker cannot collect shared bytes in an anonymous build's admission gap.
+
+Offline bootstrap adds the Git links, managed contexts, and encrypted credentials tables. Data migration copies links and managed contexts with the existing job/ref tables, not credential ciphertext. Users reconnect after a data migration or key rotation. This is a source contract, not live verification; the historical M4 assessment below does not describe this linked lane.
+
+Accepted residual risks:
+
+- A repository can be renamed or transferred in the seconds between authorization and Git fetch. The Git transport uses the validated URL and pinned SHA, not immutable repository ID. Closing the window requires a provider fetch-by-ID interface.
+- HTTP limits use the remote IP only, following the Hub's shared limiter. Proxies and users sharing an IP also share its budget; per-user keying is a separate cross-route change.
+- Git credential ciphertext has no key ID or rotation key ring. Changing the key invalidates stored credentials and pending device grants; users reconnect.
+- Context expiry conservatively protects digests with unowned rows and can retain their CAS bytes indefinitely. It cannot infer authority to delete these rows; ownership reconciliation needs a separate policy.
+- Request-ID collisions still return a distinct 409, exposing existence without the other request's receipt or payload. This is accepted to preserve conflict and replay semantics.
+
 ## M4 CPU slices: access preflight, Git source admission, session lifecycle — 2026-11-09 source
 
 Source-reviewed by the author only; test-passed on hosted CI and the Hub scrubbed-environment suite, not released, deployed or live-verified.
@@ -36,6 +101,17 @@ Source-reviewed by the author only; test-passed on hosted CI and the Hub scrubbe
 - Dashboard playbooks (2026-11-15, after 0.3.27; M4-04; one independent review, not an Astra/Sol signoff, whose five P2 and two P3 findings are applied): "playbook" in the product requirements means an image-and-layers combination, not an Ansible playbook. The Hub stores that as a published image (name, audience, owning project, manifest with platform, operating system, ordered layers and source) and, for image jobs completed before images were published, as the job's ordered output. `static/hub-playbooks.js` reads `GET /v1/image-jobs` and `GET /v1/published-images` (oldest first, 200 a page, at most five pages; an own image beyond those pages is read by its identifier), joins them by identifier (a server-built image has its job's identifier) and shows the selected playbook's audience, project, architecture, operating system, base, layer order with sizes, default command and source, including the Git commit of a Git build. It adds no playbook table and no new stack format. A VM can be requested there only for an image built by the caller's own completed image job in the connected project, because that is all `services/instances.snapshot` admits for a self-contained image (`image_job_id` with the job's exact ordered output); another user's internal or public image is shown view-only and is used through the client's `published pull`. The form sends the ordinary `POST /v1/instances` request with a fresh `request_id` that it reuses while the same playbook stays selected and the form is unchanged (a list refresh keeps both), so a lost reply cannot create a second VM. Starting the server and removing the boot volume stay the explicit `advance` effects (`create-server`, `delete-volume`) behind their own buttons; the page repeats neither, disables a button until its answer is shown, and reports from the answer whether a server was actually requested. The page reads a listed VM again on its own (every ten seconds, at most eight VMs per round) only while the provider can change it without a step from the user: not when its state is uncertain, not while it waits for the user's "Start server", not when a deleted VM has no server left; ten minutes without any change end those reads until the user refreshes. Every VM has a "Check provider" button, which is the same read (`GET /v1/instances/{id}` records what the provider reports and requests nothing) and is the only way an uncertain VM is reconciled from the page. The VM list is the project's, so a button can be shown for another member's VM; the server refuses it. `services/instance_options.choices` (`GET /v1/instance-options`, write authority, `no-store`) lists what a create request could name: active x86_64 Linux raw/qcow2 boot images that are not layer stores (an operator-qualified image only while its content hash is the qualified one), enabled flavors visible to the caller without PCI or GPU resources (those need a GPU profile the form does not offer), networks whose project is the caller's (the provider's own project filter is not trusted) and the caller's key names, each cut at 200 with a `truncated` flag. It runs with the caller's token through `run_blocking`, refuses a token whose project or user differs from the request's, and reports a provider failure as `502` without the provider's text. It is a convenience only: `provider_inputs` validates every selected object again before any allocation. The script shares hub.js's connection (token in tab memory, one cancellation scope, cleared on disconnect) and writes every server string with `textContent`; the page's content security policy is unchanged. Test-defined for the route; the page was exercised in a browser against a local fake API only (list, detail, refused request, create, lost reply followed by a list refresh and the same form, start server, check provider on an uncertain VM, no reads while nothing can change, connection, wrong and right delete confirmation, boot volume removal, disconnect). Not yet exercised against the deployed Hub.
 - Console lifecycle and image admission (2026-11-17 working source for 0.3.32): `static/hub-image-jobs.js` submits pinned Git, registry and Dockerfile descriptors through the existing original-human routes, polls only queued/building jobs with a ten-minute no-progress bound, and selects completed output through the playbook loader. A confirmed admission releases its request UUID; only an unconfirmed unchanged descriptor retains it for explicit replay. `static/hub-playbooks.js` adds preserved Stop for service/dev and dev-only Resume, displays first and latest restore receipts separately, and observes `resumed` until a guest report settles it. Mutation controls share an in-flight fence per row across refresh, honor numeric retry intervals and never auto-repeat. Shared HTTP errors expose not-applied 409/10 versus uncertain 5xx guidance. Stable dev rows require manual refresh to notice auto-shelve. No lifecycle service/trust/mutex, storage schema or instance projection changed. `docs/afterglow-api-contract.md` defines the external integration and bounded-list limitations; synthetic UI/schema evidence is not cloud acceptance.
 
+## Pure policy core design checkpoint for M5.1, M5.4 and M5.5 — 2026-11-30
+
+This dated checkpoint records pure-core evidence before product integration. Decision records live in `spec.md` (Iterations 15–24; the Iteration 24 correction records the import-based design and the revert of an `oci_capture.py` edit). See the milestone sections above and below for current integration.
+
+- `src/palimpsest_local/identity_paths.py` reads capture's private `_IDENTITY_GLOBS`, `_BOUND_IDENTITY_PATHS` and authorized-keys predicate from `oci_capture.py` (single source of truth; `oci_capture.py` and the other commit-path files are unchanged and byte-identical to HEAD) and exposes a pure, non-raising classifier: refused (`etc/machine-id`, `var/lib/dbus/machine-id`, the identity globs, and any file whose basename is `authorized_keys` or `authorized_keys2`), finding (`etc/hostname`, `etc/resolv.conf`) or none. Tests compare its glob matcher with `_is_mandatory` on 1,584 generated paths and document where capture's provenance rules differ.
+- `src/palimpsest_local/layer_composition.py` is the M55-01 checker: ordered distinct layer digests on one base; owner-mandated and fail-closed refusals; acknowledgeable path conflict, parent omission and package-DB overlap; strictest-audience and read-authorization checks including the base; canonical bounded report and digest-bound acknowledgement. At this checkpoint there was no stored-layer lister and the filesystem stage failed closed.
+- `src/palimpsest_local/base_migration_acknowledgement.py` is the M51-03/04 decision core: allow / require-acknowledgement / refuse with stable reason codes; the existing image and both bases must be `linux/amd64` Ubuntu 22.04/24.04/26.04 with same-release or adjacent-forward steps; the dedicated acknowledgement is bound to the report digest (which covers the existing image), both base manifests, action, operation and, for start/resume, the publication UUID, manifest digest and instance; generic force/yes values never count; non-clean extensions are refused, and for non-clean lineage `unless-stopped` and automatic restart are refused and admitted runs get restart policy `no`.
+- `hub/src/palimpsest_hub/services/git_provider_auth.py` is the M54-02 dual-authorization core (Hub build permission and a fresh provider ACL check for the exact repository and full commit SHA; read-only Contents plus implicit Metadata, token lifetime capped at 8 hours as a hard limit; fail closed; token never in repr). `git_context_retention.py` plans (does not perform) the M54-01 lifecycle: 10 GiB (`2**30`) distinct-digest cap per project, 30 days from each terminal job, job ref then unused upload ref then CAS eligibility. Neither has routes, schema, storage or workers.
+- Tests: 42 / 156 / 164 / 81 / 36 passed per file after the last edit; capture-path files' tests (`test_oci_capture` 96, `test_vz_commit` 21, `test_oci_commit` 16, `test_ext4_upper` 17 + 1 skipped) also pass. Independent reviews (`M55CodeReview`/`2`, `M51CodeReview`, `M54CodeReview` and the final `FinalM55Review`, `FinalM51Review`, `FinalM54Review`) found and the owners fixed issues; the last small fixes (required resume instance and `is_extension`; hard 8-hour token ceiling) were verified by tests and a direct read, not a further independent pass.
+
+
 ## M5.1 base migration structure check — 2026-11-15 decision record (contract and pure comparison only)
 
 Decision: migration replaces a published `oci-root` base prefix and keeps the remaining layers unchanged and ordered ([contract](openspec/specs/base-migration-structure-check/spec.md)). Platform and declared OS family must match. `application` disk-image bases are outside this contract.
@@ -45,6 +121,21 @@ Decision: migration replaces a published `oci-root` base prefix and keeps the re
 - Decided, not wired: dedicated risk acknowledgement at registration and every non-clean run; immutable new image with origin, bases, report identity and acknowledgement; original image retained. Acknowledgement never bypasses authority, integrity, platform, OS or quota refusals.
 - Not implemented: stored-layer listers, manifest/OS admission, service enrichment, CLI/API/dashboard migration requests, registration, acknowledgement controls or run-time gate. Listers must enumerate the stored translated payload, including synthesized/inherited parents; refuse root opacity or kept-root metadata unequal to the new base's effective root; and supply canonical xattrs identities on every non-whiteout entry before attesting complete input. These are lister prerequisites, not pure-function enforcement or runtime compatibility proof.
 - Review: one independent review, not an Astra/Sol signoff; its findings are applied. Regression tests cover hidden subtrees, malformed input, fixed report/digest, bounded retention, shuffled input and deterministic operation counts. No second review is claimed.
+
+## M5.1 stored base migrations and operator-native admission
+
+The Hub inspects three authorized immutable `oci-root` publications. It checks ordered digest/size prefix and exact managed-base binding, then uses the existing M51 pure cores for comparison and admission. Ubuntu `22.04`, `24.04`, and `26.04` on `linux/amd64` support same-release revisions and adjacent forward transitions only. No `application` delta, downgrade, or same-manifest/same-payload replacement is admitted.
+
+- `services/migration_payloads.py` opens exact local or Manila namespace descriptors and checks regular-file identity, byte size and SHA-256. A private verified snapshot feeds `migration_inspection.py`; an isolated read-only process enumerates SquashFS 4.0 zstd/gzip via `migration_squashfs.py`. It does not mount, extract or open filesystem nodes. A separate root pass proves absence of root opacity and kept-root equality. Unknown base topology suppresses all findings; unknown kept topology suppresses only that occurrence. Content/xattr gaps yield incomplete evidence. The report never claims ABI, package dependency or runtime compatibility.
+- SquashFS reader v4 ignores the unused fragment offset at zero fragments, bounds directory reads at the next actual table, and treats directory lengths below three as empty. Table presence follows offsets and counts, not the no-xattr, no-fragment or exportable flags. The reader still requires the ID index to end at the next table (or at `bytes_used`), the xattr index at `bytes_used`, and the export lookup index at the first ID metadata block. Every index pointer is checked, including unused entries. Like the Linux loaders, the last ID, xattr, and lookup metadata pointer may be at most 8,194 bytes before its table; fragment tables may keep slack. Invalid structure is a hard refusal, not incomplete evidence. v4 requires fresh migration previews for registration without rewriting already-registered v1/v2/v3 reports.
+- The 32 MiB per-layer listing budget charges 256 bytes plus four times each visited path's UTF-8 length. Layers above roughly 116,000 entries at eight bytes per path are reported incomplete; longer paths exhaust the budget sooner. The independent 250,000-entry ceiling does not guarantee coverage up to that count. Root-only name admission has its own bounds.
+- The Hub resolves only the configured local CAS root, so an operator path under a system alias such as macOS `/var` works for both publication and migration. Descendant symlinks stay disallowed, and the migration reader still pins payload identity before and after each verified read.
+- `services/inspection_slots.py` admits migration check/register and composition check/create before input graph resolution. Per-minute attempt limits apply per operation at global, project and actor scopes (120/12/6). The same operations share SQL-fenced concurrent slots (4 global, 2 per project, 1 per actor) with a 3-minute expiry. HTTP 429 responses carry `Retry-After: 5`. Migration also bounds its 30-minute preview cache by bytes and records. Cache reuse requires exact ordered pins, storage binding, owner/scope and reader policy. Report identity covers structural evidence, release change, package-state conflicts and inherited verdict links. Preview and registered reports require the same owner, project and credential key as the check and readability of all three inputs. Registration refuses mismatched report digests and missing risk acknowledgements before any payload locks or hashing.
+- The inspection slot owner records its cleanup ID before the SQL commit. Cancellation drains the commit and the release rather than keeping the request's slot active until its lease expires. Releasing clears the active deadline but retains the attempt in rate history.
+- `migration_models.py` records server origin, preview, committed proof and admission audit separately. Drained-writer bootstrap seeds legacy origins without changing their manifest bytes, before creating dependent ledgers. Interrupted first cutover can resume without giving late unclassified rows a legacy origin. New ordinary writers cannot set the reserved migration marker. Registration rechecks authorized bytes without re-running inspection. It preserves the original runtime descriptor, uses new-base lowers followed by unchanged kept lowers, recomputes logical nodes and commits the distinct result, provenance and audit atomically under existing publication quota and locks. Exact request replay returns the same result even after preview expiry. Non-clean managed ancestors cannot be extended; authorized ordinary digest reuse remains ordinary.
+- CLI and dashboard submit the same explicit risk acknowledgement as the Hub API. Fresh operator-native creates and eligible retained resumes hash the selected managed payloads before taking the shared native admission mutex. Commit checks the publication, report and storage binding and rechecks file identity, size and timestamps without reading payload bytes. Registration history is not intent. Operator-native execution supports only `restart_policy=no` regardless of the verdict. Ordinary `/instances`, unbound local OCI launches and compatibility reports cannot launch managed combinations by claiming the migration is clean.
+
+Portable tests and source review do not qualify a live workload. The M4 dependency, independent review, supported OpenStack qualification and M5.1 GATE remain separate. Do not mix writers that lack origin classification or consumers that lack the managed gate.
 
 ## Layer lineage impact and staged compatibility diagnosis — 2026-11-15 decision record (client, read-only)
 
@@ -3048,6 +3139,42 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-02 0.3.34 rollback review: the offline downgrade check refuses
+migration and composition records and non-legacy publication origins, in
+addition to managed volume state. A partial composition schema can resume
+only with empty surviving tables and no composition origin. Keep publication
+ingress blocked throughout rollback; an older writer does not create origin rows.
+
+2026-12-02 0.3.34 release preparation: reviewed client and Hub version
+metadata, the local client dependency pin, lockfiles, and the Kolla image tag.
+Version alignment does not change application architecture or runtime gates.
+The release includes the previously reviewed additive Hub schema; operators
+must bootstrap it offline and honor downgrade checks before rollback.
+
+2026-12-01 M5.3 native-package review: `package_source.snapshot_package`
+passes the selected top-level OCI descriptor platform to the same graph walk
+as nested descriptor constraints, matching the Hub's archive validator.
+`cli.run` preserves the digest bound by a retained native package reference
+and refuses a different `--manifest` before dispatch. Direct archive paths
+still allow deliberate root selection. The Hub's package version stores the
+verified platform list; the mutable tag still has one CAS target, not a
+per-platform mapping. These changes do not affect runtime backend gates,
+package SQL/schema or the original archive bytes.
+
+2026-12-01 M5.4 source review: the linked GitHub lane adds an encrypted user
+credential store, private project links, and managed context registrations.
+Provider ACL and SHA reachability are checked at admission and receipt read;
+the isolated worker receives only the previously authorized immutable snapshot.
+The hourly maintenance role releases managed references under the same CAS lock
+used by admission. Existing anonymous Git and manually uploaded context policy
+is unchanged. Scope and offline fixture receipts are in the development
+handoff. No architecture stamp, deployed Hub, or real GitHub/VM proof ran.
+
+M5.1 stored migration review scope: exact Hub publication/inspection ledgers,
+bounded SquashFS reader, risk admission at native launch, CLI and dashboard
+surfaces. See the M5.1 section above and the dated handoff for verification
+scope. No architecture stamp, mixed-version rollout, or live qualification.
+
 2026-11-23 Kolla precondition fix / 0.3.33 candidate: reviewed the Palimpsest
 database preconditions against Kolla's MariaDB shard defaults and
 `proxysql-config` user renderer. The role selects `root_shard_<id>` when
@@ -4337,9 +4464,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "cacabe907c1a4d4dac0ea19b0eeef30503bc595c87dc3b0c8c38455b0e8731f6",
-  "reviewed_at": "2026-11-23T04:48:00Z",
-  "summary": "Reviewed preconfigured database guard alongside Kolla shard and Keystone auth; external databases retain operator ownership and no admin grant is created."
+  "source_sha256": "a0da3bab1f004bd09794dccf32466b0589a09b5372577a930db8c4a81dfc0c4b",
+  "reviewed_at": "2026-12-02T18:34:19Z",
+  "summary": "Release 0.3.34 rollback guards"
 }
 ```
 <!-- architecture-review:end -->

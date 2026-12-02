@@ -218,6 +218,11 @@ The implemented v2 runtime descriptor binds the source OCI manifest, the SHA-256
 
 When a runtime block is requested, the CLI resolves the immutable runtime base before BuildKit starts and requires its cloud-image architecture to match the build platform: `linux/amd64` maps to `x86_64`, and `linux/arm64[/variant]` maps to `aarch64`. The runtime artifact metadata records both spellings so a mismatched block/base pair fails at build time instead of at guest execution.
 
+Native package tags are aliases, not architecture selectors. Retain the
+published manifest digest and use `pull PACKAGE@sha256:… --output ARCHIVE`
+to retrieve the same graph after a tag moves. Verify the publish receipt's
+`platforms`; a pull or publish is not runtime compatibility proof.
+
 ## Online native cache: Hub-first, verified, and fail-closed
 
 The online default is Hub-first cache resolution. "Hub-first" means the Hub cache index is consulted before Palimpsest permits BuildKit to solve. An exact-key hit, or the latest same-scope archive used for partial reuse, is downloaded and SHA-256 verified even when an older local scope cache exists. Only an authoritative Hub miss permits fallback to the local scope cache or a cold solve.

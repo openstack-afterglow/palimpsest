@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
+import json
 import os
 import subprocess
 import tarfile
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -18,12 +22,21 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from palimpsest_local.image_source_policy import ImageSourcePolicy, ImageSourceRule
 from pydantic import SecretStr
-from sqlalchemy import select
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from palimpsest_hub.api import builds, hub, image_jobs, published_images
+from palimpsest_hub.api import git_links as git_api
+from palimpsest_hub.api import instances as instances_api
+from palimpsest_hub.devcontainer_volume_models import VOLUME_TABLES
+from palimpsest_hub.git_models import GitContext, GitCredential
 from palimpsest_hub.image_models import PalimpsestHubBuildContext, PalimpsestHubImageJob
+from palimpsest_hub.instance_lifecycle_models import PalimpsestHubInstanceLifecycle
+from palimpsest_hub.instance_models import PalimpsestHubInstance
+from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.models import (
     Base,
     PalimpsestHubLayer,
@@ -31,11 +44,22 @@ from palimpsest_hub.models import (
     RuntimeBlobReference,
 )
 from palimpsest_hub.rate_limit import limiter
-from palimpsest_hub.services import git_source
+from palimpsest_hub.services import git_credentials, git_links, git_source, instance_lifecycle, instances
 from palimpsest_hub.services import image_jobs as service
 from palimpsest_hub.services import published_images as publications
 from palimpsest_hub.services.blob_references import blob_referenced
 from palimpsest_hub.services.digest import compute_config_digest
+from palimpsest_hub.services.git_context_expiry import run_git_context_expiry
+from palimpsest_hub.services.git_context_retention import CONTEXT_RETENTION, PROJECT_RETAINED_CONTEXT_BYTES
+from palimpsest_hub.services.git_credentials import SqlGitCredentials
+from palimpsest_hub.services.git_provider_auth import (
+    CONTENTS_READ_ONLY,
+    GITHUB_APP_USER_TOKEN,
+    GITHUB_PROVIDER,
+    ProviderAccess,
+    ProviderToken,
+)
+from palimpsest_hub.services.github_provider import DeviceChallenge, PendingAuthorization, ProviderRepository
 from palimpsest_hub.services.hub_store import HubStoreError, LocalPathBlobStore
 
 KEY = "disposable-image-worker-key-01234567890123456789"
@@ -79,16 +103,28 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_max_context_expanded_bytes=256 * 1024 * 1024,
         palimpsest_hub_max_context_members=10000,
         palimpsest_hub_git_allowed_hosts=(),
+        palimpsest_hub_devcontainer_volume_policy_enabled=False,
+        palimpsest_hub_package_public_origin="https://hub.example.test",
+        palimpsest_hub_instance_max_writable_gib=64,
+        palimpsest_hub_github_app_id=0,
+        palimpsest_hub_github_client_id="",
+        palimpsest_hub_git_secret_key=SecretStr(""),
     )
     monkeypatch.setattr(limiter, "enabled", False)
+    monkeypatch.setattr(git_source, "_check_fetched_tree", lambda *_, **__: None)
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
     monkeypatch.setattr(hub, "get_blob_store", lambda: store)
-    for module in (hub, builds, image_jobs, service, publications, published_images):
+    for module in (hub, builds, git_links, image_jobs, service, publications, published_images):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(instances_api, "get_settings", lambda: settings)
     app = FastAPI()
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.include_router(image_jobs.router, prefix="/v1")
+    app.include_router(git_api.router, prefix="/v1")
     app.include_router(published_images.router, prefix="/v1")
     app.include_router(hub.router, prefix="/v1")
+    app.include_router(instances_api.router, prefix="/v1")
 
     async def identity(request: Request):
         if request.headers.get("X-Identity") != "human":
@@ -106,6 +142,11 @@ async def images(tmp_path, monkeypatch):
     app.dependency_overrides[hub._legacy_inventory] = identity
     app.dependency_overrides[hub._legacy_download] = identity
     app.dependency_overrides[hub._project_delete] = identity
+    app.dependency_overrides[hub._instance_controller] = identity
+    provider = Mock(spec=["_afterglow_project_id", "_afterglow_user_id", "block_storage", "compute"])
+    provider._afterglow_project_id = "alpha"
+    provider._afterglow_user_id = "caller"
+    app.dependency_overrides[instances_api.get_os_conn] = lambda: provider
     for dependency in (
         published_images.image_writer,
         published_images.image_inventory,
@@ -129,7 +170,7 @@ async def images(tmp_path, monkeypatch):
         },
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://image.test") as client:
-        yield SimpleNamespace(client=client, factory=factory, store=store, settings=settings)
+        yield SimpleNamespace(client=client, factory=factory, store=store, settings=settings, provider=provider)
     await engine.dispose()
 
 
@@ -817,27 +858,30 @@ async def test_deadline_during_completion_rolls_back_partial_registrations(image
     job, headers = await claim(h)
     await stage(h, job, headers, a)
     await stage(h, job, headers, b)
-    actual_run = publications.run_blocking
-    future = datetime.now(UTC) + timedelta(hours=2)
-    verified_second = []
+    inspect_file, now = h.store.inspect_file, service.now
+    expected = [digest(a), digest(b)]
+    future = now() + timedelta(hours=2)
+    inspected = set()
 
-    async def slow_verification(function, *args, **kwargs):
-        result = await actual_run(function, *args, **kwargs)
-        if function == h.store.inspect_file and args[0] == h.store.blob_path(digest(b)):
-            verified_second.append(True)
-            monkeypatch.setattr(service, "now", lambda: future)
-        return result
+    def inspect_output(source, *, max_bytes):
+        verified = inspect_file(source, max_bytes=max_bytes)
+        inspected.add(verified.blob_digest)
+        return verified
 
-    monkeypatch.setattr(publications, "run_blocking", slow_verification)
+    # Observe the actual hash, whether it is dispatched directly or inside a verifier.
+    monkeypatch.setattr(h.store, "inspect_file", inspect_output)
+    monkeypatch.setattr(service, "now", lambda: future if expected[-1] in inspected else now())
     response = await h.client.post(path(job) + "/complete", json=descriptor(a, b), headers=headers)
-    assert verified_second == [True]
+    assert inspected == set(expected)
     assert response.status_code == 409
+    assert response.json()["detail"] == "image attempt deadline expired"
     async with h.factory() as session:
         assert (await session.scalars(select(PalimpsestHubLayer))).all() == []
         from palimpsest_hub.image_models import PalimpsestHubLayerNode, PalimpsestHubPublishedImage
 
         assert (await session.scalars(select(PalimpsestHubLayerNode))).all() == []
         assert (await session.scalars(select(PalimpsestHubPublishedImage))).all() == []
+        assert (await session.scalars(select(ImageOrigin))).all() == []
     status = await h.client.get(path(job), headers=headers)
     assert status.json()["status"] == "error" and status.json()["output_digests"] == []
     assert (await h.client.post("/v1/image-worker/claim", headers=claim_headers())).status_code == 204
@@ -2218,8 +2262,13 @@ class FakeGit:
                 target = cwd / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text)
-        out = self.head + "\n" if args[1:3] == ["rev-parse", "HEAD"] else ""
-        return subprocess.CompletedProcess(args, 0, out, "")
+        if "--version" in args:
+            out = b"git version 2.37.0\n"
+        elif "rev-parse" in args:
+            out = self.head.encode() + b"\n"
+        else:
+            out = b""
+        return subprocess.CompletedProcess(args, 0, out, b"")
 
 
 def public_dns(monkeypatch):
@@ -2380,3 +2429,967 @@ async def test_a_git_build_job_reads_back_the_commit_it_was_built_from(images, m
         "context_subdir": ".",
         "dockerfile_path": "Dockerfile",
     }
+
+
+def devcontainer_body(**extra):
+    body = git_body(source_mode="devcontainer", **extra)
+    if "dockerfile_path" not in extra:
+        body.pop("dockerfile_path")
+    if "context_subdir" not in extra:
+        body.pop("context_subdir")
+    return body
+
+
+def devcontainer_git(images, monkeypatch, **extra):
+    images.settings.palimpsest_hub_git_allowed_hosts = ("github.com",)
+    public_dns(monkeypatch)
+    files = {
+        ".devcontainer/devcontainer.json": """
+          // Pinned, private profile.
+          {"build":{"dockerfile":"Devfile","context":"..","args":{"MODE":"dev"},"target":"workspace"},
+           "containerEnv":{"WORKSPACE_MODE":"private-profile-fixture"}, "customizations":{}}
+        """,
+        ".devcontainer/Devfile": "FROM scratch AS workspace\nCOPY demo /workspace/demo\n",
+        "demo": "baked workspace",
+        **extra,
+    }
+    fake = FakeGit(files)
+    monkeypatch.setattr(git_source.subprocess, "run", fake)
+    return fake
+
+
+async def test_devcontainer_import_binds_exact_context_replays_and_keeps_profile_from_worker(images, monkeypatch):
+    fake = devcontainer_git(
+        images,
+        monkeypatch,
+        **{
+            ".devcontainer/Devfile.dockerignore": "specific.txt\n",
+            ".dockerignore": "demo\n",  # Must neither replace nor override the selected rules.
+            ".plmignore": "local.txt\n",
+            "specific.txt": "excluded",
+            "local.txt": "excluded",
+            ".devcontainer/unused/devcontainer.json": "must not enter context",
+        },
+    )
+    body = devcontainer_body()
+    first = await images.client.post("/v1/git-builds", headers=HUMAN, json=body)
+    assert first.status_code == 202, first.text
+    receipt = first.json()
+    assert receipt["devcontainer"]["selected_path"] == ".devcontainer/devcontainer.json"
+    assert receipt["devcontainer"]["notices"][0]["pointer"] == "/customizations"
+    assert "private-profile-fixture" not in first.text
+    assert receipt["git"]["dockerfile_path"] == ".devcontainer/Devfile"
+    assert receipt["git"]["context_subdir"] == "."
+    calls = len(fake.calls)
+    for changed in (
+        {"revision": "b" * 40},
+        {"devcontainer_path": ".devcontainer/devcontainer.json"},
+        {"os_version": "other"},
+    ):
+        response = await images.client.post("/v1/git-builds", headers=HUMAN, json={**body, **changed})
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "devcontainer_conflict"
+    other = await images.client.post("/v1/git-builds", headers={**HUMAN, "X-User": "other"}, json=body)
+    assert other.status_code == 409
+    assert len(fake.calls) == calls
+    replay = await images.client.post("/v1/git-builds", headers=HUMAN, json=body)
+    assert replay.status_code == 202 and replay.json() == receipt and len(fake.calls) == calls
+    async with images.factory() as session:
+        saved = await session.get(PalimpsestHubImageJob, receipt["id"])
+        context_record = await session.get(GitContext, receipt["id"])
+        assert context_record.digest == saved.context_digest
+        assert (
+            saved.request_json["devcontainer"]["profile"]["workload_env"]["WORKSPACE_MODE"] == "private-profile-fixture"
+        )
+    worker, headers = await claim(images)
+    assert worker["reject_devcontainer_metadata"] is True
+    assert worker["request"]["target"] == "workspace" and worker["request"]["build_args"] == {"MODE": "dev"}
+    assert "devcontainer" not in worker["request"] and "git" not in worker["request"]
+    assert "private-profile-fixture" not in str(worker)
+    downloaded = await images.client.get(path(worker) + f"/inputs/{saved.context_digest}", headers=headers)
+    assert downloaded.status_code == 200, downloaded.text
+    assert digest(downloaded.content) == saved.context_digest
+    with tarfile.open(fileobj=io.BytesIO(downloaded.content)) as archive:
+        names = archive.getnames()
+    assert "demo" in names
+    assert not {
+        ".git",
+        ".dockerignore",
+        "specific.txt",
+        "local.txt",
+        ".devcontainer/devcontainer.json",
+        ".devcontainer/unused/devcontainer.json",
+    }.intersection(names)
+
+
+@pytest.mark.parametrize(
+    ("config", "inputs", "http", "code", "fetch"),
+    [
+        ("{}", {"visibility": "internal"}, 422, "devcontainer_policy_denied", False),
+        ("{}", {"dockerfile_path": "Dockerfile"}, 422, "devcontainer_conflict", False),
+        ("{}", {"context_subdir": "."}, 422, "devcontainer_conflict", False),
+        ("{}", {"target": "foo"}, 422, "devcontainer_conflict", False),
+        ("{}", {"context_digest": "sha256:" + "a" * 64}, 422, "devcontainer_conflict", False),
+        ("{}", {"build_args": {"VALUE": "other"}}, 422, "devcontainer_conflict", False),
+        ("{}", {"devcontainer_path": "../not-in-repo.json"}, 422, "devcontainer_invalid", False),
+        ('{"build":{"dockerfile":"Devfile",}, "features":{}}', {}, 422, "devcontainer_invalid", True),
+        ('{"build":{"dockerfile":"Devfile"}, "postStartCommand":[]}', {}, 422, "devcontainer_policy_denied", True),
+        ('{"build":{"dockerfile":"Devfile"}, "forwardPorts":[8080]}', {}, 422, "devcontainer_policy_denied", True),
+        ('{"build":{"dockerfile":"Devfile"}, "forwardPorts":["8080"]}', {}, 422, "devcontainer_invalid", True),
+        (
+            '{"build":{"dockerfile":"Devfile"}, "remoteEnv":{"X":"${localEnv:PATH}"}}',
+            {},
+            422,
+            "devcontainer_unsupported",
+            True,
+        ),
+        (" " * (64 * 1024 + 1), {}, 413, "devcontainer_limit", True),
+    ],
+)
+async def test_refused_devcontainer_creates_no_job_context_or_blob(
+    images, monkeypatch, config, inputs, http, code, fetch
+):
+    fake = devcontainer_git(images, monkeypatch, **{".devcontainer/devcontainer.json": config})
+    response = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body(**inputs))
+    assert response.status_code == http, response.text
+    assert response.json()["detail"]["code"] == code
+    assert bool(fake.calls) is fetch
+    assert "${localEnv:PATH}" not in response.text
+    async with images.factory() as session:
+        for model in (PalimpsestHubImageJob, PalimpsestHubBuildContext, GitContext, RuntimeBlobReference):
+            assert (await session.scalars(select(model))).all() == []
+    assert not list(images.store.uploads_dir.glob("gitctx-*"))
+    assert not any(item.is_file() for item in images.store.blobs_dir.rglob("*"))
+
+
+async def test_devcontainer_job_reports_metadata_failure_only_through_its_current_lease(images, monkeypatch):
+    devcontainer_git(images, monkeypatch)
+    accepted = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert accepted.status_code == 202, accepted.text
+    job, headers = await claim(images)
+    assert job["id"] == accepted.json()["id"]
+    failure_url = path(job) + "/fail"
+    failure = {"error_code": "devcontainer_image_metadata"}
+    assert (await images.client.post(failure_url, headers=HUMAN, json=failure)).status_code == 401
+    wrong_lease = {**headers, "X-Palimpsest-Build-Lease": str(uuid4())}
+    assert (await images.client.post(failure_url, headers=wrong_lease, json=failure)).status_code == 409
+    assert (await stage(images, job, headers, b"hsqsnot-staged")).status_code == 409
+    recorded = await images.client.post(failure_url, headers=headers, json=failure)
+    assert recorded.status_code == 200, recorded.text
+    readback = await images.client.get(f"/v1/image-jobs/{job['id']}", headers=HUMAN)
+    assert readback.status_code == 200, readback.text
+    assert readback.json()["status"] == "error" and readback.json()["error_code"] == failure["error_code"]
+    assert readback.json()["published_image_id"] is None and readback.json()["output_digests"] == []
+
+
+async def test_devcontainer_completion_binds_private_publication_and_refuses_unsafe_consumers(images, monkeypatch):
+    from palimpsest_hub.services.devcontainer_binding import guard_runtime
+
+    devcontainer_git(images, monkeypatch)
+    accepted = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert accepted.status_code == 202, accepted.text
+    job, headers = await claim(images)
+    payload = b"hsqsdevcontainer"
+    output = descriptor(payload)
+    output["manifest"]["source"]["kind"] = "local"
+    intent_url = path(job) + "/publication-intent"
+    assert (await images.client.post(intent_url, headers=headers, json=output)).status_code == 409
+    output["devcontainer_config_verified"] = digest(b"unrelated-config")
+    assert (await images.client.post(intent_url, headers=headers, json=output)).status_code == 409
+    output["devcontainer_config_verified"] = output["source"]["config_digest"]
+    response = await images.client.post(intent_url, headers=headers, json=output)
+    assert response.status_code == 200, response.text
+    response = await stage(images, job, headers, payload)
+    assert response.status_code == 200, response.text
+    response = await images.client.post(path(job) + "/complete", headers=headers, json=output)
+    assert response.status_code == 200, response.text
+    assert response.json()["published_image_id"] == job["id"]
+    actor = {"project_id": "alpha", "user_id": "caller"}
+    published = await publications.resolve_image(images.factory, job["id"], actor)
+    assert published["visibility"] == "private" and "devcontainer" not in published["manifest"]
+    async with images.factory() as session:
+        with pytest.raises(HTTPException) as native:
+            await guard_runtime(session, job["id"], published["manifest_digest"], actor)
+        assert native.value.detail["code"] == "devcontainer_policy_denied"
+        for request, status, code in (
+            ({"image_job_id": job["id"], "lifecycle": "service"}, 422, "devcontainer_policy_denied"),
+            ({"image_job_id": job["id"], "lifecycle": "dev"}, 409, "devcontainer_runtime_unavailable"),
+            ({"lifecycle": "dev"}, 422, "devcontainer_policy_denied"),
+        ):
+            with pytest.raises(HTTPException) as blocked:
+                await instances.snapshot(session, {**request, "layer_digests": [digest(payload)]}, actor, images.store)
+            assert (blocked.value.status_code, blocked.value.detail["code"]) == (status, code)
+    child = b"hsqs-devcontainer-extension-fixture"
+    assert (await upload_publication_payload(images, child)).status_code == 200
+    extension = await images.client.post(
+        "/v1/published-images/extensions",
+        headers=HUMAN,
+        json={
+            "request_id": str(uuid4()),
+            "name": "devcontainer-extension",
+            "base_image_id": published["id"],
+            "layers": [{"digest": digest(child), "size_bytes": len(child)}],
+            "visibility": "private",
+        },
+    )
+    assert extension.status_code == 409, extension.text
+    assert extension.json()["detail"] == "Managed devcontainer publications cannot be extended"
+    async with images.factory() as session:
+        origins = (await session.scalars(select(ImageOrigin))).all()
+        assert [(origin.image_id, origin.kind) for origin in origins] == [(job["id"], "devcontainer")]
+
+
+@pytest.mark.parametrize("with_mounts", [True, False])
+async def test_volume_policy_managed_launch_refuses_before_lookup_quota_or_effect(images, monkeypatch, with_mounts):
+    images.settings.palimpsest_hub_devcontainer_volume_policy_enabled = True
+    available_id = str(uuid4())
+    mounts = (
+        [
+            {"source": "cache", "target": "/workspaces/private-volume-fixture", "readonly": True},
+            {"source": "data", "target": "/data/scratch", "readonly": False},
+        ]
+        if with_mounts
+        else []
+    )
+    devcontainer_git(
+        images,
+        monkeypatch,
+        **{
+            ".devcontainer/devcontainer.json": json.dumps(
+                {
+                    "build": {"dockerfile": "Devfile", "context": ".."},
+                    "mounts": [{"type": "volume", **mount} for mount in mounts],
+                }
+            )
+        },
+    )
+    accepted = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.json()["devcontainer"]["version"] == 2
+    assert "mounts" not in accepted.json()["devcontainer"]
+    job, headers = await claim(images)
+    assert "mounts" not in str(job) and "private-volume-fixture" not in str(job)
+    payload = b"hsqs-volume-policy"
+    output = descriptor(payload)
+    output["manifest"]["source"]["kind"] = "local"
+    output["devcontainer_config_verified"] = output["source"]["config_digest"]
+    assert (
+        await images.client.post(path(job) + "/publication-intent", headers=headers, json=output)
+    ).status_code == 200
+    downloaded = await images.client.get(path(job) + "/inputs/" + job["request"]["context_digest"], headers=headers)
+    assert downloaded.status_code == 200, downloaded.text
+    with tarfile.open(fileobj=io.BytesIO(downloaded.content)) as archive:
+        assert ".devcontainer/devcontainer.json" not in archive.getnames()
+    assert (await stage(images, job, headers, payload)).status_code == 200
+    done = await images.client.post(path(job) + "/complete", headers=headers, json=output)
+    assert done.status_code == 200, done.text
+    detail_url = "/v1/image-jobs/" + job["id"]
+    detail = await images.client.get(detail_url, headers=HUMAN)
+    assert detail.json()["devcontainer"]["mounts"] == mounts
+    assert (await images.client.get(detail_url, headers={**HUMAN, "X-User": "other"})).status_code == 404
+    assert "mounts" not in (await images.client.get("/v1/image-jobs", headers=HUMAN)).text
+    actor = {"project_id": "alpha", "user_id": "caller"}
+    published = await publications.resolve_image(images.factory, job["id"], actor)
+    assert "private-volume-fixture" not in str(published["manifest"]) and "mounts" not in str(published["manifest"])
+
+    spies = []
+    for module, name in (
+        (instances.preflight, "require"),
+        (instances, "provider_inputs"),
+        (instances, "advance_prepared_boot"),
+        (instances, "render_bootstrap"),
+        (instance_lifecycle, "admit_trust"),
+        (instance_lifecycle, "new_capability"),
+    ):
+        spy = Mock(side_effect=AssertionError(name))
+        monkeypatch.setattr(module, name, spy)
+        spies.append(spy)
+
+    body = {
+        "request_id": str(uuid4()),
+        "name": "dev",
+        "image_id": str(uuid4()),
+        "image_job_id": job["id"],
+        "lifecycle": "dev",
+        "network_id": str(uuid4()),
+        "flavor_id": "small",
+        "boot_gib": 12,
+    }
+    valid = dict(body)
+    if with_mounts:
+        selectors = {
+            "cache": {"volume_id": available_id},
+            "data": {"create": {"backend": "manila", "name": "scratch", "size_gib": 100}},
+        }
+        cases = [
+            (body, 422, "volume_invalid"),
+            ({**body, "volumes": {**selectors, "extra": {"volume_id": str(uuid4())}}}, 422, "volume_invalid"),
+            (
+                {
+                    **body,
+                    "volumes": {"cache": {"volume_id": available_id}, "data": {"volume_id": available_id.upper()}},
+                },
+                422,
+                "volume_invalid",
+            ),
+            (
+                {**body, "volumes": {f"slot{i}": {"volume_id": str(uuid4())} for i in range(9)}},
+                422,
+                "devcontainer_policy_denied",
+            ),
+            (
+                {
+                    **body,
+                    "volumes": {
+                        **selectors,
+                        "data": {"create": {"backend": "cinder", "name": "disk", "size_gib": 101}},
+                    },
+                },
+                413,
+                "volume_size_limit",
+            ),
+        ]
+        for request, status, code in cases:
+            response = await images.client.post("/v1/instances", headers=HUMAN, json=request)
+            assert (response.status_code, response.json()["detail"]["code"]) == (status, code), response.text
+        valid["volumes"] = selectors
+        duplicate = json.dumps(valid)[:-1] + ',"volumes": {}}'
+        response = await images.client.post(
+            "/v1/instances", headers={**HUMAN, "Content-Type": "application/json"}, content=duplicate
+        )
+        assert (response.status_code, response.json()["detail"]["code"]) == (422, "volume_invalid")
+    response = await images.client.post("/v1/instances", headers=HUMAN, json=valid)
+    assert (response.status_code, response.json()["detail"]["code"]) == (409, "devcontainer_runtime_unavailable")
+    images.settings.palimpsest_hub_devcontainer_volume_policy_enabled = False
+    response = await images.client.post("/v1/instances", headers=HUMAN, json=valid)
+    assert (response.status_code, response.json()["detail"]["code"]) == (422, "devcontainer_policy_denied")
+    async with images.factory() as session:
+        assert (await session.scalars(select(PalimpsestHubInstance))).all() == []
+        for name in VOLUME_TABLES:
+            assert (await session.execute(select(Base.metadata.tables[name]).limit(1))).first() is None, name
+    assert not images.provider.mock_calls
+    for spy in spies:
+        spy.assert_not_called()
+
+    # Resume a retained managed binding independently of the failed launch.
+    if with_mounts:
+
+        async def fresh_controller(actor, conn, row):
+            assert actor["user_id"] == row.created_by and conn is images.provider
+            return actor
+
+        nova = Mock(side_effect=AssertionError("managed resume reached Nova"))
+        monkeypatch.setattr(instances, "fresh_instance_controller", fresh_controller)
+        monkeypatch.setattr(instance_lifecycle, "NovaShelveProvider", nova)
+        instance_id = str(uuid4())
+        async with images.factory.begin() as session:
+            session.add(
+                PalimpsestHubInstance(
+                    id=instance_id,
+                    project_id=actor["project_id"],
+                    created_by=actor["user_id"],
+                    request_id=body["request_id"],
+                    request_digest=digest(b"resume-fixture"),
+                    name="retained-dev",
+                    spec_json={
+                        "published_image_id": published["id"],
+                        "published_manifest_digest": published["manifest_digest"],
+                        "lifecycle": "dev",
+                    },
+                    server_id=str(uuid4()),
+                    status="stopped",
+                    capability_expires_at=datetime.now(UTC),
+                )
+            )
+            session.add(
+                PalimpsestHubInstanceLifecycle(
+                    instance_id=instance_id,
+                    project_id=actor["project_id"],
+                    machine_json=instance_lifecycle.SessionMachine().to_state(),
+                )
+            )
+        response = await images.client.post(f"/v1/instances/{instance_id}/resume", headers=HUMAN)
+        assert (response.status_code, response.json()["detail"]["code"]) == (409, "devcontainer_runtime_unavailable")
+        nova.assert_not_called()
+        assert not images.provider.mock_calls
+
+
+_LINKED_URL = "https://github.com/owner/source"
+_FAKE_TOKEN = "synthetic-github-user-token-for-tests"
+_DEVICE_CODE = "synthetic-device-code-for-tests"
+_LINK_API = "/v1/git-repositories"
+
+
+class FakeGitHub:
+    """Canonical provider state, independent of Hub projects, images and CAS."""
+
+    def __init__(self):
+        self.repo_id = 17
+        self.allowed = {_FAKE_TOKEN}
+        self.owner = 9
+        self.identities = {_FAKE_TOKEN: self.owner, "collaborator-fixture": 55}
+        self.commits = {}
+        self.calls = []
+        self.fetches = []
+        self.interval = 0
+
+    async def start_device(self):
+        return DeviceChallenge(_DEVICE_CODE, "ABCD-EFGH", 900, self.interval)
+
+    async def poll_device(self, device_code, now):
+        assert device_code == _DEVICE_CODE
+        return ProviderToken(_FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, now + timedelta(hours=1))
+
+    async def repository(self, owner, repo, token):
+        self.calls.append(("repo", owner, repo, token))
+        if token not in self.allowed or owner != "owner" or repo != "source" or self.repo_id is None:
+            return None
+        return ProviderRepository(self.repo_id, self.owner, f"{owner}/{repo}")
+
+    async def user_id(self, token):
+        return self.identities.get(token)
+
+    async def check_commit_read(self, *, owner, repo, commit_sha, token):
+        self.calls.append(("commit", owner, repo, commit_sha, token))
+        return ProviderAccess.ALLOW if commit_sha in self.commits else ProviderAccess.DENY
+
+    def push(self, revision, text):
+        self.commits[revision] = {"Dockerfile": "FROM scratch\nCOPY src.txt /src.txt\n", "src.txt": text}
+
+    def git(self, args, cwd=None, env=None, **_):
+        self.fetches.append(args)
+        if "fetch" in args:
+            assert args[-2] == _LINKED_URL + ".git"
+            assert env["GIT_CONFIG_KEY_0"] == f"http.{_LINKED_URL}.git.extraHeader"
+            scheme, encoded = env["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: ").split(" ", 1)
+            assert scheme == "Basic"
+            authenticated = base64.b64decode(encoded).decode().removeprefix("x-access-token:")
+            assert authenticated in self.allowed
+            assert all(authenticated not in arg for arg in args)
+            self.checked_out = args[-1]
+        else:
+            assert "GIT_CONFIG_COUNT" not in env and "GIT_CONFIG_VALUE_0" not in env
+        if args[1] == "init":
+            (cwd / ".git").mkdir()
+        if args[1] == "checkout":
+            for name, text in self.commits[self.checked_out].items():
+                (cwd / name).write_text(text)
+        if "--version" in args:
+            out = b"git version 2.37.0\n"
+        elif "rev-parse" in args:
+            out = self.checked_out.encode() + b"\n"
+        else:
+            out = b""
+        return subprocess.CompletedProcess(args, 0, out, b"")
+
+
+@pytest.fixture
+def github(images, monkeypatch):
+    images.settings.palimpsest_hub_git_allowed_hosts = ("github.com",)
+    images.settings.palimpsest_hub_github_app_id = 11
+    images.settings.palimpsest_hub_github_client_id = "IvSyntheticOnly"
+    images.settings.palimpsest_hub_git_secret_key = SecretStr("b2" * 32)
+    provider = FakeGitHub()
+    monkeypatch.setattr(git_links, "github_provider", lambda *_: provider)
+    monkeypatch.setattr(git_source.subprocess, "run", provider.git)
+    public_dns(monkeypatch)
+    return provider
+
+
+async def connect_git(images):
+    route = "/v1/git-credentials/device"
+    start = await images.client.post(route, headers=HUMAN)
+    assert start.status_code == 200, start.text
+    assert start.json()["verification_url"] == "https://github.com/login/device"
+    assert _DEVICE_CODE not in start.text
+    poll = f"{route}/{start.json()['request_id']}/poll"
+    assert (await images.client.post(poll, headers={**HUMAN, "X-User": "other"})).status_code == 404
+    connected = await images.client.post(poll, headers=HUMAN)
+    assert connected.status_code == 200, connected.text
+    assert connected.json()["status"] == "connected" and _FAKE_TOKEN not in connected.text
+    assert (await images.client.post(poll, headers=HUMAN)).status_code == 404
+
+
+async def link_git(images, *, headers=HUMAN, url=_LINKED_URL):
+    return await images.client.post(_LINK_API, headers=headers, json={"repo_url": url})
+
+
+async def build_linked_git(images, *, headers=HUMAN, **overrides):
+    body = git_body(registered=True, repo_url=_LINKED_URL)
+    body.update(overrides)
+    return await images.client.post("/v1/git-builds", headers=headers, json=body)
+
+
+async def test_linked_git_config_defaults_to_disabled(images):
+    assert (await images.client.post("/v1/git-credentials/device", headers=HUMAN)).status_code == 503
+    assert (await link_git(images)).status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("allowed_host", "status"),
+    [("github.com:443", 202), ("GitHub.COM.:443", 202), ("github.com:8443", 503)],
+)
+async def test_linked_git_build_requires_github_default_https_port(images, github, allowed_host, status):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "selected commit")
+    images.settings.palimpsest_hub_git_allowed_hosts = (allowed_host,)
+
+    reply = await build_linked_git(images)
+    assert reply.status_code == status, reply.text
+    assert any("fetch" in args for args in github.fetches) is (status == 202)
+
+
+@pytest.mark.parametrize(
+    ("client_id", "expected"),
+    [("Iv1.8df72ad9560c774c", 200), ("Iv23synthetic", 200), ("Iv1/bad", 503), (".Iv1bad", 503)],
+)
+async def test_linked_git_client_id_accepts_current_and_legacy_forms(images, github, client_id, expected):
+    images.settings.palimpsest_hub_github_client_id = client_id
+    response = await images.client.post("/v1/git-credentials/device", headers=HUMAN)
+    assert response.status_code == expected
+
+
+async def test_linked_git_device_checks_respect_poll_and_expiry_bounds(images, github, monkeypatch):
+    instant = datetime(2026, 12, 1, tzinfo=UTC)
+    calls = []
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(git_credentials, "datetime", FrozenDateTime)
+    actual_poll = github.poll_device
+    github.interval = 5
+
+    async def poll(code, now):
+        calls.append(now)
+        if len(calls) == 1:
+            return PendingAuthorization(slow_down=True)
+        return await actual_poll(code, now)
+
+    monkeypatch.setattr(github, "poll_device", poll)
+    route = "/v1/git-credentials/device"
+    first = (await images.client.post(route, headers=HUMAN)).json()
+    poll_path = f"{route}/{first['request_id']}/poll"
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 5}
+    assert not calls
+    instant += timedelta(seconds=5)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 10}
+    instant += timedelta(seconds=9)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json() == {"status": "pending", "interval": 1}
+    assert len(calls) == 1
+    instant += timedelta(seconds=1)
+    assert (await images.client.post(poll_path, headers=HUMAN)).json()["status"] == "connected"
+    second = (await images.client.post(route, headers=HUMAN)).json()
+    instant += timedelta(seconds=second["expires_in"])
+    poll_path = f"{route}/{second['request_id']}/poll"
+    assert (await images.client.post(poll_path, headers=HUMAN)).status_code == 404
+    assert len(calls) == 2
+
+
+async def test_linked_git_device_ciphertext_is_bound_to_subject_and_app(images, github):
+    assert (await images.client.post("/v1/git-credentials/device")).status_code == 403
+    await connect_git(images)
+    credentials, _ = git_links.services()
+    async with images.factory() as session:
+        row = await session.get(GitCredential, ("caller", GITHUB_PROVIDER))
+        ciphertext = row.token
+        assert _FAKE_TOKEN.encode() not in ciphertext and row.device is None
+        session.add(GitCredential(user_id="other", provider=GITHUB_PROVIDER, token=ciphertext))
+        await session.commit()
+    assert await credentials.get(user_id="other", provider=GITHUB_PROVIDER) is None
+    other_app = SqlGitCredentials(images.factory, bytes.fromhex("b2" * 32), 12)
+    assert await other_app.get(user_id="caller", provider=GITHUB_PROVIDER) is None
+    assert (await images.client.delete("/v1/git-credentials", headers=HUMAN)).status_code == 204
+    assert await credentials.get(user_id="caller", provider=GITHUB_PROVIDER) is None
+    assert (await link_git(images)).status_code == 403
+
+
+async def test_device_start_returns_conflict_without_touching_a_colliding_credential(images, github, monkeypatch):
+    await connect_git(images)
+    async with images.factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE UNIQUE INDEX fixture_credential_nocase "
+                "ON palimpsest_hub_git_credentials (user_id COLLATE NOCASE, provider)"
+            )
+        )
+
+    async def unreachable():
+        pytest.fail("credential collision must be rejected before contacting the provider")
+
+    monkeypatch.setattr(github, "start_device", unreachable)
+    response = await images.client.post("/v1/git-credentials/device", headers={**HUMAN, "X-User": "Caller"})
+    assert response.status_code == 409, response.text
+    credentials, _ = git_links.services()
+    assert (await credentials.get(user_id="caller", provider=GITHUB_PROVIDER)).value == _FAKE_TOKEN
+    assert await credentials.get(user_id="Caller", provider=GITHUB_PROVIDER) is None
+
+
+async def test_job_detail_rate_limit_prevents_further_provider_calls(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "reference")
+    submitted = await build_linked_git(images)
+    assert submitted.status_code == 202, submitted.text
+    job_url = f"/v1/image-jobs/{submitted.json()['id']}"
+    limiter.reset()
+    monkeypatch.setattr(limiter, "enabled", True)
+    try:
+        first = await images.client.get(job_url, headers=HUMAN)
+        assert first.status_code == 200 and first.json()["git"] is not None
+        count = len(github.calls)
+        for _ in range(29):
+            assert (await images.client.get(job_url, headers=HUMAN)).status_code == 200
+        assert (await images.client.get(job_url, headers=HUMAN)).status_code == 429
+        assert len(github.calls) == count
+    finally:
+        limiter.reset()
+
+
+async def test_job_detail_verdict_cache_is_scoped_and_expires(images, github, monkeypatch):
+    instant = datetime.now(UTC)
+    elapsed = 0
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (instant + timedelta(seconds=elapsed)).astimezone(tz)
+
+    monkeypatch.setattr(git_links, "datetime", FrozenDateTime)
+    monkeypatch.setattr(git_links, "monotonic", lambda: elapsed)
+    credentials, _ = git_links.services()
+    token = ProviderToken(_FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, instant + timedelta(seconds=40))
+    other_user = {**HUMAN, "X-User": "other"}
+    other_project = {**HUMAN, "X-Project": "beta"}
+    for user in ("caller", "other"):
+        await credentials.put(user_id=user, provider=GITHUB_PROVIDER, token=token)
+    for headers in (HUMAN, other_project):
+        assert (await link_git(images, headers=headers)).status_code == 201
+    github.push(GIT_SHA, "reference")
+    urls = []
+    for headers in (HUMAN, other_user, other_project):
+        job = await build_linked_git(images, headers=headers)
+        assert job.status_code == 202, job.text
+        urls.append(f"/v1/image-jobs/{job.json()['id']}")
+
+    async def provenance(index, headers):
+        response = await images.client.get(urls[index], headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()["git"]
+
+    assert await provenance(0, HUMAN) is not None
+    calls = len(github.calls)
+    assert await provenance(0, HUMAN) is not None
+    assert len(github.calls) == calls
+    saved = github.commits.pop(GIT_SHA)
+    assert await provenance(1, other_user) is None
+    assert await provenance(2, other_project) is None
+    assert len(github.calls) == calls + 4
+    assert (await images.client.get(urls[0], headers=other_user)).status_code == 404
+
+    github.commits[GIT_SHA] = saved
+    elapsed = 29
+    assert await provenance(1, other_user) is None
+    assert len(github.calls) == calls + 4
+    elapsed = 30
+    assert await provenance(1, other_user) is not None
+    assert len(github.calls) == calls + 6
+    await credentials.delete(user_id="other", provider=GITHUB_PROVIDER)
+    assert await provenance(1, other_user) is None
+    elapsed = 39
+    assert await provenance(0, HUMAN) is not None
+    elapsed = 40
+    assert await provenance(0, HUMAN) is None
+    assert len(github.calls) == calls + 8
+
+
+async def test_linked_git_authorization_matrix(images, github):
+    github.push(GIT_SHA, "selected commit")
+    assert (await link_git(images)).status_code == 403
+    await connect_git(images)
+    linked = await link_git(images, url="https://github.com/Owner/Source")
+    assert linked.status_code == 201 and linked.json()["repo_url"] == _LINKED_URL
+    collaborator = {**HUMAN, "X-User": "collaborator"}
+    credentials, _ = git_links.services()
+    collaborator_token = "collaborator-fixture"
+    await credentials.put(
+        user_id="collaborator",
+        provider=GITHUB_PROVIDER,
+        token=ProviderToken(
+            collaborator_token, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, datetime.now(UTC) + timedelta(hours=1)
+        ),
+    )
+    github.allowed.add(collaborator_token)
+    assert (await link_git(images, headers=collaborator)).status_code == 403
+    allowed = await images.client.post(_LINK_API + "/resolve", headers=collaborator, json={"repo_url": _LINKED_URL})
+    assert allowed.status_code == 200 and allowed.json()["clone_url"] == _LINKED_URL + ".git"
+    calls = len(github.calls)
+    assert (await build_linked_git(images, headers={})).status_code == 403
+    assert (await build_linked_git(images, headers={**HUMAN, "X-Project": "beta"})).status_code == 404
+    assert (await build_linked_git(images, repo_url=_LINKED_URL + "-wrong")).status_code == 404
+    assert (await build_linked_git(images, revision="main")).status_code == 422
+    assert (await build_linked_git(images, credential_ref="not-a-secret")).status_code == 422
+    assert len(github.calls) == calls
+    assert (await build_linked_git(images, revision="f" * 40)).status_code == 403
+    github.repo_id += 1
+    assert (await build_linked_git(images)).status_code == 403
+    github.repo_id -= 1
+    await credentials.put(
+        user_id="caller",
+        provider=GITHUB_PROVIDER,
+        token=ProviderToken(
+            _FAKE_TOKEN, GITHUB_APP_USER_TOKEN, CONTENTS_READ_ONLY, datetime.now(UTC) - timedelta(seconds=1)
+        ),
+    )
+    calls = len(github.calls)
+    assert (await build_linked_git(images)).status_code == 403
+    assert len(github.calls) == calls and not github.fetches
+    assert (await build_linked_git(images, headers=collaborator)).status_code == 202
+
+
+async def test_linked_git_push_build_publication_and_provider_owned_recovery(images, github):
+    await connect_git(images)
+    link = (await link_git(images)).json()
+    github.push(GIT_SHA, "first pinned version")
+    github.push("b" * 40, "newer version not selected")
+    request_id = str(uuid4())
+    submitted = await build_linked_git(images, request_id=request_id, visibility="public")
+    assert submitted.status_code == 202, submitted.text
+    receipt = submitted.json()
+    git = receipt["git"]
+    assert git["revision"] == GIT_SHA and git["repo_url"] == _LINKED_URL
+    assert all(secret not in submitted.text for secret in (_FAKE_TOKEN, _DEVICE_CODE))
+    job, worker = await claim(images)
+    assert job["request"]["dockerfile"] == github.commits[GIT_SHA]["Dockerfile"]
+    assert "git" not in job["request"] and _FAKE_TOKEN not in repr(job)
+    context = await images.client.get(path(job) + "/inputs/" + git["context_digest"], headers=worker)
+    assert context.status_code == 200
+    with tarfile.open(fileobj=io.BytesIO(context.content), mode="r") as archive:
+        assert archive.extractfile("src.txt").read() == b"first pinned version"
+    layer = b"hsqs-fake-build-output"
+    assert (await stage(images, job, worker, layer)).status_code == 200
+    output = descriptor(layer)
+    output["manifest"]["source"]["kind"] = "local"
+    completed = await images.client.post(path(job) + "/complete", headers=worker, json=output)
+    assert completed.status_code == 200, completed.text
+    job_url = f"/v1/image-jobs/{job['id']}"
+    read_back = (await images.client.get(job_url, headers=HUMAN)).json()
+    assert read_back["git"] == git and read_back["published_image_id"] == job["id"]
+    public_image = await images.client.get(
+        f"/v1/published-images/{job['id']}", headers={**HUMAN, "X-Project": "beta", "X-User": "other"}
+    )
+    assert public_image.status_code == 200 and _LINKED_URL not in public_image.text and GIT_SHA not in public_image.text
+    assert (await images.client.post(_LINK_API + "/resolve", json={"repo_url": _LINKED_URL})).status_code == 403
+    assert (
+        await images.client.delete(f"{_LINK_API}/{link['id']}", headers={**HUMAN, "X-User": "other"})
+    ).status_code == 404
+    assert (await images.client.delete(f"{_LINK_API}/{link['id']}", headers=HUMAN)).status_code == 204
+    assert GIT_SHA in github.commits  # Unlink cannot delete the provider's source.
+    assert (await images.client.get(job_url, headers=HUMAN)).json()["git"] is None
+    saved = github.commits.pop(GIT_SHA)  # Provider-only delete and recovery.
+    assert (await link_git(images)).status_code == 201
+    assert (await build_linked_git(images, request_id=request_id, visibility="public")).status_code == 403
+    # A new VM's input snapshot uses the sealed publication, not source access.
+    async with images.factory() as session:
+        vm_request = {"image_job_id": job["id"], "layer_digests": [digest(layer)], "command": []}
+        actor = {"project_id": "alpha", "user_id": "caller"}
+        vm_input = await instances.snapshot(session, vm_request, actor, images.store)
+        assert vm_input["published_image_id"] == job["id"]
+        assert vm_input["published_manifest_digest"] == public_image.json()["manifest_digest"]
+        assert vm_input["runtime"] == output["runtime"]
+        assert vm_input["layers"] == [{"digest": digest(layer), "size_bytes": len(layer)}]
+        with pytest.raises(HTTPException) as denied:
+            await instances.snapshot(session, vm_request, {**actor, "user_id": "other"}, images.store)
+        assert denied.value.status_code == 404
+    github.commits[GIT_SHA] = saved
+    assert (await images.client.get(job_url, headers=HUMAN)).json()["git"] == git
+    assert (await build_linked_git(images, request_id=request_id, visibility="public")).json()["id"] == job["id"]
+    assert [args[1] for args in github.fetches].count("checkout") == 1
+
+
+async def test_linked_git_context_quota_is_atomic_and_deduplicates_project_digest(images, github):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "one")
+    github.push("b" * 40, "two")
+    a = await build_linked_git(images)
+    assert a.status_code == 202, a.text
+    same = await build_linked_git(images)
+    assert same.status_code == 202, same.text
+    context_digest = a.json()["git"]["context_digest"]
+    assert same.json()["git"]["context_digest"] == context_digest
+    async with images.factory() as session:
+        session.add(
+            GitContext(
+                id=str(uuid4()),
+                project_id="alpha",
+                created_by="someone",
+                digest="sha256:" + "e" * 64,
+                size_bytes=PROJECT_RETAINED_CONTEXT_BYTES - images.store.size(context_digest),
+            )
+        )
+        await session.commit()
+    before = set(images.store.blobs_dir.rglob("*"))
+    assert (await build_linked_git(images, revision="b" * 40)).status_code == 413
+    assert set(images.store.blobs_dir.rglob("*")) == before
+    async with images.factory() as session:
+        assert len((await session.scalars(select(PalimpsestHubImageJob))).all()) == 2
+    assert not list(images.store.uploads_dir.glob("gitctx-*"))
+
+
+async def test_anonymous_git_registers_before_expiry_can_remove_shared_blob(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "shared context")
+    response = await build_linked_git(images)
+    assert response.status_code == 202, response.text
+    expired = response.json()
+    context_digest = expired["git"]["context_digest"]
+    instant = datetime.now(UTC)
+    async with images.factory() as session:
+        job = await session.get(PalimpsestHubImageJob, expired["id"])
+        job.status, job.completed_at = "error", instant - CONTEXT_RETENTION
+        await session.commit()
+
+    original_lock = hub._locked_blob
+    expiry_calls = []
+
+    @asynccontextmanager
+    async def expire_at_publish_unlock(store, digest_value):
+        async with original_lock(store, digest_value):
+            yield
+        if digest_value == context_digest and not expiry_calls:
+            expiry_calls.append(digest_value)
+            await run_git_context_expiry(factory=images.factory, store=store, now=instant)
+
+    monkeypatch.setattr(hub, "_locked_blob", expire_at_publish_unlock)
+    monkeypatch.setattr(git_source.subprocess, "run", FakeGit(github.commits[GIT_SHA]))
+    anonymous = await images.client.post("/v1/git-builds", headers=HUMAN, json=git_body())
+    assert expiry_calls == [context_digest]
+    assert anonymous.status_code == 202, anonymous.text
+    assert images.store.exists(context_digest)
+    async with images.factory() as session:
+        assert await session.get(RuntimeBlobReference, ("git-context", expired["id"], context_digest)) is None
+        assert await session.get(RuntimeBlobReference, ("context", context_digest, context_digest)) is not None
+        new_job = await session.get(PalimpsestHubImageJob, anonymous.json()["id"])
+        assert new_job.context_digest == context_digest
+
+
+async def test_linked_git_expiry_releases_refs_preserves_shared_cas_and_retries_delete(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "shared context")
+    expired = (await build_linked_git(images)).json()
+    active = (await build_linked_git(images)).json()
+    digest_value = expired["git"]["context_digest"]
+    instant = datetime.now(UTC)
+    worker = {"factory": images.factory, "store": images.store, "now": instant}
+    async with images.factory() as session:
+        row = await session.get(PalimpsestHubImageJob, expired["id"])
+        row.status, row.completed_at = "error", instant - CONTEXT_RETENTION
+        session.add(RuntimeBlobReference(resource_kind="context", resource_id=digest_value, digest=digest_value))
+        await session.commit()
+    await run_git_context_expiry(**worker)
+    async with images.factory() as session:
+        assert await session.get(GitContext, expired["id"]) is None
+        assert await session.get(RuntimeBlobReference, ("image-job", expired["id"], digest_value)) is None
+        assert await session.get(RuntimeBlobReference, ("git-context", expired["id"], digest_value)) is None
+        assert await session.get(RuntimeBlobReference, ("image-job", active["id"], digest_value)) is not None
+        active_job = await session.get(PalimpsestHubImageJob, active["id"])
+        active_job.status, active_job.completed_at = "error", instant - CONTEXT_RETENTION + timedelta(seconds=1)
+        await session.commit()
+    assert images.store.exists(digest_value)
+    await run_git_context_expiry(**worker)
+    instant += timedelta(seconds=1)
+    worker["now"] = instant
+    await run_git_context_expiry(**worker)
+    assert images.store.exists(digest_value)
+    async with images.factory() as session:
+        assert (await session.get(GitContext, active["id"])).released_at is not None
+        legacy = await session.get(RuntimeBlobReference, ("context", digest_value, digest_value))
+        await session.delete(legacy)
+        await session.commit()
+    real_delete = images.store.delete
+
+    def fail_delete(_):
+        raise OSError("fixture disk failure")
+
+    monkeypatch.setattr(images.store, "delete", fail_delete)
+    with pytest.raises(OSError, match="fixture disk failure"):
+        await run_git_context_expiry(**worker)
+    monkeypatch.setattr(images.store, "delete", real_delete)
+    await run_git_context_expiry(**worker)
+    assert not images.store.exists(digest_value)
+    async with images.factory() as session:
+        assert await session.get(GitContext, active["id"]) is None
+        assert (await session.get(PalimpsestHubImageJob, expired["id"])).context_digest == digest_value
+
+
+async def test_unlinked_devcontainer_context_expires_at_terminal_retention_boundary(images, monkeypatch):
+    devcontainer_git(images, monkeypatch)
+    response = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert response.status_code == 202, response.text
+    job_id = response.json()["id"]
+    instant = datetime.now(UTC)
+    async with images.factory() as session:
+        job = await session.get(PalimpsestHubImageJob, job_id)
+        assert "repository_id" not in job.request_json["git"]
+        context_digest = job.context_digest
+        job.status, job.completed_at = "error", instant
+        await session.commit()
+
+    def expiry_time(at):
+        return run_git_context_expiry(factory=images.factory, store=images.store, now=at)
+
+    await expiry_time(instant + CONTEXT_RETENTION - timedelta(seconds=1))
+    assert images.store.exists(context_digest)
+    async with images.factory() as session:
+        assert (await session.get(GitContext, job_id)).released_at is None
+    await expiry_time(instant + CONTEXT_RETENTION)
+    assert not images.store.exists(context_digest)
+    async with images.factory() as session:
+        assert await session.get(GitContext, job_id) is None
+        for kind in ("image-job", "git-context"):
+            assert await session.get(RuntimeBlobReference, (kind, job_id, context_digest)) is None
+        assert (await session.get(PalimpsestHubImageJob, job_id)).context_digest == context_digest
+
+
+async def test_linked_context_expires_while_shared_unlinked_devcontainer_is_active(images, github, monkeypatch):
+    await connect_git(images)
+    assert (await link_git(images)).status_code == 201
+    github.push(GIT_SHA, "shared context")
+    checkout = github.commits[GIT_SHA]
+    checkout[".devcontainer.json"] = '{"build":{"dockerfile":"Dockerfile"}}'
+    linked = await images.client.post(
+        "/v1/git-builds", headers=HUMAN, json=devcontainer_body(registered=True, repo_url=_LINKED_URL)
+    )
+    assert linked.status_code == 202, linked.text
+    monkeypatch.setattr(git_source.subprocess, "run", FakeGit(checkout))
+    unlinked = await images.client.post("/v1/git-builds", headers=HUMAN, json=devcontainer_body())
+    assert unlinked.status_code == 202, unlinked.text
+    old_id, active_id = linked.json()["id"], unlinked.json()["id"]
+    instant = datetime.now(UTC)
+    async with images.factory() as session:
+        old = await session.get(PalimpsestHubImageJob, old_id)
+        active = await session.get(PalimpsestHubImageJob, active_id)
+        assert "repository_id" in old.request_json["git"] and "repository_id" not in active.request_json["git"]
+        context_digest = old.context_digest
+        assert active.context_digest == context_digest
+        old.status, old.completed_at = "error", instant - CONTEXT_RETENTION
+        await session.commit()
+
+    await run_git_context_expiry(factory=images.factory, store=images.store, now=instant)
+    assert images.store.exists(context_digest)
+    async with images.factory() as session:
+        assert await session.get(GitContext, old_id) is None
+        assert (await session.get(GitContext, active_id)).released_at is None
+        for kind in ("image-job", "git-context"):
+            assert await session.get(RuntimeBlobReference, (kind, old_id, context_digest)) is None
+            assert await session.get(RuntimeBlobReference, (kind, active_id, context_digest)) is not None
+        active = await session.get(PalimpsestHubImageJob, active_id)
+        active.status, active.completed_at = "error", instant
+        await session.commit()
+    await run_git_context_expiry(factory=images.factory, store=images.store, now=instant + CONTEXT_RETENTION)
+    assert not images.store.exists(context_digest)

@@ -35,6 +35,29 @@ For repeated acquisition across images/instances, use the explicit
 It retains compressed and derived digest-addressed bytes after the last
 consumer is released; it does not automatically deploy a cache or attach disks.
 
+## Managed base migrations
+
+Use the immutable UUID and **published manifest SHA-256** of all three inputs, not an OCI source manifest digest, layer digest, tag or name:
+
+```sh
+plm image migrate check \
+  --existing-image-id "$ORIGINAL_UUID" --existing-image-manifest-digest "$ORIGINAL_SHA256" \
+  --old-base-id "$OLD_UUID" --old-base-manifest-digest "$OLD_SHA256" \
+  --new-base-id "$NEW_UUID" --new-base-manifest-digest "$NEW_SHA256"
+plm image migrate report "$REPORT_UUID"
+plm image migrate register "$REPORT_UUID" --name migrated --report-digest "$REPORT_SHA256"
+```
+
+Check reads the stored SquashFS data without launching anything. Only `linux/amd64` Ubuntu `oci-root` combinations are supported: `22.04`, `24.04`, `26.04`, with same-release or adjacent forward replacements. Review the report's comparison and effective verdicts, including inherited risk, coverage gaps and package-state conflicts. A clean comparison is not a guarantee. The check does not prove ABI, package dependencies or runtime compatibility; you must verify the result yourself. Zero observed package-state conflicts do not clear incomplete evidence.
+
+The stored reader has a 32 MiB listing budget per layer. At eight UTF-8 bytes per path, layers above roughly 116,000 entries are reported incomplete; longer paths hit the budget sooner. This is separate from the 250,000-entry ceiling. Malformed ID or xattr indices are hard refusals, not incomplete results that can be acknowledged.
+
+Registration creates a distinct immutable publication, preserves the original runtime configuration and links back to the original. Read or pull the original by UUID using ordinary published-image commands. A non-clean registration requires `--yes-i-understand-the-risk` on that exact report. The generated request UUID identifies one operation; use `--request-id` with the same UUID and options only for explicit transport replay.
+
+For managed execution, use `plm instance native-create` with the result UUID, operator profile, bounded command and timeout. Use `plm instance native-resume` only for an eligible retained native instance. Pass `--report-digest` and `--yes-i-understand-the-risk` on **each** non-clean create or resume. `--yes`, `--force` and registration acknowledgement do not count. A runtime grant is still required. Managed results cannot be launched through ordinary `instance create` or an unbound local `run`.
+
+All operator-native create and resume requests support only `--restart-policy no`, including requests for clean managed images and ordinary published images. Omitting the option also means no automatic restart.
+
 ## Hub cloud images, layers, and bundles
 
 `image ls` queries cloud-image metadata and accepts server-side filters plus `--limit` (default 50, valid 1–200). `image pull DIGEST` verifies the Hub object is a complete cloud image, stores it locally, and optionally copies it beneath `--output`. `image verify PATH --digest DIGEST` checks local bytes. `image import` adds an existing qcow2/raw image to the local store; it does not upload it. `image push` uploads a local cloud image and requires `--name`; `--publish` controls Hub visibility.
@@ -45,6 +68,27 @@ palimpsest image pull "$IMAGE_DIGEST" --output ./downloads
 palimpsest image import ./ubuntu.qcow2 --disk-format qcow2 --arch x86_64 --os-variant ubuntu24.04
 palimpsest image push ./ubuntu.qcow2 --name ubuntu-dev --arch x86_64 --publish
 ```
+
+### Build a linked GitHub commit
+
+Use your regular GitHub access to push a commit to a branch or tag. In the Hub's project, connect your GitHub account with `palimpsest image git-connect`; enter the returned `user_code` at the returned GitHub verification URL. Then run `palimpsest image git-connect --request-id "$DEVICE_REQUEST_ID"`. Wait the returned interval if approval is pending. No token belongs in argv, a URL, a Dockerfile, or build arguments.
+
+```sh
+palimpsest image git-link https://github.com/owner/repository
+palimpsest image git-resolve https://github.com/owner/repository
+palimpsest image git-build --registered --repo-url https://github.com/owner/repository \
+  --revision "$FULL_COMMIT_SHA" --request-id "$REQUEST_UUID" \
+  --name example --os-family alpine --os-version 3
+palimpsest image git-job "$JOB_ID"
+```
+
+Only the GitHub repository owner can link it. A Hub project writer with matching current GitHub access can resolve or build it. `git-resolve` returns the GitHub clone URL; clone with your own GitHub identity. Use the same explicit UUID to reconcile an unchanged build request. Even replay requires current source access. `git-job` displays private Git provenance only while both approvals still hold. `--visibility` affects only the image: publish publicly only if its output files are safe to share.
+
+Before checkout the Hub bounds the Git tree by size, entry count and supported modes. Contained relative symlinks are supported, escaping links are refused after checkout, and submodules are never initialized.
+
+The dashboard offers authorization, linking, build submission, and private provenance under **Build a playbook** and **Linked GitHub source**. Select the linked repository, enter the full SHA, and explicitly submit. Select **Show Git provenance** on the resulting job. Unlinking is CLI-only: `palimpsest image git-unlink "$LINK_ID"` removes the caller's project link but does not touch source or images. `git-disconnect` forgets the Hub's stored credential; revoke the App authorization in GitHub to invalidate the GitHub grant itself.
+
+Use `palimpsest image git-build --devcontainer` to explicitly import a config from an exact commit instead of supplying native build paths. See the [devcontainer example and refusal messages](../devcontainer.md). Managed import publishes private images only and currently does not offer a VM launch.
 
 `layer pack DIRECTORY --tag TAG` produces a local SquashFS layer with the fixed zstd recipe. `layer push VALUE` accepts a local tag/digest and optionally supplies Hub chain metadata; `--parent`, `--base-image`, and `--ubuntu-base` describe that chain. `layer ls` has the same 1–200 `--limit` restriction. `bundle pull` exports a Hub chain as an OCI image-layout directory and can include its base image. `bundle verify` verifies an extracted bundle directory.
 
@@ -93,10 +137,12 @@ palimpsest published status --state-root "$HOME/palimpsest-consumer/state"
 
 - `instance create` reserves the boot volume only. The server is created by a separate `instance advance INSTANCE_ID --operation create-server --request-id ... --boot-volume-id ...`, which binds the effect to the volume that `create`/`status` reported. `--operation delete-volume` releases a reserved volume that never got a server.
 - `--lifecycle service` (default) never auto-shelves; use it for workloads. Dev idle-shelve policy is unchanged: five minutes without an observed guest login session shelves a shelvable dev VM, including GPU instances and guests whose first command failed. Stale, missing or unparseable guest reports are unknown observations, not idle; they restart the grace timer. Dev lifecycle excludes cluster profiles.
+- Managed devcontainer jobs can declare named data mounts under opt-in policy v2. Use `--volumes-json` for exact launch selectors and optional repeatable `--volume NAME:/guest/path[:ro]` to assert the sealed set. **No backup.** Keep your own data copies outside Hub. Managed launch still returns `devcontainer_runtime_unavailable`; see [declarations and selectors](../devcontainer.md#managed-data-volume-declarations).
 - `--key-name` must name an existing Nova SSH keypair owned by the caller; the Hub passes it to Nova at server creation.
 - `--restart {no,unless-stopped}` sets the main command restart policy. `unless-stopped` restarts a crashed or OOM-killed long-running command and requires `--readiness-json`; `no` disables restart. When omitted, no policy is sent: the Hub defaults to `unless-stopped` for a service with a readiness probe and `no` for dev.
 - `instance status` is a point-in-time read. When the guest has reported a result, it contains `result.stdout` and `result.stderr` (each at most 8192 characters), `exit_code` and `error_code`; there is no streaming log endpoint.
 - `instance stop` retains the instance; on a shelved instance it returns 409 (`resume it before stopping`). `instance rm` alone deletes the instance and its guest-private upper layer. Neither is retried automatically.
+- Hub `instance rm` has no volume cascade flag. Its DELETE accepts no query parameters or body. Local `palimpsest rm --volumes` and `palimpsest compose down --volumes` are unchanged.
 - `instance ls --limit` accepts 1-100 (the Hub route maximum).
 - Local arguments (UUIDs, JSON argv arrays) are validated before any credential is read or Hub call is made. `--cloud` is accepted.
 - `instance resume ID` unshelves using the caller's token. Guest processes do not survive shelve. A dev instance with retained ready state re-verifies its layers, re-attaches its existing writable file without formatting, remounts the overlay and runs its command again on every resumed boot or power-on, even if that command previously finished successfully. A command that must run only once must guard itself against repeated execution. Status is `resumed` until the guest reports, then `ready` or `error`; damaged retained state is never rebuilt over. Probed CPU dev guests retain resume state from 0.3.20 onward; newly created CPU dev guests also retain it after a successful command without a probe. Older no-probe guests are not upgraded in place. An instance without retained ready state (older no-probe guests, first-result-error guests or GPU guests) is still shelved when idle; unshelving brings back the bare VM with `error` / `resume_state_missing` and provider status `ACTIVE`, not a restored workload. Such a guest cannot resume from stopped/SHUTOFF (409).

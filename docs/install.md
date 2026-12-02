@@ -1,5 +1,68 @@
 # Detailed installation and configuration guide
 
+## 0.3.34 transition note — 2026-12-02 (prepared)
+
+The client, Hub, and Kolla role default target 0.3.34. The Hub adds migration
+and composition records, GitHub links and managed context records, and managed
+devcontainer volume ledgers. The volume policy defaults to disabled; managed
+launch and resume still refuse before contacting providers.
+
+For an existing Kolla deployment, use this offline cutover:
+
+1. Block ingress. Drain and stop every old Hub API, worker/export and build-worker
+   container, and settle any other writer or in-flight effect.
+2. With writers stopped, capture a paired SQL/CAS backup and a configuration backup.
+3. Pull the pinned images. Run the new API image's `palimpsest-hub-bootstrap`
+   offline, then reconfigure the API, worker/export and build-worker cohorts.
+   `reconfigure` does not run bootstrap itself. `kolla-ansible upgrade` runs
+   bootstrap before replacing old containers; do not use it with running writers.
+4. Verify all cohorts are on the same release before reopening ingress.
+
+Before rolling back, stop writers and run the 0.3.34 image's
+`palimpsest-hub-bootstrap --check-volume-downgrade`. Stop on refusal; do not
+drop ledger tables or bypass the guard. Keep publication ingress blocked for
+the entire rollback window. Any image published by 0.3.32 after rollback has
+no origin row. The next 0.3.34 bootstrap refuses with
+`Unclassified publication after migration cutover`.
+
+If publication occurred anyway, stop all writers, preserve paired SQL/CAS and
+configuration backups, and have an operator confirm that both migration and
+composition record tables are empty and every existing origin is `legacy`.
+Also verify that every missing origin belongs to a publication made by 0.3.32
+during the rollback, and that no existing origin has a digest mismatch. If any
+check fails or cannot be proven, stop and recover from the drained-writer backup.
+Start an offline MariaDB transaction and inspect the affected rows:
+
+```sql
+START TRANSACTION;
+
+SELECT COUNT(*) FROM palimpsest_hub_migration_records;
+SELECT COUNT(*) FROM palimpsest_hub_composition_records;
+SELECT COUNT(*) FROM palimpsest_hub_image_origins WHERE kind <> 'legacy';
+SELECT p.id, p.manifest_digest, o.manifest_digest AS origin_digest
+FROM palimpsest_hub_published_images AS p
+LEFT JOIN palimpsest_hub_image_origins AS o ON o.image_id = p.id
+WHERE o.image_id IS NULL OR p.manifest_digest <> o.manifest_digest;
+```
+
+In the same transaction, continue only if all three counts are zero,
+`origin_digest` is `NULL` for every listed row, and each row is proven to
+come from 0.3.32 during the rollback window. Otherwise run `ROLLBACK` and stop.
+If those checks pass, insert only the missing legacy origins:
+
+```sql
+INSERT INTO palimpsest_hub_image_origins (image_id, manifest_digest, kind)
+SELECT p.id, p.manifest_digest, 'legacy'
+FROM palimpsest_hub_published_images AS p
+LEFT JOIN palimpsest_hub_image_origins AS o ON o.image_id = p.id
+WHERE o.image_id IS NULL;
+
+COMMIT;
+```
+
+Rerun the 0.3.34 bootstrap with writers still stopped. Publication, rollout
+and production acceptance remain separate gates.
+
 ## 0.3.33 transition note — 2026-11-23 (prepared)
 
 0.3.33 synchronizes root client and Hub metadata with the Kolla role default.
@@ -35,6 +98,30 @@ applying, and lowered overrides stop restricting publication. Inspect tier-only
 admission before reopening. Preserve the table and its audit history for
 roll-forward; never drop it or restore SQL alone. Any data restore still needs
 separate approval and paired SQL/CAS/config recovery.
+
+### Managed devcontainer volume ledgers
+
+With all Hub API and worker writers drained and a paired SQL/CAS/config backup,
+run the selected Hub release's `palimpsest-hub-bootstrap` offline. It adds
+independent launch, volume, attachment, quota, and effect tables and does not
+infer ownership from existing boot disks or published images. On MariaDB each
+`CREATE TABLE` commits, so an interrupted bootstrap can leave some of the five
+tables. Rerunning the same bootstrap resumes when every existing volume table is
+empty; a partial set containing any row is a recovery error.
+`palimpsest-hub-migrate-data` accepts an older source without these tables or
+copies the complete set; a partial set is a recovery error. The operational
+backup does not include customer volume data (**No backup**).
+
+Before any old binary runs, disable `PALIMPSEST_HUB_DEVCONTAINER_VOLUME_POLICY_ENABLED`,
+block old mutation ingress, drain all writers, and run
+`palimpsest-hub-bootstrap --check-volume-downgrade` using the new binary.
+The check never rewrites data, profiles, or quota. If any managed volume ledger
+contains a row, do not roll back to incompatible writers. Retain all tables and
+use compatible read/reconciliation tooling. Neither boot disk migration nor
+rollback releases a reservation. The policy flag controls import and admission
+validation only: it does not enable provider operations.
+Immutable intent checks cover ORM writes and sealed replay/migration checks, not
+privileged bulk SQL. Do not edit the ledgers directly.
 
 ### Subject image-quota overrides
 
@@ -260,14 +347,31 @@ service, migrate production data or authorize an operational rollout.
 operator lists exact HTTPS Git host names in `palimpsest_git_allowed_hosts`; the
 Kolla default is `[]`. The role passes the list to the Hub API only, as
 `PALIMPSEST_HUB_GIT_ALLOWED_HOSTS`, and the controller precheck rejects anything
-but at most 16 unique lowercase DNS names. Listing a host permits anonymous
-HTTPS fetches of a caller-chosen repository and pinned commit from any port of
-that host; the Hub
-still refuses non-public resolved addresses, redirects and any `credential_ref`,
-and a Git build also needs the image-source policy above to allow the
-Dockerfile's base image. Private Git credentials are not supported. Which hosts
-to allow is an operator decision. `examples/git-build` is a minimal context for
-a first build.
+but at most 16 unique lowercase DNS names, each optionally followed by
+`:port`. Listing `git.example.org` permits HTTPS fetches only on port 443;
+list `git.example.org:8443` to permit only port 8443 for that entry. Git 2.37
+or newer is required for DNS pinning. The Hub refuses non-public resolved
+addresses, redirects and any `credential_ref`. A Git build also needs the
+image-source policy above to allow the Dockerfile's base image. The anonymous
+build lane cannot use private Git credentials. Which hosts to allow is an
+operator decision. `examples/git-build` is a minimal context for a first build.
+
+Before checkout, the Hub bounds Git tree size and entry count and admits only
+regular files, symlinks, and submodule entries. Submodules are never initialized.
+The Hub rejects escaping symlinks after checkout. This applies to anonymous and
+linked builds, including managed devcontainer imports.
+
+### Unreleased linked GitHub repositories
+
+Bootstrap the stopped Hub database after a restorable backup. Configure these Hub API settings:
+
+- `PALIMPSEST_HUB_GITHUB_APP_ID`: the GitHub App numeric ID.
+- `PALIMPSEST_HUB_GITHUB_CLIENT_ID`: that App's client ID for device authorization.
+- `PALIMPSEST_HUB_GIT_SECRET_KEY`: a dedicated 32-byte random key encoded as 64 hex characters. Provide it through secret configuration, not CLI arguments or SQL/CAS backups. Set the same key across API replicas. Rotation invalidates stored credentials and pending grants; users reconnect.
+
+Configure the App for device flow and expiring user access tokens. Grant only read-only Contents and GitHub's implicit read-only Metadata, and install it on the target repositories. No App private key, client secret, or installation token is used. Add `github.com` or `github.com:443` to `PALIMPSEST_HUB_GIT_ALLOWED_HOSTS` for actual builds, and configure the existing build worker and exact image-source policy. The API needs HTTPS egress to `github.com` and `api.github.com`. The Hub maintenance worker needs the normal DB/CAS binding, not the App configuration or encryption key. These App settings are Hub environment inputs; this change does not wire a Kolla role or perform a rollout.
+
+The GitHub repository owner retains backup, recovery, and access control. Hub never mirrors Git history. Link and context metadata can migrate with Hub SQL/CAS state, but encrypted credentials are not copied by `palimpsest-hub-migrate-data`; users reauthorize. App-only rollback may leave the additive tables; older workers do not process linked-context expiry.
 
 ### Unreleased GPU and fixed k3s runtime profiles
 
@@ -507,7 +611,8 @@ do not authorize another rollout or native qualification.
    is proven. Unknown creators stop before DDL; no owner/OS/catalog image is
    invented. MariaDB DDL commits implicitly: recovery is paired SQL/CAS restore,
    not transaction rollback or a blind bootstrap replay. `reconfigure` does not
-   bootstrap; `deploy`/`upgrade` do, but neither drains all old writers for you.
+   bootstrap. `deploy` and `upgrade` do, without draining old writers; do not
+   use either to apply schema with writers running.
    Migration into a separate empty initialized database is a distinct operation;
    it copies durable rows, not blob bytes or transient maintenance leases.
 5. **Use the existing image-mode lifecycle.** After the approved operator wheel
@@ -741,7 +846,7 @@ image digests in Kolla globals; a Python update does not change running containe
 ### Install the Kolla role from PyPI
 
 In the existing operator project's dependency array, pin
-`palimpsest-client==0.3.33` and remove only the `palimpsest-client` Git entry from
+`palimpsest-client==0.3.34` and remove only the `palimpsest-client` Git entry from
 `[tool.uv.sources]`. Keep Kolla and the other packages' existing pins unchanged.
 Normal release installation does not require GitHub access to Palimpsest and
 does not enable a source-image build.
@@ -1624,6 +1729,8 @@ Undelegated queued exports fail `delegation_required` and require requester
 resubmission. Unknown/ambiguous build scratch is retained, never replayed.
 Rollback requires all writers stopped, exact previous image/config pins and
 paired SQL/CAS restore; do not roll older workers over new live ownership state.
+
+For a version that enables stored layer compositions, run the reviewed Hub bootstrap before enabling that API. It creates `palimpsest_hub_composition_records` and `palimpsest_hub_composition_audit`, which depend on image origins and are copied by offline migration. Keep both ledgers with their image rows and CAS. Older binaries do not understand managed composition origins; do not remove their ledgers to make those binaries accept the publications. Metadata-only composition requires every lower to exist in the exact destination scope; bootstrap does not copy payloads between namespaces.
 
 The `/app` web console uses the existing project-scoped `/v1/layers` and
 resumable `/v1/uploads` endpoints, plus `POST /v1/builds`, `GET /v1/builds`,

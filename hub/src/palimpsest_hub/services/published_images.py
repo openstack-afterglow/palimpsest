@@ -10,6 +10,7 @@ import stat
 import tempfile
 from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -24,6 +25,7 @@ from palimpsest_hub.image_models import (
     PalimpsestHubPublicationPayload,
     PalimpsestHubPublishedImage,
 )
+from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.models import PalimpsestHubLayer, exact_identity
 from palimpsest_hub.services import image_quota
 from palimpsest_hub.services.blob_references import retain_blob
@@ -115,7 +117,14 @@ async def image_reuse_policies(session, row, actor, visibility, *, digest=None):
     """Publication authorship never erases restrictions on borrowed ancestors."""
     if not image_readable(row, actor):
         return None
+    origin = await session.get(ImageOrigin, row.id)
+    if origin is not None and origin.kind == "devcontainer":
+        return None  # Managed publications cannot authorize reuse into another publication.
     await image_value(session, row, internal=True)
+    metadata = row.manifest_json.get("source", {}).get("metadata")
+    if isinstance(metadata, dict) and "composition" in metadata:
+        # Reusing a managed result would strip its provenance and native launch gate.
+        return None
     memberships = (
         await session.scalars(
             select(PalimpsestHubImageMembership).where(PalimpsestHubImageMembership.image_id == row.id)
@@ -156,6 +165,20 @@ async def reusable_payload(session, digest, size, actor, visibility):
     return None
 
 
+async def _managed_only_payload(session, digest):
+    memberships = (
+        select(ImageOrigin.kind)
+        .join(PalimpsestHubImageMembership, PalimpsestHubImageMembership.image_id == ImageOrigin.image_id)
+        .where(PalimpsestHubImageMembership.blob_digest == digest)
+    )
+    return await session.scalar(
+        select(
+            memberships.where(ImageOrigin.kind == "devcontainer").exists()
+            & ~memberships.where(ImageOrigin.kind != "devcontainer").exists()
+        )
+    )
+
+
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 SOURCE_ROLES = ("root", "manifest", "config", "layer")
 SOURCE_CLOSURE_LIMIT = 300
@@ -168,11 +191,6 @@ _INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 }
-
-
-def _is_squashfs(path):
-    with open(path, "rb") as stream:
-        return stream.read(4) == b"hsqs"
 
 
 def _incoherent(reason):
@@ -504,6 +522,58 @@ def storage_destination(store):
     return destination, {"kind": "manila", "share_id": share, "export": export, "root": "blobs/sha256"}
 
 
+def _registration_destination(store, actor, visibility, *, create=True):
+    destination, binding = storage_destination(store)
+    if binding["kind"] != "manila":
+        return destination, binding
+    try:
+        from palimpsest_hub.services.ceph_scoped_store import scoped_destination
+
+        settings = get_settings()
+        scoped = scoped_destination(
+            (destination, binding),
+            actor,
+            visibility,
+            fs_name=getattr(settings, "palimpsest_hub_publication_manila_fs_name", ""),
+            data_pool=getattr(settings, "palimpsest_hub_publication_manila_data_pool", ""),
+            **({"create": False} if not create else {}),
+        )
+    except BaseException:
+        destination.close()
+        raise
+    return scoped, scoped.binding
+
+
+def _composition_layout(actor, manifest, visibility, binding):
+    return {
+        "manifest": manifest,
+        "storage_binding": binding,
+        "created_by": actor["user_id"],
+        "project_id": actor["project_id"],
+        "visibility": visibility,
+    }
+
+
+def prepare_composition_destination(store, actor, manifest, visibility):
+    """Hash existing destination lowers before acquisition of the global SQL mutex."""
+    from palimpsest_hub.services.migration_payloads import pin_launch_payloads
+
+    try:
+        destination, binding = _registration_destination(store, actor, visibility, create=False)
+    except (HubStoreError, OSError, ValueError):
+        raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
+    try:
+        layout = _composition_layout(actor, manifest, visibility, binding)
+        return binding, pin_launch_payloads(store, layout, deadline=monotonic() + 60)
+    except HTTPException as error:
+        if error.status_code != 409:
+            raise
+        raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
+    finally:
+        if hasattr(destination, "close"):
+            destination.close()
+
+
 def _publish_pinned(source, destination, verified):
     """All namespace mutations are relative to qualified, pinned directories."""
     destination.check_identity()
@@ -603,14 +673,30 @@ def _publish_pinned(source, destination, verified):
                 os.close(fd)
 
 
+def _require_local_payload_parent(path):
+    if path.parent.resolve() != path.parent or path.parent.is_symlink():
+        raise HubStoreError("publication payload parent contains symlinks")
+
+
+def _inspect_staged_squashfs(store, source, digest, size):
+    _require_local_payload_parent(source)
+    verified = store.inspect_file(source, max_bytes=size)
+    if verified.blob_digest != digest or verified.size_bytes != size:
+        raise HubStoreError("payload mismatch")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(source, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise HubStoreError("publication input must be regular")
+        return verified, stream.read(4) == b"hsqs"
+
+
 def _publish_no_replace(source, destination, verified):
     """Publish durable immutable bytes; never repair/overwrite a published path."""
     if hasattr(destination, "fd"):
         return _publish_pinned(source, destination, verified)
     target = destination.blob_path(verified.blob_digest)
+    _require_local_payload_parent(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.parent.resolve() != target.parent or target.parent.is_symlink():
-        raise HubStoreError("publication target contains symlinks")
     if target.exists() or target.is_symlink():
         if destination.inspect_file(target, max_bytes=verified.size_bytes) != verified:
             raise HubStoreError("immutable publication payload conflicts")
@@ -685,6 +771,11 @@ async def image_value(session, row, *, internal=False, actor=None):
         ):
             raise HTTPException(status_code=409, detail="published image graph is incomplete")
         nodes.append(serialize_node(node))
+    from palimpsest_hub.services.base_migrations import migration_summary
+    from palimpsest_hub.services.layer_compositions import summary as composition_summary
+
+    migration = await migration_summary(session, row, actor)
+    composition = await composition_summary(session, row, actor)
     return {
         "id": row.id,
         "name": row.name,
@@ -697,6 +788,8 @@ async def image_value(session, row, *, internal=False, actor=None):
         "nodes": nodes,
         "source_closure": await stored_source_closure(session, row.id),
         "created_at": row.created_at.isoformat(),
+        **({"migration": migration} if migration is not None else {}),
+        **({"composition": composition} if composition is not None else {}),
         **({"created_by": row.created_by} if internal or (actor and actor.get("user_id") == row.created_by) else {}),
     }
 
@@ -707,7 +800,7 @@ async def resolve_image(factory, image_id, actor):
         row = await session.get(PalimpsestHubPublishedImage, image_id)
         if row is None or not image_readable(row, actor):
             raise HTTPException(status_code=404, detail="published image not found")
-        return await image_value(session, row, internal=True)
+        return await image_value(session, row, internal=True, actor=actor)
 
 
 async def register_image(
@@ -723,14 +816,49 @@ async def register_image(
     image_id=None,
     inherited_policies=None,
     source_closure=None,
+    source_base=None,
+    managed=False,
+    composition_destination=None,
+    managed_devcontainer=False,
+    verified_sources=None,
+    admit=None,
 ):
     """Caller holds all payload locks and owns the encompassing SQL transaction."""
     manifest = normalized(manifest)
     visibility = visibility_value(visibility)
     visible_images(actor)
     identity = manifest_digest(manifest)
+    source_metadata = manifest["source"].get("metadata")
+    marked = isinstance(source_metadata, dict) and "migration" in source_metadata
+    composed = isinstance(source_metadata, dict) and "composition" in source_metadata
+    if managed and (not marked or source_base is None or verified_sources is None or admit is None):
+        raise RuntimeError("Managed registration requires verified source, marker and admission")
+    composition = composition_destination is not None
+    if composition and (not composed or marked or source_base is None or require_staged or source_closure):
+        raise RuntimeError("Composition registration requires a server-owned marker and exact base")
+    if composed and not composition:
+        raise HTTPException(422, "Image composition metadata is server-owned")
+    if managed_devcontainer:
+        if composition or managed or marked or source_base is not None or visibility != "private" or image_id is None:
+            raise RuntimeError("Managed devcontainer publication requires an exact private image job")
+        kind = "devcontainer"
+    elif composition:
+        kind = "composition"
+    else:
+        kind = "migration" if managed else "extension" if source_base is not None else "ordinary"
     closure = normalize_source_closure(source_closure, manifest)
     project = actor["project_id"]
+    if composition:
+        from palimpsest_hub.services.migration_payloads import recheck_launch_payloads
+
+        binding, stamps = composition_destination
+        layout = _composition_layout(actor, manifest, visibility, binding)
+        try:
+            await run_blocking(recheck_launch_payloads, store, layout, stamps)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+            raise HTTPException(409, {"reason": "composition-destination-payload-unavailable"}) from None
     existing = await session.scalar(
         select(PalimpsestHubPublishedImage)
         .where(
@@ -746,41 +874,37 @@ async def register_image(
             or existing.manifest_digest != identity
             or existing.name != name
             or (image_id is not None and existing.id != image_id)
+            or (composition and existing.storage_binding_json != binding)
         ):
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
         if await stored_source_closure(session, existing.id) != (closure or []):
             raise HTTPException(status_code=409, detail="publication request_id conflicts")
+        origin = await session.get(ImageOrigin, existing.id)
+        if origin is None or origin.manifest_digest != identity:
+            raise HTTPException(status_code=409, detail="publication request_id conflicts")
+        legacy_replay = origin.kind == "legacy" and not managed and not composition and not managed_devcontainer
+        if not legacy_replay and (
+            origin.kind != kind or (origin.base_id, origin.base_digest) != (source_base or (None, None))
+        ):
+            raise HTTPException(status_code=409, detail="publication request_id conflicts")
         return existing
+    if marked and not managed:
+        raise HTTPException(422, "Image migration metadata is server-owned")
     # Replay above returns before quota; the caller's global image mutex makes check-then-insert atomic.
     await image_quota.enforce(session, actor, name, manifest, visibility, source=source_bytes(closure))
+    if admit is not None:
+        admit()
     if closure:
         await verify_source_closure(session, store, actor, manifest, closure)
-    opened = []
-
-    def open_destination():
-        destination, binding = storage_destination(store)
-        opened.append(destination)
-        if binding["kind"] == "manila":
-            from palimpsest_hub.services.ceph_scoped_store import scoped_destination
-
-            settings = get_settings()
-            destination = scoped_destination(
-                (destination, binding),
-                actor,
-                visibility,
-                fs_name=getattr(settings, "palimpsest_hub_publication_manila_fs_name", ""),
-                data_pool=getattr(settings, "palimpsest_hub_publication_manila_data_pool", ""),
-            )
-            opened[:] = [destination]
-            binding = destination.binding
-        return destination, binding
+    destination = None
 
     try:
-        try:
-            destination, binding = await run_blocking(open_destination)
-        except (HubStoreError, OSError, ValueError):
-            raise HTTPException(status_code=503, detail="publication namespace isolation is not verified") from None
-        return await _register_payloads(
+        if not composition:
+            try:
+                destination, binding = await run_blocking(_registration_destination, store, actor, visibility)
+            except (HubStoreError, OSError, ValueError):
+                raise HTTPException(status_code=503, detail="publication namespace isolation is not verified") from None
+        row = await _register_payloads(
             session,
             store,
             actor,
@@ -794,11 +918,24 @@ async def register_image(
             image_id=image_id,
             inherited_policies=inherited_policies or {},
             closure=closure,
+            verified_sources=verified_sources,
+            composition=composition,
         )
+        base_id, base_digest = source_base or (None, None)
+        session.add(
+            ImageOrigin(
+                image_id=row.id,
+                manifest_digest=identity,
+                kind=kind,
+                base_id=base_id,
+                base_digest=base_digest,
+            )
+        )
+        await session.flush()
+        return row
     finally:
-        for destination in opened:
-            if hasattr(destination, "close"):
-                destination.close()
+        if hasattr(destination, "close"):
+            destination.close()
 
 
 async def _register_payloads(
@@ -816,6 +953,8 @@ async def _register_payloads(
     image_id,
     inherited_policies,
     closure,
+    verified_sources,
+    composition,
 ):
     from palimpsest_hub.api.hub import _visible_filter
 
@@ -828,6 +967,18 @@ async def _register_payloads(
     for item in {item["digest"]: item for item in manifest["layers"]}.values():
         digest, size = item["digest"], item["size_bytes"]
         reuse_policies[digest] = []
+        if composition:
+            physical = await session.scalar(
+                select(PalimpsestHubLayer).where(PalimpsestHubLayer.blob_digest == digest).with_for_update()
+            )
+            if (
+                physical is None
+                or physical.size_bytes != size
+                or physical.kind not in ("squashfs", "image-payload")
+                or physical.media_type != MEDIA_TYPE_LAYER_SQUASHFS
+            ):
+                raise HTTPException(409, detail="composition payload registration is incomplete")
+            continue
         if require_staged:
             stage = await session.get(
                 PalimpsestHubPublicationPayload,
@@ -847,6 +998,7 @@ async def _register_payloads(
                         or accessible.created_by == actor["user_id"]
                         or (visibility == "internal" and accessible.project_id == project)
                     )
+                    and not await _managed_only_payload(session, digest)
                 )
                 if reusable is None and not legacy_reusable:
                     raise HTTPException(status_code=404, detail="publication payload not found")
@@ -863,18 +1015,21 @@ async def _register_payloads(
         reuse_policies[digest] = sorted(set([*reuse_policies[digest], *inherited_policies.get(digest, [])]))
         if not audience_within(reuse_policies[digest], visibility, project):
             raise HTTPException(status_code=404, detail="publication payload not found")
-        try:
-            verified = await run_blocking(store.inspect_file, store.blob_path(digest), max_bytes=size)
+        if verified_sources is None:
+            source = store.blob_path(digest)
+            try:
+                verified, squashfs = await run_blocking(_inspect_staged_squashfs, store, source, digest, size)
+            except (HubStoreError, OSError):
+                raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
+            if not squashfs:
+                # Staging accepts opaque source blobs; only SquashFS bytes may become a layer payload.
+                raise HTTPException(status_code=422, detail="publication payload is not SquashFS")
+        else:
+            source, verified = verified_sources[digest]
             if verified.blob_digest != digest or verified.size_bytes != size:
-                raise HubStoreError("payload mismatch")
-            squashfs = await run_blocking(_is_squashfs, store.blob_path(digest))
-        except (HubStoreError, OSError):
-            raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
-        if not squashfs:
-            # Staging accepts opaque source blobs; only SquashFS bytes may become a layer payload.
-            raise HTTPException(status_code=422, detail="publication payload is not SquashFS")
+                raise HTTPException(status_code=409, detail="verified migration payload identity changed")
         try:
-            await run_blocking(_publish_no_replace, store.blob_path(digest), destination, verified)
+            await run_blocking(_publish_no_replace, source, destination, verified)
         except (HubStoreError, OSError):
             raise HTTPException(status_code=409, detail="publication payload unavailable or changed") from None
         physical = await session.scalar(
@@ -1027,14 +1182,16 @@ async def publish_image(
         inherited_policies = {}
         if base_image_id is not None:
             base = await session.get(PalimpsestHubPublishedImage, base_image_id)
-            inherited_policies = (
-                await image_reuse_policies(session, base, actor, visibility) if base is not None else None
-            )
-            if inherited_policies is None:
+            if base is None or not image_readable(base, actor):
                 raise HTTPException(status_code=404, detail="published base image not found")
             if base.manifest_digest != base_manifest_digest:
                 raise HTTPException(status_code=409, detail="published base image changed")
-            await image_value(session, base, internal=True)
+            from palimpsest_hub.services.base_migrations import require_extendable
+
+            await require_extendable(session, base)
+            inherited_policies = await image_reuse_policies(session, base, actor, visibility)
+            if inherited_policies is None:
+                raise HTTPException(status_code=404, detail="published base image not found")
         row = await register_image(
             session,
             store,
@@ -1046,6 +1203,7 @@ async def publish_image(
             require_staged=True,
             inherited_policies=inherited_policies,
             source_closure=closure,
+            source_base=(base_image_id, base_manifest_digest) if base_image_id is not None else None,
         )
         if recheck is not None:
             # Revalidate the original, pre-target-rewrite subject after locks and payload copies.
