@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from palimpsest_hub.api.hub import _instance_controller, _legacy_inventory, _legacy_writer
 from palimpsest_hub.config import get_settings
 from palimpsest_hub.services import native_state_reads as service
+from palimpsest_hub.services.native_state_runtime import mutate
 
 router = APIRouter()
 
@@ -54,17 +55,20 @@ class NativeInstanceRequest(NativeLaunchIntent):
 
 
 @router.post("/native-instances", status_code=202, operation_id="create_native_instance")
-async def create(req: NativeInstanceRequest, actor: dict = Depends(_legacy_writer)):
-    return await service.replay_create(get_settings(), actor, req.request_body())
+async def create(req: NativeInstanceRequest, background: BackgroundTasks, actor: dict = Depends(_legacy_writer)):
+    return await mutate(get_settings(), actor, "create", background, request=req.request_body())
 
 
 @router.post("/native-instances/{instance_id}/resume", status_code=202, operation_id="resume_native_instance")
 async def resume(
     instance_id: UUID,
     req: NativeLaunchIntent,
+    background: BackgroundTasks,
     actor: dict = Depends(_legacy_writer),
 ):
-    return await service.replay_resume(get_settings(), actor, str(instance_id), req.request_body())
+    return await mutate(
+        get_settings(), actor, "resume", background, identity=str(instance_id), request=req.request_body()
+    )
 
 
 @router.get("/native-instances", operation_id="list_native_instances")
@@ -78,5 +82,5 @@ async def get(instance_id: UUID, actor: dict = Depends(_legacy_inventory)):
 
 
 @router.delete("/native-instances/{instance_id}", status_code=202, operation_id="delete_native_instance")
-async def delete(instance_id: UUID, actor: dict = Depends(_instance_controller)):
-    return await service.observe_delete(get_settings(), actor, str(instance_id))
+async def delete(instance_id: UUID, background: BackgroundTasks, actor: dict = Depends(_instance_controller)):
+    return await mutate(get_settings(), actor, "delete", background, identity=str(instance_id))

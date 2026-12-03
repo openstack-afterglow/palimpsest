@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import HTTPException
@@ -10,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from palimpsest_hub.auth import package_target_project_id
-from palimpsest_hub.services.native_instances import _digest, _result_projection
+from palimpsest_hub.services.native_instances import _result_projection
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
     NATIVE_SECRETS,
@@ -25,6 +26,11 @@ _FIELDS = (
 )
 _PROJECT_ROWS = f"SELECT {_FIELDS} FROM palimpsest_native.palimpsest_native_instances WHERE project_id = :project"
 _ROWS = _PROJECT_ROWS + " AND created_by = :actor"
+_RUNTIME_ROWS = _ROWS.replace(
+    " FROM ",
+    ", environment_id, preparation_generation, grant_id, profile_digest, protected_command, protected_nonce FROM ",
+    1,
+)
 
 
 def unavailable() -> HTTPException:
@@ -51,6 +57,24 @@ def _project(row) -> dict:
     except (TypeError, ValueError, RecursionError):
         raise unavailable() from None
     result = _result_projection(run.get("verified_result"))
+    sealed = run.get("run")
+    deadline = run.get("allocation_deadline")
+    eligible = (
+        row.status == "retained"
+        and not row.historical
+        and bool(row.server_id)
+        and isinstance(sealed, dict)
+        and sealed.get("status") == "retained"
+        and sealed.get("keep") is True
+        and sealed.get("enrolled") is True
+        and sealed.get("outcome") == "success"
+        and not sealed.get("budget_exceeded")
+        and sealed.get("last_resume") is None
+        and isinstance(run.get("verified_result"), dict)
+        and run["verified_result"].get("success") is True
+        and type(deadline) in (float, int)
+        and time.time() < deadline
+    )
     return {
         "id": row.id,
         "request_id": row.request_id,
@@ -61,7 +85,7 @@ def _project(row) -> dict:
         "status": row.status,
         "server_id": row.server_id,
         "run_id": row.run_id,
-        "resume_eligible": False,
+        "resume_eligible": eligible,
         "restart_policy": "no",
         "error_code": row.error_code,
         "keep": bool(row.retain_requested),
@@ -92,9 +116,11 @@ def _scope(actor: dict) -> dict:
     return {"project": package_target_project_id(actor), "actor": actor["user_id"]}
 
 
-async def _owned(connection, actor: dict, identity: str):
+async def _owned(connection, actor: dict, identity: str, *, runtime: bool = False):
     row = (
-        await connection.execute(text(_ROWS + " AND id = :identity"), _scope(actor) | {"identity": identity})
+        await connection.execute(
+            text((_RUNTIME_ROWS if runtime else _ROWS) + " AND id = :identity"), _scope(actor) | {"identity": identity}
+        )
     ).one_or_none()
     if row is None:
         raise HTTPException(404, "Native instance not found")
@@ -115,52 +141,3 @@ async def _resume_request(connection, project: str, request_id: str):
 
 def _conflict() -> HTTPException:
     return HTTPException(409, "Native request or lifecycle is already sealed; HOLD")
-
-
-async def replay_create(settings, actor: dict, request: dict) -> dict:
-    async with authority(settings) as connection:
-        project = package_target_project_id(actor)
-        row = (
-            await connection.execute(
-                text(_PROJECT_ROWS + " AND request_id = :request"),
-                {"project": project, "request": request["request_id"]},
-            )
-        ).one_or_none()
-        if row is not None:
-            if row.historical or row.created_by != actor["user_id"] or row.request_digest != _digest(request):
-                raise _conflict()
-            return _project(row)
-        if await _resume_request(connection, project, request["request_id"]) is not None:
-            raise _conflict()
-    raise unavailable()
-
-
-async def replay_resume(settings, actor: dict, identity: str, request: dict) -> dict:
-    async with authority(settings) as connection:
-        row = await _owned(connection, actor, identity)
-        if row.historical:
-            raise _conflict()
-        intent = await _resume_request(connection, package_target_project_id(actor), request["request_id"])
-        if intent is not None:
-            if intent.instance_id != identity or intent.request_digest != _digest(request):
-                raise _conflict()
-            return {**_project(row), "resume_request_id": request["request_id"]}
-        prior_create = await connection.scalar(
-            text(_PROJECT_ROWS + " AND request_id = :request"),
-            {"project": package_target_project_id(actor), "request": request["request_id"]},
-        )
-        if row.status != "retained" or prior_create is not None:
-            raise _conflict()
-    raise unavailable()
-
-
-async def observe_delete(settings, actor: dict, identity: str) -> dict:
-    async with authority(settings) as connection:
-        row = await _owned(connection, actor, identity)
-        if row.historical:
-            raise _conflict()
-        if row.status == "deleted":
-            return _project(row)
-        if row.status in {"creating", "deleting", "resuming", "held"}:
-            raise _conflict()
-    raise unavailable()

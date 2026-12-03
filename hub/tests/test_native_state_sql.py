@@ -16,14 +16,13 @@ from httpx import ASGITransport, AsyncClient
 from palimpsest_local.cloud_env import SCHEMA, CloudEnv, CloudEnvError
 from palimpsest_local.nova_native_cloud import _digest as legacy_digest
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from palimpsest_hub.api import native_instances as routes
 from palimpsest_hub.migrate import MigrationError, _require_no_native_state
 from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection, install_copy_probe
-from palimpsest_hub.services import native_state_effects, native_state_reads
+from palimpsest_hub.services import native_state_effects, native_state_reads, native_state_runtime
 from palimpsest_hub.services.native_state_connection import (
     NativeStateError,
     UnknownNativeCommit,
@@ -32,8 +31,10 @@ from palimpsest_hub.services.native_state_connection import (
 )
 from palimpsest_hub.services.native_state_effects import (
     ExecutorFence,
+    TerminalOutcome,
     dispatch_effect,
     install_transition_routine,
+    settle_operation,
     transition,
 )
 from palimpsest_hub.services.native_state_evidence import (
@@ -219,46 +220,107 @@ async def test_native_routes_cannot_fall_back_to_legacy_without_active_sql(tmp_p
             assert response.json() == {"detail": "Native SQL authority unavailable"}
 
 
+async def _denied(conn, statement, *params, codes=(1142, 1143, 1370)):
+    with pytest.raises(DBAPIError) as error:
+        await conn.execute(text(statement), *params)
+    assert error.value.orig.args[0] in codes
+
+
+async def _assert_effective_privileges(db, ddl_engine, api, inspector, ordinary):
+    general, native = db.general, db.native
+    image = f"{general}.palimpsest_hub_published_images"
+    instance = f"{native}.palimpsest_native_instances"
+    marker = f"{native}.palimpsest_native_state_schema"
+    probe = f"{general}.palimpsest_native_migration_preflight"
+    admin = db.engine(native, "palimpsest_native_admin")
+    worker = db.engine(general, "build_worker")
+    async with api.connect() as conn:
+        assert await conn.scalar(text(f"SELECT singleton FROM {marker}")) == 1
+        await _denied(conn, f"UPDATE {marker} SET custody_mode='sql_active'")
+        await _denied(conn, f"DELETE FROM {instance} WHERE id IS NULL")
+        await _denied(conn, f"SELECT evidence_json FROM {native}.palimpsest_native_admin_receipts")
+        await _denied(conn, f"SELECT journal_json FROM {general}.palimpsest_native_instances")
+        await _denied(conn, f"INSERT INTO {image} VALUES (:id)", {"id": str(uuid4())})
+        await _denied(conn, f"CALL {probe}()")
+
+    async with inspector.connect() as conn:
+        assert (await conn.execute(text(f"CALL {probe}()"))).one()[2] == "empty"
+        await _denied(conn, f"SELECT journal_json FROM {general}.palimpsest_native_instances")
+        await _denied(conn, f"SELECT id FROM {instance}")
+        await _denied(conn, f"INSERT INTO {image} VALUES (:id)", {"id": str(uuid4())})
+    async with admin.connect() as conn:
+        await _denied(conn, f"DELETE FROM {native}.palimpsest_native_grants WHERE grant_id IS NULL")
+        await _denied(conn, f"UPDATE {native}.palimpsest_native_grant_usage SET state='eligible'")
+        await _denied(conn, f"INSERT INTO {image} VALUES (:id)", {"id": str(uuid4())})
+
+    for definer in ("palimpsest_native_definer", "palimpsest_native_inner_definer", "palimpsest_native_probe_definer"):
+        with pytest.raises(DBAPIError) as error:
+            async with db.engine(None, definer).connect():
+                pytest.fail("A native definer must not be able to log in")
+        assert error.value.orig.args[0] == 4151
+
+    async with ddl_engine.connect() as ddl:
+        await ddl.execute(text(f"CREATE SQL SECURITY INVOKER VIEW {general}.fixture_view AS SELECT 1 AS marker"))
+        await ddl.execute(text(f"CREATE PROCEDURE {general}.fixture_routine() SQL SECURITY INVOKER SELECT 1"))
+        for index, (definer, statement, allowed) in enumerate(
+            (
+                ("palimpsest_native_inner_definer", f"SELECT singleton FROM {marker}", True),
+                ("palimpsest_native_inner_definer", f"SELECT id FROM {image}", False),
+                ("palimpsest_native_inner_definer", f"INSERT INTO {image} SELECT id FROM {image} WHERE 1=0", False),
+                ("palimpsest_native_probe_definer", f"SELECT singleton FROM {marker}", True),
+                (
+                    "palimpsest_native_probe_definer",
+                    f"SELECT journal_json FROM {general}.palimpsest_native_instances",
+                    False,
+                ),
+                ("palimpsest_native_probe_definer", f"UPDATE {marker} SET revision=0", False),
+                ("palimpsest_native_inner_definer", f"DELETE FROM {instance} WHERE id IS NULL", False),
+            )
+        ):
+            # Run inert statements under the real locked identity, without granting a login.
+            routine = f"{general}.fixture_definer_{index}"
+            await ddl.execute(
+                text(f"CREATE DEFINER=`{definer}`@`%` PROCEDURE {routine}() SQL SECURITY DEFINER {statement}")
+            )
+            await ddl.execute(text(f"GRANT EXECUTE ON PROCEDURE {routine} TO `{definer}`@`%`"))
+            if allowed:
+                assert await ddl.scalar(text(f"CALL {routine}()")) == 1
+            else:
+                await _denied(ddl, f"CALL {routine}()")
+
+    for engine in (ordinary, worker):
+        async with engine.connect() as conn:
+            assert await conn.scalar(text(f"SELECT COUNT(id) FROM {image}")) == 0
+            await _denied(conn, f"SELECT singleton FROM {marker}")
+            await _denied(conn, f"UPDATE {marker} SET custody_mode='sql_active'")
+            await _denied(
+                conn, f"CALL {native}.palimpsest_native_manage_grant(NULL, NULL, NULL, NULL, NULL, NULL)", codes=(1370,)
+            )
+            await _denied(conn, f"CALL {probe}()", codes=(1370,))
+            await _denied(conn, f"CREATE VIEW {general}.fixture_new_view AS SELECT 1")
+            await _denied(conn, f"DROP VIEW {general}.fixture_view")
+            await _denied(conn, f"CREATE PROCEDURE {general}.fixture_new_routine() SELECT 1", codes=(1044, 1142))
+            await _denied(conn, f"ALTER PROCEDURE {general}.fixture_routine COMMENT 'fixture'")
+            await _denied(
+                conn,
+                f"CREATE TRIGGER {general}.fixture_trigger BEFORE INSERT ON {image} FOR EACH ROW SET NEW.id = NEW.id",
+            )
+
+
 @pytest.mark.asyncio
-async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_path):
-    root_url = os.environ.get("PALIMPSEST_NATIVE_TEST_SQL_URL")
-    if not root_url:
-        pytest.skip("requires a disposable MariaDB instance")
-    parsed = make_url(root_url)
-    assert parsed.drivername == "mysql+asyncmy" and parsed.host == "127.0.0.1" and parsed.database is None
-    root = create_async_engine(root_url)
-    general = "hub_copy_probe"
-    native = "palimpsest_native"
-    accounts = (
-        "palimpsest_native_api",
-        "palimpsest_native_admin",
-        "palimpsest_native_inner_definer",
-        "palimpsest_native_inspector",
-        "palimpsest_native_op_alice",
-        "palimpsest_native_op_bob",
-        "palimpsest_native_probe_definer",
-        "ordinary_hub",
+async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_path, native_mariadb):
+    root, general, native, engine = (
+        native_mariadb.root,
+        native_mariadb.general,
+        native_mariadb.native,
+        native_mariadb.engine,
     )
-    engines = [root]
-
-    ddl_engine = create_async_engine(parsed.set(database=native))
-    engines.append(ddl_engine)
-
-    def engine(db, user):
-        result = create_async_engine(make_url(root_url).set(database=db, username=user, password="synthetic-test"))
-        engines.append(result)
-        return result
-
-    try:
+    ddl_engine = engine(native)
+    with monkeypatch.context() as scoped:
         async with root.connect() as ddl:
-            await ddl.execute(text(f"CREATE DATABASE {general}"))
-            await ddl.execute(text(f"CREATE DATABASE {native}"))
             await ddl.execute(
                 text(f"CREATE TABLE {general}.palimpsest_hub_published_images (id CHAR(36) PRIMARY KEY) ENGINE=InnoDB")
             )
-            for name in accounts:
-                lock = " ACCOUNT LOCK" if name.endswith("definer") else ""
-                await ddl.execute(text(f"CREATE USER '{name}'@'%' IDENTIFIED BY 'synthetic-test'{lock}"))
             await ddl.execute(
                 text(
                     f"CREATE TABLE {general}.palimpsest_native_instances (id CHAR(36) PRIMARY KEY, "
@@ -275,7 +337,6 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
                     "created_at DATETIME(6), PRIMARY KEY (project_id,request_id)) ENGINE=InnoDB"
                 )
             )
-            await ddl.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {general}.* TO 'ordinary_hub'@'%'"))
             await ddl.execute(text(f"USE {native}"))
             identity = await bootstrap_schema(ddl, general_database=general)
             await install_copy_probe(ddl, general)
@@ -293,6 +354,7 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
         inspector = engine(general, "palimpsest_native_inspector")
         ordinary = engine(general, "ordinary_hub")
         inspector_url = inspector.url.render_as_string(hide_password=False)
+        await _assert_effective_privileges(native_mariadb, ddl_engine, api, inspector, ordinary)
         async with inspector.connect() as conn:
             assert tuple((await conn.execute(text("CALL palimpsest_native_migration_preflight()"))).one()) == (
                 "native-copy-preflight-v1",
@@ -357,8 +419,39 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
                 await import_sql_history(conn, general, **(bound | {"import_id": str(uuid4())}))
         async with ordinary.connect() as conn:
             assert await conn.scalar(text("SELECT journal_json FROM palimpsest_native_instances")) == '{"keep": 1}'
-            with pytest.raises(DBAPIError):
-                await conn.execute(text("DELETE FROM palimpsest_hub_published_images WHERE id=:id"), {"id": old_image})
+            args = {"id": old_image, "replacement": str(uuid4())}
+            await _denied(conn, "DELETE FROM palimpsest_hub_published_images WHERE id=:id", args, codes=(1451,))
+            await _denied(
+                conn, "UPDATE palimpsest_hub_published_images SET id=:replacement WHERE id=:id", args, codes=(1451,)
+            )
+            # Prove these statements work for an unreferenced row under the same runtime grant.
+            await conn.execute(
+                text("INSERT INTO palimpsest_hub_published_images VALUES (:id)"), {"id": args["replacement"]}
+            )
+            free = {"id": args["replacement"], "updated": str(uuid4())}
+            updated = await conn.execute(
+                text("UPDATE palimpsest_hub_published_images SET id=:updated WHERE id=:id"), free
+            )
+            assert updated.rowcount == 1
+            deleted = await conn.execute(text("DELETE FROM palimpsest_hub_published_images WHERE id=:updated"), free)
+            assert deleted.rowcount == 1
+            assert await conn.scalar(text("SELECT id FROM palimpsest_hub_published_images")) == old_image
+        async with ddl_engine.connect() as conn:
+            rules = await conn.execute(
+                text(
+                    "SELECT DELETE_RULE, UPDATE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                    "WHERE CONSTRAINT_SCHEMA=:schema AND CONSTRAINT_NAME='fk_native_publication'"
+                ),
+                {"schema": native},
+            )
+            assert rules.one() == ("RESTRICT", "RESTRICT")
+        async with api.connect() as conn:
+            assert (
+                await conn.scalar(
+                    text("SELECT image_id FROM palimpsest_native_instances WHERE id=:id"), {"id": historical}
+                )
+                == old_image
+            )
 
         environment_id = str(uuid4())
         async with ddl_engine.begin() as ddl:
@@ -515,16 +608,19 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
             async with api.connect() as connection:
                 yield connection
 
-        monkeypatch.setattr(native_state_reads, "connection_scope", api_connection)
+        scoped.setattr(native_state_reads, "connection_scope", api_connection)
+        scoped.setattr(native_state_runtime, "native_engine", lambda _path, *, account: api)
         settings = SimpleNamespace(palimpsest_hub_native_sql_enabled=True)
         actor = {"project_id": "a" * 32, "user_id": "b" * 32}
         assert (await native_state_reads.get(settings, actor, historical))["status"] == "deleted"
         for request_id in (old_create, old_resume):
             with pytest.raises(HTTPException) as error:
-                await native_state_reads.replay_create(settings, actor, {"request_id": request_id})
+                await native_state_runtime.mutate(settings, actor, "create", None, request={"request_id": request_id})
             assert error.value.status_code == 409
         with pytest.raises(HTTPException) as error:
-            await native_state_reads.replay_resume(settings, actor, historical, {"request_id": old_resume})
+            await native_state_runtime.mutate(
+                settings, actor, "resume", None, identity=historical, request={"request_id": old_resume}
+            )
         assert error.value.status_code == 409
         fence = ExecutorFence(environment_id, operation_id, 3, owner, "controller-a", "b" * 32, "a" * 32)
         with pytest.raises(NativeStateError, match="acknowledgement"):
@@ -535,7 +631,7 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
 
         evidence = tmp_path.resolve() / "native-evidence"
         evidence.mkdir(mode=0o700)
-        monkeypatch.setattr(MountBinding, "verify", lambda self, directory, fd: None)
+        scoped.setattr(MountBinding, "verify", lambda self, directory, fd: None)
         spool = ReceiptSpool(evidence, MountBinding("8:1", "ext4", "/dev/rbd0", "/evidence"))
         provider_id = str(uuid4())
         provider_calls = []
@@ -571,7 +667,7 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
             await launch()
         assert provider_calls == [provider_id]
         with pytest.raises(NativeStateError, match="acknowledgement"):
-            await transition(api, fence, "stage", receipt=act_digest)
+            await settle_operation(api, fence, TerminalOutcome("deleted"))
         await transition(api, fence, "hold")
         async with ddl_engine.connect() as conn:
             assert await conn.scalar(text("SELECT state FROM palimpsest_native_effects")) == "armed"
@@ -690,7 +786,7 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
                 raise DBAPIError(None, None, Exception(1213, "synthetic certification abort"))
             await commit(conn)
 
-        monkeypatch.setattr(AsyncConnection, "commit", rejected_once)
+        scoped.setattr(AsyncConnection, "commit", rejected_once)
         assert await acknowledged_transaction(ddl_engine, increment) == 1
         assert calls == 2
 
@@ -698,12 +794,9 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
             await commit(conn)
             raise DBAPIError(None, None, Exception(2013, "synthetic lost acknowledgement"), connection_invalidated=True)
 
-        monkeypatch.setattr(AsyncConnection, "commit", lost_acknowledgement)
+        scoped.setattr(AsyncConnection, "commit", lost_acknowledgement)
         with pytest.raises(UnknownNativeCommit, match="acknowledgement"):
             await acknowledged_transaction(ddl_engine, increment)
         assert calls == 3
         async with ddl_engine.connect() as conn:
             assert await conn.scalar(text("SELECT revision FROM palimpsest_native_admission_mutex")) == 2
-    finally:
-        for item in engines:
-            await item.dispose()

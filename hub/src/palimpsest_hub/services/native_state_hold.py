@@ -1,7 +1,8 @@
-"""Audited release for a proven predispatch HOLD; armed effects remain fenced."""
+"""Named-operator reconciliation of a stopped native executor, with immutable audit evidence."""
 
 from __future__ import annotations
 
+import json
 import re
 
 from sqlalchemy import text
@@ -9,10 +10,19 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_DATABASE,
-    NATIVE_SCHEMA_VERSION,
     NativeStateError,
     acknowledged_transaction,
     require_mariadb,
+)
+from palimpsest_hub.services.native_state_effects import (
+    ACTIVE_INSTALLATION,
+    LOCK_TERMINAL_INSTANCE,
+    PUBLISH_TERMINAL,
+    SHA256_PATTERN,
+    TERMINAL_VARIABLES,
+    UUID_PATTERN,
+    VALIDATE_TERMINAL,
+    TerminalOutcome,
 )
 from palimpsest_hub.services.native_state_grants import NATIVE_INNER_DEFINER
 
@@ -20,72 +30,219 @@ OPERATOR_ROLE = "palimpsest_native_operator"
 OPERATOR_USER = re.compile(r"palimpsest_native_op_[a-z0-9][a-z0-9_-]{0,40}", re.ASCII)
 
 _RELEASE = f"""
-CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_release_no_call_hold(
-    IN p_env CHAR(36), IN p_op CHAR(36), IN p_fence BIGINT UNSIGNED,
-    IN p_receipt CHAR(36), IN p_termination CHAR(71), IN p_review CHAR(71)
+CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_reconcile_hold(
+    IN p_environment CHAR(36), IN p_operation CHAR(36), IN p_fence BIGINT UNSIGNED,
+    IN p_receipt CHAR(36), IN p_termination CHAR(71), IN p_review CHAR(71), IN p_no_call BOOLEAN,
+    IN p_terminal VARCHAR(16), IN p_resource CHAR(36), IN p_error VARCHAR(64), IN p_binding CHAR(71),
+    IN p_effects LONGTEXT, IN p_resources LONGTEXT
 ) SQL SECURITY DEFINER MODIFIES SQL DATA
 release_hold: BEGIN
     DECLARE v_actor VARCHAR(128) DEFAULT SUBSTRING_INDEX(USER(), '@', 1);
     DECLARE v_installation CHAR(36);
     DECLARE v_instance CHAR(36);
     DECLARE v_grant VARCHAR(64);
-    DECLARE v_digest CHAR(71);
+    DECLARE v_kind VARCHAR(16);
+    DECLARE v_phase VARCHAR(16);
+    DECLARE v_env_before VARCHAR(16);
+    DECLARE v_staged CHAR(71);
+    DECLARE p_owner CHAR(36);
+    DECLARE p_controller VARCHAR(64);
+    DECLARE p_actor CHAR(32);
+    DECLARE p_project CHAR(32);
     DECLARE v_old_actor VARCHAR(128);
+    DECLARE v_old_request CHAR(71);
     DECLARE v_old_evidence LONGTEXT;
+    DECLARE v_request CHAR(71);
     DECLARE v_evidence LONGTEXT;
+    DECLARE v_effect_evidence LONGTEXT DEFAULT '[]';
+    DECLARE v_resource_evidence LONGTEXT DEFAULT '[]';
+    DECLARE v_index INT DEFAULT 0;
+    DECLARE v_item LONGTEXT;
+    DECLARE v_seq INT UNSIGNED;
+    DECLARE v_key CHAR(71);
+    DECLARE v_binding CHAR(71);
+    DECLARE v_state VARCHAR(16);
+    DECLARE v_previous VARCHAR(16);
+    DECLARE v_provider VARCHAR(128);
+    DECLARE v_readback CHAR(71);
+    DECLARE v_spool CHAR(71);
+    DECLARE v_resource_kind VARCHAR(32);
+    DECLARE v_role VARCHAR(71);
+    DECLARE v_incarnation BIGINT UNSIGNED;
     DECLARE v_now BIGINT UNSIGNED DEFAULT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS UNSIGNED);
+    {TERMINAL_VARIABLES}
     IF v_actor NOT REGEXP BINARY '^{OPERATOR_USER.pattern}$'
-       OR p_env IS NULL OR p_env NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
-       OR p_op IS NULL OR p_op NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
-       OR p_receipt IS NULL OR p_receipt NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
+       OR p_environment IS NULL OR p_environment NOT REGEXP BINARY '{UUID_PATTERN}'
+       OR p_operation IS NULL OR p_operation NOT REGEXP BINARY '{UUID_PATTERN}'
+       OR p_receipt IS NULL OR p_receipt NOT REGEXP BINARY '{UUID_PATTERN}'
        OR p_fence IS NULL OR p_fence=0
-       OR p_termination IS NULL OR p_termination NOT REGEXP BINARY '^sha256:[0-9a-f]{{64}}$'
-       OR p_review IS NULL OR p_review NOT REGEXP BINARY '^sha256:[0-9a-f]{{64}}$' THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD release identity or evidence invalid';
+       OR p_termination IS NULL OR p_termination NOT REGEXP BINARY '{SHA256_PATTERN}'
+       OR p_review IS NULL OR p_review NOT REGEXP BINARY '{SHA256_PATTERN}'
+       OR p_no_call IS NULL OR p_no_call NOT IN (0,1)
+       OR p_effects IS NULL OR OCTET_LENGTH(p_effects)>32768 OR NOT JSON_VALID(p_effects)
+       OR p_resources IS NULL OR OCTET_LENGTH(p_resources)>32768 OR NOT JSON_VALID(p_resources) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD reconciliation identity or evidence invalid';
     END IF;
-    SELECT installation_id INTO v_installation FROM palimpsest_native_state_schema
-        WHERE singleton=1 AND schema_version={NATIVE_SCHEMA_VERSION} AND writer_protocol={NATIVE_SCHEMA_VERSION}
-            AND custody_mode='sql_active' FOR UPDATE;
+    IF JSON_TYPE(p_effects)<>'ARRAY' OR JSON_TYPE(p_resources)<>'ARRAY'
+       OR JSON_LENGTH(p_effects)>64 OR JSON_LENGTH(p_resources)>64 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD reconciliation evidence exceeds its bounds';
+    END IF;
+    IF p_terminal IS NULL AND (p_no_call OR p_resource IS NOT NULL OR p_error IS NOT NULL OR p_binding IS NOT NULL
+        OR JSON_LENGTH(p_effects)+JSON_LENGTH(p_resources)=0) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='recording evidence without a terminal result requires exact evidence';
+    END IF;
+    {ACTIVE_INSTALLATION} FOR UPDATE;
     IF v_installation IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD authority unavailable';
     END IF;
-    SET v_evidence=JSON_OBJECT('operation',p_op,'fence',p_fence,'before','held','after','deleted',
-        'conclusion','no-dispatch','process_termination',p_termination,'review_evidence',p_review,
-        'minimum_retention_days',90);
-    SELECT actor,evidence_json,receipt_digest INTO v_old_actor,v_old_evidence,v_digest
+    SET v_request=CONCAT('sha256:',SHA2(JSON_OBJECT('schema','palimpsest.native-hold-review.v1',
+        'installation',v_installation,'environment',p_environment,'operation',p_operation,'fence',p_fence,
+        'actor',v_actor,'receipt',p_receipt,'process_termination',p_termination,'review_evidence',p_review,
+        'no_call',p_no_call,'status',p_terminal,'server_id',p_resource,'error_code',p_error,'journal',p_binding,
+        'effects',p_effects,'resources',p_resources),256));
+    SELECT actor,JSON_VALUE(evidence_json,'$.request_digest'),evidence_json,receipt_digest
+        INTO v_old_actor,v_old_request,v_old_evidence,v_review
         FROM palimpsest_native_admin_receipts WHERE receipt_id=p_receipt AND installation_id=v_installation
-            AND environment_id=p_env AND action='release-no-call-hold';
-    IF v_digest IS NOT NULL THEN
-        IF BINARY v_old_actor<>v_actor OR BINARY v_old_evidence<>v_evidence THEN
+            AND environment_id=p_environment AND action='reconcile-hold';
+    IF v_review IS NOT NULL THEN
+        IF NOT (BINARY v_old_actor <=> BINARY v_actor) OR NOT (v_old_request <=> v_request)
+            OR NOT (v_review <=> CONCAT('sha256:',SHA2(
+                CONCAT(v_installation,p_environment,p_receipt,v_actor,v_old_evidence),256))) THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD receipt is bound to another review';
         END IF;
-        SELECT v_digest AS receipt_digest;
+        SELECT v_review AS receipt_digest;
         LEAVE release_hold;
     END IF;
-    UPDATE palimpsest_native_environments SET revision=revision+1
-        WHERE environment_id=p_env AND operation_id=p_op AND fence=p_fence AND state='held';
-    IF ROW_COUNT()<>1 THEN
+    SELECT state INTO v_env_before FROM palimpsest_native_environments WHERE environment_id=p_environment
+        AND operation_id=p_operation AND fence=p_fence AND state IN ('owned','settling','held') FOR UPDATE;
+    IF v_env_before IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD does not match the reviewed owner';
     END IF;
-    SELECT o.instance_id,o.grant_id INTO v_instance,v_grant FROM palimpsest_native_operations o
-        JOIN palimpsest_native_instances i ON i.id=o.instance_id AND i.environment_id=o.environment_id
-        WHERE o.id=p_op AND o.environment_id=p_env AND o.fence=p_fence AND o.phase='held' AND o.action='create'
-            AND i.status='held' AND NOT i.historical AND i.server_id IS NULL FOR UPDATE;
-    IF v_instance IS NULL OR EXISTS (SELECT 1 FROM palimpsest_native_effects WHERE operation_id=p_op)
-       OR EXISTS (SELECT 1 FROM palimpsest_native_resources WHERE environment_id=p_env AND run_id IS NOT NULL AND state<>'absent') THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native effect or resource uncertainty requires exact reconciliation';
-    END IF;
-    SET v_digest=CONCAT('sha256:',SHA2(CONCAT(v_installation,p_env,p_receipt,v_actor,v_evidence),256));
     UPDATE palimpsest_native_state_schema SET revision=revision+1 WHERE singleton=1;
-    UPDATE palimpsest_native_grant_usage SET revision=revision+1 WHERE environment_id=p_env AND grant_id=v_grant;
-    UPDATE palimpsest_native_instances SET status='deleted',error_code='native_no_dispatch',updated_at=UTC_TIMESTAMP(6)
-        WHERE id=v_instance;
-    UPDATE palimpsest_native_operations SET phase='settled',receipt_digest=v_digest WHERE id=p_op;
-    UPDATE palimpsest_native_environments SET operation_id=NULL,state='ready' WHERE environment_id=p_env;
+    UPDATE palimpsest_native_environments SET revision=revision+1 WHERE environment_id=p_environment;
+    SELECT instance_id,grant_id,action,phase,settlement_digest,intent_digest,resume_request_id,
+        owner_nonce,controller_id,user_id,project_id
+        INTO v_instance,v_grant,v_kind,v_phase,v_staged,v_intent,v_resume,p_owner,p_controller,p_actor,p_project
+        FROM palimpsest_native_operations WHERE id=p_operation AND environment_id=p_environment AND fence=p_fence
+        AND ((v_env_before='held' AND phase='held') OR (v_env_before='settling' AND phase='settling')
+             OR (v_env_before='owned' AND phase IN ('accepted','executing'))) FOR UPDATE;
+    IF v_instance IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD does not match the reviewed operation';
+    END IF;
+    UPDATE palimpsest_native_grant_usage SET revision=revision+1 WHERE environment_id=p_environment AND grant_id=v_grant;
+    IF ROW_COUNT()<>1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='missing native grant gate';
+    END IF;
+    {LOCK_TERMINAL_INSTANCE}
+    IF v_before IS NULL OR NOT (v_before='held' OR (v_kind='create' AND v_before='creating')
+        OR (v_kind='resume' AND v_before='resuming') OR (v_kind IN ('delete','cleanup') AND v_before='deleting')) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native HOLD instance does not match the reviewed lifecycle';
+    END IF;
+    IF p_no_call THEN
+        IF v_kind<>'create' OR v_server IS NOT NULL OR p_terminal<>'deleted' OR p_resource IS NOT NULL
+            OR NOT (p_error <=> 'native_no_dispatch') OR JSON_LENGTH(p_effects)<>0 OR JSON_LENGTH(p_resources)<>0
+            OR EXISTS (SELECT 1 FROM palimpsest_native_effects WHERE operation_id=p_operation) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native effect uncertainty requires exact reconciliation';
+        END IF;
+        SET p_binding=v_journal;
+    END IF;
+    WHILE v_index<JSON_LENGTH(p_effects) DO
+        SET v_item=JSON_EXTRACT(p_effects,CONCAT('$[',v_index,']'));
+        IF JSON_TYPE(v_item)<>'OBJECT' OR JSON_LENGTH(v_item)<>7
+            OR NOT JSON_CONTAINS_PATH(v_item,'all','$.sequence','$.one_shot_key','$.binding_digest',
+                '$.state','$.provider_id','$.outcome_evidence','$.spool_receipt')
+            OR COALESCE(JSON_TYPE(JSON_EXTRACT(v_item,'$.sequence')),'')<>'INTEGER' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid native effect reconciliation shape';
+        END IF;
+        SET v_seq=JSON_VALUE(v_item,'$.sequence'),v_key=JSON_VALUE(v_item,'$.one_shot_key'),
+            v_binding=JSON_VALUE(v_item,'$.binding_digest'),v_state=JSON_VALUE(v_item,'$.state'),
+            v_provider=JSON_VALUE(v_item,'$.provider_id'),v_readback=JSON_VALUE(v_item,'$.outcome_evidence'),
+            v_spool=JSON_VALUE(v_item,'$.spool_receipt'),v_previous=NULL;
+        IF v_seq IS NULL OR v_seq=0 OR v_key IS NULL OR v_key NOT REGEXP BINARY '{SHA256_PATTERN}'
+            OR v_binding IS NULL OR v_binding NOT REGEXP BINARY '{SHA256_PATTERN}'
+            OR v_state IS NULL OR v_state NOT IN ('confirmed','no_call','absent')
+            OR v_readback IS NULL OR v_readback NOT REGEXP BINARY '{SHA256_PATTERN}'
+            OR (v_provider IS NOT NULL AND v_provider NOT REGEXP BINARY '{UUID_PATTERN}')
+            OR (v_spool IS NOT NULL AND (v_spool NOT REGEXP BINARY '{SHA256_PATTERN}' OR v_provider IS NULL))
+            OR (v_state='no_call' AND v_provider IS NOT NULL) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid native effect reconciliation evidence';
+        END IF;
+        SELECT state INTO v_previous FROM palimpsest_native_effects WHERE operation_id=p_operation
+            AND effect_seq=v_seq AND one_shot_key=v_key AND binding_digest=v_binding
+            AND state IN ('armed','uncertain') AND (provider_id IS NULL OR provider_id=v_provider) FOR UPDATE;
+        IF v_previous IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='effect does not match the reviewed native intent';
+        END IF;
+        UPDATE palimpsest_native_effects SET state=v_state,provider_id=v_provider,receipt_digest=v_readback
+            WHERE operation_id=p_operation AND effect_seq=v_seq;
+        SET v_effect_evidence=JSON_ARRAY_APPEND(v_effect_evidence,'$',JSON_OBJECT(
+            'sequence',v_seq,'one_shot_key',v_key,'binding_digest',v_binding,'before',v_previous,'after',v_state,
+            'provider_id',v_provider,'outcome_evidence',v_readback,'spool_receipt',v_spool));
+        SET v_index=v_index+1;
+    END WHILE;
+    SET v_index=0;
+    WHILE v_index<JSON_LENGTH(p_resources) DO
+        SET v_item=JSON_EXTRACT(p_resources,CONCAT('$[',v_index,']'));
+        IF JSON_TYPE(v_item)<>'OBJECT' OR JSON_LENGTH(v_item)<>7
+            OR NOT JSON_CONTAINS_PATH(v_item,'all','$.kind','$.role','$.incarnation','$.binding_digest',
+                '$.state','$.provider_id','$.outcome_evidence')
+            OR COALESCE(JSON_TYPE(JSON_EXTRACT(v_item,'$.incarnation')),'')<>'INTEGER' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid native resource reconciliation shape';
+        END IF;
+        SET v_resource_kind=JSON_VALUE(v_item,'$.kind'),v_role=JSON_VALUE(v_item,'$.role'),
+            v_incarnation=JSON_VALUE(v_item,'$.incarnation'),v_binding=JSON_VALUE(v_item,'$.binding_digest'),
+            v_state=JSON_VALUE(v_item,'$.state'),v_provider=JSON_VALUE(v_item,'$.provider_id'),
+            v_readback=JSON_VALUE(v_item,'$.outcome_evidence'),v_previous=NULL;
+        IF v_resource_kind IS NULL OR v_resource_kind NOT REGEXP BINARY '^[a-z][a-z0-9_-]{{0,31}}$'
+            OR v_role IS NULL OR v_role NOT REGEXP BINARY '^[a-zA-Z0-9][a-zA-Z0-9:_.-]{{0,70}}$'
+            OR v_incarnation IS NULL OR v_binding IS NULL OR v_binding NOT REGEXP BINARY '{SHA256_PATTERN}'
+            OR v_state IS NULL OR v_state NOT IN ('confirmed','absent')
+            OR v_readback IS NULL OR v_readback NOT REGEXP BINARY '{SHA256_PATTERN}'
+            OR (v_provider IS NOT NULL AND v_provider NOT REGEXP BINARY '^[a-zA-Z0-9][a-zA-Z0-9:_.-]{{0,127}}$')
+            OR (v_state='confirmed' AND v_provider IS NULL) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid native resource reconciliation evidence';
+        END IF;
+        SELECT state INTO v_previous FROM palimpsest_native_resources WHERE environment_id=p_environment
+            AND run_id=v_run AND kind=v_resource_kind AND role=v_role AND incarnation=v_incarnation
+            AND binding_digest=v_binding AND state IN ('planned','retiring','uncertain','confirmed')
+            AND state<>v_state AND (provider_id IS NULL OR provider_id=v_provider) FOR UPDATE;
+        IF v_previous IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='resource does not match the reviewed native ownership';
+        END IF;
+        UPDATE palimpsest_native_resources SET state=v_state,provider_id=v_provider WHERE environment_id=p_environment
+            AND kind=v_resource_kind AND role=v_role AND incarnation=v_incarnation;
+        SET v_resource_evidence=JSON_ARRAY_APPEND(v_resource_evidence,'$',JSON_OBJECT(
+            'kind',v_resource_kind,'role',v_role,'incarnation',v_incarnation,'binding_digest',v_binding,
+            'before',v_previous,'after',v_state,'provider_id',v_provider,'outcome_evidence',v_readback));
+        SET v_index=v_index+1;
+    END WHILE;
+    SET v_evidence=JSON_OBJECT('schema','palimpsest.native-hold-review.v1','request_digest',v_request,
+        'operation',p_operation,'fence',p_fence,'owner',p_owner,'controller',p_controller,
+        'instance',v_instance,'run',v_run,'intent',v_intent,'resume_request',v_resume,
+        'before',JSON_OBJECT('environment',v_env_before,'operation',v_phase,'instance',v_before,
+            'server',v_server,'staged',v_staged),
+        'after',JSON_OBJECT('environment',IF(p_terminal IS NULL,'held','ready'),
+            'operation',IF(p_terminal IS NULL,'held','settled'),'instance',COALESCE(p_terminal,'held'),
+            'server',IF(p_terminal IS NULL,v_server,p_resource),
+            'error_code',IF(p_terminal IS NULL,'native_operation_held',p_error),'journal',v_journal),
+        'conclusion',CASE WHEN p_no_call THEN 'no-dispatch' WHEN p_terminal IS NULL THEN 'hold-retained'
+            ELSE 'exact-reconciliation' END,
+        'process_termination',p_termination,'review_evidence',p_review,'minimum_retention_days',90,
+        'effects',JSON_QUERY(v_effect_evidence,'$'),'resources',JSON_QUERY(v_resource_evidence,'$'));
+    SET v_review=CONCAT('sha256:',SHA2(CONCAT(v_installation,p_environment,p_receipt,v_actor,v_evidence),256));
+    IF p_terminal IS NULL THEN
+        UPDATE palimpsest_native_instances SET status='held',error_code='native_operation_held',updated_at=UTC_TIMESTAMP(6)
+            WHERE id=v_instance;
+        UPDATE palimpsest_native_operations SET phase='held' WHERE id=p_operation;
+        UPDATE palimpsest_native_environments SET state='held' WHERE environment_id=p_environment;
+    ELSE
+        {VALIDATE_TERMINAL}
+        {PUBLISH_TERMINAL}
+    END IF;
     INSERT INTO palimpsest_native_admin_receipts
         (receipt_id,installation_id,environment_id,actor,action,receipt_digest,evidence_json,created_us)
-        VALUES (p_receipt,v_installation,p_env,v_actor,'release-no-call-hold',v_digest,v_evidence,v_now);
-    SELECT v_digest AS receipt_digest;
+        VALUES (p_receipt,v_installation,p_environment,v_actor,'reconcile-hold',v_review,v_evidence,v_now);
+    SELECT v_review AS receipt_digest;
 END
 """
 
@@ -96,29 +253,57 @@ async def install_hold_release(ddl: AsyncConnection) -> None:
         raise NativeStateError("HOLD release requires the dedicated native database")
     definer = f"'{NATIVE_INNER_DEFINER}'@'%'"
     permissions = {
-        "admin_receipts": "SELECT (receipt_id, actor, evidence_json, receipt_digest, installation_id, environment_id, action), INSERT",
-        "environments": "SELECT (environment_id, operation_id, fence, state, revision), UPDATE (operation_id, state, revision)",
-        "operations": "SELECT (id, instance_id, grant_id, environment_id, fence, phase, action), UPDATE (phase, receipt_digest)",
-        "instances": "SELECT (id, environment_id, historical, status, server_id), UPDATE (status, error_code, updated_at)",
-        "effects": "SELECT (operation_id)",
-        "resources": "SELECT (environment_id, run_id, state)",
+        "state_schema": "SELECT (singleton, installation_id, schema_version, writer_protocol, custody_mode, "
+        "activation_receipt, revision), UPDATE (revision)",
+        "admin_receipts": "SELECT (receipt_id, actor, evidence_json, receipt_digest, installation_id, environment_id, "
+        "action), INSERT",
+        "environments": "SELECT (environment_id, operation_id, fence, state, revision), "
+        "UPDATE (operation_id, state, revision)",
+        "operations": "SELECT (id, instance_id, grant_id, environment_id, fence, phase, action, settlement_digest, "
+        "intent_digest, resume_request_id, owner_nonce, controller_id, user_id, project_id), "
+        "UPDATE (phase, settlement_json, settlement_digest, receipt_digest)",
+        "instances": "SELECT (id, run_id, environment_id, project_id, created_by, grant_id, historical, status, "
+        "server_id, sql_journal_json), UPDATE (status, server_id, error_code, updated_at)",
+        "grant_usage": "SELECT (environment_id, grant_id, revision), UPDATE (revision)",
+        "effects": "SELECT (operation_id, effect_seq, one_shot_key, binding_digest, state, action, provider_id, "
+        "receipt_digest), UPDATE (state, provider_id, receipt_digest)",
+        "resources": "SELECT (environment_id, run_id, kind, role, incarnation, binding_digest, state, provider_id), "
+        "UPDATE (state, provider_id)",
+        "resume_requests": "SELECT (project_id, instance_id, request_id, terminal_status, terminal_receipt_digest), "
+        "UPDATE (terminal_status, terminal_receipt_digest)",
     }
     for suffix, privilege in permissions.items():
         await ddl.execute(text(f"GRANT {privilege} ON {NATIVE_DATABASE}.palimpsest_native_{suffix} TO {definer}"))
     await ddl.execute(text(f"CREATE ROLE IF NOT EXISTS {OPERATOR_ROLE}"))
     await ddl.execute(text(_RELEASE))
-    procedure = f"{NATIVE_DATABASE}.palimpsest_native_release_no_call_hold"
+    procedure = f"{NATIVE_DATABASE}.palimpsest_native_reconcile_hold"
     for principal in (definer, OPERATOR_ROLE):
         await ddl.execute(text(f"GRANT EXECUTE ON PROCEDURE {procedure} TO {principal}"))
 
 
-async def release_no_call_hold(
-    engine: AsyncEngine, environment: str, operation: str, fence: int, receipt: str, termination: str, review: str
+async def reconcile_hold(
+    engine: AsyncEngine,
+    environment: str,
+    operation: str,
+    fence: int,
+    receipt: str,
+    termination: str,
+    review: str,
+    effects: list[dict],
+    outcome: TerminalOutcome | None,
+    *,
+    resources: list[dict],
+    no_call: bool = False,
 ) -> str:
+    """Apply a named operator's exact reviewed evidence; never consult a provider or spool here."""
+
     async def execute(conn: AsyncConnection) -> str:
         return (
             await conn.execute(
-                text("CALL palimpsest_native_release_no_call_hold(:env, :op, :fence, :receipt, :termination, :review)"),
+                text(
+                    "CALL palimpsest_native_reconcile_hold(:env, :op, :fence, :receipt, :termination, :review, "
+                    ":no_call, :status, :server, :error, :journal, :effects, :resources)"
+                ),
                 {
                     "env": environment,
                     "op": operation,
@@ -126,8 +311,33 @@ async def release_no_call_hold(
                     "receipt": receipt,
                     "termination": termination,
                     "review": review,
+                    "no_call": no_call,
+                    "status": outcome.status if outcome is not None else None,
+                    "server": outcome.server_id if outcome is not None else None,
+                    "error": outcome.error_code if outcome is not None else None,
+                    "journal": outcome.evidence_digest if outcome is not None else None,
+                    "effects": json.dumps(effects, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                    "resources": json.dumps(resources, sort_keys=True, separators=(",", ":"), allow_nan=False),
                 },
             )
         ).scalar_one()
 
     return await acknowledged_transaction(engine, execute)
+
+
+async def release_no_call_hold(
+    engine: AsyncEngine, environment: str, operation: str, fence: int, receipt: str, termination: str, review: str
+) -> str:
+    return await reconcile_hold(
+        engine,
+        environment,
+        operation,
+        fence,
+        receipt,
+        termination,
+        review,
+        [],
+        TerminalOutcome("deleted", error_code="native_no_dispatch"),
+        resources=[],
+        no_call=True,
+    )

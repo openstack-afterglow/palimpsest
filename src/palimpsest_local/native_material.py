@@ -261,18 +261,57 @@ def add_parser(admin_commands) -> None:
     history.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
     history.add_argument("--import-id", help="immutable import receipt UUID; omit for read-only SQL inventory")
     history.add_argument("--history-sha256", help="reviewed SQL history digest required when reserving identities")
-    release = commands.add_parser(
-        "release-no-call-hold", help="release a reviewed predispatch HOLD without touching provider resources"
+    enroll = commands.add_parser("enroll", help="hand off a prepared standalone environment to disabled native SQL")
+    enroll.add_argument("directory", type=Path, help="exact private standalone environment directory")
+    enroll.add_argument("--connection-file", type=Path, required=True, help="private offline MariaDB import settings")
+    enroll.add_argument("--ordinary-database", required=True, help="exact source ordinary Hub database")
+    enroll.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    enroll.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    enroll.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    enroll.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    enroll.add_argument("--enrollment-file", type=Path, required=True, help="private reviewed native enrollment JSON")
+    enroll.add_argument("--enrollment-sha256", required=True, help="reviewed sha256: digest of exact enrollment bytes")
+    enroll.add_argument("--environment-id", required=True, help="exact new native SQL environment UUID")
+    enroll.add_argument("--import-id", required=True, help="immutable handoff reservation UUID; reuse for exact replay")
+    activate = commands.add_parser(
+        "activate", help="activate completed native handoffs under a reviewed offline barrier"
     )
-    release.add_argument("environment_id", help="exact native environment UUID")
-    release.add_argument("operation_id", help="exact held create operation UUID")
-    release.add_argument("--fence", type=int, required=True, help="exact durable fence generation")
-    release.add_argument("--receipt-id", required=True, help="immutable release receipt UUID; require exact replay")
-    release.add_argument("--process-evidence", required=True, help="SHA-256 reference to executor termination evidence")
-    release.add_argument("--review-evidence", required=True, help="SHA-256 reference to the retained operator review")
-    release.add_argument(
-        "--connection-file", type=Path, required=True, help="private individually authenticated operator settings"
+    activate.add_argument(
+        "--connection-file", type=Path, required=True, help="private offline MariaDB activation settings"
     )
+    activate.add_argument("--ordinary-database", required=True, help="exact source ordinary Hub database")
+    activate.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    activate.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    activate.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    activate.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    activate.add_argument(
+        "--qualification-file", type=Path, required=True, help="private reviewed activation evidence JSON"
+    )
+    activate.add_argument(
+        "--qualification-sha256", required=True, help="reviewed sha256: digest of exact qualification bytes"
+    )
+    activate.add_argument("--receipt-id", required=True, help="immutable SQL activation receipt UUID")
+    for action, help_text in (
+        ("release-no-call-hold", "release a reviewed predispatch HOLD without touching provider resources"),
+        ("reconcile-hold", "record reviewed native outcome evidence or release a proven terminal HOLD"),
+    ):
+        release = commands.add_parser(action, help=help_text)
+        release.add_argument("environment_id", help="exact native environment UUID")
+        release.add_argument("operation_id", help="exact original operation UUID")
+        release.add_argument("--fence", type=int, required=True, help="exact durable fence generation")
+        release.add_argument("--receipt-id", required=True, help="immutable reconciliation receipt UUID")
+        release.add_argument(
+            "--process-evidence", required=True, help="SHA-256 reference to executor termination evidence"
+        )
+        release.add_argument(
+            "--review-evidence", required=True, help="SHA-256 reference to the retained operator review"
+        )
+        release.add_argument(
+            "--connection-file", type=Path, required=True, help="private individually authenticated operator settings"
+        )
+        if action == "reconcile-hold":
+            release.add_argument("--plan-file", type=Path, required=True, help="private reviewed reconciliation JSON")
+            release.add_argument("--plan-sha256", required=True, help="sha256: digest of the exact reviewed plan bytes")
     grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
     grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
     for action, help_text in (

@@ -91,6 +91,7 @@ _TABLES = {
     "resume_requests": """
         project_id CHAR(32) NOT NULL, request_id CHAR(36) NOT NULL, instance_id CHAR(36) NOT NULL,
         request_digest CHAR(71) NOT NULL, approval_digest CHAR(71) NOT NULL, created_at DATETIME(6) NOT NULL,
+        terminal_status ENUM('retained','deleted','error'), terminal_receipt_digest CHAR(71),
         PRIMARY KEY (project_id, request_id), FOREIGN KEY (instance_id) REFERENCES palimpsest_native_instances (id)
     """,
     "resources": """
@@ -107,7 +108,8 @@ _TABLES = {
         user_id CHAR(32) NOT NULL, controller_id VARCHAR(64) NOT NULL, grant_id VARCHAR(64) NOT NULL,
         action ENUM('create','resume','delete','cleanup') NOT NULL, intent_digest CHAR(71) NOT NULL,
         phase ENUM('accepted','executing','settling','held','settled') NOT NULL, deadline_us BIGINT UNSIGNED NOT NULL,
-        settlement_digest CHAR(71), receipt_digest CHAR(71),
+        FOREIGN KEY (project_id, resume_request_id) REFERENCES palimpsest_native_resume_requests (project_id, request_id),
+        settlement_digest CHAR(71), settlement_json JSON, receipt_digest CHAR(71), resume_request_id CHAR(36),
         UNIQUE (environment_id, fence),
         FOREIGN KEY (instance_id) REFERENCES palimpsest_native_instances (id),
         FOREIGN KEY (environment_id, grant_id) REFERENCES palimpsest_native_grants (environment_id, grant_id)
@@ -195,7 +197,9 @@ async def install_copy_probe(connection: AsyncConnection, general_database: str)
 
 
 async def grant_schema_projection(connection: AsyncConnection) -> None:
-    fields = "singleton, installation_id, schema_version, writer_protocol, custody_mode, activation_receipt"
+    fields = (
+        "singleton, installation_id, schema_version, writer_protocol, custody_mode, activation_receipt, journal_epoch"
+    )
     await connection.execute(
         text(f"GRANT SELECT ({fields}) ON {NATIVE_DATABASE}.{_PREFIX}state_schema TO '{NATIVE_API}'@'%'")
     )
@@ -205,7 +209,8 @@ async def grant_schema_projection(connection: AsyncConnection) -> None:
     )
     instance_fields = (
         "id, project_id, created_by, request_id, request_digest, display_name, retain_requested, image_id, manifest_digest, profile, "
-        "status, server_id, run_id, error_code, created_at, updated_at, historical, sql_journal_json"
+        "status, server_id, run_id, error_code, created_at, updated_at, historical, sql_journal_json, "
+        "environment_id, preparation_generation, grant_id, profile_digest, protected_command, protected_nonce"
     )
     await connection.execute(
         text(f"GRANT SELECT ({instance_fields}) ON {NATIVE_DATABASE}.{_PREFIX}instances TO '{NATIVE_API}'@'%'")
@@ -216,6 +221,17 @@ async def grant_schema_projection(connection: AsyncConnection) -> None:
             f"ON {NATIVE_DATABASE}.{_PREFIX}resume_requests TO '{NATIVE_API}'@'%'"
         )
     )
+    for suffix, columns in {
+        "environments": "environment_id, marker, deployment_id, project_id, user_id, worker_id, share_id, export_path, "
+        "preparation_generation, grant_id, operation_id, state, fence",
+        "preparations": "environment_id, generation, credential_generation, preparation_digest, evidence_json",
+        "grants": "environment_id, grant_id, digest, approval_json, expires_us, cleanup_expires_us",
+        "grant_usage": "environment_id, grant_id, state, usage_json",
+        "resources": "environment_id, kind, role, incarnation, run_id, provider_id, state, binding_digest, evidence_json",
+    }.items():
+        await connection.execute(
+            text(f"GRANT SELECT ({columns}) ON {NATIVE_DATABASE}.{_PREFIX}{suffix} TO '{NATIVE_API}'@'%'")
+        )
 
 
 def _ddl(name: str, definition: str) -> str:

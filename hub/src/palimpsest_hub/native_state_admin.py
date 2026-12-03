@@ -14,6 +14,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection, install_copy_probe
+from palimpsest_hub.services.native_state_activation import activate_enrollment
+from palimpsest_hub.services.native_state_admission import install_admission_routines
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
     NATIVE_API,
@@ -22,13 +24,45 @@ from palimpsest_hub.services.native_state_connection import (
     connection_scope,
     native_engine,
 )
-from palimpsest_hub.services.native_state_effects import install_transition_routine
+from palimpsest_hub.services.native_state_effects import TerminalOutcome, install_transition_routine
 from palimpsest_hub.services.native_state_grants import grant_command, install_grant_routine
-from palimpsest_hub.services.native_state_hold import OPERATOR_USER, install_hold_release, release_no_call_hold
-from palimpsest_hub.services.native_state_import import _pairs, import_sql_history, locked_legacy, sql_history_inventory
+from palimpsest_hub.services.native_state_hold import (
+    OPERATOR_USER,
+    install_hold_release,
+    reconcile_hold,
+    release_no_call_hold,
+)
+from palimpsest_hub.services.native_state_import import (
+    _pairs,
+    import_enrollment,
+    import_sql_history,
+    locked_legacy,
+    sql_history_inventory,
+)
+from palimpsest_hub.services.native_state_journal import install_journal_routine
 
 
-def _barrier(barrier_file: Path, probe_file: Path, reviewed_digest: str) -> None:
+def _hold_plan(path: Path, expected_digest: str) -> tuple[TerminalOutcome | None, list[dict], list[dict]]:
+    raw = private_bytes(path, maximum=65536)
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise NativeStateError("native HOLD plan does not match the reviewed digest")
+    try:
+        plan = json.loads(raw, object_pairs_hook=_pairs)
+        if (
+            not isinstance(plan, dict)
+            or plan.keys() != {"schema", "outcome", "effects", "resources"}
+            or plan["schema"] != "palimpsest.native-hold-plan.v1"
+            or not isinstance(plan["effects"], list)
+            or not isinstance(plan["resources"], list)
+        ):
+            raise ValueError
+        outcome = None if plan["outcome"] is None else TerminalOutcome(**plan["outcome"])
+    except (TypeError, ValueError):
+        raise NativeStateError("native HOLD plan is invalid") from None
+    return outcome, plan["effects"], plan["resources"]
+
+
+def _barrier(barrier_file: Path, probe_file: Path, reviewed_digest: str) -> tuple[str, ...]:
     raw = private_bytes(barrier_file, maximum=16384)
     barrier_digest = hashlib.sha256(raw).hexdigest()
     try:
@@ -66,6 +100,7 @@ def _barrier(barrier_file: Path, probe_file: Path, reviewed_digest: str) -> None
         raise NativeStateError(
             "native offline operation requires current proof of all three stopped API controllers"
         ) from None
+    return tuple(controllers)
 
 
 async def _check_connected_writers(connection, ordinary_user: str) -> None:
@@ -103,6 +138,8 @@ async def run(args) -> dict:
                 await install_grant_routine(ddl)
                 await install_transition_routine(ddl)
                 await install_hold_release(ddl)
+                await install_journal_routine(ddl)
+                await install_admission_routines(ddl, args.ordinary_database)
             return {"installation_id": identity, "custody_mode": "offline"}
         if args.native_admin_operation == "import":
             if bool(args.import_id) != bool(args.history_sha256):
@@ -115,12 +152,37 @@ async def run(args) -> dict:
                 return await import_sql_history(
                     conn, args.ordinary_database, import_id=args.import_id, expected_digest=args.history_sha256
                 )
-        if args.native_admin_operation == "release-no-call-hold":
+        if args.native_admin_operation == "enroll":
+            _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+            async with connection_scope(args.connection_file, account=None) as conn:
+                await _check_connected_writers(conn, args.ordinary_user)
+                return await import_enrollment(
+                    conn,
+                    args.ordinary_database,
+                    directory=args.directory,
+                    enrollment_path=args.enrollment_file,
+                    expected_digest=args.enrollment_sha256,
+                    environment_id=args.environment_id,
+                    import_id=args.import_id,
+                )
+        if args.native_admin_operation == "activate":
+            controllers = _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+            async with connection_scope(args.connection_file, account=None) as conn:
+                await _check_connected_writers(conn, args.ordinary_user)
+                return await activate_enrollment(
+                    conn,
+                    args.ordinary_database,
+                    qualification_path=args.qualification_file,
+                    expected_digest=args.qualification_sha256,
+                    receipt_id=args.receipt_id,
+                    controllers=controllers,
+                )
+        if args.native_admin_operation in {"release-no-call-hold", "reconcile-hold"}:
             engine = native_engine(args.connection_file, account=None)
             try:
                 if engine.url.database != NATIVE_DATABASE or OPERATOR_USER.fullmatch(engine.url.username or "") is None:
                     raise NativeStateError("HOLD release requires a named native operator login")
-                receipt = await release_no_call_hold(
+                identity = (
                     engine,
                     args.environment_id,
                     args.operation_id,
@@ -129,6 +191,11 @@ async def run(args) -> dict:
                     args.process_evidence,
                     args.review_evidence,
                 )
+                if args.native_admin_operation == "release-no-call-hold":
+                    receipt = await release_no_call_hold(*identity)
+                else:
+                    outcome, effects, resources = _hold_plan(args.plan_file, args.plan_sha256)
+                    receipt = await reconcile_hold(*identity, effects, outcome, resources=resources)
             finally:
                 await engine.dispose()
             return {"receipt_digest": receipt}

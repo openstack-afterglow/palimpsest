@@ -17,6 +17,8 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import ssl
 import stat
 import subprocess
 import tarfile
@@ -28,6 +30,7 @@ from pathlib import Path
 from .cloud_env import WORKER_SCRATCH, CloudEnvError, _validate_registry_image, package_archive
 
 GRANT_SCHEMA = "palimpsest.nova-native-grant.v1"
+SQL_GRANT_SCHEMA = "palimpsest.nova-native-sql-grant.v1"
 RUN_SCHEMA = "palimpsest.nova-native-run.v1"
 GPU_COMMAND = ["/run/palimpsest-probe/cuda-probe"]
 KINDS = ("ports", "images", "volumes", "access_rules")
@@ -280,6 +283,8 @@ def _remove_authorized_key(path: str, line: bytes):
         data = b"".join(chunks)
         kept = b"".join(item for item in data.splitlines(keepends=True) if item.rstrip(b"\r\n") != line)
         if kept == data:
+            if identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity(before):
+                raise RuntimeError("authorized_keys changed during exact absence verification; HOLD")
             return
         candidate = name + ".native-remove-" + uuid.uuid4().hex
         staging = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -300,6 +305,8 @@ def _remove_authorized_key(path: str, line: bytes):
         os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         temporary = None
         os.fsync(directory)
+        if identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity(os.fstat(staging)):
+            raise RuntimeError("authorized_keys replacement could not be verified; HOLD")
     finally:
         if staging is not None:
             os.close(staging)
@@ -611,6 +618,12 @@ class NativeCloud:
 
     def __init__(self, env):
         self.env = env
+        self._native_effect = getattr(env, "native_effect", None)
+        self._native_grant = getattr(env, "native_grant", None)
+        if callable(self._native_effect) != callable(self._native_grant):
+            raise CloudEnvError("native SQL effect and grant authority must be configured together; HOLD")
+        self._sql = callable(self._native_effect)
+        self.signer_holds = {}
         self._native_ceph_secrets = {}
         self.base_directory = env.directory / "native"
         self.base_remote = f"{WORKER_SCRATCH}/native-{env.state.get('marker', '')}"
@@ -623,6 +636,27 @@ class NativeCloud:
             (self.base_directory / generation, self.base_remote + "/" + generation),
         ):
             raise CloudEnvError("native preparation paths are outside their exact environment generation; HOLD")
+
+    def _effect(self, action, facts, call, *, absence=False):
+        """SQL acknowledges the one-shot intent before invoking the real provider callback."""
+        if self._sql:
+            return self._native_effect(action, facts, call, absence=absence)
+        return call()
+
+    def _read_grant(self, path: Path | None) -> dict:
+        if self._sql:
+            grant = self._native_grant()
+            if not isinstance(grant, dict) or grant.get("schema") != SQL_GRANT_SCHEMA:
+                raise CloudEnvError("native SQL approval must be an exact SQL grant object; HOLD")
+            return grant
+        if path is None:
+            raise CloudEnvError("native standalone authority requires a private grant file")
+        grant = _private_json(path)
+        if grant.get("schema") == SQL_GRANT_SCHEMA or (
+            isinstance(grant.get("recovery"), dict) and grant["recovery"].get("version") == "sql-recovery-v1"
+        ):
+            raise CloudEnvError("native SQL grants and recovery proofs are not standalone authority")
+        return grant
 
     @property
     def state(self):
@@ -662,6 +696,10 @@ class NativeCloud:
             if descriptor is not None:
                 os.close(descriptor)
                 setattr(actor, field, None)
+        signer = self.signer_holds.get(hold["pid"])
+        if signer is not None:
+            shutil.rmtree(signer)
+            del self.signer_holds[hold["pid"]]
         hold["status"] = "reaped"
         self._save()
 
@@ -818,6 +856,12 @@ class NativeCloud:
             check=False,
         )
         facts = dict(line.split("=", 1) for line in output.stdout.decode().splitlines() if "=" in line)
+        if self._sql and (
+            facts.get("ActiveState") not in {"inactive", "failed"}
+            or facts.get("LoadState") not in {"loaded", "not-found"}
+            or (output.returncode != 0 and facts.get("LoadState") != "not-found")
+        ):
+            raise CloudEnvError("native SQL carrier unit has no exact terminal worker observation; HOLD")
         if facts.get("ActiveState") not in ("inactive", "failed") and facts.get("LoadState") != "not-found":
             raise CloudEnvError("carrier builder may still be running; no forced kill or completed-cleanup claim")
         path = run["remote"] + "/carrier/build-state.json"
@@ -836,7 +880,7 @@ class NativeCloud:
 
     def _grant(
         self,
-        path: Path,
+        path: Path | None,
         action: str,
         tag: str | None = None,
         image: dict | None = None,
@@ -844,11 +888,7 @@ class NativeCloud:
         phase: str | None = None,
         recorded_only: bool = False,
     ) -> tuple[dict, dict]:
-        grant = _private_json(path)
-        if grant.get("schema") == "palimpsest.nova-native-sql-grant.v1" or (
-            isinstance(grant.get("recovery"), dict) and grant["recovery"].get("version") == "sql-recovery-v1"
-        ):
-            raise CloudEnvError("native SQL grants and recovery proofs are not standalone authority")
+        grant = self._read_grant(path)
         expected = getattr(self.env, "_native_approval_digest", None)
         if expected is not None and _digest(grant) != expected:
             raise CloudEnvError("native approval differs from the accepted Hub intent; HOLD")
@@ -869,22 +909,50 @@ class NativeCloud:
             "probe_source_sha256",
             "cleanup_expires_unix",
         }
-        if (
-            not required
-            <= set(grant)
-            <= required
-            | {
-                "cleanup_of_grant_id",
-                "recovery",
+        environment = self.env.name
+        optional = {
+            "cleanup_of_grant_id",
+            "recovery",
+            "cleanup_reserve_seconds",
+            "allow_retained",
+            "source_project_id",
+            "allow_path_scoped_ceph",
+        }
+        if self._sql:
+            environment = _uuid(getattr(self.env, "native_environment_id", None))
+            required |= {
+                "user_id",
+                "preparation_generation",
                 "cleanup_reserve_seconds",
                 "allow_retained",
-                "source_project_id",
                 "allow_path_scoped_ceph",
             }
-            or grant["schema"] != GRANT_SCHEMA
+            optional = {"source_project_id"}
+            if (
+                _uuid(grant.get("environment")) != environment
+                or not isinstance(grant.get("user_id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", grant["user_id"])
+                or not isinstance(grant.get("preparation_generation"), str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", grant["preparation_generation"])
+                or grant.get("actions") not in (["run", "cleanup"], ["cleanup", "run"])
+                or not isinstance(grant.get("grant_id"), str)
+                or not isinstance(grant.get("limits"), dict)
+                or any(type(value) is not int or not 0 <= value <= 1000000 for value in grant["limits"].values())
+                or type(grant.get("max_gpu_seconds")) is not int
+                or not 0 <= grant["max_gpu_seconds"] <= 31536000
+                or grant.get("allow_path_scoped_ceph") is not True
+                or not isinstance(grant.get("flavors"), dict)
+                or grant["flavors"].get("cpu") is None
+                or not isinstance(grant.get("project_id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", grant["project_id"])
+            ):
+                raise CloudEnvError("native SQL approval authority is malformed; HOLD")
+        if (
+            not required <= set(grant) <= required | optional
+            or grant["schema"] != (SQL_GRANT_SCHEMA if self._sql else GRANT_SCHEMA)
             or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", str(grant["grant_id"]))
             or grant["project_id"] != self.env.state["project_id"]
-            or grant["environment"] != self.env.name
+            or grant["environment"] != environment
             or type(grant["expires_unix"]) is not int
             or (action != "cleanup" and grant["expires_unix"] <= time.time())
             or type(grant["cleanup_expires_unix"]) is not int
@@ -1008,8 +1076,8 @@ class NativeCloud:
         if time.time() >= grant["expires_unix"]:
             # Allocation expiry prohibits new effects but never releases exact cleanup authority.
             raise CloudEnvError("native grant expired; HOLD, no further effects")
-        if _digest(_private_json(self.grant_path)) != _digest(grant):
-            raise CloudEnvError("native approval file changed during transaction; cleanup only")
+        if _digest(self._read_grant(self.grant_path)) != _digest(grant):
+            raise CloudEnvError("native approval changed during transaction; cleanup only")
         _, digest = package_archive()
         if digest != grant["source_package_sha256"]:
             raise CloudEnvError("native source changed during transaction; cleanup only")
@@ -1017,8 +1085,8 @@ class NativeCloud:
         if getattr(self, "active_deadline", grant["expires_unix"]) <= time.time():
             raise CloudEnvError("native run deadline expired; cleanup only")
 
-    def _cleanup_boundary(self, grant: dict, path: Path, run: dict | None = None):
-        if time.time() >= grant["cleanup_expires_unix"] or _digest(_private_json(path)) != _digest(grant):
+    def _cleanup_boundary(self, grant: dict, path: Path | None, run: dict | None = None):
+        if time.time() >= grant["cleanup_expires_unix"] or _digest(self._read_grant(path)) != _digest(grant):
             raise CloudEnvError("native cleanup approval changed or its bounded tail expired; HOLD")
         if run is not None and (
             run["grant_id"] != grant.get("cleanup_of_grant_id", grant["grant_id"])
@@ -1052,7 +1120,7 @@ class NativeCloud:
                 deadline = grant["cleanup_expires_unix"]
             # Authentication/SQL reads above may consume time or change approval.
             # This last local fence is immediately adjacent to the Ceph spawn.
-            if time.time() >= deadline or _digest(_private_json(path)) != _digest(grant):
+            if time.time() >= deadline or _digest(self._read_grant(path)) != _digest(grant):
                 raise CloudEnvError("Ceph mutation approval changed or expired before command dispatch")
 
         self.env.native_ceph_mutation_boundary = boundary
@@ -1134,6 +1202,14 @@ class NativeCloud:
     def _reserve(self, grant: dict, ledger: dict, phase: str, timeout: int):
         if type(timeout) is not int or not 1 <= timeout <= grant["max_seconds"]:
             raise CloudEnvError("native run timeout exceeds explicit grant")
+        if self._sql:
+            if timeout + grant["cleanup_reserve_seconds"] >= grant["max_seconds"]:
+                raise CloudEnvError("native SQL execution window must leave the explicit cleanup reserve")
+            charge = getattr(self.env, "native_charge", None)
+            if not callable(charge):
+                raise CloudEnvError("native SQL allocation requires an acknowledged debit; HOLD")
+            charge(grant, ledger, phase, timeout)
+            return
         if timeout <= grant.get("cleanup_reserve_seconds", 0):
             raise CloudEnvError("native execution window must leave the explicit cleanup reserve")
         requested = {key: 1 for key in KINDS}
@@ -1202,6 +1278,73 @@ class NativeCloud:
         ):
             raise CloudEnvError("compiled probe ABI was not verified against the original image; HOLD")
 
+    def _verify_worker_tls(self, address: str, deadline: int):
+        fingerprints = self.state["preparation"].get("worker_tls_fingerprints")
+        if not isinstance(fingerprints, dict) or set(fingerprints) != {"ca.pem", "server.pem"}:
+            raise CloudEnvError("native SQL worker has no exact offline TLS binding; HOLD")
+        script = (
+            "import hashlib,os,ssl,stat,sys,time; p,d=sys.argv[1:]; "
+            "f=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
+            "s=os.fdopen(f,'rb'); a=os.fstat(f); "
+            "assert stat.S_ISREG(a.st_mode) and a.st_uid==0 and a.st_nlink==1 and not a.st_mode&0o022 "
+            "and 0<a.st_size<=65536; data=s.read(65537); "
+            "info=ssl._ssl._test_decode_cert('/proc/self/fd/'+str(f)); b=os.fstat(f); "
+            "assert (a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(len(data),b.st_mtime_ns,b.st_ctime_ns); "
+            "assert ssl.cert_time_to_seconds(info['notBefore'])<=time.time()<int(d)"
+            "<ssl.cert_time_to_seconds(info['notAfter']); "
+            "print(hashlib.sha256(ssl.PEM_cert_to_DER_cert(data.decode('ascii'))).hexdigest())"
+        )
+        for name, fingerprint in fingerprints.items():
+            path = self.remote + "/" + name
+            result = self._ssh(address, "sudo python3 -I -c " + shlex.join([script, path, str(deadline)]))
+            if result.stdout.decode("ascii").strip() != fingerprint:
+                raise CloudEnvError("native SQL worker TLS differs from the prepared pins; HOLD")
+
+    def _issue_client(self, local: Path, role: str):
+        from .nova_bootstrap_service import CertificateProcessHold, issue_client_certificate
+
+        preparation = self.state["preparation"]
+        if not self._sql:
+            ca = Path(preparation["ca_cert_file"])
+            return issue_client_certificate(local, ca, preparation["ca_key_file"], run_id=role), ca.read_bytes()
+
+        from .native_material import read_private_at
+
+        stage_ca = getattr(self.env, "native_stage_ca", None)
+        if not callable(stage_ca):
+            raise CloudEnvError("native SQL run requires the prepared offline CA; HOLD")
+        stage = local / ".signer"
+        stage.mkdir(mode=0o700)
+        preserve = False
+        try:
+            cert_path, key_path = map(Path, stage_ca(stage))
+            if cert_path.parent != stage or key_path.parent != stage or cert_path == key_path:
+                raise CloudEnvError("native SQL signer must stage its exact certificate and key in private custody")
+            held = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                details = os.fstat(held)
+                if (details.st_uid, details.st_gid, stat.S_IMODE(details.st_mode)) != (
+                    os.geteuid(),
+                    os.getegid(),
+                    0o700,
+                ):
+                    raise CloudEnvError("native SQL signer directory is not private")
+                ca_pem = read_private_at(held, cert_path.name, maximum=65536)
+                read_private_at(held, key_path.name, maximum=65536)
+            finally:
+                os.close(held)
+            fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem.decode("ascii"))).hexdigest()
+            if fingerprint != preparation["worker_tls_fingerprints"]["ca.pem"]:
+                raise CloudEnvError("offline signer differs from the prepared worker CA; HOLD")
+            return issue_client_certificate(local, cert_path, key_path, run_id=role), ca_pem
+        except CertificateProcessHold as error:
+            preserve = True
+            self.signer_holds[error.process.pid] = stage
+            raise
+        finally:
+            if not preserve:
+                shutil.rmtree(stage)
+
     def _verify_carrier_manifest(self, run: dict, result: dict, manifest: dict):
         preparation = self.state["preparation"]
         files = manifest.get("files")
@@ -1267,7 +1410,7 @@ class NativeCloud:
     ) -> dict:
         if image is not None and tag is not None:
             raise CloudEnvError("select exactly one native image authority")
-        if image is None and tag is None and "source_project_id" not in _private_json(grant_path):
+        if image is None and tag is None and "source_project_id" not in self._read_grant(grant_path):
             raise CloudEnvError("select exactly one native image authority")
         tls = None
         if worker_tls_dir is not None:
@@ -1670,20 +1813,26 @@ class NativeCloud:
         script = (
             "import os,sys; p='/home/ubuntu/.ssh/authorized_keys'; line=sys.stdin.buffer.read(); "
             "fd=os.open(p,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW); "
-            "os.write(fd,b'\\n'+line+b'\\n'); os.fsync(fd); os.close(fd)"
+            "data=b'\\n'+line+b'\\n'; assert os.write(fd,data)==len(data); os.fsync(fd); os.close(fd)"
         )
-        self._ssh(address, "python3 -I -c " + shlex.quote(script), input=line.encode())
+        self._effect(
+            "ssh-add",
+            {
+                "run_id": role,
+                "worker_id": pending["worker_id"],
+                "line_sha256": hashlib.sha256(line.encode()).hexdigest(),
+            },
+            lambda: self._ssh(address, "python3 -I -c " + shlex.quote(script), input=line.encode()),
+        )
         self.env.record("native_ssh_keys", role, {**pending, "id": role, "status": "confirmed", "deadline": deadline})
         return {"key": key, "line": line}
 
     def _build(self, address: str, role: str, run: dict, plan: dict, deadline: int) -> dict:
-        from .nova_bootstrap_service import issue_client_certificate
-
         preparation = self.state["preparation"]
         self._verify_prepared_artifacts(address, preparation)
         local = self.directory / role
         local.mkdir(mode=0o700)
-        cert = issue_client_certificate(local, preparation["ca_cert_file"], preparation["ca_key_file"], run_id=role)
+        cert, ca_pem = self._issue_client(local, role)
         self._tunnel_key(address, role, local, deadline)
         fixed_address, pins = self._worker_fixed_address(address)
         seed = _native_seed(
@@ -1695,11 +1844,17 @@ class NativeCloud:
             "ssh_private_key": (local / "ssh_private_key").read_bytes(),
             "client_cert": Path(cert["cert_file"]).read_bytes(),
             "client_key": Path(cert["key_file"]).read_bytes(),
-            "ca_file": Path(preparation["ca_cert_file"]).read_bytes(),
+            "ca_file": ca_pem,
         }
         buffer = io.BytesIO()
+        plan_bytes = _canonical(plan)
         with tarfile.open(fileobj=buffer, mode="w") as tar:
-            for name, content in data.items():
+            files = (
+                {**{f"seed/{name}": value for name, value in data.items()}, "plan.json": plan_bytes}
+                if self._sql
+                else data
+            )
+            for name, content in files.items():
                 info = tarfile.TarInfo(name)
                 info.size = len(content)
                 info.mode = 0o600
@@ -1707,9 +1862,32 @@ class NativeCloud:
         remote = self.remote + "/" + role
         run.update(remote=remote, client_cert_sha256=cert["cert_sha256"])
         self._save()
-        self._ssh(address, "sudo install -d -m 0700 " + shlex.quote(remote) + " " + shlex.quote(remote + "/seed"))
-        self._ssh(address, "sudo tar -xf - -C " + shlex.quote(remote + "/seed"), input=buffer.getvalue())
-        self._remote_json(address, remote + "/plan.json", plan)
+
+        def stage_carrier():
+            if not self._sql:
+                self._ssh(
+                    address, "sudo install -d -m 0700 " + shlex.quote(remote) + " " + shlex.quote(remote + "/seed")
+                )
+                self._ssh(address, "sudo tar -xf - -C " + shlex.quote(remote + "/seed"), input=buffer.getvalue())
+                self._remote_json(address, remote + "/plan.json", plan)
+                return
+            self._ssh(
+                address,
+                "sudo mkdir -m 0700 "
+                + shlex.quote(remote)
+                + " && sudo mkdir -m 0700 "
+                + shlex.quote(remote + "/seed")
+                + " && sudo tar -xf - -C "
+                + shlex.quote(remote),
+                input=buffer.getvalue(),
+            )
+            if self._remote_sha256(address, remote + "/plan.json") != plan_sha:
+                raise CloudEnvError("worker carrier plan differs from its exact staging intent; HOLD")
+
+        plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+        self._effect(
+            "carrier-stage", {"run_id": role, "path": remote, "plan_digest": "sha256:" + plan_sha}, stage_carrier
+        )
         config = preparation["config"]
         command = [
             "sudo",
@@ -1744,33 +1922,34 @@ class NativeCloud:
         seconds = max(1, min(900, deadline - int(time.time())))
         run.update(carrier_build_intent=True, carrier_build_unit=unit)
         self._save()
-        response = self._ssh(
-            address,
-            shlex.join(
-                [
-                    "sudo",
-                    "systemd-run",
-                    "--unit=" + unit,
-                    "--wait",
-                    "--pipe",
-                    "--property=Type=exec",
-                    "--property=RuntimeMaxSec=" + str(seconds),
-                    "--property=KillSignal=SIGTERM",
-                    "--property=SendSIGKILL=no",
-                    "--property=TimeoutStopSec=30",
-                    "/bin/sh",
-                    "-c",
-                    build_command,
-                ]
-            ),
-            timeout=seconds + 30,
-            check=False,
+        launch = shlex.join(
+            [
+                "sudo",
+                "systemd-run",
+                "--unit=" + unit,
+                "--wait",
+                "--pipe",
+                "--property=Type=exec",
+                "--property=RuntimeMaxSec=" + str(seconds),
+                "--property=KillSignal=SIGTERM",
+                "--property=SendSIGKILL=no",
+                "--property=TimeoutStopSec=30",
+                "/bin/sh",
+                "-c",
+                build_command,
+            ]
         )
-        if response.returncode:
-            run["build_failure_capture"] = self._capture_build_failure(run, response, data)
-            self._save()
-            raise CloudEnvError("native carrier builder failed; private diagnostic status retained") from None
-        self._carrier_terminal(address, run)
+
+        def start_carrier():
+            response = self._ssh(address, launch, timeout=seconds + 30, check=False)
+            if response.returncode:
+                run["build_failure_capture"] = self._capture_build_failure(run, response, data)
+                self._save()
+                raise CloudEnvError("native carrier builder failed; private diagnostic status retained")
+            self._carrier_terminal(address, run)
+            return response
+
+        self._effect("carrier-start", {"run_id": role, "unit": unit, "path": remote}, start_carrier)
         result = json.loads(self._ssh(address, "sudo cat " + shlex.quote(remote + "/carrier/result.json")).stdout)
         if result.get("schema") != "palimpsest.nova-boot-carrier.v1" or result.get("state") != "BUILT_NOT_BOOT_PROVEN":
             raise CloudEnvError("worker did not return a complete native carrier")
@@ -1820,16 +1999,20 @@ class NativeCloud:
             raise CloudEnvError("carrier upload deadline expired; no image created")
         metadata = self._metadata(role, run)
         pending = self.env._intent("native_images", role, metadata=metadata, sha256=run["qcow2"]["sha256"])
-        image = self.env.conn.image.create_image(
-            name="pal-native-" + role,
-            disk_format="qcow2",
-            container_format="bare",
-            visibility="private",
-            allow_duplicates=True,
-            architecture="x86_64",
-            hw_disk_bus="virtio",
-            hw_vif_model="virtio",
-            properties={**metadata, "hw_firmware_type": "bios"},
+        image = self._effect(
+            "image-create",
+            {"run_id": role, "metadata": metadata, "sha256": run["qcow2"]["sha256"]},
+            lambda: self.env.conn.image.create_image(
+                name="pal-native-" + role,
+                disk_format="qcow2",
+                container_format="bare",
+                visibility="private",
+                allow_duplicates=True,
+                architecture="x86_64",
+                hw_disk_bus="virtio",
+                hw_vif_model="virtio",
+                properties={**metadata, "hw_firmware_type": "bios"},
+            ),
         )
         self._confirmed_id("native_images", role, pending, image.id)
         # Separate metadata POST from upload: the exact image ID is durable even if PUT fails.
@@ -1848,37 +2031,55 @@ class NativeCloud:
             remaining = upload_deadline - time.time()
             if remaining <= 0:
                 raise CloudEnvError("carrier upload deadline expired; exact image retained")
+
             # Match Image.upload's streaming PUT/size header, but set transport
             # options per call: never mutate the shared metadata/auth session or
             # replay this one-pass body for retries, reauthentication or redirects.
             # Requests uses the connect timeout for body writes too. This scalar
             # bounds each socket wait, not total PUT time; source reads and
             # completion also reject an expired grant.
-            response = self.env.conn.image.put(
-                "images/" + image.id + "/file",
-                data=stream,
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "Accept": "",
-                    "X-OpenStack-Image-Size": str(run["qcow2"]["size"]),
+            def put_carrier():
+                nonlocal response
+                remaining = upload_deadline - time.time()
+                if remaining <= 0:
+                    raise CloudEnvError("carrier upload deadline expired; exact image retained")
+                response = self.env.conn.image.put(
+                    "images/" + image.id + "/file",
+                    data=stream,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Accept": "",
+                        "X-OpenStack-Image-Size": str(run["qcow2"]["size"]),
+                    },
+                    timeout=min(600, remaining),
+                    connect_retries=0,
+                    status_code_retries=0,
+                    allow_reauth=False,
+                    redirect=False,
+                    raise_exc=False,
+                )
+                if time.time() >= upload_deadline:
+                    raise CloudEnvError("carrier upload deadline expired; exact image retained")
+                if response.status_code not in (200, 201, 204):
+                    raise CloudEnvError("carrier image upload failed")
+                if (
+                    process.wait(timeout=min(30, max(0, upload_deadline - time.time()))) != 0
+                    or stream.count != run["qcow2"]["size"]
+                    or stream.sha256.hexdigest() != run["qcow2"]["sha256"]
+                ):
+                    raise CloudEnvError("streamed carrier bytes differ from worker qcow2 identity")
+                return response
+
+            self._effect(
+                "image-upload",
+                {
+                    "run_id": role,
+                    "resource_id": image.id,
+                    "sha256": run["qcow2"]["sha256"],
+                    "size": run["qcow2"]["size"],
                 },
-                timeout=min(600, remaining),
-                connect_retries=0,
-                status_code_retries=0,
-                allow_reauth=False,
-                redirect=False,
-                raise_exc=False,
+                put_carrier,
             )
-            if time.time() >= upload_deadline:
-                raise CloudEnvError("carrier upload deadline expired; exact image retained")
-            if response.status_code not in (200, 201, 204):
-                raise CloudEnvError("carrier image upload failed")
-            if (
-                process.wait(timeout=min(30, max(0, upload_deadline - time.time()))) != 0
-                or stream.count != run["qcow2"]["size"]
-                or stream.sha256.hexdigest() != run["qcow2"]["sha256"]
-            ):
-                raise CloudEnvError("streamed carrier bytes differ from worker qcow2 identity")
         except BaseException as error:
             pending, seen, causes = [error], set(), []
             while pending and len(causes) < 8:
@@ -2031,7 +2232,14 @@ class NativeCloud:
         return {**run["plan"], "server_id": server.id, "network": network}
 
     def verify_retained_resume(
-        self, *, grant_path: Path, image: dict, run_id: str, server_id: str, request_id: str, approval_digest: str
+        self,
+        *,
+        grant_path: Path | None,
+        image: dict,
+        run_id: str,
+        server_id: str,
+        request_id: str,
+        approval_digest: str,
     ) -> dict:
         """Read-only admission for memory-preserving resume, not a cold boot."""
         run = self.state["runs"].get(run_id)
@@ -2081,7 +2289,11 @@ class NativeCloud:
             or (run["phase"] == "gpu" and ledger["gpu_seconds"] < run["allocation_seconds"])
             or type(post) not in (int, float)
             or type(allocation_deadline) not in (int, float)
-            or allocation_deadline != post + run["allocation_seconds"]
+            or (
+                allocation_deadline > post + run["allocation_seconds"] + grant["cleanup_reserve_seconds"]
+                if self._sql
+                else allocation_deadline != post + run["allocation_seconds"]
+            )
             or not 0 < post <= now < allocation_deadline <= grant["expires_unix"]
             or run.get("cleanup_reserve_seconds") != grant.get("cleanup_reserve_seconds", 0)
             or type(run.get("deadline")) is not int
@@ -2104,6 +2316,8 @@ class NativeCloud:
             raise CloudEnvError("native carrier is not the exact active retained image; HOLD")
         self._check_image(run_id, run, carrier)
         self.env.native_ceph_access(run)  # Verify the existing read-only key; never issue a replacement.
+        if self._sql:
+            self._verify_worker_tls(self._worker(), int(allocation_deadline))
         self._resume_server_state(run, "SUSPENDED")
         return run
 
@@ -2123,7 +2337,14 @@ class NativeCloud:
         return status, task
 
     def resume_retained(
-        self, *, grant_path: Path, image: dict, run_id: str, server_id: str, request_id: str, approval_digest: str
+        self,
+        *,
+        grant_path: Path | None,
+        image: dict,
+        run_id: str,
+        server_id: str,
+        request_id: str,
+        approval_digest: str,
     ) -> dict:
         run = self.verify_retained_resume(
             grant_path=grant_path,
@@ -2140,22 +2361,60 @@ class NativeCloud:
         self._resume_server_state(run, "SUSPENDED")
         self.env.native_authorize_image()
         self._check_time(self.effect_grant)
-        self.env.conn.compute.resume_server(server_id)
-        while time.time() < self.active_deadline:
-            if self._resume_server_state(run) == ("ACTIVE", None):
-                self._resume_server_state(run, "ACTIVE")
-                if time.time() >= self.active_deadline:
+
+        def resume_server():
+            result = self.env.conn.compute.resume_server(server_id)
+            while time.time() < self.active_deadline:
+                if self._resume_server_state(run) == ("ACTIVE", None):
+                    self._resume_server_state(run, "ACTIVE")
+                    if time.time() < self.active_deadline:
+                        return result
                     break
-                run["last_resume"] = {"request_id": request_id, "status": "confirmed"}
-                self._save()
-                return self._public(run)
-            time.sleep(min(2, max(0, self.active_deadline - time.time())))
-        raise CloudEnvError("native resume outcome not confirmed; HOLD, never replay")
+                time.sleep(min(2, max(0, self.active_deadline - time.time())))
+            raise CloudEnvError("native resume outcome not confirmed; HOLD, never replay")
+
+        self._effect(
+            "nova-resume", {"run_id": run_id, "resource_id": server_id, "request_id": request_id}, resume_server
+        )
+        run["last_resume"] = {"request_id": request_id, "status": "confirmed"}
+        self._save()
+        return self._public(run)
+
+    def _suspend_retained(self, run: dict):
+        self._resume_server_state(run, "ACTIVE")
+        self.env.native_authorize_image()
+        self._check_time(self.effect_grant)
+        run["suspend_intent"] = True
+        self._save()
+
+        def suspend_server():
+            result = self.env.conn.compute.suspend_server(run["server_id"])
+            while time.time() < self.active_deadline:
+                server = self.env.conn.compute.get_server(run["server_id"])
+                self.env._owned(server, role=run["run_id"])
+                task = getattr(server, "task_state", "")
+                if (
+                    server.id != run["server_id"]
+                    or server.status not in {"ACTIVE", "SUSPENDED"}
+                    or task not in (None, "suspending")
+                ):
+                    break
+                if server.status == "SUSPENDED" and task is None:
+                    self._resume_server_state(run, "SUSPENDED")
+                    if time.time() < self.active_deadline:
+                        return result
+                    break
+                time.sleep(min(2, max(0, self.active_deadline - time.time())))
+            raise CloudEnvError("native suspend outcome not confirmed; HOLD, never replay")
+
+        self._effect("nova-suspend", {"run_id": run["run_id"], "resource_id": run["server_id"]}, suspend_server)
+        run["suspend_confirmed"] = True
+        self._save()
 
     def run(
         self,
         *,
-        grant_path: Path,
+        grant_path: Path | None,
         tag: str | None = None,
         phase: str,
         timeout: int,
@@ -2164,8 +2423,11 @@ class NativeCloud:
         keep: bool = False,
         run_id: str | None = None,
     ) -> dict:
-        if self.state.get("preparation", {}).get("worker_tls_fingerprints") is not None:
+        offline_tls = self.state.get("preparation", {}).get("worker_tls_fingerprints")
+        if offline_tls is not None and not self._sql:
             raise CloudEnvError("this worker uses offline CA custody and cannot launch a standalone native run")
+        if self._sql and (image is None or offline_tls is None):
+            raise CloudEnvError("native SQL run requires a published image and prepared offline worker TLS; HOLD")
         if phase not in ("cpu", "gpu"):
             raise CloudEnvError("native phase must be cpu or gpu")
         if (image is None) == (tag is None):
@@ -2212,17 +2474,20 @@ class NativeCloud:
         if grant.get("recovery") and prep.get("recovery") != grant["recovery"]:
             raise CloudEnvError("prepared service is not bound to this exact recovery approval")
         if phase == "gpu":
-            gates = [
-                item
-                for item in self.state["runs"].values()
-                if item["phase"] == "cpu"
-                and item["source_digest"] == grant["source_digest"]
-                and item.get("package_sha256") == grant["source_package_sha256"]
-                and item.get("outcome") == "success"
-                and not item.get("budget_exceeded")
-                and item.get("verified_result")
-            ]
-            if not gates or not any(self._successful(item, item["verified_result"]) for item in gates):
+            if self._sql:
+                cpu_gate = getattr(self.env, "native_cpu_gate", None)
+                proven = callable(cpu_gate) and cpu_gate(grant) is True
+            else:
+                proven = any(
+                    item["phase"] == "cpu"
+                    and item["source_digest"] == grant["source_digest"]
+                    and item.get("package_sha256") == grant["source_package_sha256"]
+                    and item.get("outcome") == "success"
+                    and not item.get("budget_exceeded")
+                    and self._successful(item, item.get("verified_result"))
+                    for item in self.state["runs"].values()
+                )
+            if not proven:
                 raise CloudEnvError("GPU phase requires a verified native-root CPU service result on the same source")
             if command != GPU_COMMAND:
                 raise CloudEnvError("GPU proof must execute the carrier CUDA Driver API probe")
@@ -2247,8 +2512,15 @@ class NativeCloud:
         role = run_id if run_id is not None else "native-" + uuid.uuid4().hex
         if not re.fullmatch(r"native-[0-9a-f]{32}", role) or role in self.state["runs"]:
             raise CloudEnvError("native run identity invalid or already spent; HOLD, never replay")
+        allocation_cap = grant["expires_unix"]
+        if self._sql:
+            allocation_cap = getattr(self.env, "native_allocation_deadline", None)
+            if type(allocation_cap) is not int or not time.time() < allocation_cap <= grant["expires_unix"]:
+                raise CloudEnvError("native SQL allocation has no valid admitted deadline; HOLD")
+        deadline = allocation_cap - (grant["cleanup_reserve_seconds"] if self._sql else 0)
+        if self._sql and deadline <= time.time():
+            raise CloudEnvError("native SQL execution window no longer leaves the cleanup reserve; HOLD")
         self._reserve(grant, ledger, phase, timeout)
-        deadline = grant["expires_unix"]
         self.active_deadline = deadline
         run = {
             "schema": RUN_SCHEMA,
@@ -2272,23 +2544,36 @@ class NativeCloud:
             "command": command,
             "keep": keep,
         }
+        if self._sql:
+            run["allocation_deadline"] = allocation_cap
         if "source_project_id" in grant:
             run["source_project_id"] = grant["source_project_id"]
         self.state["runs"][role] = run
         self._save()
         try:
             address = self._worker()
+            if self._sql:
+                self._verify_worker_tls(address, allocation_cap)
             self._check_time(grant)
             description = "palimpsest:" + self.env.state["marker"] + ":" + role
             if self._tunnel_policy() != group_id:
                 raise CloudEnvError("native tunnel security group changed before port allocation; HOLD")
             self._check_time(grant)
             pending = self.env._intent("native_ports", role, description=description)
-            port = self.env.conn.network.create_port(
-                name="pal-" + role,
-                network_id=self.env.state["network_id"],
-                description=description,
-                security_group_ids=[group_id],
+            port = self._effect(
+                "port-create",
+                {
+                    "run_id": role,
+                    "network_id": self.env.state["network_id"],
+                    "group_id": group_id,
+                    "description": description,
+                },
+                lambda: self.env.conn.network.create_port(
+                    name="pal-" + role,
+                    network_id=self.env.state["network_id"],
+                    description=description,
+                    security_group_ids=[group_id],
+                ),
             )
             record = self._confirmed_id("native_ports", role, pending, port.id)
             port = self.env.conn.network.get_port(port.id)
@@ -2307,8 +2592,12 @@ class NativeCloud:
             pending = self.env._intent(
                 "native_volumes", role, boot_gib=run["boot_gib"], image_id=image.id, metadata=self._metadata(role, run)
             )
-            volume = self.env.conn.block_storage.create_volume(
-                size=run["boot_gib"], image_id=image.id, name="pal-" + role, metadata=self._metadata(role, run)
+            volume = self._effect(
+                "volume-create",
+                {"run_id": role, "image_id": image.id, "size": run["boot_gib"], "metadata": self._metadata(role, run)},
+                lambda: self.env.conn.block_storage.create_volume(
+                    size=run["boot_gib"], image_id=image.id, name="pal-" + role, metadata=self._metadata(role, run)
+                ),
             )
             self._confirmed_id("native_volumes", role, pending, volume.id)
             # Exact-ID GET is authoritative; never project_id-filter Cinder collections.
@@ -2332,31 +2621,45 @@ class NativeCloud:
             self._check_volume(role, run, self.env.conn.block_storage.get_volume(volume.id), available=True)
             if self._tunnel_policy() != group_id:
                 raise CloudEnvError("native tunnel security group changed before Nova allocation; HOLD")
-            if grant["expires_unix"] - time.time() < timeout:
+            if not self._sql and grant["expires_unix"] - time.time() < timeout:
                 raise CloudEnvError("grant lacks the full post-Nova allocation window; cleanup only, no Nova POST")
             run["nova_post_unix"] = time.time()
-            run["allocation_deadline"] = run["nova_post_unix"] + timeout
+            allocation_end = run["nova_post_unix"] + timeout
+            if self._sql:
+                allocation_end = min(int(allocation_end + run["cleanup_reserve_seconds"]), allocation_cap)
+            run["allocation_deadline"] = allocation_end
             deadline = int(run["allocation_deadline"]) - run["cleanup_reserve_seconds"]
             run["deadline"] = deadline
             self.active_deadline = deadline
+            self._check_time(grant)
             self._install_tunnel_key(address, role, self.directory / role, deadline)
             pending = self.env._intent(
                 "native_servers", role, boot_volumes=[volume.id], metadata=self._metadata(role, run)
             )
-            server = self.env.conn.compute.create_server(
-                name="pal-" + role,
-                flavor_id=flavor_id,
-                networks=[{"port": port.id}],
-                metadata=self._metadata(role, run),
-                block_device_mapping_v2=[
-                    {
-                        "boot_index": 0,
-                        "uuid": volume.id,
-                        "source_type": "volume",
-                        "destination_type": "volume",
-                        "delete_on_termination": False,
-                    }
-                ],
+            server = self._effect(
+                "nova-create",
+                {
+                    "run_id": role,
+                    "flavor_id": flavor_id,
+                    "port_id": port.id,
+                    "volume_id": volume.id,
+                    "metadata": self._metadata(role, run),
+                },
+                lambda: self.env.conn.compute.create_server(
+                    name="pal-" + role,
+                    flavor_id=flavor_id,
+                    networks=[{"port": port.id}],
+                    metadata=self._metadata(role, run),
+                    block_device_mapping_v2=[
+                        {
+                            "boot_index": 0,
+                            "uuid": volume.id,
+                            "source_type": "volume",
+                            "destination_type": "volume",
+                            "delete_on_termination": False,
+                        }
+                    ],
+                ),
             )
             run["server_id"] = _uuid(server.id)
             self._confirmed_id("native_servers", role, pending, server.id)
@@ -2414,7 +2717,24 @@ class NativeCloud:
             run["enrollment_intent"] = True
             self._save()
             self._check_time(grant)
-            self._remote_json(address, self.remote + "/enrollments/" + role + ".json", enrollment)
+            path = self.remote + "/enrollments/" + role + ".json"
+
+            def publish_enrollment():
+                self._remote_json(address, path, enrollment)
+                if self._sql and self._remote_sha256(address, path) != _digest(enrollment)[7:]:
+                    raise CloudEnvError("native enrollment differs from the exact published bytes; HOLD")
+
+            self._effect(
+                "enrollment-create",
+                {
+                    "run_id": role,
+                    "resource_id": run["server_id"],
+                    "path": path,
+                    "client_cert_sha256": run["client_cert_sha256"],
+                    "expires_unix": deadline,
+                },
+                publish_enrollment,
+            )
             run.update(status="bootstrapping", plan=plan, enrolled=True, enrollment_published_unix=time.time())
             self._save()
             while time.time() < deadline:
@@ -2428,6 +2748,8 @@ class NativeCloud:
                 time.sleep(3)
             else:
                 raise CloudEnvError("native bootstrap/result deadline expired; retain resources for exact cleanup")
+            if self._sql and keep and run["status"] == "success":
+                self._suspend_retained(run)
         except Exception as error:
             self._remember_certificate_hold(error, run)
             run.update(status="held", failure_phase=run["status"], error_type=type(error).__name__)
@@ -2777,23 +3099,45 @@ class NativeCloud:
             return
         path = self.remote + "/enrollments/" + run["run_id"] + ".json"
         script = (
-            "import json,os,sys; p,r,c=sys.argv[1:]; sys.exit(44) if not os.path.lexists(p) else None; "
-            "fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW); "
-            "s=os.fdopen(fd); v=json.load(s); s.close(); "
-            "assert v['run_id']==r and v['client_cert_sha256']==c; v['revoked']=True; "
-            "q=p+'.revoke'; f=os.open(q,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600); "
-            "s=os.fdopen(f,'w'); json.dump(v,s); s.flush(); os.fsync(s.fileno()); s.close(); os.replace(q,p)"
+            "import json,os,sys\n"
+            "p,r,c=sys.argv[1:]\n"
+            "def read():\n"
+            "    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW)) as source:\n"
+            "        value=json.load(source)\n"
+            "    assert value['run_id']==r and value['client_cert_sha256']==c\n"
+            "    return value\n"
+            "try:\n"
+            "    v=read()\n"
+            "except FileNotFoundError:\n"
+            "    sys.exit(44)\n"
+            "if v.get('revoked') is not True:\n"
+            "    v['revoked']=True\n"
+            "    q=p+'.revoke'\n"
+            "    f=os.open(q,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+            "    with os.fdopen(f,'w') as stream:\n"
+            "        json.dump(v,stream); stream.flush(); os.fsync(stream.fileno())\n"
+            "    os.replace(q,p)\n"
+            "    d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            "    os.fsync(d); os.close(d)\n"
+            "assert read().get('revoked') is True\n"
         )
-        response = self._ssh(
-            address,
-            "sudo python3 -I -c "
-            + shlex.quote(script)
-            + " "
-            + shlex.join([path, run["run_id"], run["client_cert_sha256"]]),
-            check=False,
+
+        def revoke_once():
+            response = self._ssh(
+                address,
+                "sudo python3 -I -c " + shlex.join([script, path, run["run_id"], run["client_cert_sha256"]]),
+                check=False,
+            )
+            if response.returncode not in (0, 44):
+                raise CloudEnvError("enrollment revocation outcome unknown; HOLD")
+            return response
+
+        self._effect(
+            "enrollment-revoke",
+            {"run_id": run["run_id"], "path": path, "client_cert_sha256": run["client_cert_sha256"]},
+            revoke_once,
+            absence=True,
         )
-        if response.returncode not in (0, 44):
-            raise CloudEnvError("enrollment revocation outcome unknown; HOLD")
         run.update(enrolled=False, enrollment_intent=False)
         self._save()
 
@@ -2808,10 +3152,81 @@ class NativeCloud:
             inspect.getsource(_remove_authorized_key)
             + "\nimport sys\n_remove_authorized_key('/home/ubuntu/.ssh/authorized_keys', sys.stdin.buffer.read())\n"
         )
-        self._ssh(address, "python3 -I -c " + shlex.quote(script), input=record["line"].encode())
+        self._effect(
+            "ssh-remove",
+            {
+                "run_id": role,
+                "worker_id": record["worker_id"],
+                "line_sha256": hashlib.sha256(record["line"].encode()).hexdigest(),
+            },
+            lambda: self._ssh(address, "python3 -I -c " + shlex.quote(script), input=record["line"].encode()),
+            absence=True,
+        )
         self.env.forget("native_ssh_keys", role)
 
-    def cleanup(self, *, grant_path: Path, run_id: str | None = None, stop_service: bool = False) -> dict:
+    def _remove_carrier(self, address: str, run: dict):
+        role = run["run_id"]
+        if not re.fullmatch(r"native-[0-9a-f]{32}", role) or run.get("remote") != self.remote + "/" + role:
+            raise CloudEnvError("carrier cleanup has no exact worker directory binding; HOLD")
+        if (
+            run.get("carrier_build_intent")
+            and run.get("carrier_build_unit") != "palimpsest-carrier-" + role + ".service"
+        ):
+            raise CloudEnvError("carrier cleanup has no exact worker unit binding; HOLD")
+        script = (
+            "import os,shutil,stat,sys\n"
+            "base,role=sys.argv[1:]\n"
+            "d=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            "try:\n"
+            "    try:\n"
+            "        info=os.stat(role,dir_fd=d,follow_symlinks=False)\n"
+            "    except FileNotFoundError:\n"
+            "        sys.exit(0)\n"
+            "    assert stat.S_ISDIR(info.st_mode) and info.st_uid==0 and info.st_mode&0o777==0o700\n"
+            "    assert shutil.rmtree.avoids_symlink_attacks\n"
+            "    shutil.rmtree('/proc/self/fd/'+str(d)+'/'+role)\n"
+            "    os.fsync(d)\n"
+            "    try:\n"
+            "        os.stat(role,dir_fd=d,follow_symlinks=False)\n"
+            "    except FileNotFoundError:\n"
+            "        sys.exit(0)\n"
+            "    sys.exit(1)\n"
+            "finally:\n"
+            "    os.close(d)\n"
+        )
+
+        def remove_once():
+            self._carrier_terminal(address, run)
+            return self._ssh(address, "sudo python3 -I -c " + shlex.join([script, self.remote, role]))
+
+        self._effect("carrier-remove", {"run_id": role, "path": run["remote"]}, remove_once, absence=True)
+        run["carrier_removed"] = True
+        self._save()
+
+    def _delete_resource(self, action, kind, getter, deleter, record, run, boundary, check):
+        role, identity = run["run_id"], _uuid(record["id"])
+
+        def delete_once():
+            boundary()
+            fresh = self.env._get(getter, identity)
+            if fresh is None:
+                return None
+            if getattr(fresh, "id", None) != identity:
+                raise CloudEnvError("cleanup provider response does not bind the exact resource UUID; HOLD")
+            check(fresh)
+            boundary()
+            result = None
+            if record["status"] != "deleting":
+                self.env._deleting(kind, role)
+                result = deleter(identity, ignore_missing=False)
+            self.env._wait_absent(getter, identity)
+            return result
+
+        return self._effect(action, {"run_id": role, "resource_id": identity}, delete_once, absence=True)
+
+    def cleanup(self, *, grant_path: Path | None, run_id: str | None = None, stop_service: bool = False) -> dict:
+        if self._sql and (stop_service or run_id is None):
+            raise CloudEnvError("native SQL cleanup only authorizes the exact run, not the shared worker service")
         grant, _ = self._grant(grant_path, "cleanup")
         self.transport_deadline = grant["cleanup_expires_unix"]
         if run_id is None:
@@ -2840,7 +3255,10 @@ class NativeCloud:
         if run is None or not self._run_source_matches(grant, run):
             raise CloudEnvError("cleanup grant does not bind this native source/run")
         self._cleanup_boundary(grant, grant_path, run)
-        if (self.env.resource("access_rules", run_id) or {}).get("provider") == "ceph-namespace-v1":
+        storage_record = self.env.resource("access_rules", run_id)
+        if self._sql and storage_record is not None and storage_record.get("provider") != "ceph-namespace-v1":
+            raise CloudEnvError("native SQL cleanup cannot authorize legacy storage access; HOLD")
+        if (storage_record or {}).get("provider") == "ceph-namespace-v1":
             self._bind_ceph_mutation_boundary(grant, grant_path, run_id)
         address = self._worker()
         errors = []
@@ -2858,26 +3276,40 @@ class NativeCloud:
         server_record = self.env.resource("native_servers", run_id)
         try:
             if server_record:
-                self._cleanup_boundary(grant, grant_path, run)
+
+                def boundary():
+                    self._cleanup_boundary(grant, grant_path, run)
+
+                boundary()
                 record = self.env._confirmed("native_servers", run_id)
-                server = self.env._get(self.env.conn.compute.get_server, record["id"])
-                if server is not None:
+
+                def check_server(server):
                     if record["status"] == "deleting":
                         self.env._owned(server, role=run_id)
                         if any((server.metadata or {}).get(k) != v for k, v in self._metadata(run_id, run).items()):
                             raise CloudEnvError("deleting native server metadata differs; HOLD")
                     else:
                         self._bind_server(run_id, run, deleting=True)
-                    self._cleanup_boundary(grant, grant_path, run)
-                    if record["status"] != "deleting":
-                        self.env._deleting("native_servers", run_id)
-                        self.env.conn.compute.delete_server(record["id"], ignore_missing=False)
-                    self.env._wait_absent(self.env.conn.compute.get_server, record["id"])
+
+                self._delete_resource(
+                    "nova-delete",
+                    "native_servers",
+                    self.env.conn.compute.get_server,
+                    self.env.conn.compute.delete_server,
+                    record,
+                    run,
+                    boundary,
+                    check_server,
+                )
                 run["server_absent_unix"] = time.time()
                 if run.get("nova_post_unix") is not None:
                     elapsed = run["server_absent_unix"] - run["nova_post_unix"]
                     run["nova_post_to_absence_seconds"] = round(elapsed, 3)
-                    run["budget_exceeded"] = elapsed > run["allocation_seconds"]
+                    run["budget_exceeded"] = (
+                        run["server_absent_unix"] > run["allocation_deadline"]
+                        if self._sql
+                        else elapsed > run["allocation_seconds"]
+                    )
                     if run["budget_exceeded"]:
                         run["outcome"] = "budget_exceeded"
                 self.env.forget("native_servers", run_id)
@@ -2885,10 +3317,15 @@ class NativeCloud:
             errors.append({"resource": "server", "error_type": type(error).__name__})
         # Do not delete a port/volume/image behind an unresolved server allocation.
         server_clear = self.env.resource("native_servers", run_id) is None
-        for kind, getter, deleter in (
-            ("native_volumes", self.env.conn.block_storage.get_volume, self.env.conn.block_storage.delete_volume),
-            ("native_ports", self.env.conn.network.get_port, self.env.conn.network.delete_port),
-            ("native_images", self.env.conn.image.get_image, self.env.conn.image.delete_image),
+        for action, kind, getter, deleter in (
+            (
+                "volume-delete",
+                "native_volumes",
+                self.env.conn.block_storage.get_volume,
+                self.env.conn.block_storage.delete_volume,
+            ),
+            ("port-delete", "native_ports", self.env.conn.network.get_port, self.env.conn.network.delete_port),
+            ("image-delete", "native_images", self.env.conn.image.get_image, self.env.conn.image.delete_image),
         ):
             try:
                 record = self.env._confirmed(kind, run_id)
@@ -2896,9 +3333,8 @@ class NativeCloud:
                     continue
                 if not server_clear:
                     raise CloudEnvError("server outcome unresolved; dependent cleanup held")
-                self._cleanup_boundary(grant, grant_path, run)
-                fresh = self.env._get(getter, record["id"])
-                if fresh is not None:
+
+                def check_resource(fresh, *, kind=kind, record=record):
                     if kind == "native_volumes":
                         self._check_volume(run_id, run, fresh)
                         allowed = ("available", "deleting") if record["status"] == "deleting" else ("available",)
@@ -2912,17 +3348,28 @@ class NativeCloud:
                         if self.env.resource("native_volumes", run_id):
                             raise CloudEnvError("boot volume cleanup unresolved; retain private carrier image")
                         self._check_image(run_id, run, fresh)
-                    self._cleanup_boundary(grant, grant_path, run)
-                    if record["status"] != "deleting":
-                        self.env._deleting(kind, run_id)
-                        deleter(record["id"], ignore_missing=False)
-                    self.env._wait_absent(getter, record["id"])
+
+                self._delete_resource(
+                    action,
+                    kind,
+                    getter,
+                    deleter,
+                    record,
+                    run,
+                    lambda: self._cleanup_boundary(grant, grant_path, run),
+                    check_resource,
+                )
                 self.env.forget(kind, run_id)
             except Exception as error:
                 errors.append({"resource": kind, "error_type": type(error).__name__})
         try:
             self._cleanup_boundary(grant, grant_path, run)
-            self._carrier_terminal(address, run)
+            if self._sql and run.get("remote") and not run.get("carrier_removed"):
+                if errors:
+                    raise CloudEnvError("native cleanup remains unresolved; preserve exact worker carrier evidence")
+                self._remove_carrier(address, run)
+            else:
+                self._carrier_terminal(address, run)
         except Exception as error:
             errors.append({"resource": "carrier_builder", "error_type": type(error).__name__})
         try:

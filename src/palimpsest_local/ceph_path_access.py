@@ -422,6 +422,17 @@ class CephPathAccessManager:
         record = self.env.record("access_rules", role, {**record, "command_pending": False, "no_call": False})
         return result, record
 
+    def _effect(self, action, role, record, call, *, absence=False):
+        effect = getattr(self.env, "native_effect", None)
+        if not callable(effect):
+            return call()
+        return effect(
+            action,
+            {"run_id": role, "entity": record["id"], "binding_digest": record["binding_digest"]},
+            call,
+            absence=absence,
+        )
+
     def _record(self, role):
         value = self.env.resource("access_rules", role)
         if value is not None:
@@ -453,11 +464,19 @@ class CephPathAccessManager:
             args = ["auth", "add", entity]
             for service, cap in record["caps"].items():
                 args.extend((service, cap))
-            (code, output, error), record = self._mutate(role, record, *args)
-            if code != 0:
-                if _access_denied(code, output, error):
-                    raise CloudEnvError(f"Ceph auth add authorization denied (errno={code}); HOLD, never replay")
-                raise CloudEnvError("Ceph auth creation outcome is uncertain; HOLD, never replay")
+
+            def issue_once():
+                (code, output, error), issued = self._mutate(role, record, *args)
+                if code != 0:
+                    if _access_denied(code, output, error):
+                        raise CloudEnvError(f"Ceph auth add authorization denied (errno={code}); HOLD, never replay")
+                    raise CloudEnvError("Ceph auth creation outcome is uncertain; HOLD, never replay")
+                return self._confirm_issue(role, issued)
+
+            return self._effect("ceph-add", role, record, issue_once)
+        return self._confirm_issue(role, record)
+
+    def _confirm_issue(self, role, record):
         if record.get("status") not in ("creating", "confirmed"):
             raise CloudEnvError("Ceph consumer is deleting or unknown; HOLD")
         key = self._fresh_key(record)
@@ -495,6 +514,13 @@ class CephPathAccessManager:
         if current is None:
             if record["status"] == "creating" and record.get("no_call") is not True:
                 raise CloudEnvError("Ceph creation absence does not settle an unconfirmed creation; HOLD")
+            if callable(getattr(self.env, "native_effect", None)):
+
+                def verify_absent():
+                    if self._fresh_key(record) is not None:
+                        raise CloudEnvError("Ceph consumer reappeared during exact absence verification; HOLD")
+
+                self._effect("ceph-remove", role, record, verify_absent, absence=True)
             self.env.forget("access_rules", role)
             return
         if record["status"] == "deleting":
@@ -509,13 +535,17 @@ class CephPathAccessManager:
                 "key_digest": hashlib.sha256(current.encode()).hexdigest(),
             },
         )
-        (code, output, error), record = self._mutate(role, record, "auth", "del", record["id"])
-        if code != 0:
-            if _access_denied(code, output, error):
-                raise CloudEnvError(f"Ceph auth del authorization denied (errno={code}); HOLD, never replay")
-            raise CloudEnvError("Ceph deletion outcome is uncertain; HOLD, never replay")
-        if self._get(record["id"]) is not None:
-            raise CloudEnvError("Ceph consumer is still present; HOLD, never replay")
+
+        def remove_once():
+            (code, output, error), deleted = self._mutate(role, record, "auth", "del", record["id"])
+            if code != 0:
+                if _access_denied(code, output, error):
+                    raise CloudEnvError(f"Ceph auth del authorization denied (errno={code}); HOLD, never replay")
+                raise CloudEnvError("Ceph deletion outcome is uncertain; HOLD, never replay")
+            if self._get(deleted["id"]) is not None:
+                raise CloudEnvError("Ceph consumer is still present; HOLD, never replay")
+
+        self._effect("ceph-remove", role, record, remove_once, absence=True)
         self.env.forget("access_rules", role)
 
     def check_absent(self, record):
