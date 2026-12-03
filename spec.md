@@ -25,6 +25,8 @@
 
 ### 재개용 실행 기록
 
+**2026-12-03 Iteration 42: native 재설계 승인과 새 항목 NI-01 (83/111).** OpenSpec 변경 `native-kolla-secrets-sql-state`(branch `design/native-kolla-state`, `658bdd6`→`77c89f7`→`faf5d38`, push함; `openspec validate --strict` 통과)가 독립 검토 `NativeRevSec`·`NativeRevContract` 각 2회를 거쳐 둘 다 `No blocking issues.`이고 비차단 지적(migrate.py 거부, 별도 `palimpsest_native` DB와 권한 분리, admission 원자성, native bootstrap 미실행 시 503, receipt spool 배치, CA 보관·grant 버전·SQLite 거부)도 반영했다. 소유자 결정(2026-12-03): 설계 승인·구현 착수(구현→테스트→독립 검토→0.3.35 릴리스는 단계마다 확인); 새 항목은 M5.x 순서 밖 별도 native 인프라 항목 `NI-01`(분모 110→111, 기존 M5.x GATE 의존 유지); HOLD 해제는 운영자 누구나, 증거 90일 보관; receipt spool에 암호화 저장소가 필요하면 CephFS 또는 Ceph RBD를 사용; 전역 publication 전환은 0.3.35 배포 시, 기존 CAS 읽기는 계속 유지; MariaDB 장애 drill은 synthetic 테스트만(운영 Galera drill 없음).
+
 **2026-12-03 Iteration 41: native lane 운영 구축 결정과 재설계 착수 (83/110 유지).** 소유자가 운영 Hub native lane 전체 구축을 선택하고 Ceph admin 경로(`cephadm shell` on 172.30.2.101)를 제공했다. 읽기 전용 조사(`NativeRecon034`, 세션 artifact `native-plan-0334.md`; Ceph 변경 없음): 실제 클러스터 Quincy 17.2.8, fs `manila`/pool `manila_data`; NFS gateway 자격 12개와 `client.manila`가 `allow rw tag cephfs data=manila`로 pool의 모든 namespace를 RADOS로 읽을 수 있음; 0.3.34 native는 전역 publication share = profile share = CloudEnv layers share의 3중 일치를 요구하고, 세 controller가 공유하는 private operator 상태와 kernel 6.8.0-147·NVIDIA 580 carrier 묶음(이전 worker 9a56d3b9 소멸)이 필요; Hub 0.3.34 namespace 경로의 실제 CPU 통과 기록은 없음(과거 CPU 통과는 2026-11-02 별도 소스 트리). 소유자 결정: 격리 B(NFS gateway 12개·`client.manila`를 신뢰된 저장소 서비스로 인정), 전역 publication 전환 수용, 준비 worker 전용 SG. 공유 private state 대신 "고정 비밀값은 Kolla `passwords.yml`로 배포"를 요구했고, 변하는 상태(ledger·grant 사용량 journal·lock·보류 표시)는 passwords.yml로 줄 수 없어 Hub DB로 옮기는 소스 재설계를 선택했다. 설계 에이전트 `NativeRedesign`이 branch `design/native-kolla-state`(base `f5d32c88`)에서 OpenSpec 변경 `native-kolla-secrets-sql-state`를 작성 중이다. 운영 Ceph·Manila·Kolla 변경은 설계 승인 뒤로 미룬다.
 
 **2026-12-02 Iteration 40: 검증용 member 계정·quota 적용, native profile은 선행 조건 확인 후 보류 (83/110 유지).** 소유자 승인으로 (1) Keystone 사용자 `plm-verify-0334`(ID `9f534d27d5b440ee836f161daefddd27`, domain `dmslab`)를 만들고 SYSTEM(a4da5d82…)에 `member`·`project_member`만 부여했다. 자격 증명은 Mac `~/.config/plm-verify-0334/clouds.yaml`(0600)에만 있다. Hub `/v1/me` 200, `is_system_admin=false`, upload/build 가능. 검증 후 삭제 대상. (2) Hub admin quota override(감사 기록, `remove`로 원복 가능): user `9f534d27…` private 20개/50 GiB, project SYSTEM internal 50개/50 GiB(유료 tier와 같은 값). (3) native profile: 소스·문서(`config.py` `NativeProfile`, `docs/install.md` "SDK image/native integration: operator prerequisites")를 확인한 결과, profile 하나를 추가하는 일이 아니라 publication Manila share의 controller 사전 mount, layout 권한이 있는 publisher Ceph identity, auth-command 권한을 가진 전용 issuer Ceph identity와 private keyring, native operator 디렉터리·grant 파일, 준비된 native 환경(worker·mTLS bootstrap 서비스)이 필요하다. operator 호스트에는 Ceph admin keyring이 없고(cinder/glance/nova keyring만), 과거 native CPU gate는 2026-11-02 실패 후 통과 기록이 없다. Ceph cluster 권한 변경이 포함되므로 실행하지 않고 소유자에게 범위를 다시 확인한다. 참고: M51-05·M53-04·M54-04·M55-04는 "GATE를 적용"을 포함하고 M5.2 GATE 미충족으로 VM 증거가 있어도 체크할 수 없다(M53-04는 pieroot-server 네이티브 KVM 실행 증거 보유).
@@ -947,6 +949,12 @@ M4-03 판단: 아래 2026-11-15 "판단" 문단의 (a)는 해소됐다 — PyPI 
   - 소유자 승인(2026-12-01): 위 디렉터리 병합 정제는 소유자가 승인했다(Iteration 31). "소유자 확인 대기" 표기는 이 승인으로 해소된다.
 - [ ] M55-03 허용된 조합의 실제 VM 실행과 파일·패키지/순서 충돌 및 지원 범위 밖 조합의 거부를 검증한다. 위험 승인을 보안 우회로 사용하지 않는다.
 - [ ] M55-04 기본 Ubuntu→Python→Torch→vLLM 같은 부모 체인 경로가 유지되고 새 조합의 출처·쿼터·공유 권한이 적용됨을 검증한 뒤 GATE를 적용한다.
+
+### NI. 운영 Hub native 실행 인프라 (2026-12-03 추가)
+
+의존성: 0.3.34 배포 Hub. M5.x 순서 밖의 별도 항목이며 M5.x GATE 의존 관계를 바꾸지 않는다. native 실행이 필요한 M51-03·M55-03의 실제 VM 증거는 이 항목의 활성화가 선행된다.
+
+- [ ] NI-01 (2026-12-03 추가, 소유자 결정; 규칙 17에 따른 새 ID) 운영자 네이티브 Hub의 변경 가능한 상태를 공유 사설 파일시스템 없이 세 API 복제본이 공통 MariaDB(별도 `palimpsest_native` DB)에서 관리한다. Kolla `passwords.yml`로 정적 비밀을 사설 읽기 전용 파일로 배포하고 단일 호스트 준비 절차를 유지한다. 승인 한도의 이중 차감·재실행 방지, 장애·HOLD 대사, 추가 전용 스키마 이전과 다운그레이드 차단을 검증하고, 운영 Hub에서 CPU native 실행 1건 이상과 정확한 자원 정리를 실제로 확인한다. 설계: OpenSpec 변경 `native-kolla-secrets-sql-state`(branch `design/native-kolla-state`, `faf5d38`).
 
 ### GATE. 각 단계의 공통 종료 조건
 
