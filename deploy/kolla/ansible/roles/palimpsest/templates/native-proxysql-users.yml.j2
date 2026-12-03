@@ -1,0 +1,11 @@
+mysql_users:
+{% for account in palimpsest_database_shard.users %}
+  - username: {{ account.user | to_json }}
+    password: {{ account.password | to_json }}
+    default_hostgroup: {{ account.shard_id | int * 10 }}
+    transaction_persistent: 1
+    active: 1
+{% if account.user in [palimpsest_native_db_api_user, palimpsest_native_db_admin_user, palimpsest_native_db_inspector_user] %}
+    use_ssl: 1
+{% endif %}
+{% endfor %}

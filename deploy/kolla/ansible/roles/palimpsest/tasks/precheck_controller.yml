@@ -97,14 +97,7 @@
   when: palimpsest_publication_manila_root | length > 0
   tags: precheck
 
-- name: Precheck | Require private native state separate from exported payloads
-  ansible.builtin.assert:
-    that:
-      - palimpsest_publication_manila_root | length > 0
-      - palimpsest_native_operator_host_path is match('^/[^:\\r\\n]+$')
-      - palimpsest_native_operator_container_path is match('^/[^:\\r\\n]+$')
-      - palimpsest_native_operator_container_path != palimpsest_publication_manila_root
-      - not palimpsest_native_operator_container_path.startswith(palimpsest_publication_manila_root.rstrip('/') ~ '/')
-    fail_msg: "Native profiles require an explicitly provisioned private journal/issuer mount outside exported payloads"
-  when: palimpsest_native_profiles | length > 0
+- name: Precheck | Verify native API custody
+  ansible.builtin.include_tasks: native_runtime.yml
+  when: '"palimpsest-hub-api" in palimpsest_local_services'
   tags: precheck

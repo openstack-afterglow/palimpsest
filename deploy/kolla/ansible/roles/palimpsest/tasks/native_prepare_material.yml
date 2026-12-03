@@ -1,0 +1,23 @@
+---
+- name: Native prep | Require the isolated preparer and its restricted password fragment
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_preparer_host | length > 0
+      - ansible_play_hosts_all == [palimpsest_native_preparer_host]
+      - inventory_hostname == palimpsest_native_preparer_host
+      - inventory_hostname not in groups.get('palimpsest', []) + groups.get('control', []) + groups.get('palimpsest-build-worker', [])
+      - palimpsest_native_ca_key is undefined
+      - palimpsest_native_issuer_keyring is undefined
+      - palimpsest_native_journal_key is undefined
+      - palimpsest_native_db_password is undefined
+      - palimpsest_native_db_admin_password is undefined
+      - palimpsest_native_db_inspector_password is undefined
+      - palimpsest_native_publisher_secret is undefined
+      - palimpsest_native_credentials_generation is mapping and palimpsest_native_credentials_generation | length == 1
+    fail_msg: "Run only on the designated preparer with the signed leaf, leaf key and public CA fragment; do not load API passwords"
+
+- name: Native prep | Stage leaf custody for the exact generation
+  ansible.builtin.include_tasks: native_prepare_profile.yml
+  loop: '{{ palimpsest_native_credentials_generation | dict2items }}'
+  loop_control:
+    loop_var: native_profile

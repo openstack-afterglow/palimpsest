@@ -1,0 +1,7 @@
+---
+- name: Native storage | Prove stopped writers before changing host unit definitions
+  ansible.builtin.include_tasks: native_offline_guard.yml
+
+- name: Native storage | Render controller spool units without mounting or restarting
+  ansible.builtin.include_tasks: native_storage_units.yml
+  when: inventory_hostname in groups['palimpsest']

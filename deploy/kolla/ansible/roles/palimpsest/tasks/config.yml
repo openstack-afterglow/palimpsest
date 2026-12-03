@@ -2,6 +2,10 @@
 - name: Select host-local Palimpsest services
   ansible.builtin.include_tasks: select_services.yml
 
+- name: Config | Verify staged native API files without rotating them
+  ansible.builtin.include_tasks: native_runtime.yml
+  when: '"palimpsest-hub-api" in palimpsest_local_services'
+
 - name: Config | Ensure selected service config directory exists
   become: true
   ansible.builtin.file:

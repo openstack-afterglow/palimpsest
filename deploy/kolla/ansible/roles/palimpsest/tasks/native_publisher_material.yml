@@ -1,0 +1,40 @@
+---
+- name: Native publisher | Check dedicated mount secret custody
+  ansible.builtin.command:
+    argv: [python3, '-', tree, '{{ native_publisher_tree | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_publisher_tree:
+      path: '{{ palimpsest_native_publisher_secretfile | dirname }}'
+      owner: 0
+      allow_missing: true
+      files: [secretfile]
+      excluded:
+        - '{{ palimpsest_config_dir }}'
+        - '{{ palimpsest_native_secrets_host_path }}'
+        - '{{ palimpsest_native_evidence_host_path }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+        - '{{ palimpsest_native_operator_host_path | default("") }}'
+  become: true
+  changed_when: false
+  check_mode: false
+
+- name: Native publisher | Validate the dedicated host-only key input
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_publisher_secretfile | basename == 'secretfile'
+      - palimpsest_native_publisher_secret is string and palimpsest_native_publisher_secret | length > 0
+  no_log: true
+
+- name: Native publisher | Render the mount secret outside the API bind
+  ansible.builtin.copy:
+    content: '{{ palimpsest_native_publisher_secret }}'
+    dest: '{{ palimpsest_native_publisher_secretfile }}'
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+  become: true
+  no_log: true
+  diff: false

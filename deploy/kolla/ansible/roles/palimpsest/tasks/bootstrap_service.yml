@@ -55,7 +55,7 @@
       - "{{ palimpsest_config_dir }}/palimpsest.conf:/app/palimpsest.conf:ro"
       - "{{ palimpsest_hub_shared_path if palimpsest_hub_storage_mode == 'shared' else palimpsest_hub_volume }}:{{ palimpsest_hub_path }}"
     env:
-      DATABASE_URL: "{{ palimpsest_database_url }}"
+      DATABASE_URL: "{{ palimpsest_database_bootstrap_url }}"
       REDIS_URL: "{{ palimpsest_redis_url }}"
       PALIMPSEST_HUB_LOCAL_PATH: "{{ palimpsest_hub_path }}"
       OS_AUTH_URL: "{{ palimpsest_keystone_auth_url }}"

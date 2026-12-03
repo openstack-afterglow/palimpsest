@@ -1,5 +1,19 @@
 # Fast feedback without dropping coverage
 
+## Native Kolla custody contracts (NI-01)
+
+The existing Kolla role test file exercises synthetic Ansible rendering,
+role privilege/configuration boundaries and local offline/container guards.
+Run `pytest -q tests/test_kolla_role_contracts.py -k 'native_ or database_admin'`
+from the root development environment. The portable tests do not contact
+Docker, Kolla, MariaDB or Ceph. Synthetic SQL failover remains separate;
+do not perform failover against the live MariaDB cluster.
+
+Separately approved live qualification must prove actual controller mounts,
+unrelated-controller denial with the intended identities, a receipt surviving
+API container recreation, matching ProxySQL routes/privileges, and unchanged
+original CAS reads. These checks are not inferred from a render pass.
+
 ## M2 Hub image publication — 2026-11-07 merge worktree
 
 New test files and their lanes (classified in `scripts/test_lanes.py`):

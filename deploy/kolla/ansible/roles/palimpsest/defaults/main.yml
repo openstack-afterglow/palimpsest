@@ -76,8 +76,52 @@ palimpsest_publication_manila_fs_name: ""
 palimpsest_publication_manila_data_pool: ""
 # These mounts must already exist. Kolla does not create a share or issuer key.
 palimpsest_publication_manila_host_path: ""
-palimpsest_native_operator_host_path: ""
-palimpsest_native_operator_container_path: "/var/lib/palimpsest/native-operator"
+# Native remains disabled until offline SQL activation and explicit enablement.
+palimpsest_native_sql_enabled: false
+palimpsest_native_secrets_host_path: ""
+palimpsest_native_secrets_container_path: "/run/palimpsest/native-secrets"
+palimpsest_native_evidence_host_path: ""
+palimpsest_native_evidence_container_path: "/var/lib/palimpsest/native-evidence"
+palimpsest_native_evidence_mount_source: ""
+palimpsest_native_evidence_mount_type: ""
+# systemd's What may be a stable /dev/mapper link while mountinfo uses /dev/dm-N.
+palimpsest_native_evidence_mount_what: "{{ palimpsest_native_evidence_mount_source }}"
+palimpsest_native_evidence_mount_root: ""
+palimpsest_native_evidence_encryption_receipt: ""
+palimpsest_native_evidence_cephx_secretfile: ""
+palimpsest_native_evidence_encryption_sha256: ""
+palimpsest_native_evidence_min_free_bytes: 16777216
+palimpsest_native_credentials_generation: {}
+palimpsest_native_journal_active_key_id: ""
+palimpsest_native_preparer_host: ""
+palimpsest_native_preparer_path: ""
+palimpsest_native_publisher_secretfile: ""
+palimpsest_native_offline_receipt: ""
+palimpsest_native_offline_receipt_sha256: ""
+palimpsest_native_drain_probe_path: ""
+palimpsest_native_db_name: palimpsest_native
+palimpsest_native_db_api_user: palimpsest_native_api
+palimpsest_native_db_admin_user: palimpsest_native_admin
+palimpsest_native_db_inspector_user: palimpsest_native_inspector
+palimpsest_native_db_definer_user: palimpsest_native_definer
+palimpsest_native_db_definer_names:
+  - "{{ palimpsest_native_db_definer_user }}"
+  - palimpsest_native_inner_definer
+  - palimpsest_native_probe_definer
+# Absolute CA bundle path inside the Kolla toolbox for schema provisioning.
+palimpsest_native_db_toolbox_ca_path: ""
+# Pre-stage ProxySQL identities while native API ingress is still disabled.
+palimpsest_native_db_proxy_users_enabled: false
+palimpsest_native_db_proxy_users:
+  - user: "{{ palimpsest_native_db_api_user }}"
+    password: "{{ palimpsest_native_db_password }}"
+    shard_id: "{{ palimpsest_database_shard_id }}"
+  - user: "{{ palimpsest_native_db_admin_user }}"
+    password: "{{ palimpsest_native_db_admin_password }}"
+    shard_id: "{{ palimpsest_database_shard_id }}"
+  - user: "{{ palimpsest_native_db_inspector_user }}"
+    password: "{{ palimpsest_native_db_inspector_password }}"
+    shard_id: "{{ palimpsest_database_shard_id }}"
 palimpsest_native_profiles: {}
 # Optional exact hostname -> IP pins for the worker container only, e.g. when
 # the service network's DNS lacks the public Hub name. TLS still verifies the
@@ -96,17 +140,31 @@ palimpsest_api_listen_port: 18020
 palimpsest_api_forwarded_allow_ips: "127.0.0.1"
 palimpsest_database_name: "palimpsest_kolla"
 palimpsest_database_user: "palimpsest_kolla"
+palimpsest_database_bootstrap_user: palimpsest_bootstrap
+palimpsest_database_runtime_privileges: "SELECT,INSERT,UPDATE,DELETE"
+palimpsest_database_bootstrap_privileges: "SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX,REFERENCES"
 palimpsest_database_address: "{{ database_address }}"
 palimpsest_database_port: "{{ database_port }}"
 palimpsest_database_shard_id: "{{ mariadb_default_database_shard_id | int }}"
 palimpsest_database_admin_user: "{% if enable_proxysql | bool %}root_shard_{{ palimpsest_database_shard_id }}{% else %}{{ database_user }}{% endif %}"
 palimpsest_database_shard:
-  users:
-    - user: "{{ palimpsest_database_user }}"
-      password: "{{ palimpsest_database_password }}"
-      shard_id: "{{ palimpsest_database_shard_id }}"
+  users: >-
+    {{ [{'user': palimpsest_database_user, 'password': palimpsest_database_password,
+         'shard_id': palimpsest_database_shard_id},
+        {'user': palimpsest_database_bootstrap_user, 'password': palimpsest_database_bootstrap_password,
+         'shard_id': palimpsest_database_shard_id}]
+       + (palimpsest_native_db_proxy_users if palimpsest_native_db_proxy_users_enabled | bool else []) }}
+  rules: >-
+    {%- set routes = [] -%}
+    {%- if palimpsest_native_db_proxy_users_enabled | bool -%}
+    {%- for entry in palimpsest_native_db_proxy_users -%}
+    {%- set _ = routes.append({'user': entry.user, 'shard_id': entry.shard_id}) -%}
+    {%- endfor -%}
+    {%- endif -%}
+    {{ routes }}
 palimpsest_database_admin_password: "{{ database_password }}"
 palimpsest_database_url: "mysql+asyncmy://{{ palimpsest_database_user }}:{{ palimpsest_database_password }}@{{ palimpsest_database_address }}:{{ palimpsest_database_port }}/{{ palimpsest_database_name }}"
+palimpsest_database_bootstrap_url: "mysql+asyncmy://{{ palimpsest_database_bootstrap_user }}:{{ palimpsest_database_bootstrap_password }}@{{ palimpsest_database_address }}:{{ palimpsest_database_port }}/{{ palimpsest_database_name }}"
 palimpsest_valkey_host: "{{ 'api' | kolla_address(groups['valkey'][0]) }}"
 palimpsest_valkey_port: "{{ valkey_server_port }}"
 palimpsest_valkey_password: "{{ valkey_master_password }}"
@@ -212,6 +270,7 @@ palimpsest_hub_api_service:
   build_dockerfile: docker/hub/Dockerfile
   build_target: palimpsest-hub-api
   network_mode: host
+  user: "1000:1000"
   command: ["uvicorn", "palimpsest_hub.main:app", "--host", "{{ palimpsest_api_listen_address }}", "--port", "{{ palimpsest_api_listen_port | string }}", "--proxy-headers", "--no-access-log"]
   restart_policy: unless-stopped
   volumes: >-
@@ -222,8 +281,9 @@ palimpsest_hub_api_service:
       'kolla_logs:/var/log/kolla/'
     ] + ([palimpsest_publication_manila_host_path ~ ':' ~ palimpsest_publication_manila_root ~ ':rw']
          if palimpsest_publication_manila_root | length > 0 else [])
-      + ([palimpsest_native_operator_host_path ~ ':' ~ palimpsest_native_operator_container_path ~ ':rw']
-         if palimpsest_native_profiles | length > 0 else []) }}
+      + ([palimpsest_native_secrets_host_path ~ ':' ~ palimpsest_native_secrets_container_path ~ ':ro',
+          palimpsest_native_evidence_host_path ~ ':' ~ palimpsest_native_evidence_container_path ~ ':rw']
+         if palimpsest_native_sql_enabled | bool else []) }}
   environment:
     PALIMPSEST_CONFIG: "/etc/palimpsest/palimpsest.conf"
     FORWARDED_ALLOW_IPS: "{{ palimpsest_api_forwarded_allow_ips }}"
@@ -270,7 +330,10 @@ palimpsest_hub_api_service:
     PALIMPSEST_HUB_PUBLICATION_MANILA_ROOT: "{{ palimpsest_publication_manila_root }}"
     PALIMPSEST_HUB_PUBLICATION_MANILA_FS_NAME: "{{ palimpsest_publication_manila_fs_name }}"
     PALIMPSEST_HUB_PUBLICATION_MANILA_DATA_POOL: "{{ palimpsest_publication_manila_data_pool }}"
-    PALIMPSEST_HUB_NATIVE_PROFILES: "{{ palimpsest_native_profiles | to_json }}"
+    PALIMPSEST_HUB_NATIVE_PROFILES: "{{ (palimpsest_native_profiles if palimpsest_native_sql_enabled | bool else {}) | to_json }}"
+    PALIMPSEST_HUB_NATIVE_SQL_ENABLED: "{{ palimpsest_native_sql_enabled | bool | string | lower }}"
+    PALIMPSEST_HUB_NATIVE_JOURNAL_ACTIVE_KEY_ID: "{{ palimpsest_native_journal_active_key_id if palimpsest_native_sql_enabled | bool else '' }}"
+    PALIMPSEST_HUB_NATIVE_CONTROLLER_ID: "{{ inventory_hostname if palimpsest_native_sql_enabled | bool else '' }}"
     OS_AUTH_URL: "{{ palimpsest_keystone_auth_url }}"
     OS_USERNAME: "{{ palimpsest_keystone_user }}"
     OS_PROJECT_NAME: "{{ palimpsest_service_project_name }}"

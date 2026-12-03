@@ -1,0 +1,178 @@
+---
+- name: Native material | Require fixed private paths and exact publication metadata
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_secrets_container_path == '/run/palimpsest/native-secrets'
+      - palimpsest_native_evidence_container_path == '/var/lib/palimpsest/native-evidence'
+      - palimpsest_native_operator_host_path | default('') | length == 0
+      - palimpsest_publication_manila_root is match('^/[^:\r\n]+$')
+      - palimpsest_publication_manila_host_path is match('^/[^:\r\n]+$')
+      - palimpsest_publication_manila_share_id is match('^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z')
+      - palimpsest_publication_manila_export | length > 0
+      - palimpsest_publication_manila_fs_name | length > 0
+      - palimpsest_publication_manila_data_pool | length > 0
+      - palimpsest_native_profiles is mapping and palimpsest_native_profiles | length in range(1, 65)
+      - palimpsest_native_credentials_generation is mapping
+      - palimpsest_native_credentials_generation.keys() | list | sort == palimpsest_native_profiles.keys() | list | sort
+      - enable_proxysql | bool
+      - database_enable_tls_backend | bool
+      - palimpsest_native_db_proxy_users_enabled | bool
+      - palimpsest_native_db_name == 'palimpsest_native'
+      - palimpsest_database_name != palimpsest_native_db_name
+      - palimpsest_native_db_api_user == 'palimpsest_native_api'
+      - palimpsest_native_db_api_user != palimpsest_database_user
+      - palimpsest_database_port | int in range(1, 65536)
+      - palimpsest_native_evidence_min_free_bytes | int >= 16777216
+    fail_msg: "Native needs the SQL-only configuration, fixed destinations, and exact publication binding"
+
+- name: Native material | Validate the nonsecret profile environment allowlist
+  ansible.builtin.assert:
+    that:
+      - native_profile.key is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
+      - native_profile.value is mapping
+      - native_profile.value.keys() | difference(native_profile_fields) | length == 0
+      - native_profile.value.enabled is boolean
+      - native_profile.value.environment_id is match('^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z')
+      - native_profile.value.preparation_generation is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
+      - native_profile.value.credentials_generation is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
+      - native_profile.value.credentials_generation == palimpsest_native_credentials_generation[native_profile.key]
+      - native_profile.value.project_id is match('^[0-9a-f]{32}\Z')
+      - native_profile.value.user_id is match('^[0-9a-f]{32}\Z')
+      - native_profile.value.manifest_digest is not defined or native_profile.value.manifest_digest is none or native_profile.value.manifest_digest is match('^sha256:[a-f0-9]{64}\Z')
+      - native_profile.value.share_id == palimpsest_publication_manila_share_id
+      - native_profile.value.export == palimpsest_publication_manila_export
+      - native_profile.value.publication_root == palimpsest_publication_manila_root
+      - native_profile.value.ceph_fs_name == palimpsest_publication_manila_fs_name
+      - native_profile.value.ceph_data_pool == palimpsest_publication_manila_data_pool
+      - native_profile.value.ceph_issuer_client is match('^client\.[a-zA-Z0-9_.-]+\Z')
+    vars:
+      native_profile_fields: [enabled, environment_id, preparation_generation, credentials_generation, project_id, user_id, manifest_digest, share_id, export, publication_root, ceph_fs_name, ceph_data_pool, ceph_issuer_client]
+    fail_msg: "Native profile metadata must match its generation and namespace; no paths or credential values"
+  loop: '{{ palimpsest_native_profiles | dict2items }}'
+  loop_control:
+    loop_var: native_profile
+  no_log: true
+
+- name: Native material | Check complete and independently keyed SQL and journal values
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_db_password is string and palimpsest_native_db_password | length > 0
+      - palimpsest_native_db_ca is string and 'BEGIN CERTIFICATE' in palimpsest_native_db_ca
+      - palimpsest_native_journal_key is mapping and palimpsest_native_journal_key | length in range(1, 33)
+      - palimpsest_native_journal_active_key_id in palimpsest_native_journal_key
+      - palimpsest_native_journal_key.keys() | reject('match', '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z') | list | length == 0
+      - palimpsest_native_journal_key.values() | reject('match', '^[0-9a-fA-F]{64}\Z') | list | length == 0
+      - palimpsest_native_journal_key.values() | map('lower') | unique | length == palimpsest_native_journal_key | length
+  no_log: true
+
+- name: Native material | Build the exact nonsecret file manifest
+  ansible.builtin.set_fact:
+    native_api_files: >-
+      {%- set files = ['sql/connection.conf', 'sql/ca.pem', 'evidence/mount.json'] -%}
+      {%- for key_id in palimpsest_native_journal_key -%}
+      {%- set _ = files.append('journal/' ~ key_id ~ '.key') -%}
+      {%- endfor -%}
+      {%- for profile, generation in palimpsest_native_credentials_generation.items() -%}
+      {%- for name in ['issuer.keyring', 'ceph.conf', 'worker-ssh.key', 'ca.key', 'ca.pem'] -%}
+      {%- set _ = files.append('profiles/' ~ profile ~ '/' ~ generation ~ '/' ~ name) -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ files }}
+  no_log: true
+
+- name: Native material | Verify Docker UID mapping and all static paths before rendering
+  ansible.builtin.command:
+    argv: [python3, '-', '{{ native_probe.action }}', '{{ native_probe.options | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_api_tree:
+      path: '{{ palimpsest_native_secrets_host_path }}'
+      owner: 1000
+      files: '{{ native_api_files }}'
+      allow_missing: '{{ native_material_write | bool }}'
+      excluded:
+        - '{{ palimpsest_native_evidence_host_path }}'
+        - '{{ palimpsest_native_publisher_secretfile }}'
+        - '{{ palimpsest_native_evidence_cephx_secretfile }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+        - '{{ palimpsest_config_dir }}'
+    native_container_paths:
+      path: '{{ palimpsest_native_secrets_container_path }}'
+      evidence: '{{ palimpsest_native_evidence_container_path }}'
+      excluded:
+        - '{{ palimpsest_publication_manila_root }}'
+        - '{{ palimpsest_hub_path }}'
+        - /app/palimpsest.conf
+        - /etc/palimpsest
+        - /var/log/kolla
+    native_probes:
+      - action: docker
+        options: {operation: api}
+      - action: tree
+        options: '{{ native_api_tree }}'
+      - action: container-paths
+        options: '{{ native_container_paths }}'
+  loop: '{{ native_probes }}'
+  loop_control:
+    loop_var: native_probe
+    label: '{{ native_probe.action }}'
+  become: true
+  check_mode: false
+  changed_when: false
+
+- name: Native material | Create private API credential directories during offline staging
+  ansible.builtin.file:
+    path: '{{ palimpsest_native_secrets_host_path }}/{{ native_dir }}'
+    state: directory
+    owner: '1000'
+    group: '1000'
+    mode: '0700'
+    follow: false
+  loop: '{{ native_api_files | map("dirname") | unique | list }}'
+  loop_control:
+    loop_var: native_dir
+  become: true
+  when: native_material_write | bool
+
+
+- name: Native material | Verify encrypted controller spool and capture private mount identity
+  ansible.builtin.include_tasks: native_evidence.yml
+- name: Native material | Render or verify private API SQL connection
+  ansible.builtin.template:
+    src: native_connection.conf.j2
+    dest: '{{ palimpsest_native_secrets_host_path }}/sql/connection.conf'
+    owner: '1000'
+    group: '1000'
+    mode: '0600'
+    follow: false
+  register: native_connection
+  failed_when: native_connection.failed or (not (native_material_write | bool) and native_connection.changed)
+  check_mode: '{{ ansible_check_mode or not (native_material_write | bool) }}'
+  become: true
+  no_log: true
+  diff: false
+
+- name: Native material | Render or verify the SQL trust anchor and journal keys
+  ansible.builtin.copy:
+    content: '{{ palimpsest_native_db_ca if native_file == "sql/ca.pem" else palimpsest_native_journal_key[native_file | basename | splitext | first] | lower }}'
+    dest: '{{ palimpsest_native_secrets_host_path }}/{{ native_file }}'
+    owner: '1000'
+    group: '1000'
+    mode: '0600'
+    follow: false
+  loop: '{{ native_api_files | reject("match", "^(profiles/|evidence/|sql/connection[.]conf$)") | list }}'
+  loop_control:
+    loop_var: native_file
+  register: native_content
+  failed_when: native_content.failed or (not (native_material_write | bool) and native_content.changed)
+  check_mode: '{{ ansible_check_mode or not (native_material_write | bool) }}'
+  become: true
+  no_log: true
+  diff: false
+
+- name: Native material | Render or verify generation-scoped controller files
+  ansible.builtin.include_tasks: native_api_profile.yml
+  loop: '{{ palimpsest_native_credentials_generation | dict2items }}'
+  loop_control:
+    loop_var: native_profile

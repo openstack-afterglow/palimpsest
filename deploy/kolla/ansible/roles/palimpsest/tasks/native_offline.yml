@@ -1,0 +1,19 @@
+---
+- name: Native offline | Prove stopped writers before dedicated database provisioning
+  ansible.builtin.include_tasks: native_offline_guard.yml
+
+- name: Native offline | Require all ProxySQL frontends for custody configuration
+  ansible.builtin.assert:
+    that:
+      - groups.get('loadbalancer', []) | length > 0
+      - groups['loadbalancer'] | difference(ansible_play_batch) | length == 0
+    fail_msg: "Include every loadbalancer in the offline play"
+  run_once: true
+
+- name: Native offline | Establish the separate general bootstrap and native account boundaries
+  ansible.builtin.include_tasks: preconditions_db.yml
+  when: inventory_hostname == (groups['palimpsest'] | first)
+
+- name: Native offline | Render ProxySQL identities on every frontend without restarting it
+  ansible.builtin.include_tasks: native_proxysql.yml
+  when: inventory_hostname in groups['loadbalancer']

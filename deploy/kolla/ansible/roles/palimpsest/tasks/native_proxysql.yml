@@ -1,0 +1,14 @@
+---
+- name: Palimpsest ProxySQL | Render independent logins and pin native traffic to the Galera writer
+  become: true
+  ansible.builtin.template:
+    src: '{{ native_proxy_file.src }}'
+    dest: '{{ node_config_directory }}/proxysql/{{ native_proxy_file.dest }}/palimpsest.yaml'
+    mode: '0660'
+  loop:
+    - {src: native-proxysql-users.yml.j2, dest: users}
+    - {src: native-proxysql-rules.yml.j2, dest: rules}
+  loop_control:
+    loop_var: native_proxy_file
+  no_log: true
+  diff: false

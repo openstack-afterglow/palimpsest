@@ -1,0 +1,42 @@
+---
+- name: Native evidence | Verify persistent controller-scoped encrypted receipt spool
+  become: true
+  ansible.builtin.command:
+    argv: [python3, '-', storage, '{{ palimpsest_native_storage_probe | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    palimpsest_native_storage_probe:
+      path: '{{ palimpsest_native_evidence_host_path }}'
+      excluded:
+        - '{{ palimpsest_native_secrets_host_path }}'
+        - '{{ palimpsest_native_publisher_secretfile }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+        - '{{ palimpsest_config_dir }}'
+        - '{{ palimpsest_native_operator_host_path | default("") }}'
+      source: '{{ palimpsest_native_evidence_mount_source }}'
+      root: '{{ palimpsest_native_evidence_mount_root }}'
+      receipt: '{{ palimpsest_native_evidence_encryption_receipt }}'
+      sha256: '{{ palimpsest_native_evidence_encryption_sha256 }}'
+      cephx_secretfile: '{{ palimpsest_native_evidence_cephx_secretfile }}'
+      publication_pool: '{{ palimpsest_publication_manila_data_pool }}'
+      controller: '{{ inventory_hostname }}'
+      min_free_bytes: '{{ palimpsest_native_evidence_min_free_bytes | int }}'
+  register: native_evidence_probe
+  changed_when: false
+  check_mode: false
+
+- name: Native evidence | Record or verify live mount identity for the API
+  become: true
+  ansible.builtin.copy:
+    content: '{{ native_evidence_probe.stdout }}'
+    dest: '{{ palimpsest_native_secrets_host_path }}/evidence/mount.json'
+    owner: '1000'
+    group: '1000'
+    mode: '0600'
+    follow: false
+  register: native_evidence_mount
+  failed_when: native_evidence_mount.failed or (not (native_material_write | bool) and native_evidence_mount.changed)
+  check_mode: '{{ ansible_check_mode or not (native_material_write | bool) }}'
+  no_log: true
+  diff: false

@@ -1,0 +1,29 @@
+---
+- name: Native API | Refuse the retired writable operator bind
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_operator_host_path | default('') | length == 0
+    fail_msg: "Remove the legacy native operator bind before starting the candidate API"
+
+- name: Native API | Require a single pinned candidate and shared grants configuration
+  ansible.builtin.assert:
+    that:
+      - groups.get('palimpsest', []) | length == 3
+      - inventory_hostname is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
+      - not palimpsest_source_mode | bool
+      - palimpsest_api_image_ref is search('@sha256:[a-f0-9]{64}\Z')
+      - hostvars[native_controller].palimpsest_native_sql_enabled | default(palimpsest_native_sql_enabled) | bool
+      - hostvars[native_controller].palimpsest_api_image_ref | default(palimpsest_api_image_ref) == palimpsest_api_image_ref
+      - hostvars[native_controller].palimpsest_native_profiles | default(palimpsest_native_profiles) == palimpsest_native_profiles
+      - hostvars[native_controller].palimpsest_native_journal_active_key_id | default(palimpsest_native_journal_active_key_id) == palimpsest_native_journal_active_key_id
+    fail_msg: "Native enablement requires three controllers on one pinned candidate with identical nonsecret bindings"
+  loop: '{{ groups.get("palimpsest", []) }}'
+  loop_control:
+    loop_var: native_controller
+  when: palimpsest_native_sql_enabled | bool
+
+- name: Native API | Verify previously staged controller inputs without changing them
+  ansible.builtin.include_tasks: native_api_material.yml
+  vars:
+    native_material_write: false
+  when: palimpsest_native_sql_enabled | bool

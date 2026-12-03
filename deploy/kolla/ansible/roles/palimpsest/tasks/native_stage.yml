@@ -1,0 +1,15 @@
+---
+- name: Native staging | Prove stopped writers before updating controller material
+  ansible.builtin.include_tasks: native_offline_guard.yml
+
+- name: Native staging | Render controller-local read-only API inputs
+  ansible.builtin.include_tasks: native_api_material.yml
+  vars:
+    native_material_write: true
+  when: inventory_hostname in groups['palimpsest']
+
+- name: Native staging | Render root-only publisher mount material outside all binds
+  ansible.builtin.include_tasks: native_publisher_material.yml
+  when:
+    - inventory_hostname in groups['palimpsest']
+    - palimpsest_native_publisher_secretfile | length > 0

@@ -1,0 +1,7 @@
+mysql_query_rules:{{ ' []' if not palimpsest_database_shard.rules else '' }}
+{% for route in palimpsest_database_shard.rules %}
+  - username: {{ route.user | to_json }}
+    destination_hostgroup: {{ route.shard_id | int * 10 }}
+    apply: 1
+    active: 1
+{% endfor %}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Palimpsest native receipt spool
+Before=docker.service
+
+[Mount]
+What={{ palimpsest_native_evidence_mount_what }}
+Where={{ palimpsest_native_evidence_host_path }}
+Type={{ palimpsest_native_evidence_mount_type }}
+{% if palimpsest_native_evidence_mount_type == 'ceph' %}
+Options=_netdev,nosuid,nodev,noexec,secretfile={{ palimpsest_native_evidence_cephx_secretfile }}
+{% else %}
+Options=_netdev,nosuid,nodev,noexec
+{% endif %}
