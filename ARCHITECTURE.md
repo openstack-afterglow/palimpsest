@@ -3162,6 +3162,12 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-03 Hub native SQL CI review: an independent hosted Ubuntu job runs the
+registered native Hub tests against job-local MariaDB 10.11. `Pure contracts
+(Python 3.12)` fails without SQL job success. Existing protected KVM gates,
+concurrency, check names, and publication permissions stay unchanged. This
+lane does not prove Kolla deployment behavior or Galera/ProxySQL failover.
+
 2026-12-03 native Kolla custody review: replace the legacy writable operator
 bind with controller-local read-only static material and a separately verified
 encrypted CephFS/RBD receipt bind. Split general DDL from runtime SQL and

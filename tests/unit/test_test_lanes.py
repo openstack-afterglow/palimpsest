@@ -268,6 +268,44 @@ def test_hub_is_separate_environment_not_implicit_portable():
     assert command[command.index("-c") + 1] == "hub/pyproject.toml"
 
 
+def test_hub_native_sql_qualification_uses_exact_files_and_instance_nodes():
+    paths = {
+        "hub/tests/test_native_state_sql.py",
+        "hub/tests/test_native_state_admission.py",
+        "hub/tests/test_native_state_settlement.py",
+        "hub/tests/test_native_state_handoff.py",
+    }
+    instances = "hub/tests/test_instances.py"
+    tree = ast.parse((lanes.ROOT / instances).read_text(encoding="utf-8"))
+    nodes = {
+        f"{instances}::{node.name}"
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_native_")
+    }
+    assert nodes
+    assert set(lanes.selectors("hub-native-sql")) == paths | nodes
+    assert not paths.intersection(lanes.selectors("hub"))
+    assert lanes.select_changed((instances,)).suggested == ("hub", "hub-native-sql")
+    assert lanes.REQUIRED_ENV["hub-native-sql"] == {
+        "PALIMPSEST_REQUIRE_NATIVE_SQL": "1",
+        "PALIMPSEST_NATIVE_TEST_SQL_URL": None,
+    }
+    assert lanes.commands(("hub-native-sql",)) == (
+        (
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-c",
+            "hub/pyproject.toml",
+            "-p",
+            "scripts.test_lanes",
+            "--test-lane-require-executed",
+            *sorted(paths | nodes),
+        ),
+    )
+
+
 def _git(root, *argv):
     return subprocess.run(["git", *argv], cwd=root, text=True, capture_output=True, check=True).stdout.strip()
 
@@ -392,12 +430,13 @@ _AGGREGATORS = {
 # Verdict scripts execute under bash -e; test their exit status across outcomes.
 _AGGREGATOR_VERDICTS = {
     "pure": (
-        ["checks", "portable-linux"],
+        ["checks", "portable-linux", "hub-native-sql"],
         {
             "CHECKS_RESULT": "${{ needs.checks.result }}",
             "PORTABLE_RESULT": "${{ needs.portable-linux.result }}",
+            "HUB_NATIVE_SQL_RESULT": "${{ needs.hub-native-sql.result }}",
         },
-        'test "$CHECKS_RESULT" = success && test "$PORTABLE_RESULT" = success',
+        'test "$CHECKS_RESULT" = success && test "$PORTABLE_RESULT" = success && test "$HUB_NATIVE_SQL_RESULT" = success',
     ),
     "unit-macos": (
         ["portable-macos"],
@@ -438,6 +477,7 @@ _TEST_JOB_KEYS = {
     "portable-macos": {"name", "runs-on", "strategy", "steps"},
     "unit-macos": {"name", "if", "needs", "runs-on", "steps"},
     "hub": {"name", "runs-on", "defaults", "steps"},
+    "hub-native-sql": {"name", "runs-on", "services", "steps"},
     "kvm": {"name", "if", "runs-on", "environment", "concurrency", "timeout-minutes", "steps"},
     "kvm-required": {"name", "if", "needs", "runs-on", "steps"},
 }
@@ -453,6 +493,49 @@ def test_ci_test_workflow_jobs_and_token_are_pinned():
     # hub's `defaults` is pinned by value: a `defaults.run.shell` such as `true {0}` would
     # turn every hub step green without running it.
     assert jobs["hub"]["defaults"] == {"run": {"working-directory": "hub"}}
+
+
+def test_ci_hub_native_sql_uses_isolated_hosted_service_and_requires_the_registered_lane():
+    job = _test_workflow_jobs()["hub-native-sql"]
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["services"] == {
+        "mariadb": {
+            "image": "mariadb:10.11",
+            "env": {
+                "MARIADB_ROOT_HOST": "%",
+                "MARIADB_ROOT_PASSWORD": "native-sql-fixture",
+            },
+            "ports": ["3306/tcp"],
+            "options": '--health-cmd "healthcheck.sh --connect --innodb_initialized" '
+            "--health-interval 2s --health-timeout 5s --health-retries 30",
+        }
+    }
+    assert job["steps"] == [
+        {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}},
+        {"uses": "astral-sh/setup-uv@v6"},
+        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+        {
+            "name": "Qualify native SQL state and Hub routes",
+            "env": {
+                "PALIMPSEST_NATIVE_TEST_SQL_URL": (
+                    "mysql+asyncmy://root:native-sql-fixture@127.0.0.1:${{ job.services.mariadb.ports[3306] }}"
+                ),
+                "PALIMPSEST_REQUIRE_NATIVE_SQL": "1",
+            },
+            "run": "uv run --project hub --frozen --extra dev python scripts/test_lanes.py run hub-native-sql",
+        },
+    ]
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped", ""])
+def test_ci_pure_verdict_rejects_unsuccessful_hub_native_sql_result(result):
+    (step,) = _test_workflow_jobs()["pure"]["steps"]
+    completed = subprocess.run(
+        ["bash", "-ec", step["run"]],
+        env={"CHECKS_RESULT": "success", "PORTABLE_RESULT": "success", "HUB_NATIVE_SQL_RESULT": result},
+        check=False,
+    )
+    assert (completed.returncode == 0) is (result == "success")
 
 
 @pytest.mark.parametrize("job_id", sorted(_AGGREGATOR_VERDICTS))

@@ -13,6 +13,12 @@ CI changes MUST retain comparable measured critical paths, hosted-only untrusted
 - **WHEN** a fork or other untrusted PR reaches the test workflow
 - **THEN** it runs only hosted validation, with no privileged runner or publication credential exposure
 
+#### Scenario: Hub native-state SQL qualification
+- **WHEN** `Test` runs for a PR, a push, or a reusable workflow call
+- **THEN** a parallel GitHub-hosted Ubuntu job runs the registered Hub native-state SQL and instance API tests against a disposable MariaDB 10.11 service
+- **AND** the qualification uses no repository secrets, protected environment, or KVM concurrency group
+- **AND** the existing `Pure contracts (Python 3.12)` check rejects every outcome other than SQL job success; no existing required check name changes
+
 #### Scenario: CI improvement is proposed
 - **WHEN** a workflow change claims a shorter critical path
 - **THEN** before/after comparable runs are measured and actual median, p90 and sample size are recorded rather than a projection claimed as a result
@@ -84,8 +90,8 @@ fail-closed enabled-native verdicts cannot be traded for shorter wall-clock time
 2. **목표 지표를 먼저 정한다.**
    - 이 저장소는 public이고 GitHub-hosted runner 시간이 무료이므로 목표는 wall-clock이다.
    - org `openstack-afterglow`의 Free plan 동시성 한도(hosted 20 job, macOS 5 job)는 lumen·openstack-afterglow·drover·waygate·afterglow-crypto와 공유한다. macOS runner를 쓰는 저장소는 이곳뿐이다.
-   - 2026-09-24 정의 기준 hosted 시작 job15개·전체18개는 self-hosted native job을 제외한 역사적 수다. 2026-09-27 cutover는 native orchestration도 `ubuntu-24.04`로 옮겼다. PR은 native job/aggregator를 실행하지 않고, trusted `main`·`dev` push는 flag=true일 때만 native job1개를 더 요청한다. Environment 승인 대기와 repo-wide native concurrency 대기도 wall-clock에 포함한다.
-   - `main`·`dev` push는 `hub-docker.yml`의 `test`와 `development-package.yml`의 `verify`, PR은 Hub `test`를 별도로 시작한다. Workflow 정의상 trusted push는 native enabled일 때 시작 hosted job18개, disabled일 때17개(macOS4개), PR은16개(macOS4개)다. 실제 scheduling/승인 대기 실측과 구분한다.
+   - 2026-09-24 정의 기준 hosted 시작 job15개·전체18개는 self-hosted native job을 제외한 역사적 수다. 2026-09-27 cutover는 native KVM orchestration도 `ubuntu-24.04`로 옮겼다. PR은 native KVM job/aggregator를 실행하지 않고, trusted `main`·`dev` push는 flag=true일 때만 native KVM job1개를 더 요청한다. Environment 승인 대기와 repo-wide native KVM concurrency 대기도 wall-clock에 포함한다.
+   - `main`·`dev` push는 `hub-docker.yml`의 `test`와 `development-package.yml`의 `verify`, PR은 Hub `test`를 별도로 시작한다. Hosted Hub SQL qualification을 포함한 정의상 trusted push는 KVM enabled일 때 시작 hosted job19개, disabled일 때18개(macOS4개), PR은17개(macOS4개)다. 실제 scheduling/승인 대기 실측과 구분한다.
    - 겹치는 dev/main 실행은 hosted20개·macOS5개 한도를 넘을 수 있다. 단독 실행과 겹친 실행을 나누어 측정한다.
 3. **게이트 job을 테스트 job 앞에 두지 않는다.**
    - `Lint, manifests, and package`(`checks`)는 portable shard의 `needs:`로 걸지 않고 병렬로 실행한다. 그 결과는 `Pure contracts (Python 3.12)` aggregator에서만 합친다.
@@ -156,9 +162,10 @@ fail-closed enabled-native verdicts cannot be traded for shorter wall-clock time
         - workflow-level `env`가 없어야 한다.
       - aggregator 세 개의 key·정확한 `needs`와 portable 두 개의 외부 required check 이름; portable은 `always()`, native verdict는 규칙10의 trusted repository/event/ref와 `always()`를 함께 요구한다. Native 표시 이름의 문구만 고정하는 검사는 두지 않는다.
       - aggregator verdict의 dependency env와 실패 우회 금지. Native verdict는 실제 shell을 실행해 `true/success`·`false/skipped`만 통과하고 실패/cancel/빈 결과, 잘못된 flag 및 나머지 조합을 거부하는지 검사한다.
-      - `test.yml`의 모든 job(11개)의 정확한 key 집합. 어느 job에도 job-level `env`·`permissions`·`continue-on-error`가 없고, `if`는 aggregator와 `kvm`만 가진다. Native job만 보호 environment·직렬 concurrency·timeout을 추가로 가진다. `defaults`는 `hub`의 `{run: {working-directory: hub}}`만 허용한다.
+      - `test.yml`의 모든 job(12개)의 정확한 key 집합. 어느 job에도 job-level `env`·`permissions`·`continue-on-error`가 없고, `if`는 aggregator와 `kvm`만 가진다. KVM job만 보호 environment·직렬 concurrency·timeout을 가진다. `services`는 `hub-native-sql`의 MariaDB만 허용한다. `defaults`는 `hub`의 `{run: {working-directory: hub}}`만 허용한다.
       - `test.yml`의 top-level key는 `name`·`on`·`permissions`·`jobs`뿐이고, `permissions`는 정확히 `{contents: read}`이다. 그래서 workflow `env`·`defaults`·`concurrency`와 write token이 들어갈 수 없다. 규칙 10의 노출 분석은 `kvm`이 읽기 전용 token을 받는다고 전제한다.
       - `test.yml`의 모든 step에 `shell`·`continue-on-error`가 없고, step `if`는 `always()`뿐이어야 한다. `always()`는 step을 건너뛰지 않으며 upload·cleanup step이 쓴다. `kvm` proof step도 이 규칙에 들어간다.
+      - `hub-native-sql`의 hosted runner·MariaDB service·checkout 옵션·실행 step과 SQL 필수 환경 변수를 고정한다. `Pure contracts (Python 3.12)`는 이 job도 `success`여야 통과한다.
       - 테스트 job 앞에 gate job이 없는지, native 실행과 verdict의 positive repository/event/ref allowlist가 PR·fork·임의 branch·workflow_call을 실제 조건 평가에서 거부하는지
       - 모든 workflow의 runner가 hosted label 허용 목록(`ubuntu-latest`·`ubuntu-24.04`·`macos-15`)에 포함되는지. 비-hosted 예외 목록은 비어 있다. `runs-on`의 문자열·목록·mapping을 검사하고, group 지정·label 누락도 거부한다.
       - reusable workflow를 부르는 job(`uses:`)이 없는지. 새 호출 경로는 trigger와 credential 경계를 별도 검토한 뒤 계약에 반영한다.

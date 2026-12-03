@@ -52,14 +52,15 @@ jobs:
   pure:
     name: Pure contracts (Python 3.12)
     if: always()
-    needs: [checks, portable-linux]
+    needs: [checks, portable-linux, hub-native-sql]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every portable shard and package check
+      - name: Require Linux shards, package checks, and Hub SQL qualification
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           PORTABLE_RESULT: ${{ needs.portable-linux.result }}
-        run: test "$CHECKS_RESULT" = success && test "$PORTABLE_RESULT" = success
+          HUB_NATIVE_SQL_RESULT: ${{ needs.hub-native-sql.result }}
+        run: test "$CHECKS_RESULT" = success && test "$PORTABLE_RESULT" = success && test "$HUB_NATIVE_SQL_RESULT" = success
 
   oci-fs-proof:
     name: OCI filesystem proof (privileged Linux)
@@ -190,6 +191,36 @@ jobs:
       - run: uv build
       - run: python -m zipfile -t dist/*.whl
       - run: tar -tzf dist/*.tar.gz
+
+  hub-native-sql:
+    name: Hub native state (MariaDB 10.11)
+    runs-on: ubuntu-24.04
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_HOST: "%"
+          MARIADB_ROOT_PASSWORD: native-sql-fixture
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Qualify native SQL state and Hub routes
+        env:
+          PALIMPSEST_NATIVE_TEST_SQL_URL: mysql+asyncmy://root:native-sql-fixture@127.0.0.1:${{ job.services.mariadb.ports[3306] }}
+          PALIMPSEST_REQUIRE_NATIVE_SQL: "1"
+        run: uv run --project hub --frozen --extra dev python scripts/test_lanes.py run hub-native-sql
 
   kvm:
     name: Native KVM stage-1 proof

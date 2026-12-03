@@ -1,5 +1,24 @@
 # Fast feedback without dropping coverage
 
+## Hub native-state MariaDB qualification
+
+The `hub-native-sql` lane runs native schema, admission, settlement, handoff, and
+targeted instance API tests against MariaDB 10.11. From the repository root,
+export `PALIMPSEST_NATIVE_TEST_SQL_URL` for a disposable local MariaDB instance.
+Use the `mysql+asyncmy` driver, host `127.0.0.1`, and no database name. The fixture
+creates and removes its own databases, accounts, and role; never point it at a
+shared or live SQL server.
+
+```sh
+PALIMPSEST_REQUIRE_NATIVE_SQL=1 uv run --project hub --frozen --extra dev \
+  python scripts/test_lanes.py run hub-native-sql
+```
+
+GitHub Actions starts an isolated MariaDB service on a hosted Ubuntu runner. The
+existing `Pure contracts (Python 3.12)` check requires this job to succeed. The
+regular Hub test run does not require MariaDB. This lane does not qualify Kolla,
+Galera or ProxySQL failover, KVM, or live provider execution.
+
 ## Native Kolla custody contracts (NI-01)
 
 The existing Kolla role test file exercises synthetic Ansible rendering,
