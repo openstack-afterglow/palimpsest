@@ -68,7 +68,9 @@ The Hub SHALL commit an exact one-shot effect intent before possible provider mu
 - **WHEN** a provider returns an exact assigned ID and SQL cannot record the response
 - **THEN** a bounded secret-free, private fsynced local receipt may supply evidence only through audited reconciliation and exact provider readback
 - **AND** the receipt never grants authority or clears HOLD by itself.
-- **AND** the dedicated persistent controller-local bind is writable only by the API among Hub services, is disjoint from credentials and publication, and is verified encrypted at rest or explicitly accepted by the owner as bounded receipt-only exposure.
+- **AND** the bind is controller-specific, writable only by the API among Hub services, and disjoint from credentials and publication.
+- **AND** its storage uses verified encrypted CephFS or Ceph RBD, and the executor checks the pinned mount identity before dispatch.
+- **AND** a HOLD release records the individually authenticated operator, exact evidence references and before/after state in an immutable receipt; release evidence and local response receipts stay in custody for at least 90 days.
 
 #### Scenario: Writer fails over during gating or replay
 - **WHEN** ProxySQL changes the single Galera writer

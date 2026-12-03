@@ -4,13 +4,14 @@ import fcntl
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from palimpsest_local.cloud_env import SCHEMA, CloudEnv, CloudEnvError
 from palimpsest_local.nova_native_cloud import _digest as legacy_digest
@@ -46,7 +47,8 @@ from palimpsest_hub.services.native_state_evidence import (
     digest,
 )
 from palimpsest_hub.services.native_state_grants import SQL_GRANT_SCHEMA, grant_command, install_grant_routine
-from palimpsest_hub.services.native_state_import import locked_legacy
+from palimpsest_hub.services.native_state_hold import OPERATOR_ROLE, install_hold_release, release_no_call_hold
+from palimpsest_hub.services.native_state_import import import_sql_history, locked_legacy, sql_history_inventory
 
 
 def test_journal_envelope_binds_epoch_identity_and_typed_field():
@@ -178,7 +180,7 @@ async def test_sqlite_native_schema_is_refused_before_any_ddl():
     try:
         async with engine.connect() as conn:
             with pytest.raises(NativeStateError, match="MariaDB"):
-                await bootstrap_schema(conn)
+                await bootstrap_schema(conn, general_database="ordinary")
             assert await conn.scalar(text("SELECT COUNT(*) FROM sqlite_master")) == 0
     finally:
         await engine.dispose()
@@ -232,6 +234,8 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
         "palimpsest_native_admin",
         "palimpsest_native_inner_definer",
         "palimpsest_native_inspector",
+        "palimpsest_native_op_alice",
+        "palimpsest_native_op_bob",
         "palimpsest_native_probe_definer",
         "ordinary_hub",
     )
@@ -249,25 +253,41 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
         async with root.connect() as ddl:
             await ddl.execute(text(f"CREATE DATABASE {general}"))
             await ddl.execute(text(f"CREATE DATABASE {native}"))
+            await ddl.execute(
+                text(f"CREATE TABLE {general}.palimpsest_hub_published_images (id CHAR(36) PRIMARY KEY) ENGINE=InnoDB")
+            )
             for name in accounts:
                 lock = " ACCOUNT LOCK" if name.endswith("definer") else ""
                 await ddl.execute(text(f"CREATE USER '{name}'@'%' IDENTIFIED BY 'synthetic-test'{lock}"))
-            for table, field in (
-                ("palimpsest_native_instances", "id"),
-                ("palimpsest_native_resume_requests", "project_id"),
-            ):
-                await ddl.execute(
-                    text(f"CREATE TABLE {general}.{table} ({field} CHAR(36), journal_json JSON) ENGINE=InnoDB")
+            await ddl.execute(
+                text(
+                    f"CREATE TABLE {general}.palimpsest_native_instances (id CHAR(36) PRIMARY KEY, "
+                    "project_id CHAR(32), created_by CHAR(32), request_id CHAR(36), request_digest CHAR(71), "
+                    "profile VARCHAR(64), profile_digest CHAR(71), image_id CHAR(36), manifest_digest CHAR(71), "
+                    "run_id VARCHAR(71), status VARCHAR(16), server_id CHAR(36), error_code VARCHAR(64), "
+                    "created_at DATETIME(6), updated_at DATETIME(6), journal_json JSON, spec_json JSON) ENGINE=InnoDB"
                 )
+            )
+            await ddl.execute(
+                text(
+                    f"CREATE TABLE {general}.palimpsest_native_resume_requests (project_id CHAR(32), "
+                    "request_id CHAR(36), instance_id CHAR(36), request_digest CHAR(71), approval_digest CHAR(71), "
+                    "created_at DATETIME(6), PRIMARY KEY (project_id,request_id)) ENGINE=InnoDB"
+                )
+            )
             await ddl.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {general}.* TO 'ordinary_hub'@'%'"))
             await ddl.execute(text(f"USE {native}"))
-            identity = await bootstrap_schema(ddl)
+            identity = await bootstrap_schema(ddl, general_database=general)
             await install_copy_probe(ddl, general)
             await grant_schema_projection(ddl)
             await install_grant_routine(ddl)
             await install_transition_routine(ddl)
+            await install_hold_release(ddl)
+            for name in ("palimpsest_native_op_alice", "palimpsest_native_op_bob"):
+                await ddl.execute(text(f"GRANT {OPERATOR_ROLE} TO '{name}'@'%'"))
+                await ddl.execute(text(f"SET DEFAULT ROLE {OPERATOR_ROLE} FOR '{name}'@'%'"))
             with pytest.raises(NativeStateError, match="already exists"):
-                await bootstrap_schema(ddl)
+                await bootstrap_schema(ddl, general_database=general)
             assert await ddl.scalar(text("SELECT installation_id FROM palimpsest_native_state_schema")) == identity
         api = engine(native, "palimpsest_native_api")
         inspector = engine(general, "palimpsest_native_inspector")
@@ -292,15 +312,53 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
             await _require_no_native_state(conn, inspector_url)
             with pytest.raises(DBAPIError):
                 await conn.execute(text(f"SELECT singleton FROM {native}.palimpsest_native_state_schema"))
+        historical, old_create, old_resume, old_image = map(str, (uuid4(), uuid4(), uuid4(), uuid4()))
+        old_grant_digest = digest({"original": "grant"})
         async with root.connect() as ddl:
             await ddl.execute(
-                text(f"INSERT INTO {general}.palimpsest_native_instances VALUES ('historical', '{{\"keep\": 1}}')")
+                text(f"INSERT INTO {general}.palimpsest_hub_published_images (id) VALUES (:id)"), {"id": old_image}
+            )
+            await ddl.execute(
+                text(
+                    f"INSERT INTO {general}.palimpsest_native_instances VALUES "
+                    "(:id, :project, :user, :request, :digest, 'old', :digest, :image, :digest, 'native-legacy', "
+                    "'deleted', NULL, NULL, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), '{\"keep\": 1}', :spec)"
+                ),
+                {
+                    "id": historical,
+                    "project": "a" * 32,
+                    "user": "b" * 32,
+                    "request": old_create,
+                    "digest": old_grant_digest,
+                    "image": old_image,
+                    "spec": json.dumps({"request": {"name": "historical", "keep": False}}),
+                },
+            )
+            await ddl.execute(
+                text(
+                    f"INSERT INTO {general}.palimpsest_native_resume_requests "
+                    "VALUES (:project,:request,:id,:digest,:digest,UTC_TIMESTAMP(6))"
+                ),
+                {"project": "a" * 32, "request": old_resume, "id": historical, "digest": old_grant_digest},
             )
             await ddl.commit()
         async with ordinary.connect() as conn:
             with pytest.raises(MigrationError, match="not proven empty"):
                 await _require_no_native_state(conn, inspector_url)
             assert await conn.scalar(text("SELECT journal_json FROM palimpsest_native_instances")) == '{"keep": 1}'
+        async with ddl_engine.connect() as conn:
+            history = await sql_history_inventory(conn, general)
+            assert (history["instance_count"], history["resume_count"], history["nonterminal_count"]) == (1, 1, 0)
+            receipt = str(uuid4())
+            bound = {"import_id": receipt, "expected_digest": history["history_sha256"]}
+            assert await import_sql_history(conn, general, **bound) == history
+            assert await import_sql_history(conn, general, **bound) == history
+            with pytest.raises(NativeStateError, match="another receipt"):
+                await import_sql_history(conn, general, **(bound | {"import_id": str(uuid4())}))
+        async with ordinary.connect() as conn:
+            assert await conn.scalar(text("SELECT journal_json FROM palimpsest_native_instances")) == '{"keep": 1}'
+            with pytest.raises(DBAPIError):
+                await conn.execute(text("DELETE FROM palimpsest_hub_published_images WHERE id=:id"), {"id": old_image})
 
         environment_id = str(uuid4())
         async with ddl_engine.begin() as ddl:
@@ -405,6 +463,10 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
         }
         async with ddl_engine.begin() as ddl:
             await ddl.execute(
+                text(f"INSERT INTO {general}.palimpsest_hub_published_images (id) VALUES (:id)"),
+                {"id": synthetic["image"]},
+            )
+            await ddl.execute(
                 text(
                     "INSERT INTO palimpsest_native_instances "
                     "(id, environment_id, preparation_generation, grant_id, run_id, project_id, created_by, "
@@ -446,6 +508,24 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
             )
         async with api.connect() as conn:
             assert await active_installation(conn) == identity
+
+        @asynccontextmanager
+        async def api_connection(_path, *, account):
+            assert account == "palimpsest_native_api"
+            async with api.connect() as connection:
+                yield connection
+
+        monkeypatch.setattr(native_state_reads, "connection_scope", api_connection)
+        settings = SimpleNamespace(palimpsest_hub_native_sql_enabled=True)
+        actor = {"project_id": "a" * 32, "user_id": "b" * 32}
+        assert (await native_state_reads.get(settings, actor, historical))["status"] == "deleted"
+        for request_id in (old_create, old_resume):
+            with pytest.raises(HTTPException) as error:
+                await native_state_reads.replay_create(settings, actor, {"request_id": request_id})
+            assert error.value.status_code == 409
+        with pytest.raises(HTTPException) as error:
+            await native_state_reads.replay_resume(settings, actor, historical, {"request_id": old_resume})
+        assert error.value.status_code == 409
         fence = ExecutorFence(environment_id, operation_id, 3, owner, "controller-a", "b" * 32, "a" * 32)
         with pytest.raises(NativeStateError, match="acknowledgement"):
             await transition(api, replace(fence, fence=2), "claim")
@@ -502,6 +582,97 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
                 )
                 == "held"
             )
+
+        alice = engine(native, "palimpsest_native_op_alice")
+        bob = engine(native, "palimpsest_native_op_bob")
+        for account in (api, operator, alice, bob):
+            with pytest.raises(NativeStateError, match="acknowledgement"):
+                await release_no_call_hold(
+                    account, environment_id, operation_id, 3, str(uuid4()), act_digest, act_digest
+                )
+        for offset, (account, login) in enumerate(((alice, "alice"), (bob, "bob")), 4):
+            new_id, new_op, new_request, release_id = map(str, (uuid4(), uuid4(), uuid4(), uuid4()))
+            env = str(uuid4())
+            pending = synthetic | {
+                "id": new_id,
+                "op": new_op,
+                "request": new_request,
+                "run": f"native-{uuid4().hex}",
+                "environment": env,
+                "original": environment_id,
+                "marker": uuid4().hex,
+                "worker": str(uuid4()),
+                "share": str(uuid4()),
+                "fence": offset,
+            }
+            async with ddl_engine.begin() as ddl:
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_environments (environment_id,marker,deployment_id,project_id,"
+                        "user_id,worker_id,share_id,export_path,preparation_generation,grant_id,operation_id,fence,state) "
+                        "SELECT :environment,:marker,deployment_id,project_id,user_id,:worker,:share,export_path,"
+                        "preparation_generation,:grant,:op,:fence,'held' FROM palimpsest_native_environments "
+                        "WHERE environment_id=:original"
+                    ),
+                    pending,
+                )
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_preparations (environment_id,generation,credential_generation,"
+                        "preparation_digest,evidence_json,created_us) "
+                        "SELECT :environment,generation,credential_generation,preparation_digest,evidence_json,created_us "
+                        "FROM palimpsest_native_preparations WHERE environment_id=:original"
+                    ),
+                    pending,
+                )
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_grants (environment_id,grant_id,digest,approval_json,expires_us,"
+                        "cleanup_expires_us) SELECT :environment,grant_id,digest,approval_json,expires_us,"
+                        "cleanup_expires_us FROM palimpsest_native_grants WHERE environment_id=:original AND grant_id=:grant"
+                    ),
+                    pending,
+                )
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_grant_usage (environment_id,grant_id,state,usage_json) "
+                        "VALUES (:environment,:grant,'eligible','{}')"
+                    ),
+                    pending,
+                )
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_instances "
+                        "(id, environment_id, preparation_generation, grant_id, run_id, project_id, created_by, "
+                        "request_id, request_digest, profile, profile_digest, image_id, manifest_digest, display_name, "
+                        "status, created_at, updated_at) VALUES (:id, :environment, 'generation-a', :grant, :run, :project, "
+                        ":user, :request, :digest, 'native', :digest, :image, :digest, 'synthetic', 'held', "
+                        "UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+                    ),
+                    pending,
+                )
+                await ddl.execute(
+                    text(
+                        "INSERT INTO palimpsest_native_operations "
+                        "(id, environment_id, fence, instance_id, owner_nonce, project_id, user_id, controller_id, "
+                        "grant_id, action, intent_digest, phase, deadline_us) "
+                        "VALUES (:op, :environment, :fence, :id, :owner, :project, :user, 'controller-a', :grant, "
+                        "'create', :digest, 'held', 1)"
+                    ),
+                    pending,
+                )
+            result = await release_no_call_hold(account, env, new_op, offset, release_id, act_digest, act_digest)
+            replay = await release_no_call_hold(account, env, new_op, offset, release_id, act_digest, act_digest)
+            assert replay == result
+            async with ddl_engine.connect() as verify:
+                receipt = (
+                    await verify.execute(
+                        text("SELECT actor, evidence_json FROM palimpsest_native_admin_receipts WHERE receipt_id=:id"),
+                        {"id": release_id},
+                    )
+                ).one()
+                assert receipt.actor == f"palimpsest_native_op_{login}"
+                assert json.loads(receipt.evidence_json)["minimum_retention_days"] == 90
 
         calls = 0
 

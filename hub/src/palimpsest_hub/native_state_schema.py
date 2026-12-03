@@ -240,7 +240,33 @@ async def inspect_schema(connection: AsyncConnection) -> dict[str, str]:
     }
 
 
-async def bootstrap_schema(connection: AsyncConnection, *, installation_id: str | None = None) -> str:
+async def _publication_reference(connection: AsyncConnection, general_database: str) -> tuple[str, str, str]:
+    if not _DB_NAME.fullmatch(general_database) or general_database == NATIVE_DATABASE:
+        raise NativeStateError("native schema requires the exact distinct ordinary Hub database")
+    target = f"`{general_database}`.palimpsest_hub_published_images"
+    column = (
+        await connection.execute(
+            text(
+                "SELECT COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=:schema AND TABLE_NAME='palimpsest_hub_published_images' AND COLUMN_NAME='id'"
+            ),
+            {"schema": general_database},
+        )
+    ).one_or_none()
+    primary = (await connection.execute(text(f"SHOW INDEX FROM {target} WHERE Key_name='PRIMARY'"))).mappings().all()
+    if (
+        column is None
+        or column[0] != "char(36)"
+        or any(not _DB_NAME.fullmatch(value or "") for value in column[1:])
+        or [part["Column_name"] for part in primary] != ["id"]
+    ):
+        raise NativeStateError("ordinary Hub publication key is incompatible with the native schema")
+    return target, column[1], column[2]
+
+
+async def bootstrap_schema(
+    connection: AsyncConnection, *, general_database: str, installation_id: str | None = None
+) -> str:
     """Install the empty ledger on a drained cluster. Never re-seed an existing ledger."""
     await require_mariadb(connection)
     expected = {_PREFIX + name for name in _TABLES}
@@ -252,7 +278,16 @@ async def bootstrap_schema(connection: AsyncConnection, *, installation_id: str 
     identity = installation_id or str(uuid4())
     if str(UUID(identity)) != identity:
         raise NativeStateError("native installation ID must be a canonical UUID")
+    target, charset, collation = await _publication_reference(connection, general_database)
     for name, definition in _TABLES.items():
+        if name == "instances":
+            definition = definition.replace(
+                "image_id CHAR(36) NOT NULL", f"image_id CHAR(36) CHARACTER SET {charset} COLLATE {collation} NOT NULL"
+            )
+            definition += (
+                f", CONSTRAINT fk_native_publication FOREIGN KEY (image_id) REFERENCES {target} (id) "
+                "ON DELETE RESTRICT ON UPDATE RESTRICT"
+            )
         await connection.execute(text(_ddl(name, definition)))
     if set(await inspect_schema(connection)) != expected:
         raise NativeStateError("native schema bootstrap is incomplete; offline reconciliation required")

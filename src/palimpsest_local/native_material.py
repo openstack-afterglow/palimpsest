@@ -261,6 +261,18 @@ def add_parser(admin_commands) -> None:
     history.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
     history.add_argument("--import-id", help="immutable import receipt UUID; omit for read-only SQL inventory")
     history.add_argument("--history-sha256", help="reviewed SQL history digest required when reserving identities")
+    release = commands.add_parser(
+        "release-no-call-hold", help="release a reviewed predispatch HOLD without touching provider resources"
+    )
+    release.add_argument("environment_id", help="exact native environment UUID")
+    release.add_argument("operation_id", help="exact held create operation UUID")
+    release.add_argument("--fence", type=int, required=True, help="exact durable fence generation")
+    release.add_argument("--receipt-id", required=True, help="immutable release receipt UUID; require exact replay")
+    release.add_argument("--process-evidence", required=True, help="SHA-256 reference to executor termination evidence")
+    release.add_argument("--review-evidence", required=True, help="SHA-256 reference to the retained operator review")
+    release.add_argument(
+        "--connection-file", type=Path, required=True, help="private individually authenticated operator settings"
+    )
     grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
     grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
     for action, help_text in (

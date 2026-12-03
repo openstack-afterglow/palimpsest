@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **205 command paths**, **578 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **206 command paths**, **585 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1413,10 +1413,10 @@ Subcommands: `native`, `image-quota`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native [-h] {material,inventory,schema,import,grant} ...
+usage: palimpsest admin native [-h] {material,inventory,schema,import,release-no-call-hold,grant} ...
 ```
 
-Subcommands: `material`, `inventory`, `schema`, `import`, `grant`.
+Subcommands: `material`, `inventory`, `schema`, `import`, `release-no-call-hold`, `grant`.
 
 ### `palimpsest admin native material`
 
@@ -1501,6 +1501,26 @@ usage: palimpsest admin native import [-h] --connection-file CONNECTION_FILE --o
 | `--probe-file` | Path | required | private current all-controller drain receipt |
 | `--import-id` | string | `None` | immutable import receipt UUID; omit for read-only SQL inventory |
 | `--history-sha256` | string | `None` | reviewed SQL history digest required when reserving identities |
+
+### `palimpsest admin native release-no-call-hold`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native release-no-call-hold [-h] --fence FENCE --receipt-id RECEIPT_ID --process-evidence PROCESS_EVIDENCE --review-evidence REVIEW_EVIDENCE --connection-file CONNECTION_FILE environment_id operation_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native environment UUID |
+| `operation_id` | string | required | exact held create operation UUID |
+| `--fence` | int | required | exact durable fence generation |
+| `--receipt-id` | string | required | immutable release receipt UUID; require exact replay |
+| `--process-evidence` | string | required | SHA-256 reference to executor termination evidence |
+| `--review-evidence` | string | required | SHA-256 reference to the retained operator review |
+| `--connection-file` | Path | required | private individually authenticated operator settings |
 
 ### `palimpsest admin native grant`
 

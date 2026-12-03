@@ -17,12 +17,14 @@ from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_pr
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
     NATIVE_API,
+    NATIVE_DATABASE,
     NativeStateError,
     connection_scope,
     native_engine,
 )
 from palimpsest_hub.services.native_state_effects import install_transition_routine
 from palimpsest_hub.services.native_state_grants import grant_command, install_grant_routine
+from palimpsest_hub.services.native_state_hold import OPERATOR_USER, install_hold_release, release_no_call_hold
 from palimpsest_hub.services.native_state_import import _pairs, import_sql_history, locked_legacy, sql_history_inventory
 
 
@@ -95,11 +97,12 @@ async def run(args) -> dict:
             _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
             async with connection_scope(args.connection_file, account=None) as ddl:
                 await _check_connected_writers(ddl, args.ordinary_user)
-                identity = await bootstrap_schema(ddl)
+                identity = await bootstrap_schema(ddl, general_database=args.ordinary_database)
                 await grant_schema_projection(ddl)
                 await install_copy_probe(ddl, args.ordinary_database)
                 await install_grant_routine(ddl)
                 await install_transition_routine(ddl)
+                await install_hold_release(ddl)
             return {"installation_id": identity, "custody_mode": "offline"}
         if args.native_admin_operation == "import":
             if bool(args.import_id) != bool(args.history_sha256):
@@ -112,6 +115,23 @@ async def run(args) -> dict:
                 return await import_sql_history(
                     conn, args.ordinary_database, import_id=args.import_id, expected_digest=args.history_sha256
                 )
+        if args.native_admin_operation == "release-no-call-hold":
+            engine = native_engine(args.connection_file, account=None)
+            try:
+                if engine.url.database != NATIVE_DATABASE or OPERATOR_USER.fullmatch(engine.url.username or "") is None:
+                    raise NativeStateError("HOLD release requires a named native operator login")
+                receipt = await release_no_call_hold(
+                    engine,
+                    args.environment_id,
+                    args.operation_id,
+                    args.fence,
+                    args.receipt_id,
+                    args.process_evidence,
+                    args.review_evidence,
+                )
+            finally:
+                await engine.dispose()
+            return {"receipt_digest": receipt}
         approval = None
         if args.native_grant_operation == "register":
             approval = json.loads(private_bytes(args.grant_file, maximum=32768), object_pairs_hook=_pairs)
