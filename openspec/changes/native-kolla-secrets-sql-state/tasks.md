@@ -3,6 +3,7 @@
 - [ ] 1.1 Resolve recorded rollout and custody questions; confirm the additive model, exact identities and safe/encrypted field allowlists against the pinned source inventory.
 - [ ] 1.2 Add additive native schema, least-privilege accounts and activation marker through explicit offline commands excluded from automatic Kolla bootstrap. Preserve legacy journal bytes. Validate fresh, legacy-empty, interrupted, mismatched and populated schemas and guarded downgrade.
 - [ ] 1.3 Add read-only migration inventory/recovery digests, audited offline import/reconciliation and flock-protected handoff tombstone. Retire legacy grant/key copies. Preserve holds, history and grant floors; test interrupted handoff, current and legacy CLI refusal, rollback and paired restore.
+- [ ] 1.4 Update `migrate.py` with a dedicated read-only migration-inspector account and source/destination positive-emptiness guard before any writes. Test empty, legacy-populated, imported, active, HOLD/spend-only, denied visibility and unchanged destination on refusal. Verify the explicit native admin path rejects SQLite.
 
 ## 2. Hub and operator boundaries
 
@@ -10,6 +11,8 @@
 - [ ] 2.2 Gate each mutation on an acknowledged one-shot intent, original authority and a durable environment fence. Keep the global admission lock, Galera gating writes and causal reads; implement exact replay, no expiry takeover, monotonic debits and audited HOLD/reconciliation with a non-authoritative local receipt spool.
 - [ ] 2.3 Reuse authenticated encryption with independent key IDs and epoch cutoffs; keep per-run private keys ephemeral. Preserve strict pins, exact ownership and cleanup, certificate validity/renewal, secret-free logs/API/env and drained rotation.
 - [ ] 2.4 Add operator-only material generation, grant registration/selection/suspension/revocation and the designated prepare/enroll flow. Prove standalone preparation works without Hub changes but refuses a handed-off environment.
+- [ ] 2.5 Use a fixed definer path with one native principal, session and transaction for admission plus the existing general-schema blob references and migration/composition audit. Inject rollback/unknown commit and race publication cleanup. Test ordinary upgrades with no native bootstrap: native list/get and mutators return 503; general readiness remains independent.
+- [ ] 2.6 Separate offline CA signing from preparer deployment; prove the preparer has only the worker leaf/key and public CA chain, never API secrets. Test SQL-specific grant and recovery version rejection by the standalone CLI.
 
 ## 3. Kolla and qualification
 
@@ -17,3 +20,5 @@
 - [ ] 3.2 Use disposable MariaDB with three independent processes plus separate ProxySQL/Galera failover coverage. Test privilege boundaries, grant events and collisions, last-unit/replay/DELETE behavior, canonical digest parity, stale executors, SQL-loss evidence spool, known rollback versus unknown commit and settlement faults. Test synthetic Kolla render/offline guards and leak/expiry/rotation rejection.
 - [ ] 3.3 Update installation/architecture/testing instructions in the implementation change. Document candidate/legacy writer exclusion, roll-forward/disable and exact cleanup, storage and worker prerequisites; add the accepted checklist item without altering existing items.
 - [ ] 3.4 Obtain separate approval for implementation release and production/provider actions. Use canonical Kolla to qualify the three-controller topology, exact namespace share and trusted-service boundary, dedicated worker SG, external API behavior, HOLD and cleanup, preserving pre-cutover reads. Record actual evidence before claiming any GATE.
+- [ ] 3.5 Update `preconditions_db.yml` for explicit offline native DB/account provisioning and preconfigured DB checks; map native API/admin/migration-inspector users in ProxySQL to the causal writer with nonshared credentials. Assert effective permissions for general, worker, API, definer, admin and migrator accounts, including denial of cross-schema writes outside the definer path.
+- [ ] 3.6 Render the dedicated API-only local RW evidence bind separately from RO secrets and publication. Test unsafe mode/owner/overlap and missing encryption evidence without owner override; prove a receipt survives API container recreation and stays off other services and controllers.
