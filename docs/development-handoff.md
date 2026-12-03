@@ -24,6 +24,33 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-03 Native Hub SQL custody candidate — NI-01 remains unchecked
+
+- Worktree `feat/native-kolla-state`: `5663d28da1` adds fenced MariaDB
+  lifecycle admission, dispatch, settlement, and offline handoff;
+  `29d7ebe9e2` adds the mandatory hosted MariaDB test verdict; `c917a2b2e0`
+  pins schema, publication, worker and signing-CA bindings. `26164b9b7d`
+  adds linked cleanup-only grants, canonical `sql-recovery-v1` checks,
+  drained journal-key rotation, exact spool verification, and one-use held
+  cleanup permits. The keys remain in private Kolla custody; SQL stores
+  exact ciphertext eligibility and audited cutoffs.
+- Verified with disposable loopback `mariadb:10.11` and one pytest process
+  per full Hub file: `test_instances.py` 334 passed and five Linux-only
+  subprocess skips on macOS; `test_layer_compositions.py` 41 passed;
+  `test_preflight.py` 23 passed; `test_native_state_{sql,admission,handoff,
+  settlement,grants,keys,cleanup}.py` passed 8, 8, 2, 7, 3, 2, and 21 tests.
+  Final aggregate: 449 passed, five platform skips, no failures. The
+  `hub-native-sql` lane passed 71 tests locally. Scoped Ruff lint and format,
+  243 standalone Nova native tests, 130 CI contract tests, and
+  `scripts/test_lanes.py list --check` passed.
+- Before the coordinator's architecture stamp, both working and staged
+  architecture checks reported a stale snapshot. Hosted Actions, an
+  independent Sol review, the real three-controller writer transition,
+  encrypted Ceph receipt mounts, namespace isolation and provider lifecycle
+  remain unverified. ProxySQL/Galera fault cases were synthetic. No live
+  provider actions, push, activation or deployment occurred. Keep native
+  disabled pending separate release and qualification approvals.
+
 ## 2026-12-02 Release 0.3.34 candidate
 
 - [PR #144](https://github.com/openstack-afterglow/palimpsest/pull/144) targets
