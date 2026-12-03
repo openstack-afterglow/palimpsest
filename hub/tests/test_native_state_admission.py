@@ -330,3 +330,44 @@ async def test_response_receipt_survives_failed_sql_checkpoint(
             "armed",
             None,
         )
+
+
+async def test_delete_uses_one_linked_cleanup_grant_after_original_expires(native_mutation_hub):
+    n = native_mutation_hub
+    response = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert response.status_code == 202, response.text
+    identity = response.json()["id"]
+    path = f"{NATIVE_PATH}/{identity}"
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_grants SET expires_us=1, cleanup_expires_us=2"))
+        for grant in ("cleanup-a", "cleanup-b"):
+            await conn.execute(
+                text(
+                    "INSERT INTO palimpsest_native_grants (environment_id,grant_id,digest,approval_json,expires_us,cleanup_expires_us) "
+                    "VALUES (:env,:grant,:digest,JSON_OBJECT('preparation_generation','prep','actions',JSON_ARRAY('cleanup'),"
+                    "'cleanup_of_grant_id','fixture'),1,(UNIX_TIMESTAMP()+120)*1000000)"
+                ),
+                {"env": n.environment, "grant": grant, "digest": digest(grant)},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO palimpsest_native_grant_usage (environment_id,grant_id,state,usage_json) "
+                    "VALUES (:env,:grant,'eligible','{}')"
+                ),
+                {"env": n.environment, "grant": grant},
+            )
+    assert (await n.h.client.delete(path)).status_code == 409
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text("UPDATE palimpsest_native_grant_usage SET state='suspended' WHERE grant_id='cleanup-b'")
+        )
+    deleted = await n.h.client.delete(path)
+    assert deleted.status_code == 202, deleted.text
+    assert (await n.h.client.get(path)).json()["status"] == "deleted"
+    async with n.admin.connect() as conn:
+        operation_grant = await conn.scalar(
+            text("SELECT grant_id FROM palimpsest_native_operations WHERE action='delete'")
+        )
+        assert operation_grant == "cleanup-a"
+        assert await conn.scalar(text("SELECT grant_id FROM palimpsest_native_instances")) == "fixture"
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_grant_debits")) == 1

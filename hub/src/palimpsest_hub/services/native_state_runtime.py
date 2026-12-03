@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+import shlex
 import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
@@ -49,6 +50,7 @@ from palimpsest_hub.services.native_instances import (
     _verify_published_storage,
 )
 from palimpsest_hub.services.native_state_admission import admit
+from palimpsest_hub.services.native_state_cleanup import claim_cleanup, cleanup_permit
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
     NATIVE_SECRETS,
@@ -62,13 +64,14 @@ from palimpsest_hub.services.native_state_evidence import (
     EffectReceipt,
     JournalBinding,
     JournalCipher,
-    JournalKey,
     MountBinding,
     NativeEvidenceError,
     ReceiptSpool,
     digest,
 )
 from palimpsest_hub.services.native_state_journal import save_run
+from palimpsest_hub.services.native_state_keys import journal_cipher
+from palimpsest_hub.services.native_state_recovery import legacy_absence
 from palimpsest_hub.services.worker_leases import run_blocking
 
 _EVIDENCE_ROOT = Path("/var/lib/palimpsest/native-evidence")
@@ -150,6 +153,18 @@ WHERE e.environment_id=:environment AND e.project_id=:project AND e.user_id=:act
   AND BINARY e.export_path=BINARY :export AND e.preparation_generation=:generation
   AND p.credential_generation=:credential_generation
 """)
+_CLEANUP_AUTHORITY = text("""
+SELECT g.grant_id, g.grant_id=:grant_id AS original
+FROM palimpsest_native_grants g JOIN palimpsest_native_grant_usage u
+  ON u.environment_id=g.environment_id AND u.grant_id=g.grant_id
+WHERE g.environment_id=:environment
+  AND g.cleanup_expires_us>CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS UNSIGNED)
+  AND ((g.grant_id=:grant_id AND u.state<>'historical') OR
+       (u.state='eligible'
+        AND JSON_EQUALS(JSON_EXTRACT(g.approval_json,'$.actions'),JSON_ARRAY('cleanup'))
+        AND JSON_VALUE(g.approval_json,'$.cleanup_of_grant_id')=:grant_id))
+ORDER BY original DESC, g.grant_id LIMIT 2
+""")
 _PUBLICATION = text("""
 SELECT SHA2(manifest_json,256) AS publication_sha, SHA2(storage_binding_json,256) AS storage_sha,
        SHA2(m.seal,256) AS migration_sha, SHA2(c.seal,256) AS composition_sha,
@@ -170,14 +185,27 @@ def _json(value, *, optional=False):
     return result
 
 
-def _cipher(settings, epoch: int) -> JournalCipher:
-    name = settings.palimpsest_hub_native_journal_active_key_id
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
-        raise NativeEvidenceError("native journal active key unavailable")
-    raw = private_bytes(NATIVE_SECRETS / "journal" / f"{name}.key", maximum=128).strip()
-    if not re.fullmatch(rb"[0-9a-f]{64}", raw):
-        raise NativeEvidenceError("invalid native journal active key")
-    return JournalCipher(name, {name: JournalKey(bytes.fromhex(raw.decode()), epoch)})
+async def _cipher(settings, plan) -> JournalCipher:
+    row = plan["snapshot"]
+    bindings = (
+        ()
+        if row is None
+        else tuple(
+            (_binding(plan, purpose), envelope)
+            for purpose, envelope in (("command", row.protected_command), ("correlation_nonce", row.protected_nonce))
+            if envelope is not None
+        )
+    )
+    async with plan["engine"].connect() as connection:
+        return await journal_cipher(
+            connection,
+            active_key_id=settings.palimpsest_hub_native_journal_active_key_id,
+            installation=plan["installation"],
+            epoch=plan["epoch"],
+            instance_id=None if row is None else row.id,
+            bindings=bindings,
+            secrets_root=NATIVE_SECRETS,
+        )
 
 
 def _binding(plan, purpose):
@@ -208,7 +236,7 @@ async def _replay(connection, actor, action, identity, request):
     if action == "delete":
         if row.status == "deleted":
             return await reads.project_for_actor(row, actor), row
-        if row.status not in {"retained", "error"}:
+        if row.status not in {"retained", "error", "held"}:
             raise reads._conflict()
     else:
         project = reads._scope(actor)["project"]
@@ -277,8 +305,21 @@ async def _plan(connection, settings, actor, action, identity, request):
         request_data=request,
         settings=settings,
     )
+    if action == "delete" and row.status == "held":
+        permit = await cleanup_permit(connection, plan["environment"], row.id)
+        if permit is None:
+            raise reads._conflict()
+        plan["cleanup_permit"] = permit
+        plan["grant_id"] = permit["grant_id"]
+    elif action == "delete":
+        choices = (await connection.execute(_CLEANUP_AUTHORITY, plan)).all()
+        if not choices or (not choices[0].original and len(choices) != 1):
+            raise reads._conflict()
+        plan["grant_id"] = choices[0].grant_id
     snapshot = (await connection.execute(_SNAPSHOT, plan)).one_or_none()
     if snapshot is None:
+        raise reads._conflict()
+    if "cleanup_permit" in plan and snapshot.grant_digest != plan["cleanup_permit"]["grant_digest"]:
         raise reads._conflict()
     journal = {} if row is None else _json(row.sql_journal_json)
     plan.update(
@@ -295,6 +336,34 @@ async def _plan(connection, settings, actor, action, identity, request):
         phase=request["phase"] if row is None else journal["phase"],
         timeout=request["timeout"] if row is None else journal["timeout"],
     )
+    if action == "create" and "recovery" in plan["approval"]:
+        prior = plan["approval"]["recovery"]["runs"]
+        rows = (
+            (
+                await connection.execute(
+                    text(
+                        "SELECT r.run_id,r.kind,r.provider_id,r.evidence_json FROM palimpsest_native_resources r "
+                        "WHERE r.environment_id=:environment AND r.state='absent' "
+                        "AND JSON_CONTAINS_PATH(:runs,'one',CONCAT('$.\"',r.run_id,'\"')) "
+                        "ORDER BY r.run_id,r.kind,r.incarnation LIMIT 4097"
+                    ),
+                    plan | {"runs": json.dumps(prior, separators=(",", ":"))},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        if len(rows) > 4096:
+            raise NativeStateError("native recovery resource evidence exceeds the review bound")
+        plan["recovery_absence"] = [
+            {
+                "run_id": value["run_id"],
+                "kind": value["kind"],
+                "provider_id": value["provider_id"],
+                "evidence": _json(value["evidence_json"]),
+            }
+            for value in rows
+        ] + [value for value in await legacy_absence(connection, plan["environment"]) if value["run_id"] in prior]
     if action == "create" and plan["phase"] == "gpu":
         plan["cpu_gate"] = (
             await connection.scalar(
@@ -369,7 +438,7 @@ async def _prepare(actor, plan):
     from palimpsest_hub.services.published_images import resolve_image
 
     action, settings, profile = plan["action"], plan["settings"], plan["profile_data"]
-    cipher = _cipher(settings, plan["epoch"])
+    cipher = await _cipher(settings, plan)
     if action == "create":
         command = plan["request_data"]["command"]
         plan["command"] = cipher.encrypt(_binding(plan, "command"), command)
@@ -472,8 +541,29 @@ async def mutate(settings, actor, action, background, *, identity=None, request=
             result, plan = await _plan(connection, settings, actor, action, identity, request)
         if result is not None:
             return result
+        plan["engine"] = engine
         prepared = await _prepare(actor, plan)
-        admission = await admit(engine, plan)
+        permit = plan.get("cleanup_permit")
+        if permit is None:
+            admission = await admit(engine, plan)
+        else:
+            admission = await claim_cleanup(
+                engine,
+                environment=plan["environment"],
+                instance=plan["instance"],
+                permit=permit["permit"],
+                old_operation=permit["operation"],
+                old_fence=permit["fence"],
+                operation=plan["operation"],
+                owner=plan["owner"],
+                controller=plan["controller"],
+                actor=plan["actor"],
+                project=plan["project"],
+                installation=plan["installation"],
+                journal_digest="sha256:" + plan["journal_digest"],
+                profile_digest=plan["profile_digest"],
+                grant_digest=plan["grant_digest"],
+            )
         if admission.verdict not in {"accepted", "replay"}:
             raise reads._conflict()
         if admission.verdict == "accepted":
@@ -604,6 +694,7 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
             },
         }
         row = plan["snapshot"]
+        self.native_original_grant_id = None if row is None else row.grant_id
         self.journal_digest = None if row is None else "sha256:" + plan["journal_digest"]
         if row is not None and "run" in plan["journal"]:
             run = dict(plan["journal"]["run"])
@@ -708,9 +799,21 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
         try:
             spool.preflight()
             self._invoke(
-                transition(self.engine, self.fence, "arm", sequence=sequence, action=action, binding=binding, key=key)
+                transition(
+                    self.engine,
+                    self.fence,
+                    "arm",
+                    sequence=sequence,
+                    action=action,
+                    binding=binding,
+                    key=key,
+                    resource=facts.get("resource_id")
+                    if action in {"nova-delete", "volume-delete", "port-delete", "image-delete"}
+                    else None,
+                )
             )
             spool.preflight()
+            self.native_authorize_image()
             result = call()
             resource = getattr(result, "id", None) or facts.get("resource_id")
             if resource is not None:
@@ -818,6 +921,78 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
         del self.state["resources"][kind][role]
 
 
+def _verify_recovery_absence(cloud, plan):
+    recovery = plan["approval"].get("recovery")
+    if recovery is None:
+        return
+    env = cloud.env
+    address = cloud._worker()
+    getters = {
+        "native_servers": env.conn.compute.get_server,
+        "native_ports": env.conn.network.get_port,
+        "native_images": env.conn.image.get_image,
+        "native_volumes": env.conn.block_storage.get_volume,
+    }
+    for row in plan["recovery_absence"]:
+        evidence, kind, identity = row["evidence"], row["kind"], row["provider_id"]
+        if evidence.get("id") != identity:
+            raise CloudEnvError("native recovery resource evidence differs from the exact recorded identity")
+        if kind in getters:
+            if identity is None or env._get(getters[kind], str(UUID(identity))) is not None:
+                raise CloudEnvError("native recovery resource absence is not confirmed")
+        elif kind == "access_rules":
+            if evidence.get("provider") == "ceph-namespace-v1":
+                env.native_ceph_absent(evidence)
+            else:
+                share = env._confirmed("shares", "layers")
+                if evidence.get("share_id") != share["id"]:
+                    raise CloudEnvError("native recovery historical share binding differs")
+                env._owned(env.conn.shared_file_system.get_share(share["id"]))
+                if any(
+                    rule.id == identity or rule.access_to == evidence["access_to"]
+                    for rule in env.conn.shared_file_system.access_rules(share["id"])
+                ):
+                    raise CloudEnvError("native recovery Manila consumer still exists")
+        elif kind == "native_ssh_keys":
+            if evidence.get("worker_id") != plan["native_snapshot"].worker_id or not isinstance(
+                evidence.get("line"), str
+            ):
+                raise CloudEnvError("native recovery SSH absence has no exact worker/key binding")
+            script = (
+                "import os,stat,sys; p='/home/ubuntu/.ssh/authorized_keys'; "
+                "f=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
+                "s=os.fstat(f); assert stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and s.st_nlink==1; "
+                "d=os.read(f,1048577); assert len(d)<=1048576 and s.st_size==len(d); "
+                "assert sys.stdin.buffer.read(8193) not in d.splitlines()"
+            )
+            cloud._ssh(address, "python3 -I -c " + shlex.quote(script), input=evidence["line"].encode())
+        else:
+            raise CloudEnvError("native recovery cannot prove absence for an unrecognized resource")
+    for role in recovery["runs"]:
+        if not re.fullmatch(r"native-[0-9a-f]{32}", role):
+            raise CloudEnvError("native recovery run identity is malformed")
+        script = (
+            "import json,os,stat,sys; scratch,enrollment,run=sys.argv[1:]; "
+            "assert not os.path.lexists(scratch); "
+            "sys.exit(0) if not os.path.lexists(enrollment) else None; "
+            "f=os.open(enrollment,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
+            "s=os.fstat(f); assert stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and s.st_size<=1048576; "
+            "v=json.loads(os.read(f,1048577)); assert v['run_id']==run and v['revoked'] is True"
+        )
+        cloud._ssh(
+            address,
+            "sudo python3 -I -c "
+            + shlex.join(
+                [
+                    script,
+                    cloud.remote + "/" + role,
+                    cloud.remote + "/enrollments/" + role + ".json",
+                    role,
+                ]
+            ),
+        )
+
+
 def _verify_provider(plan, prepared, conn, actor, loop):
     with tempfile.TemporaryDirectory(prefix="plm-native-preflight-", dir=_SCRATCH) as path:
 
@@ -834,6 +1009,7 @@ def _verify_provider(plan, prepared, conn, actor, loop):
             cloud._verify_worker_tls(
                 address, max(int(time.time()) + 48 * 3600, plan["approval"]["cleanup_expires_unix"])
             )
+            _verify_recovery_absence(cloud, plan)
         cloud._worker_port()
         if plan["action"] == "resume":
             cloud.verify_retained_resume(
@@ -885,6 +1061,7 @@ def _execute(engine, fence, prepared, actor, conn, loop):
                 )
             else:
                 env.verify_signer()
+                _verify_recovery_absence(cloud, plan)
                 result = cloud.run(
                     grant_path=grant_path,
                     image=image,

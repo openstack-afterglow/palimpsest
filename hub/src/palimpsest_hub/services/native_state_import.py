@@ -34,6 +34,7 @@ from palimpsest_hub.services.native_state_connection import (
     require_mariadb,
 )
 from palimpsest_hub.services.native_state_evidence import canonical_json, digest
+from palimpsest_hub.services.native_state_recovery import legacy_recovery_projection
 
 _MAX_LEGACY_STATE = 32 * 1024 * 1024
 _HOLD_FILES = ("hub-sql-hold.json", "hub-settlement-pending.json")
@@ -671,6 +672,9 @@ def _preparation(snapshot: LegacySnapshot, state: dict, enrollment: dict) -> tup
         "dns": [_ipv4(value) for value in dns],
         "verified_binding_digest": enrollment["verified_binding_digest"],
         "drain_evidence_digest": enrollment["drain_evidence_digest"],
+        "service_started": prepared["service_started"],
+        "service_start_intent": prepared["service_start_intent"],
+        "service_terminal_status": prepared["status"],
         "bundle_path": config["bundle_path"],
         "runtime_script_path": config["runtime_script_path"],
         **{
@@ -1227,6 +1231,10 @@ async def import_enrollment(
                 }
             ),
             "legacy_recovery_digest": legacy_digest(recovery),
+            "legacy_preparation_sha256": recovery["preparation_sha256"],
+            "legacy_history_sha256": recovery["history_sha256"],
+            "legacy_failed_runs": recovery["runs"],
+            "sql_recovery": legacy_recovery_projection(state | {"native": state["native"] | {"runs": dict(runs)}}),
             "legacy_grant_floors_digest": digest(floors),
         }
         if reserved is None:

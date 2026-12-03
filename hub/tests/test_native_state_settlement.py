@@ -254,7 +254,7 @@ async def test_operator_records_exact_evidence_then_releases_only_after_absence(
     test = await _seed(native_mariadb)
     fence = test.fence
     provider = _uuid()
-    key, binding, readback, spool = (digest(name) for name in ("key", "binding", "readback", "spool receipt"))
+    key, binding, readback = (digest(name) for name in ("key", "binding", "readback"))
     effect = {
         "sequence": 1,
         "one_shot_key": key,
@@ -262,7 +262,7 @@ async def test_operator_records_exact_evidence_then_releases_only_after_absence(
         "state": "confirmed",
         "provider_id": provider,
         "outcome_evidence": readback,
-        "spool_receipt": spool,
+        "spool_receipt": None,
     }
     resource = {
         "kind": "port",
@@ -329,7 +329,7 @@ async def test_operator_records_exact_evidence_then_releases_only_after_absence(
         assert actor == "palimpsest_native_op_alice"
         audit = json.loads(evidence)
         assert audit["process_termination"] == process and audit["review_evidence"] == review
-        assert audit["effects"][0]["spool_receipt"] == spool
+        assert audit["effects"][0]["spool_receipt"] is None
         assert audit["effects"][0]["before"] == "armed" and audit["effects"][0]["after"] == "confirmed"
         assert audit["after"]["environment"] == "held" and audit["minimum_retention_days"] == 90
         terminal = json.loads(await conn.scalar(text("SELECT settlement_json FROM palimpsest_native_operations")))

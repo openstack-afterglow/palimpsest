@@ -291,6 +291,41 @@ def add_parser(admin_commands) -> None:
         "--qualification-sha256", required=True, help="reviewed sha256: digest of exact qualification bytes"
     )
     activate.add_argument("--receipt-id", required=True, help="immutable SQL activation receipt UUID")
+    rotate = commands.add_parser("rotate-journal-key", help="initialize or rotate the native journal key under drain")
+    rotate.add_argument("--connection-file", type=Path, required=True, help="private native admin account settings")
+    rotate.add_argument(
+        "--inspector-connection-file", type=Path, required=True, help="private drained-session inspector settings"
+    )
+    rotate.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    rotate.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    rotate.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    rotate.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    rotate.add_argument("--installation-id", required=True, help="exact native installation UUID")
+    rotate.add_argument("--expected-epoch", type=int, required=True, help="exact current native SQL key epoch")
+    rotate.add_argument("--key-id", required=True, help="reviewed Kolla journal key ID; never key material")
+    rotate.add_argument("--receipt-id", required=True, help="immutable key rotation receipt UUID")
+    recover = commands.add_parser("recovery-digests", help="read the current SQL recovery proof for an approval")
+    recover.add_argument("environment_id", help="exact native SQL environment UUID")
+    recover.add_argument("--connection-file", type=Path, required=True, help="private native admin account settings")
+    cleanup = commands.add_parser(
+        "authorize-held-cleanup", help="authorize one original-caller cleanup of exact held resources"
+    )
+    cleanup.add_argument("environment_id", help="exact native environment UUID")
+    cleanup.add_argument("operation_id", help="exact original held operation UUID")
+    cleanup.add_argument("--fence", type=int, required=True, help="exact original fence generation")
+    cleanup.add_argument("--review-receipt", required=True, help="exact prior HOLD reconciliation receipt")
+    cleanup.add_argument("--receipt-id", required=True, help="immutable cleanup authorization receipt UUID")
+    cleanup.add_argument("--grant-id", required=True, help="exact original or linked cleanup grant ID")
+    cleanup.add_argument("--grant-digest", required=True, help="exact immutable cleanup grant digest")
+    cleanup.add_argument("--enrollment-review-evidence", help="reviewed exact enrollment custody evidence digest")
+    cleanup.add_argument("--carrier-review-evidence", help="reviewed exact carrier process and staging evidence digest")
+    cleanup.add_argument(
+        "--plan-file", type=Path, required=True, help="private reviewed HOLD plan with complete resource evidence"
+    )
+    cleanup.add_argument("--plan-sha256", required=True, help="sha256: digest of exact reviewed plan bytes")
+    cleanup.add_argument(
+        "--connection-file", type=Path, required=True, help="private individually authenticated operator settings"
+    )
     for action, help_text in (
         ("release-no-call-hold", "release a reviewed predispatch HOLD without touching provider resources"),
         ("reconcile-hold", "record reviewed native outcome evidence or release a proven terminal HOLD"),
@@ -312,6 +347,12 @@ def add_parser(admin_commands) -> None:
         if action == "reconcile-hold":
             release.add_argument("--plan-file", type=Path, required=True, help="private reviewed reconciliation JSON")
             release.add_argument("--plan-sha256", required=True, help="sha256: digest of the exact reviewed plan bytes")
+            release.add_argument(
+                "--spool-directory", type=Path, help="exact mounted receipt directory from the originating controller"
+            )
+            release.add_argument(
+                "--spool-mount-file", type=Path, help="private reviewed mount binding for the originating spool"
+            )
     grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
     grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
     for action, help_text in (

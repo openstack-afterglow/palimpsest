@@ -138,6 +138,9 @@ Lock order: `build-api:native-admission` **first** for create/resume/delete, the
 - Only a newly acknowledged create/resume/delete admission schedules background work. Replay reads SQL and never schedules work. Provider calls, response-spool writes and settlement stages live outside transaction retry callbacks.
 - Journal command and correlation nonce individually. Rebuild retained provider checks from the scoped publication, fixed preparation pins and allowlisted SQL evidence; never persist transient signing material, Ceph credentials, raw output or the full carrier plan.
 - Record handoff reservation and completion separately. An interrupted or acknowledgement-unknown phase never activates an environment. Activation binds reviewed profile digests; only a named operator can reconcile a HOLD, with partial evidence leaving the fence intact.
+- Use `sql-recovery-v1` over ordered absence events and exact settled failed runs. Verify the current proof under the admission fence and repeat read-only provider absence checks before dispatch. Recovery grants inherit the monotonic spend floor; linked cleanup-only grants cannot become default or allocate.
+- Initialize the journal key ledger before enrollment and activation. Later rotation requires a named operator and a drained installation. SQL inventories the exact ciphertext digest, original binding and field-version cutoff; Kolla retains only the eligible material for current operation and the restore window.
+- A named operator can authorize one reviewed cleanup after proving the old executor terminal and accounting for every effect. Only the original caller's fresh DELETE consumes that permit. The cleanup fence checks action, binding digest and provider ID against immutable receipt scope and does not resume a failed launch.
 
 ## Remaining rollout questions
 

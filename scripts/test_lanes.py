@@ -174,6 +174,9 @@ SPECIAL_FILES = {
     "hub-native-sql": (
         "hub/tests/test_native_state_sql.py",
         "hub/tests/test_native_state_admission.py",
+        "hub/tests/test_native_state_cleanup.py",
+        "hub/tests/test_native_state_grants.py",
+        "hub/tests/test_native_state_keys.py",
         "hub/tests/test_native_state_settlement.py",
         "hub/tests/test_native_state_handoff.py",
     ),

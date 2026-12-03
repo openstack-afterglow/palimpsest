@@ -930,14 +930,15 @@ class NativeCloud:
                 "allow_retained",
                 "allow_path_scoped_ceph",
             }
-            optional = {"source_project_id"}
+            optional = {"source_project_id", "cleanup_of_grant_id", "recovery"}
             if (
                 _uuid(grant.get("environment")) != environment
                 or not isinstance(grant.get("user_id"), str)
                 or not re.fullmatch(r"[a-f0-9]{32}", grant["user_id"])
                 or not isinstance(grant.get("preparation_generation"), str)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", grant["preparation_generation"])
-                or grant.get("actions") not in (["run", "cleanup"], ["cleanup", "run"])
+                or grant.get("actions") not in (["run", "cleanup"], ["cleanup", "run"], ["cleanup"])
+                or (grant.get("actions") == ["cleanup"]) != ("cleanup_of_grant_id" in grant)
                 or not isinstance(grant.get("grant_id"), str)
                 or not isinstance(grant.get("limits"), dict)
                 or any(type(value) is not int or not 0 <= value <= 1000000 for value in grant["limits"].values())
@@ -981,7 +982,12 @@ class NativeCloud:
         ):
             raise CloudEnvError("native grant scope, expiry or limits are invalid")
         if "cleanup_of_grant_id" in grant and (
-            grant["actions"] != ["cleanup"] or grant["cleanup_of_grant_id"] not in self.state["grants"]
+            grant["actions"] != ["cleanup"]
+            or (
+                grant["cleanup_of_grant_id"] != getattr(self.env, "native_original_grant_id", None)
+                if self._sql
+                else grant["cleanup_of_grant_id"] not in self.state["grants"]
+            )
         ):
             raise CloudEnvError("recovery approval must be cleanup-only and target a recorded original grant")
         reserve = grant.get("cleanup_reserve_seconds", 0)
@@ -992,7 +998,13 @@ class NativeCloud:
         recovery = grant.get("recovery")
         if "recovery" in grant and (
             not isinstance(recovery, dict)
-            or set(recovery) != {"preparation_sha256", "history_sha256", "runs"}
+            or set(recovery)
+            != (
+                {"preparation_sha256", "history_sha256", "runs", "version"}
+                if self._sql
+                else {"preparation_sha256", "history_sha256", "runs"}
+            )
+            or (self._sql and recovery.get("version") != "sql-recovery-v1")
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(recovery["preparation_sha256"]))
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(recovery["history_sha256"]))
             or not isinstance(recovery["runs"], dict)
@@ -2473,9 +2485,10 @@ class NativeCloud:
             raise CloudEnvError("prepared CUDA probe differs from the reviewed grant")
         if image is not None and prep.get("source_digest") != grant["source_digest"]:
             raise CloudEnvError("prepared native profile is bound to another published manifest")
-        self._prior_runs(grant, check_absence=bool(grant.get("recovery")))
-        if grant.get("recovery") and prep.get("recovery") != grant["recovery"]:
-            raise CloudEnvError("prepared service is not bound to this exact recovery approval")
+        if not self._sql:
+            self._prior_runs(grant, check_absence=bool(grant.get("recovery")))
+            if grant.get("recovery") and prep.get("recovery") != grant["recovery"]:
+                raise CloudEnvError("prepared service is not bound to this exact recovery approval")
         if phase == "gpu":
             if self._sql:
                 cpu_gate = getattr(self.env, "native_cpu_gate", None)

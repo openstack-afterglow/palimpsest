@@ -3,7 +3,7 @@
 ## Hub native-state MariaDB qualification
 
 The `hub-native-sql` lane runs native schema, admission, settlement, handoff, and
-targeted instance API tests against MariaDB 10.11. From the repository root,
+targeted instance API tests against the `mariadb:10.11` service (production controllers run 10.11.20). From the repository root,
 export `PALIMPSEST_NATIVE_TEST_SQL_URL` for a disposable local MariaDB instance.
 Use the `mysql+asyncmy` driver, host `127.0.0.1`, and no database name. The fixture
 creates and removes its own databases, accounts, and role; never point it at a

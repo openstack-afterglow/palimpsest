@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection, install_copy_probe
 from palimpsest_hub.services.native_state_activation import activate_enrollment
 from palimpsest_hub.services.native_state_admission import install_admission_routines
+from palimpsest_hub.services.native_state_cleanup import authorize_cleanup, install_cleanup_routines
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
     NATIVE_API,
@@ -25,6 +26,7 @@ from palimpsest_hub.services.native_state_connection import (
     native_engine,
 )
 from palimpsest_hub.services.native_state_effects import TerminalOutcome, install_transition_routine
+from palimpsest_hub.services.native_state_evidence import MountBinding, NativeEvidenceError, ReceiptSpool
 from palimpsest_hub.services.native_state_grants import grant_command, install_grant_routine
 from palimpsest_hub.services.native_state_hold import (
     OPERATOR_USER,
@@ -40,6 +42,8 @@ from palimpsest_hub.services.native_state_import import (
     sql_history_inventory,
 )
 from palimpsest_hub.services.native_state_journal import install_journal_routine
+from palimpsest_hub.services.native_state_keys import install_key_routine, rotate_journal_key
+from palimpsest_hub.services.native_state_recovery import recovery_digests
 
 
 def _hold_plan(path: Path, expected_digest: str) -> tuple[TerminalOutcome | None, list[dict], list[dict]]:
@@ -139,6 +143,8 @@ async def run(args) -> dict:
                 await install_transition_routine(ddl)
                 await install_hold_release(ddl)
                 await install_journal_routine(ddl)
+                await install_key_routine(ddl)
+                await install_cleanup_routines(ddl)
                 await install_admission_routines(ddl, args.ordinary_database)
             return {"installation_id": identity, "custody_mode": "offline"}
         if args.native_admin_operation == "import":
@@ -177,11 +183,59 @@ async def run(args) -> dict:
                     receipt_id=args.receipt_id,
                     controllers=controllers,
                 )
-        if args.native_admin_operation in {"release-no-call-hold", "reconcile-hold"}:
+        if args.native_admin_operation == "rotate-journal-key":
+            _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+            async with connection_scope(args.inspector_connection_file, account=None) as conn:
+                await _check_connected_writers(conn, args.ordinary_user)
+            engine = native_engine(args.connection_file, account=None)
+            try:
+                if engine.url.database != NATIVE_DATABASE or OPERATOR_USER.fullmatch(engine.url.username or "") is None:
+                    raise NativeStateError("journal rotation requires a named native operator login")
+                receipt = await rotate_journal_key(
+                    engine,
+                    installation=args.installation_id,
+                    expected_epoch=args.expected_epoch,
+                    key_id=args.key_id,
+                    receipt_id=args.receipt_id,
+                )
+                return {"receipt_digest": receipt}
+            finally:
+                await engine.dispose()
+        if args.native_admin_operation == "recovery-digests":
+            engine = native_engine(args.connection_file, account=NATIVE_ADMIN)
+            try:
+                return await recovery_digests(engine, args.environment_id)
+            finally:
+                await engine.dispose()
+        if args.native_admin_operation in {"release-no-call-hold", "reconcile-hold", "authorize-held-cleanup"}:
             engine = native_engine(args.connection_file, account=None)
             try:
                 if engine.url.database != NATIVE_DATABASE or OPERATOR_USER.fullmatch(engine.url.username or "") is None:
                     raise NativeStateError("HOLD release requires a named native operator login")
+                if args.native_admin_operation == "authorize-held-cleanup":
+                    outcome, _, resources = _hold_plan(args.plan_file, args.plan_sha256)
+                    if outcome is not None:
+                        raise NativeStateError("cleanup authorization plan cannot carry a terminal outcome")
+                    receipt = await authorize_cleanup(
+                        engine,
+                        args.environment_id,
+                        args.operation_id,
+                        args.fence,
+                        args.review_receipt,
+                        args.receipt_id,
+                        args.grant_id,
+                        args.grant_digest,
+                        resources,
+                        worker_effects={
+                            action: value
+                            for action, value in (
+                                ("enrollment-revoke", args.enrollment_review_evidence),
+                                ("carrier-remove", args.carrier_review_evidence),
+                            )
+                            if value is not None
+                        },
+                    )
+                    return {"receipt_digest": receipt}
                 identity = (
                     engine,
                     args.environment_id,
@@ -195,7 +249,14 @@ async def run(args) -> dict:
                     receipt = await release_no_call_hold(*identity)
                 else:
                     outcome, effects, resources = _hold_plan(args.plan_file, args.plan_sha256)
-                    receipt = await reconcile_hold(*identity, effects, outcome, resources=resources)
+                    if bool(args.spool_directory) != bool(args.spool_mount_file):
+                        raise NativeStateError("specify both the reviewed spool directory and mount binding")
+                    spool = (
+                        ReceiptSpool(args.spool_directory, MountBinding.load(args.spool_mount_file))
+                        if args.spool_directory is not None
+                        else None
+                    )
+                    receipt = await reconcile_hold(*identity, effects, outcome, resources=resources, spool=spool)
             finally:
                 await engine.dispose()
             return {"receipt_digest": receipt}
@@ -212,7 +273,7 @@ async def run(args) -> dict:
         finally:
             await engine.dispose()
         return {"receipt_digest": receipt}
-    except (CloudEnvError, NativeStateError, OSError, SQLAlchemyError, ValueError, RecursionError):
+    except (CloudEnvError, NativeEvidenceError, NativeStateError, OSError, SQLAlchemyError, ValueError, RecursionError):
         raise CloudEnvError(
             "native offline operation refused or unconfirmed; leave native disabled and reconcile evidence"
         ) from None

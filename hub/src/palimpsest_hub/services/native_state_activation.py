@@ -273,6 +273,13 @@ async def activate_enrollment(
         if active is not None:
             return result
         await _check_history(connection, general_database, installation, paths)
+        key_id = await connection.scalar(
+            text(
+                "SELECT k.key_id FROM palimpsest_native_journal_keys k JOIN palimpsest_native_state_schema s "
+                "ON k.epoch=s.journal_epoch WHERE s.singleton=1 AND k.cutoff IS NULL"
+            )
+        )
+        _require(key_id is not None, "native activation requires an installed SQL journal key epoch")
         for table, predicate in (("operations", "1=1"), ("effects", "1=1"), ("instances", "NOT historical")):
             present = await connection.scalar(
                 text(f"SELECT 1 FROM palimpsest_native_{table} WHERE {predicate} LIMIT 1")

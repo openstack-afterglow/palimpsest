@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from palimpsest_hub.services.native_state_cleanup_scope import CLEANUP_SCOPE
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
     NATIVE_DATABASE,
@@ -55,7 +56,10 @@ LOCK_TERMINAL_INSTANCE = """
     SELECT run_id,status,server_id,CONCAT('sha256:',SHA2(sql_journal_json,256))
         INTO v_run,v_before,v_server,v_journal FROM palimpsest_native_instances
         WHERE id=v_instance AND environment_id=p_environment AND project_id=p_project
-            AND created_by=p_actor AND grant_id=v_grant AND NOT historical FOR UPDATE;
+            AND created_by=p_actor AND NOT historical
+            AND (grant_id=v_grant OR (v_kind IN ('delete','cleanup') AND grant_id=(
+                SELECT JSON_VALUE(approval_json,'$.cleanup_of_grant_id') FROM palimpsest_native_grants
+                WHERE environment_id=p_environment AND grant_id=v_grant))) FOR UPDATE;
 """
 
 VALIDATE_TERMINAL = f"""
@@ -226,19 +230,24 @@ step: BEGIN
         END IF;
         IF p_action IN ('nova-delete','volume-delete','port-delete','image-delete','ceph-remove','ssh-remove',
                        'enrollment-revoke','carrier-remove') THEN
-            IF v_now>=v_cleanup THEN
+            IF v_now>=v_cleanup OR (v_grant_state<>'eligible' AND EXISTS (
+                SELECT 1 FROM palimpsest_native_grants WHERE environment_id=p_environment AND grant_id=v_grant
+                  AND JSON_VALUE(approval_json,'$.cleanup_of_grant_id') IS NOT NULL)) THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native cleanup approval expired';
             END IF;
         ELSEIF v_kind IN ('delete','cleanup') OR v_grant_state<>'eligible' OR v_now>=v_expiry THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native allocation or resume approval is no longer eligible';
+        END IF;
+        IF v_kind='cleanup' AND NOT COALESCE(({CLEANUP_SCOPE}),FALSE) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native held cleanup effect is outside its exact permit';
         END IF;
         SELECT COALESCE(MAX(effect_seq),0), COUNT(IF(state IN ('armed','uncertain'),1,NULL)) INTO v_armed, v_unresolved
             FROM palimpsest_native_effects WHERE operation_id=p_operation;
         IF p_seq<>v_armed+1 OR v_unresolved<>0 THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native predecessor effect is unresolved or out of sequence';
         END IF;
-        INSERT INTO palimpsest_native_effects (operation_id,effect_seq,one_shot_key,binding_digest,action,state,created_us)
-            VALUES (p_operation,p_seq,p_key,p_binding,p_action,'armed',v_now);
+        INSERT INTO palimpsest_native_effects (operation_id,effect_seq,one_shot_key,binding_digest,action,state,provider_id,created_us)
+            VALUES (p_operation,p_seq,p_key,p_binding,p_action,'armed',IF(v_kind='cleanup',p_resource,NULL),v_now);
     ELSEIF p_transition='checkpoint' AND v_phase='executing' THEN
         IF p_receipt IS NULL OR p_receipt NOT REGEXP BINARY '^sha256:[0-9a-f]{{64}}$'
             OR (p_resource IS NOT NULL AND p_resource NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$')
@@ -247,7 +256,7 @@ step: BEGIN
         END IF;
         UPDATE palimpsest_native_effects SET state=p_terminal, provider_id=p_resource, receipt_digest=p_receipt
             WHERE operation_id=p_operation AND effect_seq=p_seq AND one_shot_key=p_key AND binding_digest=p_binding
-                AND state='armed';
+                AND state='armed' AND (v_kind<>'cleanup' OR provider_id <=> p_resource);
         IF ROW_COUNT()<>1 THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='stale or duplicate native effect checkpoint';
         END IF;
@@ -291,10 +300,10 @@ async def install_transition_routine(ddl: AsyncConnection) -> None:
     definer = f"'{NATIVE_INNER_DEFINER}'@'%'"
     permissions = {
         "state_schema": "SELECT (singleton, installation_id, schema_version, writer_protocol, custody_mode, activation_receipt, revision), UPDATE (revision)",
-        "admin_receipts": "SELECT (installation_id, action, receipt_digest)",
+        "admin_receipts": "SELECT (installation_id, environment_id, action, receipt_digest, evidence_json)",
         "environments": "SELECT (environment_id, operation_id, fence, user_id, project_id, state, revision), UPDATE (state, revision)",
         "operations": "SELECT (id, instance_id, phase, action, grant_id, deadline_us, settlement_digest, environment_id, fence, owner_nonce, user_id, project_id, controller_id), UPDATE (phase, settlement_digest)",
-        "grants": "SELECT (environment_id, grant_id, expires_us, cleanup_expires_us)",
+        "grants": "SELECT (environment_id, grant_id, approval_json, expires_us, cleanup_expires_us)",
         "grant_usage": "SELECT (environment_id, grant_id, state, revision), UPDATE (revision)",
         "effects": "SELECT (operation_id, effect_seq, one_shot_key, binding_digest, state), INSERT, UPDATE (state, provider_id, receipt_digest)",
         "instances": "SELECT (id), UPDATE (status, error_code, updated_at)",

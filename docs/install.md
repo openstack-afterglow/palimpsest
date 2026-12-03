@@ -2160,6 +2160,15 @@ rotation. Preserve prior key eligibility for exact cleanup and restore;
 do not replace mounted files under a running API or clear a HOLD to rotate.
 Archive obsolete material only after proving no current or retained binding.
 
+Use `palimpsest admin native rotate-journal-key` under the same all-controller
+maintenance barrier. Initialize epoch 1 before handoff; specify the exact
+installation, expected epoch, reviewed Kolla key ID and immutable receipt UUID.
+Supply a named operator login and a separate read-only session-inspector input.
+An active, retained, settling, or unresolved held run blocks rotation. The
+receipt inventories old ciphertext bindings and cutoffs; it does not contain
+key bytes. Keep eligible retired keys through the paired restore window. Stage
+the committed new active key ID on every controller before starting the API.
+
 ### Controller-scoped persistent receipt spool
 
 The API alone receives `/var/lib/palimpsest/native-evidence:rw` from
@@ -2211,6 +2220,24 @@ cannot retry an effect or release HOLD. An accountable operator can reconcile
 and release HOLD only with exact terminal provider/actor evidence and an
 audited SQL receipt. Retain the evidence for at least 90 days; preserve unresolved
 evidence longer. No automated purge on deploy or restart.
+
+Run `palimpsest admin native recovery-digests` to obtain the exact
+`sql-recovery-v1` proof for a new immutable approval. Do not copy standalone
+recovery hashes into a SQL grant. A linked cleanup-only grant targets the
+original grant ID and cannot authorize allocation or be selected as default.
+If multiple linked grants are live and the original cleanup window elapsed,
+ordinary DELETE refuses the ambiguous choice.
+
+When a run remains held, first run `palimpsest admin native reconcile-hold`
+under a named operator login. Supply the original operation and fence, exact
+executor termination and provider readback evidence, and receipt bytes from the
+verified originating controller mount when the plan cites its spool. Partial
+reconciliation leaves HOLD unchanged. For exact resources confirmed present,
+use `palimpsest admin native authorize-held-cleanup` with the reconciliation
+receipt and exact original or linked cleanup grant. Include reviewed worker
+enrollment/carrier evidence when those actions are needed. This command makes
+no provider calls. The original caller's fresh DELETE can then take a new
+one-shot cleanup fence; no cleanup starts automatically or replays allocation.
 
 Before enabling this path, qualify: actual scope directory/file layouts,
 cross-scope path **and raw RADOS** read denial, provider-side write denial,

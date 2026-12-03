@@ -17,6 +17,7 @@ from palimpsest_hub.services.native_state_connection import (
     NativeStateError,
     require_mariadb,
 )
+from palimpsest_hub.services.native_state_keys import KEY_TABLES
 
 _PREFIX = "palimpsest_native_"
 _TABLES = {
@@ -129,6 +130,7 @@ _TABLES = {
         FOREIGN KEY (installation_id) REFERENCES palimpsest_native_state_schema (installation_id),
         FOREIGN KEY (environment_id) REFERENCES palimpsest_native_environments (environment_id)
     """,
+    **KEY_TABLES,
 }
 _DB_NAME = re.compile(r"[A-Za-z0-9_]{1,64}", re.ASCII)
 _PROBE_DEFINER = "palimpsest_native_probe_definer"
@@ -145,6 +147,8 @@ _PRESENCE_KEYS = {
     "operations": "id",
     "effects": "operation_id",
     "admin_receipts": "receipt_id",
+    "journal_keys": "epoch",
+    "retired_ciphertexts": "instance_id",
 }
 
 

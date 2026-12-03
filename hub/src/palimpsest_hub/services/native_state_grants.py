@@ -14,6 +14,11 @@ from palimpsest_hub.services.native_state_connection import (
     require_mariadb,
 )
 from palimpsest_hub.services.native_state_evidence import canonical_json, digest
+from palimpsest_hub.services.native_state_recovery import (
+    RECOVERY_SNAPSHOT,
+    install_recovery_routines,
+    recovery_floor_sql,
+)
 
 NATIVE_INNER_DEFINER = "palimpsest_native_inner_definer"
 SQL_GRANT_SCHEMA = "palimpsest.nova-native-sql-grant.v1"
@@ -48,9 +53,24 @@ _LIMIT_CHECKS = "\n           OR ".join(
     for name in _LIMITS
 )
 
-# Registration accepts no database identifiers. The authenticated login, not a
-# caller-supplied actor parameter, owns the receipt. Recovery registration must
-# prove its own immutable history before reaching this ordinary registration path.
+_LINK_SCOPE = "\n           OR ".join(
+    f"NOT (BINARY JSON_VALUE(p_approval, '$.{name}') <=> BINARY JSON_VALUE(v_original, '$.{name}'))"
+    for name in (
+        "environment",
+        "project_id",
+        "user_id",
+        "source_digest",
+        "source_project_id",
+        "source_package_sha256",
+        "probe_source_sha256",
+        "flavors.cpu",
+        "flavors.gpu",
+        "boot_gib",
+    )
+)
+_ZERO_LIMITS = " OR ".join(f"JSON_VALUE(p_approval, '$.limits.{name}') <> 0" for name in _LIMITS)
+
+# The authenticated login, not a caller-supplied actor parameter, owns the receipt.
 _GRANT_ROUTINE = f"""
 CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_manage_grant(
     IN p_action VARCHAR(16), IN p_environment CHAR(36), IN p_grant VARCHAR(64),
@@ -72,6 +92,12 @@ operation: BEGIN
     DECLARE v_expiry BIGINT UNSIGNED;
     DECLARE v_cleanup BIGINT UNSIGNED;
     DECLARE v_now BIGINT UNSIGNED DEFAULT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6)) * 1000000 AS UNSIGNED);
+    DECLARE v_link VARCHAR(64);
+    DECLARE v_original LONGTEXT;
+    DECLARE v_document LONGTEXT;
+    DECLARE v_proof LONGTEXT;
+    DECLARE v_floor LONGTEXT DEFAULT '{{}}';
+    DECLARE v_has_recovery BOOLEAN DEFAULT FALSE;
     IF p_action IS NULL OR p_action NOT IN ('register', 'select', 'suspend', 'revoke')
        OR p_grant IS NULL OR p_grant NOT REGEXP BINARY '^[a-z0-9][a-z0-9-]{{0,63}}$'
        OR p_environment IS NULL OR p_environment NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
@@ -87,26 +113,61 @@ operation: BEGIN
     SELECT project_id, user_id, preparation_generation, state, operation_id
         INTO v_project, v_user, v_generation, v_environment_state, v_operation
         FROM palimpsest_native_environments WHERE environment_id = p_environment FOR UPDATE;
-    IF v_generation IS NULL THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native preparation unavailable';
+    IF v_project IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native environment unavailable';
     END IF;
-    SELECT JSON_VALUE(evidence_json, '$.source_package_sha256'), JSON_VALUE(evidence_json, '$.probe_source_sha256')
-        INTO v_package, v_probe FROM palimpsest_native_preparations
-        WHERE environment_id = p_environment AND generation = v_generation;
     SELECT digest INTO v_previous FROM palimpsest_native_grants
         WHERE environment_id = p_environment AND grant_id = p_grant;
     IF p_action = 'register' THEN
         IF p_approval IS NULL OR OCTET_LENGTH(p_approval) > 32768 OR NOT JSON_VALID(p_approval)
-           OR p_digest IS NULL OR BINARY p_digest <> CONCAT('sha256:', SHA2(p_approval, 256))
-           OR JSON_TYPE(p_approval) <> 'OBJECT'
+           OR p_digest IS NULL OR BINARY p_digest <> CONCAT('sha256:', SHA2(p_approval, 256)) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant digest mismatch';
+        END IF;
+        IF v_previous IS NOT NULL THEN
+            IF BINARY v_previous <> p_digest THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant ID is bound to another immutable approval';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM palimpsest_native_grant_events
+                WHERE environment_id=p_environment AND grant_id=p_grant AND action='registered') THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant registration receipt missing';
+            END IF;
+            SELECT receipt_digest FROM palimpsest_native_grant_events
+                WHERE environment_id=p_environment AND grant_id=p_grant AND action='registered';
+            LEAVE operation;
+        END IF;
+        SET v_has_recovery=JSON_CONTAINS_PATH(p_approval,'one','$.recovery');
+        IF JSON_CONTAINS_PATH(p_approval,'one','$.cleanup_of_grant_id') THEN
+            IF v_has_recovery OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval,'$.cleanup_of_grant_id')) <=> 'STRING')
+               OR NOT COALESCE(JSON_VALUE(p_approval,'$.cleanup_of_grant_id') REGEXP BINARY
+                   '^[a-z0-9][a-z0-9-]{{0,63}}$',FALSE) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'invalid linked native cleanup grant';
+            END IF;
+            SET v_link=JSON_VALUE(p_approval,'$.cleanup_of_grant_id');
+            SELECT approval_json INTO v_original FROM palimpsest_native_grants
+                WHERE environment_id=p_environment AND grant_id=v_link AND grant_id<>p_grant
+                    AND JSON_VALUE(approval_json,'$.schema')='{SQL_GRANT_SCHEMA}'
+                    AND JSON_CONTAINS(JSON_EXTRACT(approval_json,'$.actions'), '\"run\"')
+                    AND NOT JSON_CONTAINS_PATH(approval_json,'one','$.cleanup_of_grant_id');
+            IF v_original IS NULL OR {_LINK_SCOPE}
+               OR NOT (JSON_EXTRACT(p_approval,'$.allow_retained') <=> 'false')
+               OR JSON_VALUE(p_approval,'$.max_gpu_seconds')<>0
+               OR JSON_VALUE(p_approval,'$.cleanup_reserve_seconds')<>0 OR {_ZERO_LIMITS} THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'linked native cleanup scope or limits differ';
+            END IF;
+            SET v_generation=JSON_VALUE(v_original,'$.preparation_generation');
+        END IF;
+        SELECT JSON_VALUE(evidence_json, '$.source_package_sha256'), JSON_VALUE(evidence_json, '$.probe_source_sha256')
+            INTO v_package, v_probe FROM palimpsest_native_preparations
+            WHERE environment_id=p_environment AND generation=v_generation;
+        IF JSON_TYPE(p_approval) <> 'OBJECT'
            OR NOT (JSON_VALUE(p_approval, '$.schema') <=> '{SQL_GRANT_SCHEMA}')
            OR NOT (JSON_VALUE(p_approval, '$.environment') <=> p_environment)
            OR NOT (JSON_VALUE(p_approval, '$.grant_id') <=> p_grant)
            OR NOT (JSON_VALUE(p_approval, '$.project_id') <=> v_project)
            OR NOT (JSON_VALUE(p_approval, '$.user_id') <=> v_user)
            OR NOT (JSON_VALUE(p_approval, '$.preparation_generation') <=> v_generation)
-           OR JSON_CONTAINS_PATH(p_approval, 'one', '$.recovery', '$.cleanup_of_grant_id')
-           OR JSON_LENGTH(p_approval) <> {len(_GRANT_FIELDS)} + JSON_CONTAINS_PATH(p_approval, 'one', '$.source_project_id')
+           OR JSON_LENGTH(p_approval) <> {len(_GRANT_FIELDS)}
+                + JSON_CONTAINS_PATH(p_approval,'one','$.source_project_id') + (v_link IS NOT NULL) + v_has_recovery
            OR NOT JSON_CONTAINS_PATH(p_approval, 'all', {_REQUIRED_PATHS})
            OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval, '$.max_seconds')) <=> 'INTEGER')
            OR JSON_VALUE(p_approval, '$.max_seconds') NOT BETWEEN 1 AND 3600
@@ -139,31 +200,40 @@ operation: BEGIN
                  NOT COALESCE(JSON_VALUE(p_approval, '$.source_digest') REGEXP BINARY '^sha256:[0-9a-f]{{64}}$', FALSE))
            OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval, '$.expires_unix')) <=> 'INTEGER')
            OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval, '$.cleanup_expires_unix')) <=> 'INTEGER')
+           OR JSON_VALUE(p_approval,'$.expires_unix') NOT BETWEEN 1 AND 253402300799
+           OR JSON_VALUE(p_approval,'$.cleanup_expires_unix') NOT BETWEEN 1 AND 253402300799
            OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval, '$.limits')) <=> 'OBJECT')
            OR JSON_LENGTH(JSON_EXTRACT(p_approval, '$.limits')) <> {len(_LIMITS)}
            OR {_LIMIT_CHECKS}
            OR NOT (JSON_TYPE(JSON_EXTRACT(p_approval, '$.actions')) <=> 'ARRAY')
-           OR JSON_LENGTH(JSON_EXTRACT(p_approval, '$.actions')) <> 2
-           OR NOT JSON_CONTAINS(JSON_EXTRACT(p_approval, '$.actions'), JSON_ARRAY('run', 'cleanup')) THEN
+           OR IF(v_link IS NULL, JSON_LENGTH(JSON_EXTRACT(p_approval,'$.actions'))<>2
+               OR NOT JSON_CONTAINS(JSON_EXTRACT(p_approval,'$.actions'), JSON_ARRAY('run','cleanup')),
+               NOT JSON_EQUALS(JSON_EXTRACT(p_approval,'$.actions'), JSON_ARRAY('cleanup'))) THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant document or authorization mismatch';
         END IF;
-        IF v_previous IS NOT NULL THEN
-            IF BINARY v_previous <> p_digest THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant ID is bound to another immutable approval';
+        IF v_link IS NULL THEN
+            CALL {RECOVERY_SNAPSHOT}(p_environment,v_generation,v_proof);
+            IF v_proof IS NULL OR NOT COALESCE(
+                IF(v_has_recovery, JSON_LENGTH(JSON_EXTRACT(v_proof,'$.runs'))>0
+                    AND JSON_EQUALS(JSON_EXTRACT(p_approval,'$.recovery'),v_proof),
+                    JSON_LENGTH(JSON_EXTRACT(v_proof,'$.runs'))=0),FALSE) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native recovery approval is incomplete or stale';
             END IF;
-            SELECT receipt_digest FROM palimpsest_native_grant_events
-                WHERE environment_id = p_environment AND grant_id = p_grant AND action = 'registered';
-            LEAVE operation;
+            IF v_has_recovery THEN
+                SET v_floor={recovery_floor_sql("p_environment")};
+            END IF;
         END IF;
         SET v_expiry = CAST(JSON_VALUE(p_approval, '$.expires_unix') AS UNSIGNED) * 1000000;
         SET v_cleanup = CAST(JSON_VALUE(p_approval, '$.cleanup_expires_unix') AS UNSIGNED) * 1000000;
-        IF v_expiry <= v_now OR v_cleanup <= v_expiry OR v_cleanup - v_expiry > 3600000000 THEN
+        IF v_cleanup <= v_now OR (v_link IS NULL AND v_expiry <= v_now)
+           OR v_cleanup <= v_expiry OR v_cleanup - v_expiry > 3600000000
+           OR (v_link IS NOT NULL AND v_expiry > v_now) THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant window is invalid';
         END IF;
         INSERT INTO palimpsest_native_grants (environment_id, grant_id, digest, approval_json, expires_us, cleanup_expires_us)
             VALUES (p_environment, p_grant, p_digest, p_approval, v_expiry, v_cleanup);
         INSERT INTO palimpsest_native_grant_usage (environment_id, grant_id, state, usage_json)
-            VALUES (p_environment, p_grant, 'eligible', JSON_OBJECT());
+            VALUES (p_environment, p_grant, 'eligible', v_floor);
         SET v_state = 'eligible';
     ELSE
         IF p_approval IS NOT NULL OR p_digest IS NOT NULL OR v_previous IS NULL THEN
@@ -171,16 +241,32 @@ operation: BEGIN
         END IF;
         SELECT state INTO v_state FROM palimpsest_native_grant_usage
             WHERE environment_id = p_environment AND grant_id = p_grant FOR UPDATE;
+        IF v_state IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant usage gate is missing';
+        END IF;
         IF p_action = 'select' THEN
             IF v_operation IS NOT NULL OR v_environment_state NOT IN ('ready', 'disabled') OR v_state <> 'eligible'
                OR EXISTS (SELECT 1 FROM palimpsest_native_instances i WHERE i.environment_id = p_environment
-                         AND NOT i.historical AND i.status <> 'deleted') THEN
+                         AND NOT i.historical AND i.status NOT IN ('deleted','error')) THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant selection requires a drained environment';
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM palimpsest_native_grants WHERE environment_id = p_environment
-                           AND grant_id = p_grant AND expires_us > v_now
-                           AND JSON_VALUE(approval_json, '$.preparation_generation') = v_generation) THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant approval is stale';
+            SELECT approval_json INTO v_document FROM palimpsest_native_grants WHERE environment_id=p_environment
+                AND grant_id=p_grant AND expires_us>v_now AND JSON_VALUE(approval_json,'$.preparation_generation')=v_generation
+                AND NOT JSON_CONTAINS_PATH(approval_json,'one','$.cleanup_of_grant_id');
+            IF v_document IS NULL THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant approval is stale or cleanup-only';
+            END IF;
+            CALL {RECOVERY_SNAPSHOT}(p_environment,v_generation,v_proof);
+            SET v_has_recovery=JSON_CONTAINS_PATH(v_document,'one','$.recovery');
+            IF v_proof IS NULL OR NOT COALESCE(
+                IF(v_has_recovery, JSON_LENGTH(JSON_EXTRACT(v_proof,'$.runs'))>0
+                    AND JSON_EQUALS(JSON_EXTRACT(v_document,'$.recovery'),v_proof),
+                    JSON_LENGTH(JSON_EXTRACT(v_proof,'$.runs'))=0),FALSE) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native recovery approval is incomplete or stale';
+            END IF;
+            IF v_has_recovery THEN
+                UPDATE palimpsest_native_grant_usage SET usage_json={recovery_floor_sql("p_environment")}
+                    WHERE environment_id=p_environment AND grant_id=p_grant;
             END IF;
             UPDATE palimpsest_native_environments SET grant_id = p_grant WHERE environment_id = p_environment;
         ELSEIF v_state = 'revoked' OR v_state = 'historical' THEN
@@ -219,12 +305,14 @@ async def install_grant_routine(ddl: AsyncConnection) -> None:
         "instances": "SELECT (environment_id, status, historical)",
         "preparations": "SELECT (environment_id, generation, evidence_json)",
         "grants": "SELECT (environment_id, grant_id, digest, approval_json, expires_us), INSERT",
-        "grant_usage": "SELECT (environment_id, grant_id, state, revision), INSERT, UPDATE (revision, state)",
+        "grant_usage": "SELECT (environment_id, grant_id, state, revision, usage_json), INSERT, "
+        "UPDATE (revision, state, usage_json)",
         "grant_events": "SELECT (environment_id, grant_id, action, receipt_digest), INSERT",
         "admin_receipts": "INSERT",
     }
     for suffix, privilege in permissions.items():
         await ddl.execute(text(f"GRANT {privilege} ON {NATIVE_DATABASE}.palimpsest_native_{suffix} TO {target}"))
+    await install_recovery_routines(ddl, target)
     await ddl.execute(text(_GRANT_ROUTINE))
     routine = f"{NATIVE_DATABASE}.palimpsest_native_manage_grant"
     for principal in (target, f"'{NATIVE_ADMIN}'@'%'"):

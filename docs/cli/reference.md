@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **209 command paths**, **614 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **212 command paths**, **640 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1413,10 +1413,10 @@ Subcommands: `native`, `image-quota`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,release-no-call-hold,reconcile-hold,grant} ...
+usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,rotate-journal-key,recovery-digests,authorize-held-cleanup,release-no-call-hold,reconcile-hold,grant} ...
 ```
 
-Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `release-no-call-hold`, `reconcile-hold`, `grant`.
+Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `rotate-journal-key`, `recovery-digests`, `authorize-held-cleanup`, `release-no-call-hold`, `reconcile-hold`, `grant`.
 
 ### `palimpsest admin native material`
 
@@ -1548,6 +1548,69 @@ usage: palimpsest admin native activate [-h] --connection-file CONNECTION_FILE -
 | `--qualification-sha256` | string | required | reviewed sha256: digest of exact qualification bytes |
 | `--receipt-id` | string | required | immutable SQL activation receipt UUID |
 
+### `palimpsest admin native rotate-journal-key`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native rotate-journal-key [-h] --connection-file CONNECTION_FILE --inspector-connection-file INSPECTOR_CONNECTION_FILE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --installation-id INSTALLATION_ID --expected-epoch EXPECTED_EPOCH --key-id KEY_ID --receipt-id RECEIPT_ID
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private native admin account settings |
+| `--inspector-connection-file` | Path | required | private drained-session inspector settings |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--installation-id` | string | required | exact native installation UUID |
+| `--expected-epoch` | int | required | exact current native SQL key epoch |
+| `--key-id` | string | required | reviewed Kolla journal key ID; never key material |
+| `--receipt-id` | string | required | immutable key rotation receipt UUID |
+
+### `palimpsest admin native recovery-digests`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native recovery-digests [-h] --connection-file CONNECTION_FILE environment_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `--connection-file` | Path | required | private native admin account settings |
+
+### `palimpsest admin native authorize-held-cleanup`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native authorize-held-cleanup [-h] --fence FENCE --review-receipt REVIEW_RECEIPT --receipt-id RECEIPT_ID --grant-id GRANT_ID --grant-digest GRANT_DIGEST [--enrollment-review-evidence ENROLLMENT_REVIEW_EVIDENCE] [--carrier-review-evidence CARRIER_REVIEW_EVIDENCE] --plan-file PLAN_FILE --plan-sha256 PLAN_SHA256 --connection-file CONNECTION_FILE environment_id operation_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native environment UUID |
+| `operation_id` | string | required | exact original held operation UUID |
+| `--fence` | int | required | exact original fence generation |
+| `--review-receipt` | string | required | exact prior HOLD reconciliation receipt |
+| `--receipt-id` | string | required | immutable cleanup authorization receipt UUID |
+| `--grant-id` | string | required | exact original or linked cleanup grant ID |
+| `--grant-digest` | string | required | exact immutable cleanup grant digest |
+| `--enrollment-review-evidence` | string | `None` | reviewed exact enrollment custody evidence digest |
+| `--carrier-review-evidence` | string | `None` | reviewed exact carrier process and staging evidence digest |
+| `--plan-file` | Path | required | private reviewed HOLD plan with complete resource evidence |
+| `--plan-sha256` | string | required | sha256: digest of exact reviewed plan bytes |
+| `--connection-file` | Path | required | private individually authenticated operator settings |
+
 ### `palimpsest admin native release-no-call-hold`
 
 [Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
@@ -1575,7 +1638,7 @@ usage: palimpsest admin native release-no-call-hold [-h] --fence FENCE --receipt
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native reconcile-hold [-h] --fence FENCE --receipt-id RECEIPT_ID --process-evidence PROCESS_EVIDENCE --review-evidence REVIEW_EVIDENCE --connection-file CONNECTION_FILE --plan-file PLAN_FILE --plan-sha256 PLAN_SHA256 environment_id operation_id
+usage: palimpsest admin native reconcile-hold [-h] --fence FENCE --receipt-id RECEIPT_ID --process-evidence PROCESS_EVIDENCE --review-evidence REVIEW_EVIDENCE --connection-file CONNECTION_FILE --plan-file PLAN_FILE --plan-sha256 PLAN_SHA256 [--spool-directory SPOOL_DIRECTORY] [--spool-mount-file SPOOL_MOUNT_FILE] environment_id operation_id
 ```
 
 | Argument | Value | Parser default | Description |
@@ -1589,6 +1652,8 @@ usage: palimpsest admin native reconcile-hold [-h] --fence FENCE --receipt-id RE
 | `--connection-file` | Path | required | private individually authenticated operator settings |
 | `--plan-file` | Path | required | private reviewed reconciliation JSON |
 | `--plan-sha256` | string | required | sha256: digest of the exact reviewed plan bytes |
+| `--spool-directory` | Path | `None` | exact mounted receipt directory from the originating controller |
+| `--spool-mount-file` | Path | `None` | private reviewed mount binding for the originating spool |
 
 ### `palimpsest admin native grant`
 

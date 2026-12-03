@@ -401,6 +401,15 @@ async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_c
             },
         )
         activation_id = str(uuid4())
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                    "SELECT 1,'fixture-key',receipt_id FROM palimpsest_native_admin_receipts "
+                    "WHERE action='complete-handoff' AND environment_id=:environment"
+                ),
+                {"environment": environment_id},
+            )
 
         async def activate():
             async with engine.connect() as conn:

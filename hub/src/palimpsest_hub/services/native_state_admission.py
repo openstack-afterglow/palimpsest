@@ -90,6 +90,9 @@ admit: BEGIN
     DECLARE v_fingerprint CHAR(71);
     DECLARE v_historical BOOLEAN;
     DECLARE v_grant VARCHAR(64);
+    DECLARE v_original_grant VARCHAR(64);
+    DECLARE v_link_count INT;
+    DECLARE v_recovery LONGTEXT;
     DECLARE v_selected VARCHAR(64);
     DECLARE v_approval LONGTEXT;
     DECLARE v_usage LONGTEXT;
@@ -163,8 +166,22 @@ admit: BEGIN
     IF p_action='create' THEN
         SET v_grant=v_selected;
     ELSE
-        SELECT grant_id INTO v_grant FROM palimpsest_native_instances
+        SELECT grant_id INTO v_original_grant FROM palimpsest_native_instances
             WHERE id=p_instance AND project_id=p_project AND created_by=p_actor AND NOT historical;
+        SET v_grant=v_original_grant;
+        IF p_action='delete' AND NOT EXISTS (
+            SELECT 1 FROM palimpsest_native_grants g JOIN palimpsest_native_grant_usage u
+               ON u.environment_id=g.environment_id AND u.grant_id=g.grant_id
+            WHERE g.environment_id=p_environment AND g.grant_id=v_original_grant
+               AND g.cleanup_expires_us>v_now AND u.state<>'historical'
+        ) THEN
+            SELECT COUNT(*), MIN(g.grant_id) INTO v_link_count, v_grant FROM palimpsest_native_grants g
+                JOIN palimpsest_native_grant_usage u ON u.environment_id=g.environment_id AND u.grant_id=g.grant_id
+            WHERE g.environment_id=p_environment AND u.state='eligible' AND g.cleanup_expires_us>v_now
+                AND JSON_EQUALS(JSON_EXTRACT(g.approval_json,'$.actions'),JSON_ARRAY('cleanup'))
+                AND JSON_VALUE(g.approval_json,'$.cleanup_of_grant_id')=v_original_grant;
+            IF v_link_count<>1 THEN LEAVE admit; END IF;
+        END IF;
     END IF;
     SELECT g.approval_json, g.expires_us, g.cleanup_expires_us, u.state, u.usage_json
         INTO v_approval, v_expiry, v_cleanup, v_grant_state, v_usage
@@ -176,6 +193,14 @@ admit: BEGIN
        OR (p_action<>'delete' AND (v_grant_state<>'eligible' OR v_expiry<=v_now OR
             NOT JSON_CONTAINS(JSON_EXTRACT(v_approval, '$.actions'), '"run"'))) THEN
         LEAVE admit;
+    END IF;
+    IF p_action<>'delete' THEN
+        CALL palimpsest_native_recovery_snapshot(p_environment,p_generation,v_recovery);
+        IF v_recovery IS NULL OR ((COALESCE(JSON_LENGTH(JSON_EXTRACT(v_recovery,'$.runs')),0)>0
+                OR JSON_CONTAINS_PATH(v_approval,'one','$.recovery'))
+           AND NOT COALESCE(JSON_EQUALS(JSON_EXTRACT(v_approval,'$.recovery'),v_recovery),FALSE)) THEN
+            LEAVE admit;
+        END IF;
     END IF;
     SET v_max_seconds=JSON_VALUE(v_approval, '$.max_seconds');
     IF p_action='create' THEN
@@ -191,6 +216,8 @@ admit: BEGIN
                 AND JSON_TYPE(p_command)='OBJECT' AND JSON_LENGTH(p_command)=3
                 AND JSON_VALUE(p_command,'$.version')=1 AND JSON_VALUE(p_command,'$.key_id') REGEXP '{_LABEL}'
                 AND JSON_VALUE(p_command,'$.box') REGEXP '^[A-Za-z0-9+/]+={{0,2}}$', FALSE)
+           OR NOT EXISTS (SELECT 1 FROM palimpsest_native_journal_keys WHERE epoch=v_epoch AND cutoff IS NULL
+                           AND key_id=JSON_VALUE(p_command,'$.key_id'))
            OR EXISTS (SELECT 1 FROM palimpsest_native_instances WHERE environment_id=p_environment
                         AND NOT historical AND status IN ('creating','retained','resuming','deleting','held'))
            OR (p_phase='gpu' AND EXISTS (SELECT 1 FROM palimpsest_native_instances WHERE NOT historical
@@ -229,7 +256,7 @@ admit: BEGIN
         SET v_state=NULL;
         SELECT status, CAST(JSON_VALUE(sql_journal_json,'$.allocation_deadline') AS UNSIGNED) * 1000000
             INTO v_state, v_deadline FROM palimpsest_native_instances
-            WHERE id=p_instance AND NOT historical AND environment_id=p_environment AND grant_id=v_grant
+            WHERE id=p_instance AND NOT historical AND environment_id=p_environment AND grant_id=v_original_grant
               AND project_id=p_project AND created_by=p_actor AND profile=p_profile AND profile_digest=p_profile_digest
               AND preparation_generation=p_generation AND image_id=p_image AND manifest_digest=p_manifest
               AND (p_action='delete' OR (

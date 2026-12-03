@@ -272,6 +272,9 @@ def test_hub_native_sql_qualification_uses_exact_files_and_instance_nodes():
     paths = {
         "hub/tests/test_native_state_sql.py",
         "hub/tests/test_native_state_admission.py",
+        "hub/tests/test_native_state_cleanup.py",
+        "hub/tests/test_native_state_grants.py",
+        "hub/tests/test_native_state_keys.py",
         "hub/tests/test_native_state_settlement.py",
         "hub/tests/test_native_state_handoff.py",
     }

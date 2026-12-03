@@ -4048,10 +4048,12 @@ async def native_hub(native_mariadb, native_routes, monkeypatch):
     from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection
     from palimpsest_hub.services import native_state_reads, native_state_runtime
     from palimpsest_hub.services.native_state_admission import install_admission_routines
+    from palimpsest_hub.services.native_state_cleanup import install_cleanup_routines
     from palimpsest_hub.services.native_state_effects import install_transition_routine
     from palimpsest_hub.services.native_state_grants import install_grant_routine
     from palimpsest_hub.services.native_state_hold import install_hold_release
     from palimpsest_hub.services.native_state_journal import install_journal_routine
+    from palimpsest_hub.services.native_state_keys import install_key_routine
 
     db = native_mariadb
     admin = db.engine(db.native)
@@ -4133,6 +4135,8 @@ async def native_hub(native_mariadb, native_routes, monkeypatch):
         await install_grant_routine(conn)
         await install_transition_routine(conn)
         await install_hold_release(conn)
+        await install_key_routine(conn)
+        await install_cleanup_routines(conn)
         await install_admission_routines(conn, db.general)
         await install_journal_routine(conn)
     await _activate_native_fixture(admin, installation)
@@ -4361,6 +4365,13 @@ async def _activate_native_fixture(admin, installation):
                 "VALUES (:id, :installation, 'fixture', 'activate', :receipt, '{}', 1)"
             ),
             {"id": str(uuid4()), "installation": installation, "receipt": receipt},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                "SELECT 1,'fixture-key',receipt_id FROM palimpsest_native_admin_receipts WHERE receipt_digest=:receipt"
+            ),
+            {"receipt": receipt},
         )
         await conn.execute(
             text("UPDATE palimpsest_native_state_schema SET custody_mode='sql_active', activation_receipt=:receipt"),

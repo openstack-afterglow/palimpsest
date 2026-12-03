@@ -24,8 +24,10 @@ CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_save_run
 ) SQL SECURITY DEFINER MODIFIES SQL DATA
 BEGIN
     DECLARE v_installation CHAR(36);
+    DECLARE v_epoch BIGINT UNSIGNED;
     DECLARE v_instance CHAR(36);
     DECLARE v_grant VARCHAR(64);
+    DECLARE v_kind VARCHAR(16);
     DECLARE v_server CHAR(36);
     DECLARE v_prior_state VARCHAR(16);
     DECLARE v_prior_resource VARCHAR(128);
@@ -43,7 +45,7 @@ BEGIN
                 AND JSON_TYPE(p_evidence)='OBJECT' AND OCTET_LENGTH(p_evidence)<=8192,FALSE))) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native journal evidence is invalid';
     END IF;
-    SELECT s.installation_id INTO v_installation FROM palimpsest_native_state_schema s
+    SELECT s.installation_id,s.journal_epoch INTO v_installation,v_epoch FROM palimpsest_native_state_schema s
         JOIN palimpsest_native_admin_receipts a ON a.installation_id=s.installation_id
             AND a.receipt_digest=s.activation_receipt AND a.action='activate'
         WHERE s.singleton=1 AND s.schema_version={NATIVE_SCHEMA_VERSION} AND s.writer_protocol={NATIVE_SCHEMA_VERSION}
@@ -57,7 +59,7 @@ BEGIN
     IF ROW_COUNT()<>1 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='stale native journal fence';
     END IF;
-    SELECT instance_id, grant_id INTO v_instance, v_grant FROM palimpsest_native_operations
+    SELECT instance_id, grant_id, action INTO v_instance, v_grant, v_kind FROM palimpsest_native_operations
         WHERE id=p_operation AND environment_id=p_environment AND fence=p_fence AND owner_nonce=p_owner
           AND user_id=p_actor AND project_id=p_project AND controller_id=p_controller AND phase='executing' FOR UPDATE;
     IF v_instance IS NULL THEN
@@ -68,10 +70,14 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native journal grant gate is missing';
     END IF;
     UPDATE palimpsest_native_state_schema SET revision=revision+1 WHERE singleton=1;
-    SET v_server=JSON_VALUE(p_journal,'$.server_id');
+    SET v_server=IF(v_kind='create',JSON_VALUE(p_journal,'$.server_id'),NULL);
     IF NOT EXISTS (SELECT 1 FROM palimpsest_native_instances WHERE id=v_instance AND run_id=p_run
                    AND (server_id IS NULL OR v_server IS NULL OR server_id=v_server)
-                   AND (protected_nonce IS NULL OR p_nonce IS NULL OR BINARY protected_nonce=BINARY p_nonce)
+                   AND JSON_VALUE(sql_journal_json,'$.journal_epoch')=JSON_VALUE(p_journal,'$.journal_epoch')
+                   AND (p_nonce IS NULL OR BINARY protected_nonce=BINARY p_nonce OR
+                        (protected_nonce IS NULL AND JSON_VALUE(p_journal,'$.journal_epoch')=v_epoch AND EXISTS (
+                            SELECT 1 FROM palimpsest_native_journal_keys WHERE epoch=v_epoch AND cutoff IS NULL
+                                AND key_id=JSON_VALUE(p_nonce,'$.key_id'))))
                    AND JSON_VALUE(sql_journal_json,'$.allocation_deadline')>=JSON_VALUE(p_journal,'$.allocation_deadline')
                    FOR UPDATE) OR (v_server IS NOT NULL AND NOT v_server REGEXP '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$') THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native journal changed immutable identity';
