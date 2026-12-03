@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,6 +15,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from palimpsest_hub.services.native_state_connection import NATIVE_DATABASE
 from palimpsest_hub.services.native_state_hold import OPERATOR_ROLE
+
+
+@pytest.fixture
+def native_private_tmp_path():
+    # Trust checks intentionally reject Linux /tmp and /dev/shm ancestry.
+    # Keep test-only custody under the checkout and remove the private tree.
+    with tempfile.TemporaryDirectory(prefix=".native-test-", dir=Path(__file__).resolve().parents[1]) as path:
+        yield Path(path)
 
 
 @pytest.fixture

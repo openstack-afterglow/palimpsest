@@ -9,6 +9,7 @@ import json
 import multiprocessing
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -29,7 +30,7 @@ from palimpsest_hub.api.native_instances import NativeInstanceRequest
 from palimpsest_hub.services.native_state_admission import admit
 from palimpsest_hub.services.native_state_connection import NativeStateError, UnknownNativeCommit
 from palimpsest_hub.services.native_state_effects import ExecutorFence, transition
-from palimpsest_hub.services.native_state_evidence import digest
+from palimpsest_hub.services.native_state_evidence import ReceiptSpool, digest
 
 
 async def _plan(fixture, body):
@@ -262,3 +263,70 @@ def digest_raw(document):
     import hashlib
 
     return hashlib.sha256(document.encode()).hexdigest()
+
+
+async def test_general_schema_contract_drift_rolls_back_admission(native_mutation_hub):
+    n = native_mutation_hub
+    plan = await _plan(n, n.body)
+    async with n.general.begin() as conn:
+        await conn.execute(text("ALTER TABLE palimpsest_hub_migration_audit MODIFY reason VARCHAR(41) NOT NULL"))
+    with pytest.raises(NativeStateError):
+        await admit(n.api, plan)
+    async with n.admin.connect() as conn:
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_instances")) == 0
+
+
+async def test_response_receipt_survives_failed_sql_checkpoint(
+    native_mutation_hub, native_private_tmp_path, monkeypatch
+):
+    n = native_mutation_hub
+    plan = await _plan(n, n.body)
+    decision = await admit(n.api, plan)
+    fence = ExecutorFence(
+        plan["environment"],
+        plan["operation"],
+        decision.fence,
+        plan["owner"],
+        plan["controller"],
+        plan["actor"],
+        plan["project"],
+    )
+    await transition(n.api, fence, "claim")
+    real_transition = n.runtime.transition
+
+    async def lose_checkpoint(engine, identity, step, **kwargs):
+        if step == "checkpoint":
+            raise NativeStateError("test: SQL became unavailable after the response")
+        return await real_transition(engine, identity, step, **kwargs)
+
+    monkeypatch.setattr(n.runtime, "transition", lose_checkpoint)
+    env = object.__new__(n.runtime._SQLCloudEnv)
+    directory = native_private_tmp_path / "receipt-spool"
+    directory.mkdir(mode=0o700)
+    # Filesystem identity is synthetic; the real spool publishes and syncs bytes.
+    spool = ReceiptSpool(directory, SimpleNamespace(verify=lambda *args: None))
+    env.plan, env.prepared, env.engine, env.fence = plan, {"spool": spool}, n.api, fence
+    env.loop, env.effect_sequence, env.blocked = asyncio.get_running_loop(), 0, False
+    env._native_authorize = lambda: None
+    resource_id, request_id = str(uuid4()), "req-" + str(uuid4())
+    calls = []
+
+    def provider():
+        calls.append("called")
+        return SimpleNamespace(id=resource_id, request_id=request_id)
+
+    with pytest.raises(NativeStateError, match="became unavailable"):
+        await asyncio.to_thread(env.native_effect, "port-create", {}, provider)
+    assert env.blocked and calls == ["called"]
+    with pytest.raises(n.runtime.CloudEnvError, match="HOLD"):
+        await asyncio.to_thread(env.native_effect, "port-create", {}, provider)
+    assert calls == ["called"]
+    (receipt,) = directory.iterdir()
+    value = json.loads(receipt.read_bytes())
+    assert (value["resource_id"], value["provider_request_id"]) == (resource_id, request_id)
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    async with n.admin.connect() as conn:
+        assert (await conn.execute(text("SELECT state,provider_id FROM palimpsest_native_effects"))).one() == (
+            "armed",
+            None,
+        )

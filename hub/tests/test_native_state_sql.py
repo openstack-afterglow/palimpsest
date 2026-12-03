@@ -93,8 +93,8 @@ def test_mount_binding_rejects_replaced_read_only_and_nested_bind():
         mount._verify_table(path, os.makedev(8, 2), [row])
 
 
-def test_receipt_spool_is_immutable_and_secret_free(tmp_path, monkeypatch):
-    path = tmp_path.resolve() / "evidence"
+def test_receipt_spool_is_immutable_and_secret_free(native_private_tmp_path, monkeypatch):
+    path = native_private_tmp_path / "evidence"
     path.mkdir(mode=0o700)
     mount = MountBinding("8:1", "ext4", "/dev/rbd0", "/evidence-a")
     verified = []
@@ -126,8 +126,8 @@ def test_receipt_spool_is_immutable_and_secret_free(tmp_path, monkeypatch):
         spool.record(replace(receipt, resource_id="provider-secret"))
 
 
-def test_legacy_inventory_digest_and_locked_handoff(tmp_path):
-    env = tmp_path.resolve() / "native"
+def test_legacy_inventory_digest_and_locked_handoff(native_private_tmp_path):
+    env = native_private_tmp_path / "native"
     env.mkdir(mode=0o700)
     lock, file = env / "operation.lock", env / "state.json"
     lock.touch(mode=0o600)
@@ -308,7 +308,7 @@ async def _assert_effective_privileges(db, ddl_engine, api, inspector, ordinary)
 
 
 @pytest.mark.asyncio
-async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_path, native_mariadb):
+async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native_private_tmp_path, native_mariadb):
     root, general, native, engine = (
         native_mariadb.root,
         native_mariadb.general,
@@ -629,7 +629,7 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, tmp_pa
         with pytest.raises(NativeStateError, match="acknowledgement"):
             await transition(api, fence, "claim")
 
-        evidence = tmp_path.resolve() / "native-evidence"
+        evidence = native_private_tmp_path / "native-evidence"
         evidence.mkdir(mode=0o700)
         scoped.setattr(MountBinding, "verify", lambda self, directory, fd: None)
         spool = ReceiptSpool(evidence, MountBinding("8:1", "ext4", "/dev/rbd0", "/evidence"))

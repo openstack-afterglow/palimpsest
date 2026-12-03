@@ -76,6 +76,7 @@ _DEBIT = ", ".join(f"'{key}', {_CHARGE[key]}" for key in _RESOURCES)
 _INNER = f"""
 CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_admit_inner(
     {_DECL}, IN p_migration_pin CHAR(71), IN p_composition_pin CHAR(71),
+    IN p_publication_sha CHAR(64), IN p_storage_sha CHAR(64),
     OUT o_result VARCHAR(16), OUT o_instance CHAR(36), OUT o_fence BIGINT UNSIGNED
 ) SQL SECURITY DEFINER MODIFIES SQL DATA
 admit: BEGIN
@@ -108,6 +109,8 @@ admit: BEGIN
                         AND p_credential_generation REGEXP '{_LABEL}', FALSE)
        OR NOT COALESCE(p_fingerprint REGEXP '{_SHA}' AND p_grant_digest REGEXP '{_SHA}' AND p_profile_digest REGEXP '{_SHA}'
                         AND p_manifest REGEXP '{_SHA}' AND p_preparation_digest REGEXP '{_SHA}', FALSE)
+       OR (p_action<>'delete' AND NOT COALESCE(
+           p_publication_sha REGEXP '^[0-9a-f]{{64}}$' AND p_storage_sha REGEXP '^[0-9a-f]{{64}}$',FALSE))
        OR (p_action='delete' AND p_request IS NOT NULL)
        OR (p_action<>'delete' AND NOT COALESCE(p_request REGEXP '{_UUID}', FALSE)) THEN
         LEAVE admit;
@@ -213,7 +216,8 @@ admit: BEGIN
                     p_fingerprint,p_profile,p_profile_digest,p_image,p_manifest,p_display,p_keep,'creating',p_command,
                     JSON_OBJECT('phase',p_phase,'timeout',p_timeout,'journal_epoch',p_epoch,
                                 'allocation_deadline',v_deadline DIV 1000000,
-                                'migration_report',p_migration_pin,'composition_report',p_composition_pin),
+                                'migration_report',p_migration_pin,'composition_report',p_composition_pin,
+                                'publication_sha',p_publication_sha,'storage_sha',p_storage_sha),
                     UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         SET v_charge=JSON_OBJECT({_DEBIT},'boot_gib',JSON_VALUE(v_approval,'$.boot_gib'),'runtime_seconds',v_max_seconds);
         INSERT INTO palimpsest_native_grant_debits (environment_id,grant_id,run_id,charge_json,debit_digest,created_us)
@@ -230,7 +234,9 @@ admit: BEGIN
               AND preparation_generation=p_generation AND image_id=p_image AND manifest_digest=p_manifest
               AND (p_action='delete' OR (
                    JSON_VALUE(sql_journal_json,'$.migration_report') <=> p_migration_pin
-                   AND JSON_VALUE(sql_journal_json,'$.composition_report') <=> p_composition_pin))
+                   AND JSON_VALUE(sql_journal_json,'$.composition_report') <=> p_composition_pin
+                   AND JSON_VALUE(sql_journal_json,'$.publication_sha') <=> p_publication_sha
+                   AND JSON_VALUE(sql_journal_json,'$.storage_sha') <=> p_storage_sha))
               AND (SHA2(sql_journal_json,256) <=> p_journal_digest) FOR UPDATE;
         IF p_action='delete' AND v_state='deleted' THEN
             SET o_result='replay', o_instance=p_instance;
@@ -276,9 +282,33 @@ _READ_COLUMNS = {
     _MIGRATIONS: "image_id, manifest_digest, seal",
     _COMPOSITIONS: "image_id, manifest_digest, seal",
 }
+_WRITE_COLUMNS = {
+    "palimpsest_runtime_blob_references": "resource_kind,resource_id,digest,created_at",
+    "palimpsest_hub_migration_audit": "id,image_id,project,actor,operation_id,instance_id,action,report_digest,reason,created_at",
+    "palimpsest_hub_composition_audit": "id,image_id,project,actor,operation_id,instance_id,action,report_digest,acknowledgement_digest,created_at",
+}
 
 
-def _outer(general: str) -> str:
+def _schema_fingerprint(general_database: str) -> str:
+    # Bind the ordinary schema contract visible to the outer definer, not an
+    # application-supplied version or the current default schema.
+    column_pairs = ",".join(
+        f"('{table}','{column.strip()}')"
+        for table, columns in (_READ_COLUMNS | _WRITE_COLUMNS).items()
+        for column in columns.split(",")
+    )
+    return (
+        "SELECT SHA2(GROUP_CONCAT(CONCAT_WS('/', c.TABLE_NAME,c.COLUMN_NAME,c.ORDINAL_POSITION,c.COLUMN_TYPE,"
+        "c.IS_NULLABLE,COALESCE(c.COLLATION_NAME,''),c.COLUMN_KEY,c.EXTRA) "
+        "ORDER BY BINARY c.TABLE_NAME,c.ORDINAL_POSITION SEPARATOR '\\n'),256) "
+        "FROM information_schema.COLUMNS c JOIN information_schema.TABLES t "
+        "ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
+        f"WHERE BINARY c.TABLE_SCHEMA='{general_database}' AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB' "
+        f"AND (c.TABLE_NAME,c.COLUMN_NAME) IN ({column_pairs}) HAVING COUNT(*)={column_pairs.count('),(') + 1}"
+    )
+
+
+def _outer(general: str, fingerprint_sql: str, schema_fingerprint: str) -> str:
     return f"""
 CREATE DEFINER='{NATIVE_DEFINER}'@'%' PROCEDURE palimpsest_native_admit(
     {_DECL}, IN p_publication_sha CHAR(64), IN p_storage_sha CHAR(64), IN p_blobs LONGTEXT CHARACTER SET ascii,
@@ -297,8 +327,12 @@ BEGIN
     DECLARE v_composition_sha CHAR(64);
     DECLARE v_composition_report CHAR(71);
     DECLARE v_ack CHAR(71);
-    CALL palimpsest_native_admit_inner({_VARS}, p_migration_report, p_composition_report, v_result, v_instance, v_fence);
+    CALL palimpsest_native_admit_inner({_VARS}, p_migration_report, p_composition_report, p_publication_sha,
+                                      p_storage_sha, v_result, v_instance, v_fence);
     IF v_result='accepted' AND p_action<>'delete' THEN
+        IF NOT (({fingerprint_sql}) <=> '{schema_fingerprint}') THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native admission ordinary schema contract changed';
+        END IF;
         SELECT SHA2(manifest_json,256), SHA2(storage_binding_json,256)
             INTO v_publication_sha, v_storage_sha FROM {general}.{_IMAGES}
             WHERE id=p_image AND BINARY manifest_digest=BINARY p_manifest AND (visibility='public'
@@ -383,17 +417,17 @@ async def install_admission_routines(ddl: AsyncConnection, general_database: str
         ):
             raise NativeStateError("ordinary admission bindings must be base tables")
         await ddl.execute(text(f"GRANT SELECT ({columns}) ON {general}.{table} TO {outer}"))
-    for table, columns in {
-        "palimpsest_runtime_blob_references": "resource_kind,resource_id,digest,created_at",
-        "palimpsest_hub_migration_audit": "id,image_id,project,actor,operation_id,instance_id,action,report_digest,reason,created_at",
-        "palimpsest_hub_composition_audit": "id,image_id,project,actor,operation_id,instance_id,action,report_digest,acknowledgement_digest,created_at",
-    }.items():
+    for table, columns in _WRITE_COLUMNS.items():
         await ddl.execute(text(f"GRANT INSERT ({columns}) ON {general}.{table} TO {outer}"))
     await ddl.execute(text(_INNER))
     await ddl.execute(
         text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.palimpsest_native_admit_inner TO {inner}, {outer}")
     )
-    await ddl.execute(text(_outer(general)))
+    fingerprint_sql = _schema_fingerprint(general_database)
+    schema_fingerprint = await ddl.scalar(text(fingerprint_sql))
+    if not isinstance(schema_fingerprint, str) or re.fullmatch(r"[a-f0-9]{64}", schema_fingerprint) is None:
+        raise NativeStateError("ordinary admission schema contract is incomplete")
+    await ddl.execute(text(_outer(general, fingerprint_sql, schema_fingerprint)))
     await ddl.execute(
         text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.palimpsest_native_admit TO {outer}, '{NATIVE_API}'@'%'")
     )

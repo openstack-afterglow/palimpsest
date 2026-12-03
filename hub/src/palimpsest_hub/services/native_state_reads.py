@@ -58,6 +58,7 @@ def _project(row) -> dict:
         raise unavailable() from None
     result = _result_projection(run.get("verified_result"))
     sealed = run.get("run")
+    last_resume = sealed.get("last_resume", {"status": "confirmed"}) if isinstance(sealed, dict) else None
     deadline = run.get("allocation_deadline")
     eligible = (
         row.status == "retained"
@@ -69,7 +70,8 @@ def _project(row) -> dict:
         and sealed.get("enrolled") is True
         and sealed.get("outcome") == "success"
         and not sealed.get("budget_exceeded")
-        and sealed.get("last_resume") is None
+        and isinstance(last_resume, dict)
+        and last_resume.get("status") == "confirmed"
         and isinstance(run.get("verified_result"), dict)
         and run["verified_result"].get("success") is True
         and type(deadline) in (float, int)
@@ -98,18 +100,51 @@ def _project(row) -> dict:
     }
 
 
+async def project_for_actor(row, actor: dict) -> dict:
+    response = _project(row)
+    if row.historical or row.sql_journal_json is None:
+        return response
+    journal = json.loads(row.sql_journal_json)
+    pins = {
+        kind: journal.get(f"{kind}_report") for kind in ("migration", "composition") if journal.get(f"{kind}_report")
+    }
+    if not pins:
+        return response
+    from palimpsest_hub.api.hub import _factory_or_503
+    from palimpsest_hub.services.published_images import resolve_image
+
+    try:
+        current = await resolve_image(_factory_or_503(), row.image_id, actor)
+    except (HTTPException, SQLAlchemyError):
+        response["resume_eligible"] = False
+        return response
+    for kind, pin in pins.items():
+        report = current.get(kind)
+        if (
+            current["manifest_digest"] == row.manifest_digest
+            and isinstance(report, dict)
+            and report.get("report_digest") == pin
+        ):
+            response[kind] = report
+        else:
+            response["resume_eligible"] = False
+    return response
+
+
 async def list_instances(settings, actor: dict, limit: int) -> list[dict]:
     async with authority(settings) as connection:
         rows = await connection.execute(
             text(_ROWS + " ORDER BY created_at DESC, id DESC LIMIT :limit"),
             {"project": package_target_project_id(actor), "actor": actor["user_id"], "limit": limit},
         )
-        return [_project(row) for row in rows]
+        selected = rows.all()
+    return [await project_for_actor(row, actor) for row in selected]
 
 
 async def get(settings, actor: dict, identity: str) -> dict:
     async with authority(settings) as connection:
-        return _project(await _owned(connection, actor, identity))
+        row = await _owned(connection, actor, identity)
+    return await project_for_actor(row, actor)
 
 
 def _scope(actor: dict) -> dict:

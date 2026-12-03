@@ -776,6 +776,9 @@ class NativeCloud:
             or len(port.fixed_ips or []) != 1
         ):
             raise CloudEnvError("fresh worker port binding differs; no guest tunnel enrollment")
+        pins = getattr(self.env, "native_worker_port", None)
+        if self._sql and pins != (port.id, port.fixed_ips[0].get("ip_address")):
+            raise CloudEnvError("native worker port differs from the enrolled identity; HOLD")
         return port
 
     def _worker_fixed_address(self, address: str) -> tuple[str, list[str]]:

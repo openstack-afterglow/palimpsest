@@ -9,11 +9,19 @@ import re
 import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_ssh_private_key
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+    load_ssh_private_key,
+)
 from fastapi import HTTPException
 from palimpsest_local.cloud_env import CloudEnv, CloudEnvError
 from palimpsest_local.image_manifest import native_image_projection
@@ -190,7 +198,7 @@ async def _replay(connection, actor, action, identity, request):
         if row is not None:
             if row.historical or row.created_by != actor["user_id"] or row.request_digest != _digest(request):
                 raise reads._conflict()
-            return reads._project(row), None
+            return await reads.project_for_actor(row, actor), None
         if await reads._resume_request(connection, project, request["request_id"]) is not None:
             raise reads._conflict()
         return None, None
@@ -199,7 +207,7 @@ async def _replay(connection, actor, action, identity, request):
         raise reads._conflict()
     if action == "delete":
         if row.status == "deleted":
-            return reads._project(row), row
+            return await reads.project_for_actor(row, actor), row
         if row.status not in {"retained", "error"}:
             raise reads._conflict()
     else:
@@ -208,7 +216,7 @@ async def _replay(connection, actor, action, identity, request):
         if prior is not None:
             if prior.instance_id != identity or prior.request_digest != _digest(request):
                 raise reads._conflict()
-            return reads._project(row) | {"resume_request_id": request["request_id"]}, row
+            return (await reads.project_for_actor(row, actor)) | {"resume_request_id": request["request_id"]}, row
         if row.status != "retained" or await connection.scalar(
             text(reads._PROJECT_ROWS + " AND request_id=:request"),
             {"project": project, "request": request["request_id"]},
@@ -219,6 +227,8 @@ async def _replay(connection, actor, action, identity, request):
 
 async def _plan(connection, settings, actor, action, identity, request):
     installation = await active_installation(connection)
+    if actor["project_id"] != reads._scope(actor)["project"]:
+        raise HTTPException(403, "Native lifecycle requires the original project scope")
     replay, row = await _replay(connection, actor, action, identity, request)
     if replay is not None:
         return replay, None
@@ -481,17 +491,10 @@ async def mutate(settings, actor, action, background, *, identity=None, request=
                 await _run(engine, fence, prepared)
         async with engine.connect() as connection:
             await active_installation(connection)
-            response = reads._project(await reads._owned(connection, actor, admission.instance_id))
+            row = await reads._owned(connection, actor, admission.instance_id)
+        response = await reads.project_for_actor(row, actor)
         if action == "resume":
             response["resume_request_id"] = request["request_id"]
-        if admission.verdict == "accepted" and prepared.get("published"):
-            response.update(
-                {
-                    key: prepared["published"][key]
-                    for key in ("migration", "composition")
-                    if key in prepared["published"]
-                }
-            )
         if admission.verdict == "accepted" and background is not None:
             background.add_task(_run_and_close, engine, fence, prepared)
             queued = True
@@ -524,6 +527,7 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
         self.blocked = False
         self.nonce_envelope = None
         facts, snapshot = plan["preparation"], plan["native_snapshot"]
+        self.native_worker_port = (facts["worker_port_id"], facts["worker_fixed_address"])
         self.name = facts["cloud_environment"]
         self.directory = path
         self.known_hosts = path / "known_hosts"
@@ -657,11 +661,38 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
     def native_cpu_gate(self, grant):
         return grant == self.plan["approval"] and self.plan.get("cpu_gate") is True
 
+    def _checked_signer(self):
+        public = private_bytes(self.secret / "ca.pem")
+        private = private_bytes(self.secret / "ca.key")
+        try:
+            cert = x509.load_pem_x509_certificate(public)
+            key = load_pem_private_key(private, password=None)
+            now = datetime.now(UTC)
+            minimum = max(
+                now + timedelta(hours=48), datetime.fromtimestamp(self.plan["approval"]["cleanup_expires_unix"], UTC)
+            )
+            encoding = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+            if (
+                cert.fingerprint(hashes.SHA256()).hex() != self.plan["preparation"]["worker_tls_fingerprints"]["ca.pem"]
+                or not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                or cert.public_key().public_bytes(*encoding) != key.public_key().public_bytes(*encoding)
+                or not cert.not_valid_before_utc <= now < minimum <= cert.not_valid_after_utc
+                or cert.not_valid_after_utc - cert.not_valid_before_utc > timedelta(days=30)
+            ):
+                raise ValueError
+        except (ValueError, TypeError, x509.ExtensionNotFound):
+            raise CloudEnvError(
+                "native signing CA differs from the enrolled certificate, key or validity window"
+            ) from None
+        return public, private
+
+    def verify_signer(self):
+        self._checked_signer()
+
     def native_stage_ca(self, directory):
         paths = []
-        for name in ("ca.pem", "ca.key"):
+        for name, data in zip(("ca.pem", "ca.key"), self._checked_signer(), strict=True):
             destination = directory / name
-            data = private_bytes(self.secret / name, maximum=65536)
             self._write_private(destination, data.decode("ascii"))
             paths.append(destination)
         return tuple(paths)
@@ -799,15 +830,11 @@ def _verify_provider(plan, prepared, conn, actor, loop):
         _select_published(env, env.profile, plan["approval"], published)
         address = cloud._worker()
         if plan["action"] == "create":
+            env.verify_signer()
             cloud._verify_worker_tls(
                 address, max(int(time.time()) + 48 * 3600, plan["approval"]["cleanup_expires_unix"])
             )
-        port = cloud._worker_port()
-        if (
-            port.id != plan["preparation"]["worker_port_id"]
-            or port.fixed_ips[0]["ip_address"] != plan["preparation"]["worker_fixed_address"]
-        ):
-            raise CloudEnvError("native worker port differs from the enrolled identity")
+        cloud._worker_port()
         if plan["action"] == "resume":
             cloud.verify_retained_resume(
                 grant_path=None,
@@ -857,6 +884,7 @@ def _execute(engine, fence, prepared, actor, conn, loop):
                     approval_digest=plan["grant_digest"],
                 )
             else:
+                env.verify_signer()
                 result = cloud.run(
                     grant_path=grant_path,
                     image=image,

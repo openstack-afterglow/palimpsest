@@ -86,14 +86,14 @@ def _json(path, value):
 @pytest.mark.asyncio
 async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_completion(
     native_mariadb,
-    tmp_path,
+    native_private_tmp_path,
     monkeypatch,
 ):
     general = native_mariadb.general
     engine = native_mariadb.engine(native_mariadb.native)
-    directory = tmp_path.resolve() / "candidate"
-    archive = tmp_path.resolve() / "sealed"
-    operator = tmp_path.resolve() / "operator"
+    directory = native_private_tmp_path / "candidate"
+    archive = native_private_tmp_path / "sealed"
+    operator = native_private_tmp_path / "operator"
     for path in (directory, archive, operator):
         path.mkdir(mode=0o700)
     _file(directory / "operation.lock", b"")

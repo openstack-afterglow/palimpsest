@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace as Obj
@@ -90,10 +91,16 @@ def test_native_handoff_blocks_stale_and_new_standalone_processes(environment, m
     assert not conn.compute.mock_calls and not conn.network.mock_calls
 
 
-def test_offline_material_is_separated_and_worker_key_can_be_staged(tmp_path):
+@pytest.fixture
+def native_private_tmp_path():
+    with tempfile.TemporaryDirectory(prefix=".native-test-", dir=Path(__file__).resolve().parents[2]) as path:
+        yield Path(path)
+
+
+def test_offline_material_is_separated_and_worker_key_can_be_staged(native_private_tmp_path):
     from palimpsest_local.native_material import generate, preparer_tls, stage_worker_key
 
-    offline, prep, worker = (tmp_path.resolve() / name for name in ("offline", "prep", "worker"))
+    offline, prep, worker = (native_private_tmp_path / name for name in ("offline", "prep", "worker"))
     for path in (offline, prep, worker):
         path.mkdir(mode=0o700)
     fragment = offline / "passwords.yml"
