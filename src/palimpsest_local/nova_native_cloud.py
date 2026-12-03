@@ -845,6 +845,10 @@ class NativeCloud:
         recorded_only: bool = False,
     ) -> tuple[dict, dict]:
         grant = _private_json(path)
+        if grant.get("schema") == "palimpsest.nova-native-sql-grant.v1" or (
+            isinstance(grant.get("recovery"), dict) and grant["recovery"].get("version") == "sql-recovery-v1"
+        ):
+            raise CloudEnvError("native SQL grants and recovery proofs are not standalone authority")
         expected = getattr(self.env, "_native_approval_digest", None)
         if expected is not None and _digest(grant) != expected:
             raise CloudEnvError("native approval differs from the accepted Hub intent; HOLD")
@@ -1253,12 +1257,23 @@ class NativeCloud:
         return True
 
     def prepare(
-        self, *, grant_path: Path, tag: str | None = None, config_path: Path, image: dict | None = None
+        self,
+        *,
+        grant_path: Path,
+        tag: str | None = None,
+        config_path: Path,
+        image: dict | None = None,
+        worker_tls_dir: Path | None = None,
     ) -> dict:
         if image is not None and tag is not None:
             raise CloudEnvError("select exactly one native image authority")
         if image is None and tag is None and "source_project_id" not in _private_json(grant_path):
             raise CloudEnvError("select exactly one native image authority")
+        tls = None
+        if worker_tls_dir is not None:
+            from .native_material import preparer_tls
+
+            tls = preparer_tls(worker_tls_dir)
         grant, _ = self._grant(grant_path, "prepare", tag, image)
         config = _private_json(config_path)
         if set(config) != {
@@ -1299,6 +1314,8 @@ class NativeCloud:
                 or any(run.get("status") != "cleaned" for run in self.state["runs"].values())
             ):
                 raise CloudEnvError("preparation exists; only explicit source-unchanged service start is permitted")
+            if tls is not None or prepared.get("worker_tls_fingerprints") is not None:
+                raise CloudEnvError("offline worker certificate preparation cannot use legacy service start")
             if (
                 prepared["package_sha256"] != grant["source_package_sha256"]
                 or prepared["probe_source_sha256"] != grant["probe_source_sha256"]
@@ -1341,24 +1358,30 @@ class NativeCloud:
                 self._install_source(address)
             elif self.env.state.get("worker_package_sha256") != grant["source_package_sha256"]:
                 raise CloudEnvError("worker source differs; explicit install_source approval is required")
-            from .nova_bootstrap_service import create_ca, issue_server_certificate
+            if tls is None:
+                from .nova_bootstrap_service import create_ca, issue_server_certificate
 
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            ca_dir = self.directory / "ca"
-            ca_dir.mkdir(mode=0o700)
-            ca = create_ca(ca_dir)
-            server_dir = self.directory / "server"
-            server_dir.mkdir(mode=0o700)
-            server = issue_server_certificate(server_dir, ca["cert_file"], ca["key_file"])
-            # The CA signing key never leaves the controller.
+                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ca_dir = self.directory / "ca"
+                ca_dir.mkdir(mode=0o700)
+                ca = create_ca(ca_dir)
+                server_dir = self.directory / "server"
+                server_dir.mkdir(mode=0o700)
+                server = issue_server_certificate(server_dir, ca["cert_file"], ca["key_file"])
+                worker_material = {
+                    "ca.pem": Path(ca["cert_file"]).read_bytes(),
+                    "server.pem": Path(server["cert_file"]).read_bytes(),
+                    "server.key": Path(server["key_file"]).read_bytes(),
+                }
+                preparation["ca_cert_file"] = ca["cert_file"]
+                preparation["ca_key_file"] = ca["key_file"]
+            else:
+                worker_material, preparation["worker_tls_fingerprints"] = tls
+            self._save()
+            # Only the public CA and worker leaf/key cross the preparer boundary.
             archive = io.BytesIO()
             with tarfile.open(fileobj=archive, mode="w") as tar:
-                for name, path in (
-                    ("ca.pem", ca["cert_file"]),
-                    ("server.pem", server["cert_file"]),
-                    ("server.key", server["key_file"]),
-                ):
-                    content = Path(path).read_bytes()
+                for name, content in worker_material.items():
                     info = tarfile.TarInfo(name)
                     info.size = len(content)
                     info.mode = 0o600
@@ -1373,6 +1396,12 @@ class NativeCloud:
                 + shlex.quote(self.remote + "/results"),
             )
             self._ssh(address, "sudo tar -xf - -C " + shlex.quote(self.remote), input=archive.getvalue())
+            if tls is not None and any(
+                self._remote_sha256(address, self.remote + "/" + name)
+                != hashlib.sha256(worker_material[name]).hexdigest()
+                for name in ("ca.pem", "server.pem")
+            ):
+                raise CloudEnvError("installed native worker certificate differs from offline material; HOLD")
             runtime_source = Path(__file__).with_name("nova_ceph_boot.py").read_bytes()
             preparation["runtime_sha256"] = hashlib.sha256(runtime_source).hexdigest()
             self._save()
@@ -1426,8 +1455,6 @@ class NativeCloud:
                 + "/service.json\nKillSignal=SIGTERM\nSendSIGKILL=no\nTimeoutStopSec=30\nRestart=no\n"
             )
             preparation["service_unit"] = unit_name
-            preparation["ca_cert_file"] = ca["cert_file"]
-            preparation["ca_key_file"] = ca["key_file"]
             self._save()
             self._check_time(grant)
             self._ssh(address, "sudo tee /etc/systemd/system/" + unit_name + " >/dev/null", input=unit.encode())
@@ -2137,6 +2164,8 @@ class NativeCloud:
         keep: bool = False,
         run_id: str | None = None,
     ) -> dict:
+        if self.state.get("preparation", {}).get("worker_tls_fingerprints") is not None:
+            raise CloudEnvError("this worker uses offline CA custody and cannot launch a standalone native run")
         if phase not in ("cpu", "gpu"):
             raise CloudEnvError("native phase must be cpu or gpu")
         if (image is None) == (tag is None):
@@ -2955,6 +2984,9 @@ def add_parser(operations):
         required=True,
         help="owned mode-0600 JSON with explicit source/service choices, bundle/runtime/probe paths and DNS",
     )
+    prepare.add_argument(
+        "--worker-tls-dir", type=Path, help="private preparer directory containing only public CA and worker leaf/key"
+    )
     run = commands.add_parser("run", help="one budget-reserved consumer; never automatically retry", epilog=warning)
     run.add_argument("name", help="existing prepared cloud environment name")
     run.add_argument("tag", help="digest-bound original registry image receipt name")
@@ -3014,7 +3046,9 @@ def dispatch(args):
 
     env = CloudEnv(args.name)
     if args.native_operation == "prepare":
-        return env.native_prepare(grant_path=args.grant, tag=args.tag, config_path=args.config)
+        return env.native_prepare(
+            grant_path=args.grant, tag=args.tag, config_path=args.config, worker_tls_dir=args.worker_tls_dir
+        )
     if args.native_operation == "run":
         return env.native_run(
             grant_path=args.grant,

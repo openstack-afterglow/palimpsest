@@ -1,0 +1,297 @@
+"""Offline native key custody. Preparation never receives the CA signing key."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from .cloud_env import CloudEnvError
+from .nova_bootstrap_service import BootstrapError, create_ca, issue_server_certificate
+
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
+
+
+@contextmanager
+def private_directory(path: Path):
+    if not path.is_absolute() or ".." in path.parts or path == path.parent:
+        raise CloudEnvError("native private directory must be canonical and absolute")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open("/", flags)
+    try:
+        for component in path.parts[1:]:
+            child = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            info = os.fstat(descriptor)
+            if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                raise CloudEnvError("native private path has untrusted ancestry")
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (os.geteuid(), os.getegid(), 0o700):
+            raise CloudEnvError("native private directory must belong to this UID/GID and have mode 0700")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def read_private_at(directory: int, name: str, *, maximum: int) -> bytes:
+    if name in {"", ".", ".."} or "/" in name:
+        raise CloudEnvError("invalid native private file name")
+    descriptor = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or (before.st_uid, before.st_gid, before.st_nlink, stat.S_IMODE(before.st_mode))
+            != (os.geteuid(), os.getegid(), 1, 0o600)
+            or not 0 < before.st_size <= maximum
+        ):
+            raise CloudEnvError("unsafe native private file")
+        data = stream.read(maximum + 1)
+        after = os.fstat(descriptor)
+        if len(data) != before.st_size or (before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ):
+            raise CloudEnvError("native private file changed during read")
+        return data
+
+
+def write_private_at(directory: int, name: str, data: bytes, *, replace: bool = False) -> None:
+    if name in {"", ".", ".."} or "/" in name:
+        raise CloudEnvError("invalid native private file name")
+    temporary = f".native-{secrets.token_hex(16)}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if replace:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        os.fsync(directory)
+
+
+def private_bytes(path: Path, *, maximum: int = 64 * 1024) -> bytes:
+    with private_directory(path.parent) as directory:
+        return read_private_at(directory, path.name, maximum=maximum)
+
+
+def _command(*argv: str, input_data: bytes | None = None) -> bytes:
+    try:
+        return subprocess.run(argv, input=input_data, capture_output=True, check=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise CloudEnvError("native material validation command failed") from None
+
+
+def worker_public_key(private_key: bytes) -> bytes:
+    """Derive the public key from an unencrypted worker private key."""
+    with tempfile.TemporaryDirectory(prefix="plm-worker-key-") as stage:
+        key = Path(stage) / "worker.key"
+        key.touch(mode=0o600)
+        key.write_bytes(private_key)
+        output = _command("ssh-keygen", "-y", "-P", "", "-f", str(key)).split()
+    if len(output) < 2 or output[0] != b"ssh-ed25519":
+        raise CloudEnvError("native worker SSH key must be Ed25519")
+    return b" ".join(output[:2]) + b"\n"
+
+
+def stage_worker_key(source: Path, destination: Path, *, sealed_public: str | None) -> None:
+    try:
+        material = private_bytes(source)
+        public = worker_public_key(material)
+        if sealed_public is not None and public.split() != sealed_public.encode().split()[:2]:
+            raise CloudEnvError("native worker key differs from the original provider keypair; HOLD")
+        with private_directory(destination.parent) as directory:
+            for name, data in ((destination.name, material), (destination.name + ".pub", public)):
+                try:
+                    prior = read_private_at(directory, name, maximum=64 * 1024)
+                except FileNotFoundError:
+                    write_private_at(directory, name, data)
+                else:
+                    if prior != data:
+                        raise CloudEnvError("native worker key files conflict with existing local custody; HOLD")
+    except OSError:
+        raise CloudEnvError("native worker key staging failed") from None
+
+
+def _validity(cert: bytes, *, now: datetime, maximum_days: int, minimum_seconds: int) -> None:
+    dates = _command("openssl", "x509", "-noout", "-startdate", "-enddate", input_data=cert).decode("ascii")
+    try:
+        start, end = [
+            datetime.fromtimestamp(ssl.cert_time_to_seconds(line.split("=", 1)[1]), UTC) for line in dates.splitlines()
+        ]
+    except (ValueError, IndexError, OverflowError):
+        raise CloudEnvError("native certificate validity is malformed") from None
+    if not (start <= now < end and end - start <= timedelta(days=maximum_days)) or (
+        end - now < timedelta(seconds=minimum_seconds)
+    ):
+        raise CloudEnvError("native certificate validity does not cover the permitted window")
+
+
+def preparer_tls(directory: Path, *, minimum_seconds: int = 48 * 3600) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Read and validate the preparer-only chain, leaf and private worker leaf key."""
+    with private_directory(directory) as held:
+        material = {
+            name: read_private_at(held, name, maximum=64 * 1024) for name in ("ca.pem", "server.pem", "server.key")
+        }
+    now = datetime.now(UTC)
+    _validity(material["ca.pem"], now=now, maximum_days=30, minimum_seconds=minimum_seconds)
+    _validity(material["server.pem"], now=now, maximum_days=7, minimum_seconds=minimum_seconds)
+    # Verify the exact bytes that will be installed; no trust store or ambient CA fallback.
+    with tempfile.TemporaryDirectory(prefix="plm-leaf-check-") as temp:
+        ca, leaf = (Path(temp) / name for name in ("ca.pem", "server.pem"))
+        ca.write_bytes(material[ca.name])
+        leaf.write_bytes(material[leaf.name])
+        _command(
+            "openssl",
+            "verify",
+            "-trusted",
+            str(ca),
+            "-purpose",
+            "sslserver",
+            "-verify_hostname",
+            "palimpsest-bootstrap",
+            "-verify_ip",
+            "127.0.0.1",
+            str(leaf),
+        )
+    leaf_pub = _command("openssl", "x509", "-noout", "-pubkey", input_data=material["server.pem"])
+    key_pub = _command("openssl", "pkey", "-passin", "pass:", "-pubout", input_data=material["server.key"])
+    if leaf_pub != key_pub:
+        raise CloudEnvError("native worker certificate and private key do not match")
+    fingerprints = {
+        name: hashlib.sha256(_command("openssl", "x509", "-outform", "DER", input_data=material[name])).hexdigest()
+        for name in ("ca.pem", "server.pem")
+    }
+    return material, fingerprints
+
+
+def generate(profile: str, generation: str, key_id: str, output: Path, *, preparer: Path | None = None) -> None:
+    """Write new keys into offline custody, optionally staging the separate preparer tuple."""
+    if any(not IDENTIFIER.fullmatch(value) for value in (profile, generation, key_id)):
+        raise CloudEnvError("native material profile, generation and key ID must be bounded identifiers")
+    if preparer is not None and (
+        preparer == output.parent or preparer in output.parents or output.parent in preparer.parents
+    ):
+        raise CloudEnvError("native preparer and offline custody paths must be disjoint")
+    try:
+        with tempfile.TemporaryDirectory(prefix="plm-native-material-") as temp:
+            stage = Path(temp).resolve()
+            ca_dir, leaf_dir = stage / "ca", stage / "leaf"
+            ca_dir.mkdir(mode=0o700)
+            leaf_dir.mkdir(mode=0o700)
+            worker = stage / "worker.key"
+            _command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(worker))
+            ca = create_ca(ca_dir)
+            leaf = issue_server_certificate(leaf_dir, ca["cert_file"], ca["key_file"])
+            keys = {
+                "worker_ssh_private_key": worker,
+                "ca_cert": Path(ca["cert_file"]),
+                "ca_key": Path(ca["key_file"]),
+                "server_cert": Path(leaf["cert_file"]),
+                "server_key": Path(leaf["key_file"]),
+            }
+            fragment = {
+                f"palimpsest_native_{kind}": {profile: {generation: path.read_text(encoding="ascii")}}
+                for kind, path in keys.items()
+            }
+            fragment["palimpsest_native_journal_key"] = {key_id: secrets.token_hex(32)}
+            with private_directory(output.parent) as base:
+                # JSON is a YAML subset and keeps the private PEM strings byte-exact.
+                write_private_at(base, output.name, (json.dumps(fragment, indent=2, sort_keys=True) + "\n").encode())
+            if preparer is not None:
+                with private_directory(preparer) as target:
+                    for name, kind in (
+                        ("ca.pem", "ca_cert"),
+                        ("server.pem", "server_cert"),
+                        ("server.key", "server_key"),
+                        ("worker-ssh.key", "worker_ssh_private_key"),
+                    ):
+                        write_private_at(target, name, keys[kind].read_bytes())
+    except (BootstrapError, OSError):
+        raise CloudEnvError("native material generation or private publication failed") from None
+
+
+def add_parser(admin_commands) -> None:
+    native = admin_commands.add_parser("native", help="offline operator native material and state operations")
+    commands = native.add_subparsers(dest="native_admin_operation", required=True)
+    material = commands.add_parser("material", help="generate new native material into private operator custody")
+    material.add_argument("--profile", required=True, help="exact operator native profile alias")
+    material.add_argument("--generation", required=True, help="new credential generation ID")
+    material.add_argument("--journal-key-id", required=True, help="new native journal key ID")
+    material.add_argument("--output", type=Path, required=True, help="new private Kolla passwords YAML fragment")
+    material.add_argument("--preparer-dir", type=Path, help="separate private directory for worker-only material")
+    inventory = commands.add_parser("inventory", help="read exact legacy recovery digests without writing state")
+    inventory.add_argument("directory", type=Path, help="exact private standalone environment directory")
+    schema = commands.add_parser("schema", help="explicit offline MariaDB schema maintenance")
+    schema_commands = schema.add_subparsers(dest="native_schema_operation", required=True)
+    bootstrap = schema_commands.add_parser(
+        "bootstrap", help="add offline native ledgers to an empty dedicated database"
+    )
+    bootstrap.add_argument("--connection-file", type=Path, required=True, help="private MariaDB DDL account settings")
+    bootstrap.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
+    bootstrap.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    bootstrap.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    bootstrap.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    bootstrap.add_argument(
+        "--probe-file", type=Path, required=True, help="private current all-controller drain receipt"
+    )
+    history = commands.add_parser("import", help="inventory or reserve historical SQL instance and resume identities")
+    history.add_argument("--connection-file", type=Path, required=True, help="private offline MariaDB import settings")
+    history.add_argument("--ordinary-database", required=True, help="exact source ordinary Hub database")
+    history.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    history.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    history.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    history.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    history.add_argument("--import-id", help="immutable import receipt UUID; omit for read-only SQL inventory")
+    history.add_argument("--history-sha256", help="reviewed SQL history digest required when reserving identities")
+    grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
+    grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
+    for action, help_text in (
+        ("register", "register an immutable native approval without selecting it"),
+        ("select", "select an eligible native approval after the environment drains"),
+        ("suspend", "block new non-cleanup effects under this approval"),
+        ("revoke", "permanently block new non-cleanup effects under this approval"),
+    ):
+        command = grant_commands.add_parser(action, help=help_text)
+        command.add_argument("environment_id", help="exact native SQL environment UUID")
+        command.add_argument("grant_id", help="exact immutable native SQL grant ID")
+        command.add_argument(
+            "--connection-file", type=Path, required=True, help="private native admin account settings"
+        )
+        if action == "register":
+            command.add_argument(
+                "--grant-file", type=Path, required=True, help="reviewed private native SQL approval JSON"
+            )
+
+
+def dispatch(args) -> int:
+    if args.native_admin_operation == "material":
+        generate(args.profile, args.generation, args.journal_key_id, args.output, preparer=args.preparer_dir)
+        return 0
+    import asyncio
+
+    try:
+        from palimpsest_hub.native_state_admin import run
+    except ModuleNotFoundError as error:
+        if error.name != "palimpsest_hub":
+            raise
+        raise CloudEnvError("native SQL administration requires the matching Hub package") from None
+    print(json.dumps(asyncio.run(run(args)), sort_keys=True))
+    return 0

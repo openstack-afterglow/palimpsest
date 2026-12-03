@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 from collections import defaultdict, deque
 from collections.abc import Sequence
@@ -11,9 +12,9 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from palimpsest_local.image_manifest import normalize_manifest
-from sqlalchemy import JSON, MetaData, Table, func, inspect, select
+from sqlalchemy import JSON, MetaData, Table, func, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import NoSuchTableError
+from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 # Keep the complete destination metadata available to offline migration callers.
@@ -71,8 +72,6 @@ _TABLES = (
     AUDIT_TABLE,
     COMPOSITION_RECORD_TABLE,
     COMPOSITION_AUDIT_TABLE,
-    "palimpsest_native_instances",
-    "palimpsest_native_resume_requests",
     "palimpsest_hub_instances",
     "palimpsest_hub_instance_lifecycle",
     *VOLUME_TABLES,
@@ -97,10 +96,53 @@ _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _KEY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,128}")
 _SOURCE_BLOBS = "palimpsest_hub_image_source_blobs"
 _SOURCE_FIELDS = {"role": "role", "digest": "blob_digest", "size_bytes": "size_bytes", "ordinal": "ordinal"}
+_HISTORICAL_NATIVE_TABLES = ("palimpsest_native_instances", "palimpsest_native_resume_requests")
+_MIGRATION_INSPECTOR = "palimpsest_native_inspector"
+_MIGRATION_PROBE = "palimpsest_native_migration_preflight"
 
 
 class MigrationError(RuntimeError):
     pass
+
+
+async def _require_no_native_state(connection: AsyncConnection, inspector_url: str | None) -> None:
+    """Require positive emptiness without loading legacy or native payload columns."""
+    if connection.dialect.name == "sqlite":
+        if inspector_url is not None:
+            raise MigrationError("SQLite native preflight does not take a migration-inspector identity")
+        # SQLite has no separate native SQL schema.
+        names = set(await connection.run_sync(lambda sync: inspect(sync).get_table_names()))
+        if any(name.startswith("palimpsest_native_") and name not in _HISTORICAL_NATIVE_TABLES for name in names):
+            raise MigrationError("unrecognized native state in SQLite database")
+        for name in _HISTORICAL_NATIVE_TABLES:
+            if name in names and (await connection.execute(text(f"SELECT 1 FROM {name} LIMIT 1"))).first():
+                raise MigrationError("database contains historical native state; native-aware migration required")
+        return
+    if connection.dialect.name not in {"mysql", "mariadb"} or not inspector_url:
+        raise MigrationError("database copy requires a separate native migration-inspector identity")
+    target, inspector = connection.engine.url, make_url(inspector_url)
+    if (
+        target.database is None
+        or inspector.username != _MIGRATION_INSPECTOR
+        or inspector.username == target.username
+        or (target.drivername, target.host, target.port, target.database)
+        != (inspector.drivername, inspector.host, inspector.port, inspector.database)
+        or target.query.get("unix_socket") != inspector.query.get("unix_socket")
+    ):
+        raise MigrationError("native migration-inspector identity does not bind the exact database endpoint")
+    engine = create_async_engine(inspector, hide_parameters=True)
+    identity = text("SELECT DATABASE(), @@hostname, @@port, @@server_id")
+    try:
+        async with engine.connect() as probe:
+            if (await connection.execute(identity)).one() != (await probe.execute(identity)).one():
+                raise MigrationError("native migration-inspector reached another database server")
+            row = (await probe.execute(text(f"CALL {_MIGRATION_PROBE}()"))).one()
+            if tuple(row) != ("native-copy-preflight-v1", target.database, "empty"):
+                raise MigrationError("native state is not proven empty; native-aware migration required")
+    except SQLAlchemyError:
+        raise MigrationError("native migration-inspector visibility is unavailable") from None
+    finally:
+        await engine.dispose()
 
 
 async def _reflect(connection: AsyncConnection, table_name: str) -> Table:
@@ -461,6 +503,8 @@ async def migrate(
     *,
     dry_run: bool = False,
     reviewed_mapping: list[dict] | None = None,
+    source_inspector_url: str | None = None,
+    destination_inspector_url: str | None = None,
 ) -> dict[str, int]:
     """Offline copy into an initialized empty destination after backup/review."""
     if make_url(source_url) == make_url(destination_url):
@@ -483,6 +527,8 @@ async def migrate(
     copied: dict[str, int] = {}
     try:
         async with source_engine.connect() as source, destination_engine.begin() as destination:
+            await _require_no_native_state(source, source_inspector_url)
+            await _require_no_native_state(destination, destination_inspector_url)
             source_names = set(await source.run_sync(lambda connection: inspect(connection).get_table_names()))
             present_volumes = source_names.intersection(VOLUME_TABLES)
             if present_volumes and present_volumes != set(VOLUME_TABLES):
@@ -534,8 +580,6 @@ async def migrate(
                             "palimpsest_hub_layer_nodes",
                             "palimpsest_hub_published_images",
                             "palimpsest_hub_image_memberships",
-                            "palimpsest_native_instances",
-                            "palimpsest_native_resume_requests",
                             "palimpsest_hub_instances",
                             "palimpsest_hub_instance_lifecycle",
                             "palimpsest_runtime_blob_references",
@@ -612,6 +656,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--source-url", required=True)
     parser.add_argument("--destination-url", required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--source-native-inspector-env", default="PALIMPSEST_SOURCE_NATIVE_INSPECTOR_URL")
+    parser.add_argument("--destination-native-inspector-env", default="PALIMPSEST_DESTINATION_NATIVE_INSPECTOR_URL")
     parser.add_argument(
         "--reviewed-mapping",
         type=Path,
@@ -623,7 +669,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def run() -> None:
     args = parse_args()
     mapping = json.loads(args.reviewed_mapping.read_text()) if args.reviewed_mapping else None
-    copied = asyncio.run(migrate(args.source_url, args.destination_url, dry_run=args.dry_run, reviewed_mapping=mapping))
+    copied = asyncio.run(
+        migrate(
+            args.source_url,
+            args.destination_url,
+            dry_run=args.dry_run,
+            reviewed_mapping=mapping,
+            source_inspector_url=os.environ.get(args.source_native_inspector_env),
+            destination_inspector_url=os.environ.get(args.destination_native_inspector_env),
+        )
+    )
     mode = "would copy" if args.dry_run else "copied"
     print(f"{mode}: " + ", ".join(f"{table}={count}" for table, count in copied.items()))
 

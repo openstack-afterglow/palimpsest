@@ -157,6 +157,7 @@ SPECIAL_FILES = {
             "session_controller",
             "session_observer",
             "nova_shelve_provider",
+            "native_state_sql",
             "git_context",
             "git_staging",
             "instance_options",

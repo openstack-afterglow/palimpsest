@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **194 command paths**, **543 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **205 command paths**, **578 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -343,7 +343,7 @@ Subcommands: `up`, `status`, `down`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-network EXTERNAL_NETWORK --image IMAGE --worker-flavor WORKER_FLAVOR [--worker-boot-gib WORKER_BOOT_GIB] [--share-gib SHARE_GIB] [--share-type SHARE_TYPE] [--ssh-cidr SSH_CIDR] [--security-group SECURITY_GROUP] [--dns DNS] name
+usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-network EXTERNAL_NETWORK --image IMAGE --worker-flavor WORKER_FLAVOR [--worker-boot-gib WORKER_BOOT_GIB] [--share-gib SHARE_GIB] [--share-type SHARE_TYPE] [--ssh-cidr SSH_CIDR] [--security-group SECURITY_GROUP] [--worker-ssh-key WORKER_SSH_KEY] [--dns DNS] name
 ```
 
 | Argument | Value | Parser default | Description |
@@ -359,6 +359,7 @@ usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-n
 | `--share-type` | string | `'cephfs'` | Manila share type with the CEPHFS protocol |
 | `--ssh-cidr` | string; repeatable | `[]` | allowed SSH source CIDR for an owned group |
 | `--security-group` | string | `None` | reuse an existing project security group (not modified or deleted) |
+| `--worker-ssh-key` | Path | `None` | pregenerated private Ed25519 key from operator custody |
 | `--dns` | string; repeatable | `[]` | guest DNS server override (repeatable) |
 
 ### `palimpsest cloud env status`
@@ -463,7 +464,7 @@ Subcommands: `prepare`, `run`, `status`, `cleanup`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest cloud native prepare [-h] --grant GRANT --config CONFIG name [tag]
+usage: palimpsest cloud native prepare [-h] --grant GRANT --config CONFIG [--worker-tls-dir WORKER_TLS_DIR] name [tag]
 ```
 
 | Argument | Value | Parser default | Description |
@@ -472,6 +473,7 @@ usage: palimpsest cloud native prepare [-h] --grant GRANT --config CONFIG name [
 | `tag` | string (optional) | `None` | existing registry receipt for exact-image grants; omitted only for explicit project-scope preparation |
 | `--grant` | Path | required | owned mode-0600 approval JSON permitting preparation |
 | `--config` | Path | required | owned mode-0600 JSON with explicit source/service choices, bundle/runtime/probe paths and DNS |
+| `--worker-tls-dir` | Path | `None` | private preparer directory containing only public CA and worker leaf/key |
 
 ### `palimpsest cloud native run`
 
@@ -1399,10 +1401,183 @@ usage: palimpsest published status [-h] [--state-root STATE_ROOT]
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin [-h] {image-quota} ...
+usage: palimpsest admin [-h] {native,image-quota} ...
 ```
 
-Subcommands: `image-quota`.
+Subcommands: `native`, `image-quota`.
+
+### `palimpsest admin native`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native [-h] {material,inventory,schema,import,grant} ...
+```
+
+Subcommands: `material`, `inventory`, `schema`, `import`, `grant`.
+
+### `palimpsest admin native material`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native material [-h] --profile PROFILE --generation GENERATION --journal-key-id JOURNAL_KEY_ID --output OUTPUT [--preparer-dir PREPARER_DIR]
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--profile` | string | required | exact operator native profile alias |
+| `--generation` | string | required | new credential generation ID |
+| `--journal-key-id` | string | required | new native journal key ID |
+| `--output` | Path | required | new private Kolla passwords YAML fragment |
+| `--preparer-dir` | Path | `None` | separate private directory for worker-only material |
+
+### `palimpsest admin native inventory`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native inventory [-h] directory
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `directory` | Path | required | exact private standalone environment directory |
+
+### `palimpsest admin native schema`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema [-h] {bootstrap} ...
+```
+
+Subcommands: `bootstrap`.
+
+### `palimpsest admin native schema bootstrap`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema bootstrap [-h] --connection-file CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private MariaDB DDL account settings |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+
+### `palimpsest admin native import`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native import [-h] --connection-file CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE [--import-id IMPORT_ID] [--history-sha256 HISTORY_SHA256]
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private offline MariaDB import settings |
+| `--ordinary-database` | string | required | exact source ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--import-id` | string | `None` | immutable import receipt UUID; omit for read-only SQL inventory |
+| `--history-sha256` | string | `None` | reviewed SQL history digest required when reserving identities |
+
+### `palimpsest admin native grant`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native grant [-h] {register,select,suspend,revoke} ...
+```
+
+Subcommands: `register`, `select`, `suspend`, `revoke`.
+
+### `palimpsest admin native grant register`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native grant register [-h] --connection-file CONNECTION_FILE --grant-file GRANT_FILE environment_id grant_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `grant_id` | string | required | exact immutable native SQL grant ID |
+| `--connection-file` | Path | required | private native admin account settings |
+| `--grant-file` | Path | required | reviewed private native SQL approval JSON |
+
+### `palimpsest admin native grant select`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native grant select [-h] --connection-file CONNECTION_FILE environment_id grant_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `grant_id` | string | required | exact immutable native SQL grant ID |
+| `--connection-file` | Path | required | private native admin account settings |
+
+### `palimpsest admin native grant suspend`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native grant suspend [-h] --connection-file CONNECTION_FILE environment_id grant_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `grant_id` | string | required | exact immutable native SQL grant ID |
+| `--connection-file` | Path | required | private native admin account settings |
+
+### `palimpsest admin native grant revoke`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native grant revoke [-h] --connection-file CONNECTION_FILE environment_id grant_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `grant_id` | string | required | exact immutable native SQL grant ID |
+| `--connection-file` | Path | required | private native admin account settings |
 
 ### `palimpsest admin image-quota`
 

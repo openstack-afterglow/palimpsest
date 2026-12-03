@@ -217,6 +217,30 @@ class NativeProfile(BaseModel):
         return self
 
 
+class NativeSQLProfile(BaseModel):
+    """Nonsecret alias and immutable SQL bindings; static files use fixed paths."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, frozen=True)
+
+    enabled: bool = Field(default=False, strict=True)
+    environment_id: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    preparation_generation: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+    credentials_generation: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+    project_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    user_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    manifest_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    share_id: str
+    export: str
+    publication_root: Path
+    ceph_fs_name: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+    ceph_data_pool: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,128}$")
+    ceph_issuer_client: str = Field(pattern=r"^client\.[A-Za-z0-9_.-]{1,128}$")
+
+    _canonical_share_id = field_validator("share_id")(NativeProfile.canonical_share_id)
+    _canonical_export = field_validator("export")(NativeProfile.canonical_export)
+    _publication_path = field_validator("publication_root")(NativeProfile.private_absolute_path)
+
+
 class Settings(DatabaseSettings):
     model_config = SettingsConfigDict(case_sensitive=False, extra="ignore", hide_input_in_errors=True)
 
@@ -266,7 +290,12 @@ class Settings(DatabaseSettings):
     palimpsest_hub_publication_manila_root: str = ""
     palimpsest_hub_publication_manila_fs_name: str = ""
     palimpsest_hub_publication_manila_data_pool: str = ""
-    palimpsest_hub_native_profiles: dict[str, NativeProfile] = Field(default_factory=dict)
+    palimpsest_hub_native_profiles: dict[str, NativeSQLProfile | NativeProfile] = Field(default_factory=dict)
+    palimpsest_hub_native_sql_enabled: bool = False
+    palimpsest_hub_native_journal_active_key_id: str = Field(
+        default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$"
+    )
+    palimpsest_hub_native_controller_id: str = Field(default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$")
     palimpsest_hub_instance_ca_certificates: tuple[str, ...] = ()
     palimpsest_hub_package_forbidden_project_ids: tuple[str, ...] = ()
     palimpsest_hub_package_forbidden_user_ids: tuple[str, ...] = ()
@@ -341,7 +370,9 @@ class Settings(DatabaseSettings):
 
     @field_validator("palimpsest_hub_native_profiles")
     @classmethod
-    def bounded_native_profiles(cls, value: dict[str, NativeProfile]) -> dict[str, NativeProfile]:
+    def bounded_native_profiles(
+        cls, value: dict[str, NativeSQLProfile | NativeProfile]
+    ) -> dict[str, NativeSQLProfile | NativeProfile]:
         if len(value) > 64 or any(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", key) is None for key in value):
             raise ValueError("native profiles require at most64 bounded operator-selected names")
         return value
