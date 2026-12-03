@@ -7,7 +7,7 @@ Palimpsest 0.3.34 requires the Hub's SQL native journal and a separate writable 
 - Move Hub native environment, preparation, grant usage, effect intents, settlement and HOLD to the existing Hub MariaDB and native API journal; use durable environment fences, not shared/local flocks.
 - Render static native inputs from Kolla `passwords.yml` into private controller-local files, with an API-only read-only mount. Keep per-run private keys out of SQL and use the Hub's authenticated-encryption mechanism with an independent key for narrowly scoped sensitive run evidence.
 - Preserve the original caller, finite approval, exact publication binding, strict worker pinning, one-shot provider effects, retained resume and explicit exact-owned cleanup. Keep standalone operator preparation usable without MariaDB or Kolla.
-- Specify offline additive bootstrap/import, downgrade fences, rollback, and targeted MariaDB and separately approved live three-controller qualification. Add a proposed unchecked `M51-06` in the design only.
+- Specify explicit offline additive bootstrap/import and a durable legacy handoff, least-privilege runtime/operator SQL access, targeted ProxySQL/Galera failover tests and separately approved live three-controller qualification. Offer checklist placement options and draft unchecked `M51-06` in the design only.
 
 ## Capabilities
 

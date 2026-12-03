@@ -7,11 +7,12 @@ The Kolla role SHALL render approved static native credentials from `passwords.y
 - **WHEN** an operator prepares a Hub environment with an approved credential generation
 - **THEN** the operator provisions material outside API startup, Kolla installs exact matching API inputs on every controller and Hub uses recorded worker pins for strict host verification
 - **AND** wrong permissions, a mismatched key, a changed host pin or the legacy writable bind blocks effects without printing secret bytes.
+- **AND** preparation-worker TLS server keys are staged only on the designated preparer and delivered to the worker; CA/server material beyond the 30-day/7-day maxima or within 48 hours of expiry blocks new admission, and generation rotation waits for all bound runs and effects to settle.
 
 #### Scenario: Operator prepares a standalone environment
 - **WHEN** an operator runs the local `cloud env up` and `cloud native prepare` workflow without Kolla or Hub SQL
 - **THEN** the private single-host lock, ledger, key generation and host-key verification still work
-- **AND** an environment handed to Hub SQL is not concurrently managed by standalone writers.
+- **AND** an imported environment has a durable handoff tombstone which both current and 0.3.34 standalone CLI versions refuse to mutate; legacy runtime grants and worker key copies are removed from the runnable tree.
 
 ### Requirement: Native authority and finite grant spending are transactional
 Hub native API operations SHALL use the existing shared SQL journal and associated environment, resource, approval and operation records as the only mutable authority. Exact create and resume request identities SHALL remain bound to the original caller, target and intent. Cleanup SHALL be exact-owned and idempotent. One durable fenced owner per environment SHALL control effects, and one monotonic charge per eligible run SHALL be committed against the exact locked grant before effects. Denials with no accepted charge, exactly replayed requests and retained resumes SHALL NOT allocate a second run. Deletion or failure SHALL NOT refund a committed charge. Fresh original actor, source/risk, deadline, publication and provider checks SHALL still apply.
@@ -23,8 +24,20 @@ Hub native API operations SHALL use the existing shared SQL journal and associat
 
 #### Scenario: Resume uses the original allocation
 - **WHEN** an original caller requests the eligible retained resume through a different replica
-- **THEN** the Hub proves the same retained VM, approved source, sealed grant and original deadline and records a separate immutable resume intent
-- **AND** no new VM, credential expiry extension or duplicate unshelve is permitted.
+- **THEN** the Hub proves the same suspended VM, approved source, sealed grant and original deadline and records a separate immutable resume intent
+- **AND** no new VM, credential expiry extension or duplicate Nova resume is permitted.
+
+#### Scenario: An instance already has a lifecycle operation
+- **WHEN** a caller repeats DELETE while the instance is creating, deleting or resuming
+- **THEN** the API returns HTTP 409 without a second effect; an already deleted instance returns the recorded projection.
+
+### Requirement: Operator approvals and SQL privileges are separate from runtime
+The API SHALL use a dedicated native SQL credential, with read access to approved bindings and only guarded runtime transitions; shared Hub and worker accounts SHALL have no native authority. Only the separate operator account SHALL register/select approvals, preparations and pins, record suspension/revocation, perform import or administratively release HOLD. An immutable grant and receipt SHALL be committed together; selection SHALL require the relevant drain and SHALL NOT alter prior runs. Recovery approvals SHALL bind a versioned digest of exact history and preparation evidence, revalidated at registration.
+
+#### Scenario: A grant is revoked during an operation
+- **WHEN** an operator appends an audited revocation or suspension
+- **THEN** the transaction that prepares each subsequent effect observes the grant gate and rejects admission, resume and non-cleanup effects
+- **AND** exact authorized cleanup remains possible inside its sealed cleanup window, with any previously armed effect still requiring reconciliation.
 
 ### Requirement: Native uncertainty remains fenced without a shared filesystem
 The Hub SHALL commit an exact one-shot effect intent before possible provider mutation and preserve a durable owner, effect and settlement fence through crashes, cancellations, database failures and ambiguous acknowledgements. Expiry or a missing callback SHALL NOT authorize takeover, redispatch or replay. Reconciliation SHALL require audited exact evidence of original actor/process termination and outcome before clearing HOLD. Incomplete evidence SHALL retain HOLD. Terminal API state and release SHALL commit together, with no external effect at release.
@@ -39,6 +52,16 @@ The Hub SHALL commit an exact one-shot effect intent before possible provider mu
 - **THEN** a fresh authoritative read of the complete matching terminal receipt is required to prove release
 - **AND** a missing, stale or partial receipt does not authorize mutation.
 
+#### Scenario: Provider returns an ID while SQL is unavailable
+- **WHEN** a provider returns an exact assigned ID and SQL cannot record the response
+- **THEN** a bounded secret-free, private fsynced local receipt may supply evidence only through audited reconciliation and exact provider readback
+- **AND** the receipt never grants authority or clears HOLD by itself.
+
+#### Scenario: Writer fails over during gating or replay
+- **WHEN** ProxySQL changes the single Galera writer
+- **THEN** gating transactions write each mutable gating anchor, and replay/receipt queries use causal writer reads
+- **AND** only a confirmed rollback allows bounded SQL-only retry; an unknown commit never permits dispatch.
+
 ### Requirement: Restrict native credential and result custody
 Per-run client and SSH private keys SHALL be short-lived and ephemeral; they SHALL NOT be stored in Hub SQL or regenerated by another executor. Secret provider keys and raw diagnostics SHALL NOT enter SQL. Any persisted sensitive run evidence SHALL be field-allowlisted and encrypted using the Hub authenticated-encryption mechanism with a separate Kolla key, versioned envelope and identity-bound purpose. Namespace isolation, fixed-IP tunnel restrictions, explicit revocation and exact resource absence checks SHALL remain enforced.
 
@@ -46,6 +69,7 @@ Per-run client and SSH private keys SHALL be short-lived and ephemeral; they SHA
 - **WHEN** another replica examines a native run for authorized lifecycle use
 - **THEN** it uses safe or authenticated persisted evidence without reading the first controller's private files or recreating credentials
 - **AND** decrypt/binding failure blocks effects and public output never includes credentials or private inputs.
+- **AND** envelope version and key ID are authenticated, and retired keys are only eligible for recorded pre-cutover field versions.
 
 ### Requirement: Native state cutover and downgrade fail closed
 The upgrade SHALL bootstrap additive SQL structures under drained writers, import exact file and SQL evidence with nondecreasing cumulative grant floors, and require an activation receipt before enabling native. Unresolved or conflicting provenance SHALL never become available for new allocations. The deployment SHALL prevent simultaneous old and new native writers and SHALL refuse active downgrade. After new effects, rollback SHALL disable native or reconcile with a compatible SQL writer, not reopen the file ledger. Any paired restore SHALL preserve exact provider effects and spend floors. Activation SHALL require qualified three-replica behavior and the configured publication root, immutable namespace binding and environment share/export to agree.
@@ -54,6 +78,11 @@ The upgrade SHALL bootstrap additive SQL structures under drained writers, impor
 - **WHEN** an offline import finds a pending settlement, an unconfirmed effect or a larger SQL spend in a deleted run
 - **THEN** the importer preserves blocking evidence and never imports a lower cumulative spend
 - **AND** mismatched or missing evidence does not silently become an empty grant or active environment.
+
+#### Scenario: Regular deploy invokes automatic bootstrap
+- **WHEN** Kolla deploys or upgrades the Hub
+- **THEN** automatic bootstrap does not run native schema, import or activation steps
+- **AND** the explicit offline path refuses if native is enabled or an API container is running, and preserves original legacy journal bytes.
 
 #### Scenario: Legacy writer points at activated SQL
 - **WHEN** deployment attempts to enable a legacy file-backed writer after SQL activation
