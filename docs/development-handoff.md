@@ -34,6 +34,33 @@ files_modified:
   Existing CAS reads must be preserved. NI-01 remains unchecked until live
   CPU execution and exact cleanup are verified.
 
+### Publication result
+
+- [Release PR #146](https://github.com/openstack-afterglow/palimpsest/pull/146)
+  passed all six required checks in run `47339096381` and was squash-merged
+  into `dev` at `65d27b4bb6b028253957f54b220916ad1d162cfe`. The annotated
+  `0.3.35` tag points to that exact commit.
+- [Release run 47341666135](https://github.com/openstack-afterglow/palimpsest/actions/runs/47341666135)
+  and [Hub image run 47341666172](https://github.com/openstack-afterglow/palimpsest/actions/runs/47341666172)
+  succeeded at the tag SHA. Native KVM was skipped with the repository gate
+  set to `false`; this release has no native KVM qualification.
+- Downloaded [PyPI wheel and sdist](https://pypi.org/project/palimpsest-client/0.3.35/)
+  matched the SHA-256 digests in both PyPI and
+  [GitHub Release](https://github.com/openstack-afterglow/palimpsest/releases/tag/0.3.35)
+  metadata: wheel `beb92a1e61d9742fcad951479ef4538289d78454b870d55ee0a2e0b904b2aebd`;
+  sdist `9fffb6d4a6687677e2b2a6f9d8c21ec16912520388b53f76c1eaf612e978de7f`.
+- GHCR `linux/amd64` manifest digests for `0.3.35`: API
+  `sha256:74a466baed767fab12912135f07807676e982e4107213b60020cc0eaa9b584ad`,
+  worker `sha256:bc6113b5e2ded8f19ecd9946165f7f01d104eefaa45c73954032d2dc099db780`,
+  and build worker
+  `sha256:4161795070b95d6ee625d97f9a9687149115736daa371e268c7b58d30cbee046`.
+  Receipts: `memory:2248` and `memory:2267`.
+- No production deployment, native activation, live CPU run, or cleanup was
+  performed. Next: obtain separate rollout approval, verify prerequisites
+  and paired backups, preserve original CAS reads, then qualify native
+  execution and exact resource cleanup under a separate grant. NI-01 remains
+  open; checklist remains 83/111.
+
 ## 2026-12-04 NI-01 hosted CI follow-up
 
 - PR #145 at `08cbf4c` failed Test run `47330607370`. The hosted native
