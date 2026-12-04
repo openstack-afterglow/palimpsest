@@ -35,9 +35,10 @@
 - name: Palimpsest ProxySQL | Render role-specific account mappings on loadbalancers
   ansible.builtin.include_tasks: native_proxysql.yml
   when:
-    - enable_proxysql | bool
-    - enable_palimpsest_hub_api | bool
+    - inventory_hostname not in groups.get('palimpsest-build-worker', [])
     - inventory_hostname in groups.get('loadbalancer', [])
+    - enable_palimpsest_hub_api | bool
+    - enable_proxysql | bool
   tags: always
 
 - name: Configure loadbalancer for Palimpsest

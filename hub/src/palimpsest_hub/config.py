@@ -236,9 +236,21 @@ class NativeSQLProfile(BaseModel):
     ceph_data_pool: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,128}$")
     ceph_issuer_client: str = Field(pattern=r"^client\.[A-Za-z0-9_.-]{1,128}$")
 
-    _canonical_share_id = field_validator("share_id")(NativeProfile.canonical_share_id)
-    _canonical_export = field_validator("export")(NativeProfile.canonical_export)
-    _publication_path = field_validator("publication_root")(NativeProfile.private_absolute_path)
+    @field_validator("share_id")
+    @classmethod
+    def canonical_share_id(cls, value: str) -> str:
+        return NativeProfile.canonical_share_id(value)
+
+    @field_validator("export")
+    @classmethod
+    def canonical_export(cls, value: str) -> str:
+        return NativeProfile.canonical_export(value)
+
+    @field_validator("publication_root")
+    @classmethod
+    def absolute_publication_path(cls, value: Path) -> Path:
+        NativeProfile.private_absolute_path(value)
+        return value
 
 
 class Settings(DatabaseSettings):

@@ -99,5 +99,7 @@
 
 - name: Precheck | Verify native API custody
   ansible.builtin.include_tasks: native_runtime.yml
-  when: '"palimpsest-hub-api" in palimpsest_local_services'
+  when:
+    - inventory_hostname in groups.get('palimpsest', [])
+    - enable_palimpsest_hub_api | bool
   tags: precheck

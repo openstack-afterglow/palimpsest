@@ -4501,9 +4501,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "df472d3898c3803d71da63886a2daad36d808807756cf58fbe9f27241e0569d8",
-  "reviewed_at": "2026-12-04T11:05:54Z",
-  "summary": "NI-01 native custody review fixes"
+  "source_sha256": "d113b857ebe4c660fa72c92073a4a8dce8de57504f4cc5f920f39a4a25622447",
+  "reviewed_at": "2026-12-04T12:27:32Z",
+  "summary": "Fix NI-01 hosted validator and Kolla regressions"
 }
 ```
 <!-- architecture-review:end -->

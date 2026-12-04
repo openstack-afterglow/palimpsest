@@ -24,6 +24,19 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-04 NI-01 hosted CI follow-up
+
+- PR #145 at `08cbf4c` failed Test run `47330607370`. The hosted native
+  MariaDB job failed in Pydantic validator binding. Portable Kolla jobs
+  failed in controller prechecks and worker-only load-balancer conditions.
+  The separate required Hub job passed.
+- Local fixes use explicit SQL profile validator wrappers, preserve API-only
+  custody checks, avoid resolving ProxySQL settings outside eligible hosts, and
+  keep bootstrap and runtime fixture credentials distinct.
+- The frozen Python 3.12 enrollment regression and nine targeted Kolla cases
+  passed (`memory:2076`, `memory:2078`). No hosted run has tested these fixes.
+  NI-01 remains open; no merge, release, or rollout is authorized here.
+
 ## 2026-12-03 Native Hub SQL custody candidate — NI-01 remains unchecked
 
 - Worktree `feat/native-kolla-state`: `5663d28da1` adds fenced MariaDB

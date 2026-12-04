@@ -188,6 +188,7 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
     assert KEY not in transcript, "Admission key leaked into Ansible output"
     for secret in (
         "controller-db-secret",
+        "controller-bootstrap-secret",
         "controller-redis-secret",
         "controller-keystone-secret",
         "controller-reader-secret",
