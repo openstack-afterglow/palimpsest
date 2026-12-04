@@ -1,0 +1,53 @@
+---
+- name: Native drain receipt | Require three successful observations bound to one maintenance barrier
+  ansible.builtin.assert:
+    that:
+      - groups['palimpsest'] | length == 3
+      - native_offline_controller_observations.results | length == 3
+      - native_observations | map(attribute='barrier_sha256') | unique | list == [palimpsest_native_offline_receipt_sha256]
+    fail_msg: "Drain proof requires one identical maintenance barrier on all three API controllers"
+  vars:
+    native_observations: '{{ native_offline_controller_observations.results | map(attribute="stdout") | map("from_json") | list }}'
+  run_once: true
+  any_errors_fatal: true
+
+- name: Native drain receipt | Verify private output directory
+  ansible.builtin.command:
+    argv: [python3, '-', tree, '{{ native_drain_output_tree | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_drain_output_tree:
+      path: '{{ palimpsest_native_drain_probe_path | dirname }}'
+      owner: 0
+      allow_missing: true
+      files: ['{{ palimpsest_native_drain_probe_path | basename }}']
+      excluded:
+        - '{{ palimpsest_native_offline_receipt }}'
+        - '{{ palimpsest_native_secrets_host_path }}'
+        - '{{ palimpsest_native_evidence_host_path }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+        - '{{ palimpsest_config_dir }}'
+  become: true
+  changed_when: false
+  when: inventory_hostname == (groups['palimpsest'] | first)
+
+- name: Native drain receipt | Record the oldest observation time, not the file render time
+  ansible.builtin.copy:
+    content: '{{ native_drain_probe | to_json }}'
+    dest: '{{ palimpsest_native_drain_probe_path }}'
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+  vars:
+    native_observations: '{{ native_offline_controller_observations.results | map(attribute="stdout") | map("from_json") | list }}'
+    native_drain_probe:
+      schema: palimpsest.native-drain-probe.v1
+      barrier_sha256: '{{ palimpsest_native_offline_receipt_sha256 }}'
+      controllers: '{{ groups["palimpsest"] | sort }}'
+      observed_unix: '{{ native_observations | map(attribute="observed_unix") | min }}'
+      api_stopped: true
+      native_disabled: true
+  become: true
+  when: inventory_hostname == (groups['palimpsest'] | first)

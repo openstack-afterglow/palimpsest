@@ -1,0 +1,59 @@
+---
+- name: Native prep | Check generation and exact credential destinations
+  ansible.builtin.assert:
+    that:
+      - native_profile.key is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
+      - native_profile.value is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z')
+      - native_prep_files.values() | reject('string') | list | length == 0
+      - native_prep_files.values() | map('length') | select('equalto', 0) | list | length == 0
+  vars:
+    native_prep_files: &preparer_files
+      server.key: '{{ palimpsest_native_server_key[native_profile.key][native_profile.value] }}'
+      server.pem: '{{ palimpsest_native_server_cert[native_profile.key][native_profile.value] }}'
+      ca.pem: '{{ palimpsest_native_ca_cert[native_profile.key][native_profile.value] }}'
+  no_log: true
+
+- name: Native prep | Check root-only preparer directory before staging
+  ansible.builtin.command:
+    argv: [python3, '-', tree, '{{ native_prep_tree | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_prep_tree:
+      path: '{{ palimpsest_native_preparer_path }}'
+      owner: 0
+      allow_missing: true
+      files: [server.key, server.pem, ca.pem]
+      excluded:
+        - '{{ palimpsest_config_dir }}'
+        - '{{ palimpsest_native_secrets_host_path }}'
+        - '{{ palimpsest_native_evidence_host_path }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+  become: true
+  changed_when: false
+  check_mode: false
+
+- name: Native prep | Stage the signed worker leaf and public chain
+  ansible.builtin.copy:
+    content: '{{ native_prep_files[native_file] }}'
+    dest: '{{ palimpsest_native_preparer_path }}/{{ native_file }}'
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+  vars:
+    native_prep_files: *preparer_files
+  loop: '{{ native_prep_files.keys() | list }}'
+  loop_control:
+    loop_var: native_file
+  become: true
+  no_log: true
+  diff: false
+
+- name: Native prep | Verify staged worker chain, key and certificate lifetime
+  ansible.builtin.command:
+    argv: [python3, '-', certs, '{{ {"path": palimpsest_native_preparer_path, "preparer": true} | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  become: true
+  changed_when: false
+  when: not ansible_check_mode

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace as Obj
@@ -69,6 +70,59 @@ def environment(tmp_path, monkeypatch):
     env._connection = conn
     monkeypatch.setattr(cloud_cli, "_connect", Mock(return_value=conn))
     return env, conn
+
+
+def test_native_handoff_blocks_stale_and_new_standalone_processes(environment, monkeypatch):
+    env, conn = environment
+    tombstone = {
+        "schema": cloud_env.HANDOFF_SCHEMA,
+        "environment_id": "85b353d6-f862-4243-934e-b81d0a6d7f0f",
+        "import_id": "0fa99ba2-4659-41b6-9f8a-f4228682ea15",
+        "snapshot_digest": "sha256:" + "1" * 64,
+    }
+    env.state_path.write_text(json.dumps(tombstone))
+    with pytest.raises(CloudEnvError, match="permanently handed off"):
+        CloudEnv(env.name, root=env.directory.parent)
+    with pytest.raises(CloudEnvError, match="permanently handed off"):
+        env.down()
+    # 0.3.34 requires both its original schema and environment name.
+    assert tombstone["schema"] != SCHEMA and tombstone.get("name") != env.name
+    cloud_cli._connect.assert_not_called()
+    assert not conn.compute.mock_calls and not conn.network.mock_calls
+
+
+@pytest.fixture
+def native_private_tmp_path():
+    with tempfile.TemporaryDirectory(prefix=".native-test-", dir=Path(__file__).resolve().parents[2]) as path:
+        yield Path(path)
+
+
+def test_offline_material_is_separated_and_worker_key_can_be_staged(native_private_tmp_path):
+    from palimpsest_local.native_material import generate, preparer_tls, stage_worker_key
+
+    offline, prep, worker = (native_private_tmp_path / name for name in ("offline", "prep", "worker"))
+    for path in (offline, prep, worker):
+        path.mkdir(mode=0o700)
+    fragment = offline / "passwords.yml"
+    generate("profile", "generation", "journal1", fragment, preparer=prep)
+    assert fragment.stat().st_mode & 0o777 == 0o600
+    data = json.loads(fragment.read_text())
+    assert len(data["palimpsest_native_journal_key"]["journal1"]) == 64
+    assert {path.name for path in prep.iterdir()} == {"ca.pem", "server.pem", "server.key", "worker-ssh.key"}
+    materials, fingerprints = preparer_tls(prep)
+    assert set(materials) == {"ca.pem", "server.pem", "server.key"}
+    assert set(fingerprints) == {"ca.pem", "server.pem"}
+    with pytest.raises(CloudEnvError, match="validity"):
+        preparer_tls(prep, minimum_seconds=8 * 86400)
+    destination = worker / "id_ed25519"
+    stage_worker_key(prep / "worker-ssh.key", destination, sealed_public=None)
+    public = destination.with_suffix(".pub").read_text()
+    stage_worker_key(prep / "worker-ssh.key", destination, sealed_public=public)
+    with pytest.raises(CloudEnvError, match="provider keypair"):
+        stage_worker_key(prep / "worker-ssh.key", destination, sealed_public="ssh-ed25519 not-the-original")
+    (prep / "server.key").write_bytes(data["palimpsest_native_ca_key"]["profile"]["generation"].encode())
+    with pytest.raises(CloudEnvError, match="do not match"):
+        preparer_tls(prep)
 
 
 def recorded(env, kind, role, **values):

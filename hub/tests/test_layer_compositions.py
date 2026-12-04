@@ -1,7 +1,7 @@
-"""Exercise real Hub routes, SQL, and stored SquashFS with fake native effects."""
+"""Exercise Hub composition routes, stored SquashFS and native admission policy."""
 
 from contextlib import asynccontextmanager
-from time import monotonic, time
+from time import monotonic
 from uuid import uuid4
 
 import pytest
@@ -13,13 +13,9 @@ from test_migration_squashfs import _Image
 
 from palimpsest_hub.api import hub as hub_api
 from palimpsest_hub.api import layer_compositions as api
-from palimpsest_hub.api import native_instances as native_api
 from palimpsest_hub.api import published_images as publication_api
-from palimpsest_hub.api.hub import _legacy_writer
-from palimpsest_hub.auth import get_os_conn
 from palimpsest_hub.image_models import PalimpsestHubPublishedImage
 from palimpsest_hub.migration_models import CompositionAudit, CompositionRecord, ImageOrigin, MigrationInspection
-from palimpsest_hub.native_models import PalimpsestNativeInstance
 from palimpsest_hub.services import image_quota, inspection_slots, instances, migration_inspection, migration_payloads
 from palimpsest_hub.services import layer_compositions as service
 from palimpsest_hub.services import native_instances as native
@@ -35,7 +31,6 @@ ACTIONS = {
 ACTOR = {"project_id": "alpha", "user_id": "caller", "package_actions": ACTIONS}
 CHECK = "/v1/layer-compositions/check"
 CREATE = "/v1/layer-compositions"
-NATIVE = "/v1/native-instances"
 WRONG = "sha256:" + "a" * 64
 
 
@@ -91,7 +86,6 @@ async def composition(images_fixture, monkeypatch):  # noqa: F811 — pytest res
     h = images_fixture
     app = h.client._transport.app
     app.include_router(api.router, prefix="/v1")
-    app.include_router(native_api.router, prefix="/v1")
     original = app.dependency_overrides[publication_api.image_graph_reader]
 
     async def identify(request: api.Request):
@@ -106,27 +100,14 @@ async def composition(images_fixture, monkeypatch):  # noqa: F811 — pytest res
     async def recheck(actor, *, write=False):
         api._authorize(actor, write=write)
 
-    async def source(factory, store, settings, actor, conn, profile, request, **kwargs):
-        return await publications.resolve_image(factory, request["image_id"], actor), WRONG
-
-    h.scheduled = []
     app.dependency_overrides.update(
         {
             publication_api.image_graph_reader: identify,
             publication_api.image_inventory: identify,
             publication_api.image_writer: identify,
-            _legacy_writer: identify,
-            get_os_conn: object,
         }
     )
     monkeypatch.setattr(api, "_recheck", recheck)
-    monkeypatch.setattr(native_api, "get_settings", lambda: h.settings)
-    monkeypatch.setattr(native, "_scope", lambda actor, conn, profile: None)
-    monkeypatch.setattr(native, "_profile", lambda *_: {"fixture": "native"})
-    monkeypatch.setattr(native, "_environment", lambda *_: WRONG)
-    monkeypatch.setattr(native, "_admit_source", source)
-    monkeypatch.setattr(native, "_verify_resume", lambda *_: None)
-    monkeypatch.setattr(native, "_schedule", lambda *args, **kwargs: h.scheduled.append(kwargs))
     h.settings.palimpsest_hub_migration_max_input_bytes = 1024**2
     monkeypatch.setattr(service, "get_settings", lambda: h.settings)
     async with h.factory() as session:
@@ -349,20 +330,28 @@ async def test_default_chain_unchanged_and_clean_publication_is_native_admissibl
     detail = f"/v1/published-images/{output['id']}"
     assert (await h.client.get(detail, headers={**HUMAN, "X-User": "other"})).status_code == 200
     assert (await h.client.get(detail, headers={**HUMAN, "X-Project": "other"})).status_code == 404
-    result = await h.client.post(
-        NATIVE,
-        json={
-            "request_id": str(uuid4()),
-            "image_id": output["id"],
-            "name": "composed",
-            "profile": "fixture",
-            "timeout": 5,
-            "command": ["/bin/true"],
-        },
-        headers=HUMAN,
-    )
-    assert result.status_code == 202, result.text
-    assert result.json()["composition"]["verdict"] == "clean" and len(h.scheduled) == 1
+    published = await publications.resolve_image(h.factory, output["id"], ACTOR)
+    instance = str(uuid4())
+    request = {"request_id": str(uuid4())}
+    prepared = await service.prepare_launch(h.factory, h.store, ACTOR, published)
+    async with h.factory() as session:
+        with session.no_autoflush:
+            await native._admit_launch(
+                session,
+                h.store,
+                ACTOR,
+                published,
+                request,
+                action="start",
+                instance_id=instance,
+                prepared=(None, prepared),
+            )
+            (audit,) = session.new
+            assert (audit.action, audit.instance_id, audit.report_digest) == (
+                "start",
+                instance,
+                published["composition"]["report_digest"],
+            )
     async with h.factory() as session:
         assert await session.scalar(select(func.count()).select_from(CompositionRecord)) == 1
         assert (await session.get(CompositionRecord, output["id"])).seal["slots"][-1]["ordinal"] == 3
@@ -446,56 +435,55 @@ async def test_conflict_requires_exact_ack_for_create_start_and_each_resume(comp
     allowed = await publish_combination(h, {**body, "acknowledgement_digest": ack})
     assert allowed.status_code == 201, allowed.text
     publication = allowed.json()
-    launch = {
-        "request_id": str(uuid4()),
-        "image_id": publication["id"],
-        "name": "native",
-        "profile": "fixture",
-        "timeout": 5,
-        "command": ["/bin/true"],
-    }
-    assert (await h.client.post(NATIVE, json=launch, headers=HUMAN)).status_code == 409
-    wrong_type = {**launch, "acknowledge_compatibility_risk": True, "report_digest": report["report_digest"]}
-    assert (await h.client.post(NATIVE, json=wrong_type, headers=HUMAN)).status_code == 422
-    intent = {"composition_acknowledgement_digest": ack}
-    assert (
-        await h.client.post(NATIVE, json={**launch, **intent, "restart_policy": "unless-stopped"}, headers=HUMAN)
-    ).status_code == 409
-    accepted = await h.client.post(NATIVE, json={**launch, **intent}, headers=HUMAN)
-    assert accepted.status_code == 202, accepted.text
-    item = accepted.json()
+    published = await publications.resolve_image(h.factory, publication["id"], ACTOR)
+    prepared = (None, await service.prepare_launch(h.factory, h.store, ACTOR, published))
+    instance = str(uuid4())
     async with h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, item["id"])
-        row.server_id, row.status = str(uuid4()), "retained"
-        row.journal_json = {
-            "run": {
-                "status": "retained",
-                "run_id": row.run_id,
-                "server_id": row.server_id,
-                "source_digest": row.manifest_digest,
-                "outcome": "success",
-                "keep": True,
-                "enrolled": True,
-                "deadline": int(time()) + 600,
-            }
-        }
-        await session.commit()
-    url = f"{NATIVE}/{item['id']}/resume"
-    fresh = {"request_id": str(uuid4())}
-    assert (await h.client.post(url, json=fresh, headers=HUMAN)).status_code == 409
-    assert (
-        await h.client.post(url, json={**fresh, "composition_acknowledgement_digest": WRONG}, headers=HUMAN)
-    ).status_code == 409
-    resumed = await h.client.post(url, json={**fresh, **intent}, headers=HUMAN)
-    assert resumed.status_code == 202, resumed.text
-    assert resumed.json()["composition"]["report_digest"] == report["report_digest"]
-    assert len(h.scheduled) == 2
+        with session.no_autoflush:
+            for action in ("start", "resume"):
+                request = {"request_id": str(uuid4())}
+                for content, status in (
+                    ({}, 409),
+                    ({"composition_acknowledgement_digest": WRONG}, 409),
+                    ({"acknowledge_compatibility_risk": True, "report_digest": report["report_digest"]}, 422),
+                    ({"composition_acknowledgement_digest": ack, "restart_policy": "unless-stopped"}, 409),
+                ):
+                    with pytest.raises(HTTPException) as error:
+                        await native._admit_launch(
+                            session,
+                            h.store,
+                            ACTOR,
+                            published,
+                            request | content,
+                            action=action,
+                            instance_id=instance,
+                            prepared=prepared,
+                        )
+                    assert error.value.status_code == status
+                await native._admit_launch(
+                    session,
+                    h.store,
+                    ACTOR,
+                    published,
+                    request | {"composition_acknowledgement_digest": ack},
+                    action=action,
+                    instance_id=instance,
+                    prepared=prepared,
+                )
+                audit = list(session.new)[-1]
+                assert (audit.action, audit.actor, audit.acknowledgement_digest, audit.operation_id) == (
+                    action,
+                    "caller",
+                    ack,
+                    request["request_id"],
+                )
+                assert audit.instance_id == instance
+            assert len(session.new) == 2
     async with h.factory() as session:
         audits = (await session.scalars(select(CompositionAudit).order_by(CompositionAudit.created_at))).all()
         assert [(a.action, a.actor, a.acknowledgement_digest, a.operation_id) for a in audits] == [
             ("create", "caller", ack, body["request_id"]),
-            ("start", "caller", ack, launch["request_id"]),
-            ("resume", "caller", ack, fresh["request_id"]),
+            # Native admission writes these separately, in the guarded MariaDB routine.
         ]
 
 

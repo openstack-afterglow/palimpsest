@@ -1,5 +1,40 @@
 # Detailed installation and configuration guide
 
+## 0.3.35 transition note — draft, not rollout authorization
+
+The approved publication cutover applies to **all future publications** at the
+0.3.35 deployment. New writes use the qualified namespace-backed Manila share.
+Keep original CAS bindings and their read path; do not copy, remap, or delete
+existing content as part of this switch. Native stays disabled by default.
+
+1. Block native and publication ingress. Drain all old and candidate Hub
+   API, export, build and standalone native writers. Inventory exact resources,
+   held effects, original SQL rows and private roots. Fence old binaries,
+   credentials and operator processes; a new marker cannot stop them.
+2. With writers stopped, capture and verify a restorable pair: the general
+   Hub database **and** `palimpsest_native` together with the original CAS and
+   new publication storage. Preserve routines, grants, protocol receipts,
+   sealed legacy inputs, evidence spool and exact image/config identities.
+3. Give runtime SQL only `SELECT, INSERT, UPDATE, DELETE` in the general schema.
+   Configure the separate `palimpsest_database_bootstrap_user` and
+   `palimpsest_database_bootstrap_password` before upgrade. Only the ordinary
+   offline `palimpsest-hub-bootstrap` container gets the bootstrap credential;
+   general Hub clients must not receive it. Preserve all original native rows.
+4. Follow the [native operator prerequisites](#sdk-imagenative-integration-operator-prerequisites)
+   before explicit schema bootstrap, import or activation. Ordinary Kolla
+   bootstrap does not run any of these operations. Even list/get remain
+   unavailable until native activates; ordinary Hub readiness is separate.
+5. Verify the pinned candidate across all API controllers, verify original CAS
+   reads, then enable only the approved ingress. No production MariaDB failover
+   drill is authorized. Native activation and three-controller external-API
+   qualification are separately gated by **NI-01**, not the M5.1 GATE.
+
+After handoff, activation or new publication effects, roll forward or disable
+native. Never reopen the original file ledger, rewind grant floors, refund a
+debit or drop tables. A separately authorized paired restore requires a fresh
+reconciliation of all post-snapshot provider effects and exclusive writer
+authority. Leave unknown effects held rather than retrying to prove absence.
+
 ## 0.3.34 transition note — 2026-12-02 (prepared)
 
 The client, Hub, and Kolla role default target 0.3.34. The Hub adds migration
@@ -744,17 +779,33 @@ See [qualification boundaries](testing.md#published-031-verification).
    capture SQL and CAS from the same no-writers interval. Keep backup/restore
    evidence and verify an isolated restore before production cutover. Do not
    delete volumes, retained jobs, unknown guest state or Keystone Trusts.
-3. Use the reviewed release API image's `palimpsest-hub-bootstrap` to create missing
-   tables. It is additive `create_all`, not an ALTER migration. For a separate
-   database, bootstrap an empty destination, run
-   `palimpsest-hub-migrate-data --source-url "$SOURCE_DATABASE_URL" \
+3. For an ordinary database copy, prepare an empty destination with the
+   reviewed release's ordinary `palimpsest-hub-bootstrap`. Keep the writer
+   barrier closed on **both** endpoints. If either uses MariaDB, install the
+   [independent native-copy probe](testing.md#ordinary-mariadb-copy-preflight)
+   on the corresponding ordinary database using
+   `palimpsest admin native schema install-copy-probe`. Provision the locked
+   probe definer and separate migration-inspector login first. Use a private
+   ordinary-database DDL connection with `PROCESS` visibility, routine/grant
+   authority, and current barrier and drain proof. Full native SQL bootstrap
+   is **not** required; the probe can prove that native state is absent.
+   Reinstall older inspector procedures using the current v3 installer. For a
+   new isolated destination that has only run the one-shot bootstrap and has
+   no deployed writers, use the reviewed destination-only evidence described
+   in the linked runbook. It cannot authorize a copy source.
+   Before any MariaDB dry-run, supply both
+   `PALIMPSEST_SOURCE_NATIVE_INSPECTOR_URL` and
+   `PALIMPSEST_DESTINATION_NATIVE_INSPECTOR_URL` privately in the operator
+   environment for a MariaDB-to-MariaDB copy. Each inspector must address its
+   matching copy endpoint and ordinary database. For a mixed-backend copy,
+   supply the inspector for the MariaDB endpoint only.
+   Run `palimpsest-hub-migrate-data --source-url "$SOURCE_DATABASE_URL" \
    --destination-url "$DESTINATION_DATABASE_URL" --dry-run`, then the same
-   command without `--dry-run`, with credentials supplied privately and output
-   restricted. Migration rejects a nonempty destination and incomplete native
-   package schema; it copies all package tables, exports/delegations, builds,
-   layers/grants/uploads, skipping optional legacy tables only when absent.
-   Review private URI handling because this legacy CLI accepts URLs on argv;
-   do not put a real password in shell history or diagnostic logs.
+   command without `--dry-run` only after reviewing the verdict. The copy
+   rejects a nonempty destination, any native data, and unreadable or partial
+   native layouts before writes. Do not create placeholders or drop state to
+   pass. The two ordinary copy URLs are command-line arguments; keep credentials
+   out of shell history and diagnostic logs.
 4. API and export worker must use the same SQL and exact absolute store path
    with a coherent filesystem/locking view. Default Docker named volumes are
    host-local: multi-host API/export placements do **not** become shared CAS
@@ -2029,14 +2080,17 @@ credential must not be assumed sufficient. New scope directories receive layout
 before payload creation; existing incompatible scope/file layouts are rejected,
 not migrated or rewritten automatically.
 
-Each `PALIMPSEST_HUB_NATIVE_PROFILES` entry binds:
+Each `PALIMPSEST_HUB_NATIVE_PROFILES` entry carries only nonsecret metadata:
 
-- exact original project/user, existing environment and private state root;
-- private original `grant_path`, share/base export and publication root;
+- original project/user, canonical `environment_id`, pinned
+  `preparation_generation` and `credentials_generation`;
+- share ID, literal export and publication root;
 - optional exact `manifest_digest` (omit/null only for the explicit project-image
   CPU grant, not an implicit wildcard);
-- `ceph_fs_name`, `ceph_data_pool`, dedicated `ceph_issuer_client`,
-  `ceph_conf_file` and `ceph_keyring_file`.
+- `ceph_fs_name`, `ceph_data_pool` and dedicated `ceph_issuer_client`.
+
+No Hub profile accepts an operator root, grant path, arbitrary credential
+path or secret values. The standalone CLI retains private file-backed custody.
 
 Issuer files must be bounded, owned, private, no-follow regular files outside the
 exported payload tree. The manager rejects `client.admin`, bootstrap/default
@@ -2046,15 +2100,185 @@ API startup never installs keys, expands caps, rotates a cluster key or prepares
 a native worker. Per-run keys allow only the selected MDS path and OSD namespace;
 global `tag cephfs data=...` consumer caps are not used.
 
-Kolla exposes `palimpsest_publication_manila_host_path` for the already-mounted
-publisher share and `palimpsest_native_operator_host_path` for private journals,
-approved grants and issuer files. The latter is mounted at
-`palimpsest_native_operator_container_path`; profile paths must use container
-locations and remain outside the exported root. These mounts must be deliberately
-pre-provisioned with the API UID/permissions; the role does not create a share or
-issuer principal. Native source/service preparation is an explicit operator
-operation. `cloud native prepare` may omit its tag only with the project-scoped
-CPU preparation grant. The original exact-image local proof path is separate.
+### Offline role actions and private files
+
+Run the installed `palimpsest` role with an explicit `kolla_action` in an
+operator play. Use stock Kolla inventory variables and protected passwords;
+do not route an offline action through ordinary `deploy` or `upgrade`.
+Use one linear batch containing every `palimpsest` host; `native_offline`
+also needs every `loadbalancer` host. Keep `palimpsest_native_sql_enabled`
+false. Block ingress and leave all writers fenced until the operation ends.
+The guards check the local Docker daemon on every API controller, not only
+the current host or Kolla's requested desired state. Remove any stopped
+legacy container that still carries enabled native settings.
+
+- Provide the same reviewed barrier record to each controller in a
+  root-owned 0600 JSON file under a dedicated root-owned 0700 directory.
+  Point `palimpsest_native_offline_receipt` at the local file and
+  `palimpsest_native_offline_receipt_sha256` at its reviewed digest.
+  The record includes sorted `controllers`, epoch seconds `expires_at`,
+  `legacy_writers_excluded: true`, and `maintenance_barrier: true`.
+  For `native_stage` it also records `no_bound_open_runs_or_effects: true`.
+  Do not mint that assertion merely because API containers are stopped.
+- `native_offline` sets up the separate database and accounts (or checks
+  preconfigured equivalents) and renders the ProxySQL files. Provision the
+  normal general database first. Use `palimpsest_native_db_toolbox_ca_path`
+  for the verified CA bundle already present inside Kolla toolbox.
+  `palimpsest_native_db_proxy_users_enabled` maps `palimpsest_native_api`,
+  `palimpsest_native_admin` and `palimpsest_native_inspector` separately to
+  the same TLS Galera writer hostgroup; none may share passwords.
+  A legacy `palimpsest_database_shard` mapping is additive: reserved usernames
+  use the role's canonical credentials and writer mapping, not override rows.
+  Set `palimpsest_database_shard_id` explicitly if the target Hub shard is not
+  the stock Kolla default. Named operators are rendered only from the verified
+  named roster, never from that legacy mapping.
+  The stock ProxySQL lifecycle loads those files in a separately approved step.
+  Verify runtime TLS, writer-only routing and loaded privileges, not just
+  rendered YAML. The locked outer, inner and probe definers have no frontend
+  mapping. Install tables, exact routine/table grants, import and activation
+  separately through native admin tools with private connection files.
+  Never grant the general runtime login a native role or a DDL privilege.
+- For HOLD release, reconciliation, held-cleanup authorization and journal-key
+  rotation, use one accountable `palimpsest_native_op_<name>` login per operator.
+  After native schema bootstrap creates `palimpsest_native_operator`, provision
+  each login as a TLS-required MariaDB account at host `%`, grant **only**
+  `palimpsest_native_operator` without admin option, and set it as the default
+  role (`SET DEFAULT ROLE palimpsest_native_operator FOR 'palimpsest_native_op_<name>'@'%'`).
+  Do not grant direct table or routine access or additional roles to the login.
+  Add the matching `{user, password}` entries to
+  `palimpsest_native_db_operator_users` in protected `passwords.yml`, with a
+  unique password per identity. Keep the roster empty until native schema
+  bootstrap completes. Rerun `native_offline` under the maintenance barrier.
+  Before rendering routes, it requires each login's exact grant and default
+  role, and the role's three grants (`reconcile_hold`, `authorize_cleanup`,
+  `rotate_journal_key`) with no inherited role or grant option. All frontends
+  must match the approved controller's roster and shard. Normal load-balancer
+  actions verify the dedicated operator route files without changing them;
+  add, remove or rotate operators only through the offline action.
+  Apply via the stock ProxySQL lifecycle before using the private
+  operator connection file. Never connect directly to a Galera node as a
+  workaround or give operator credentials to a Hub container.
+- `native_drain_probe` rechecks stopped controllers and emits short-lived
+  `palimpsest.native-drain-probe.v1` proof to `palimpsest_native_drain_probe_path`
+  on the first `palimpsest` inventory host. Set that path in its own root-owned
+  0700 directory. Supply the root-owned 0600 proof and matching reviewed
+  barrier to the explicit admin command; keep both private and the maintenance
+  barrier closed. The observation does not hold a lock on future API starts.
+- `native_stage` renders immutable input files in the pre-existing private
+  controller-local `palimpsest_native_secrets_host_path`. It is 0700 with trusted
+  root-owned ancestry; each file and directory belongs to API 1000:1000.
+  Use the role's generation map `palimpsest_native_credentials_generation`
+  keyed by profile. Put the Ceph minimal config, issuer keyring, worker SSH key,
+  CA cert and CA key in `palimpsest_native_ceph_conf`,
+  `palimpsest_native_issuer_keyring`, `palimpsest_native_worker_ssh_private_key`,
+  `palimpsest_native_ca_cert` and `palimpsest_native_ca_key` in `passwords.yml`,
+  each keyed by profile then generation. The independent
+  `palimpsest_native_journal_key` is a key-ID map of 64 hex characters per
+  key; `palimpsest_native_journal_active_key_id` selects the writer key.
+  Supply the native API password and database trust anchor in
+  `palimpsest_native_db_password` and `palimpsest_native_db_ca`.
+  The API receives those files 0600 under `/run/palimpsest/native-secrets:ro`;
+  no worker, bootstrap container or container environment receives the bytes.
+  Stage `palimpsest_native_publisher_secret` only in the optional separate
+  root-owned 0600 `palimpsest_native_publisher_secretfile`, never in the API bind.
+- `native_prepare_material` runs on one separate
+  `palimpsest_native_preparer_host` with its restricted passwords fragment.
+  Never load the full controller `passwords.yml` in that play. Supply the
+  worker `palimpsest_native_server_key` and `palimpsest_native_server_cert`,
+  public `palimpsest_native_ca_cert`, and the exact generation map. The leaf
+  has `palimpsest-bootstrap` and `127.0.0.1` SANs. The root-owned private
+  `palimpsest_native_preparer_path` contains only `server.key`, `server.pem`
+  and `ca.pem`. The offline CA administrator mints the leaf. The preparer
+  never imports the API credentials or CA signing key. Install and read back
+  the leaf on the pinned worker, then retire temporary staging copies.
+  Use a dedicated preparation-worker SG with restricted SSH ingress and a
+  fixed-IP tunnel to loopback mTLS; do not expose 9443 publicly.
+
+Check trusted UTC and the installed leaf daily. CA validity is at most 30
+days, worker leaf at most seven days, and both need at least 48 hours remaining
+plus coverage for the particular allocation and cleanup window. Drain before
+rotation. Preserve prior key eligibility for exact cleanup and restore;
+do not replace mounted files under a running API or clear a HOLD to rotate.
+Archive obsolete material only after proving no current or retained binding.
+
+Use `palimpsest admin native rotate-journal-key` under the same all-controller
+maintenance barrier. Initialize epoch 1 before handoff; specify the exact
+installation, expected epoch, reviewed Kolla key ID and immutable receipt UUID.
+Supply a named operator login and a separate read-only session-inspector input.
+An active, retained, settling, or unresolved held run blocks rotation. The
+receipt inventories old ciphertext bindings and cutoffs; it does not contain
+key bytes. Keep eligible retired keys through the paired restore window. Stage
+the committed new active key ID on every controller before starting the API.
+
+### Controller-scoped persistent receipt spool
+
+The API alone receives `/var/lib/palimpsest/native-evidence:rw` from
+`palimpsest_native_evidence_host_path`. Keep it outside the publication share,
+original CAS, Hub storage, legacy tree and static credentials. No tmpfs,
+container layer, host-local exception or shared controller identity is allowed.
+Each controller has one of:
+
+- A kernel CephFS subvolume with its own client, exact MDS path and matching
+  OSD namespace in a **dedicated** receipt pool backed by dm-crypt OSDs.
+  Do not use a broad `manila_data` tag cap.
+- An exclusive-lock kernel Ceph RBD image named for that controller, with
+  image-limited CephX authority and one LUKS mapping with ext4 or XFS.
+  Operator-managed mapping/unlock must precede the mount unit.
+
+`native_storage_config` renders the host-only 0600
+`palimpsest_native_evidence_cephx_secretfile` from
+`palimpsest_native_evidence_cephx_secret[controller]` and the systemd mount
+unit and Docker dependency. It neither creates Ceph credentials nor mounts,
+unlocks, restarts or provisions anything. Use
+`palimpsest_native_evidence_mount_type` for the expected filesystem,
+`palimpsest_native_evidence_mount_what` for systemd's stable source, and
+`palimpsest_native_evidence_mount_source` and
+`palimpsest_native_evidence_mount_root` for the exact kernel mountinfo values.
+Separately approve and establish the mount before staging. The mounted
+directory must be API-owned 0700 with trusted no-symlink ancestry.
+
+Keep the storage operator's evidence at
+`palimpsest_native_evidence_encryption_receipt` with the reviewed
+`palimpsest_native_evidence_encryption_sha256`. Store the root-owned 0600 JSON
+under its own root-owned 0700 directory. Include `controller`, `mount_path`,
+`mount_source`, `mount_root`, `cephx_entity`
+(`client.palimpsest-native-evidence-<controller>`), `cephx_secretfile`,
+`other_controllers_denied: true`, `dedicated_pool: true`, and epoch seconds
+`expires_at`. For `backing: cephfs`, include `encryption: osd-dmcrypt`,
+`cephfs_pool`, `cephfs_namespace` (`palimpsest-native-evidence-<controller>`)
+and `cephfs_path`. For `backing: ceph-rbd`, include `encryption: rbd-luks`,
+`rbd_pool`, `rbd_image` and `rbd_exclusive_lock: true`. Back the assertions
+with actual storage-side cap, isolation and encryption receipts. A local
+mount check cannot prove the cluster-wide policy. Prechecks probe exclusive
+file creation and file/directory `fsync` on the real mount with API ownership.
+Kolla stages the exact mount identity in `evidence/mount.json`; a remap with
+changed device identity requires fresh verification and offline staging.
+
+Receipt dispatch depends on Ceph availability and bounded space; no spool
+means no new provider effects. Container replacement must preserve the evidence
+bind and existing receipts. Treat receipt files as non-authoritative; they
+cannot retry an effect or release HOLD. An accountable operator can reconcile
+and release HOLD only with exact terminal provider/actor evidence and an
+audited SQL receipt. Retain the evidence for at least 90 days; preserve unresolved
+evidence longer. No automated purge on deploy or restart.
+
+Run `palimpsest admin native recovery-digests` to obtain the exact
+`sql-recovery-v1` proof for a new immutable approval. Do not copy standalone
+recovery hashes into a SQL grant. A linked cleanup-only grant targets the
+original grant ID and cannot authorize allocation or be selected as default.
+If multiple linked grants are live and the original cleanup window elapsed,
+ordinary DELETE refuses the ambiguous choice.
+
+When a run remains held, first run `palimpsest admin native reconcile-hold`
+under a named operator login. Supply the original operation and fence, exact
+executor termination and provider readback evidence, and receipt bytes from the
+verified originating controller mount when the plan cites its spool. Partial
+reconciliation leaves HOLD unchanged. For exact resources confirmed present,
+use `palimpsest admin native authorize-held-cleanup` with the reconciliation
+receipt and exact original or linked cleanup grant. Include reviewed worker
+enrollment/carrier evidence when those actions are needed. This command makes
+no provider calls. The original caller's fresh DELETE can then take a new
+one-shot cleanup fence; no cleanup starts automatically or replays allocation.
 
 Before enabling this path, qualify: actual scope directory/file layouts,
 cross-scope path **and raw RADOS** read denial, provider-side write denial,
@@ -2099,7 +2323,7 @@ chat or the repository:
 3. A dedicated issuer identity with reviewed auth-command authority, and private
    minimal Ceph config/keyring paths owned by the executing API UID. Ordinary
    global `ceph.conf` permissions or renaming an admin key are not qualification.
-4. The private profile/state/artifact preparation and separately approved
+4. The SQL profile and offline artifact preparation, and separately approved
    source-package, allocation/cleanup expiry and cumulative CPU/resource limits.
    No new GPU allowance is requested by this feature.
 

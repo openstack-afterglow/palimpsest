@@ -171,6 +171,15 @@ SPECIAL_FILES = {
             "dashboard_js",
         )
     ),
+    "hub-native-sql": (
+        "hub/tests/test_native_state_sql.py",
+        "hub/tests/test_native_state_admission.py",
+        "hub/tests/test_native_state_cleanup.py",
+        "hub/tests/test_native_state_grants.py",
+        "hub/tests/test_native_state_keys.py",
+        "hub/tests/test_native_state_settlement.py",
+        "hub/tests/test_native_state_handoff.py",
+    ),
 }
 SPECIAL_NOTES = {
     "native-live": "Native libvirt requires PALIMPSEST_REQUIRE_OCI_ROOT_LIBVIRT=1; public CLI proof additionally requires PALIMPSEST_OCI_PUBLIC_CLI_LIVE=1. Exec engine/public CLI proofs require PALIMPSEST_OCI_EXEC_LIVE=1 / PALIMPSEST_OCI_EXEC_CLI_LIVE=1 respectively and their image. The stdio ownership diagnostic separately requires PALIMPSEST_OCI_STDIO_CLI_LIVE=1 and runs UID 0/101 nodes; it is not compatibility qualification. The PID 1 console-OFD diagnostic separately requires PALIMPSEST_OCI_CONSOLE_OFD_LIVE=1 and does not change the packaged guest. The separate durable-record and retained-root CLI proofs require PALIMPSEST_OCI_EXEC_RECORD_CLI_LIVE=1 / PALIMPSEST_OCI_RETAINED_ROOT_CLI_LIVE=1 and the existing exec image. Docker Hub proofs independently require PALIMPSEST_OCI_DOCKER_HUB_{HELLO,REDIS,REDIS_USER,NGINX}_LIVE=1 plus that selection's exact local IMAGE, ARCHIVE_SHA256, and MANIFEST_SHA256 pins; REDIS_USER is the separate explicit --user redis proof and REDIS remains the unchanged default-process compatibility proof. ML CPU proofs independently require PALIMPSEST_OCI_ML_{TENSORFLOW,PYTORCH}_LIVE=1 plus each selection's exact local IMAGE, ARCHIVE_SHA256, and MANIFEST_SHA256 pins; they use the public command override with the unchanged archive and do not qualify GPU or development workflows. Standalone real-packer component tests require PALIMPSEST_OCI_PACK_LIVE=1 plus an absolute packer path and SHA-256 pin. Runtime proofs require explicit host BOOT config; offline record inspection does not. Missing opt-ins skip their proof, not qualify it.",
@@ -180,6 +189,7 @@ SPECIAL_NOTES = {
     "gate1": "BuildKit build gate; set PALIMPSEST_BUILDKIT_E2E=1 and configure its builder explicitly.",
     "gate2": "Build-to-VM gate; PALIMPSEST_OCI_ROOT_E2E=1, transferred artifacts and runtime prerequisites required.",
     "hub": "Separate dependency environment; invoke with the Hub venv Python. Not part of portable/full.",
+    "hub-native-sql": "Hub environment with disposable MariaDB; requires PALIMPSEST_REQUIRE_NATIVE_SQL=1 and PALIMPSEST_NATIVE_TEST_SQL_URL.",
 }
 REQUIRED_ENV = {
     "native-live": {"PALIMPSEST_REQUIRE_OCI_ROOT_LIBVIRT": "1"},
@@ -187,7 +197,30 @@ REQUIRED_ENV = {
     "filesystem": {"PALIMPSEST_REQUIRE_OCI_FS": "1"},
     "gate1": {"PALIMPSEST_BUILDKIT_E2E": "1"},
     "gate2": {"PALIMPSEST_OCI_ROOT_E2E": "1", "PALIMPSEST_OCI_ROOT_E2E_ARTIFACT_DIR": None},
+    "hub-native-sql": {"PALIMPSEST_REQUIRE_NATIVE_SQL": "1", "PALIMPSEST_NATIVE_TEST_SQL_URL": None},
 }
+
+# The regular Hub suite owns the whole instances module. The SQL qualification
+# deliberately re-runs only its native routes and native approval contracts.
+NATIVE_SQL_INSTANCE_NODES = tuple(
+    f"hub/tests/test_instances.py::{name}"
+    for name in (
+        "test_native_api_rejects_caller_paths_and_invalid_intents",
+        "test_native_corrupt_sql_projection_and_inactive_installation_fail_closed",
+        "test_native_delete_requires_cleanup_permission_and_original_owner",
+        "test_native_fresh_authority_failure_holds_without_provider_connection",
+        "test_native_historical_sql_rows_remain_visible_but_cannot_be_replayed",
+        "test_native_list_get_use_active_sql_and_do_not_project_private_inputs",
+        "test_native_pending_resume_sends_202_before_dispatch_and_blocks_delete",
+        "test_native_preflight_refusal_leaves_no_sql_intent_or_dispatch",
+        "test_native_project_image_approval_does_not_rewrite_grant_for_new_digests",
+        "test_native_project_image_approval_rejects_scope_expansion_before_effects",
+        "test_native_result_projection_excludes_manifest_credentials_and_arbitrary_output",
+        "test_native_sql_authority_rechecks_epoch_key_and_material_for_reads_replay_and_fresh_plan",
+        "test_native_sql_create_resume_and_delete_replay_use_sealed_intent",
+        "test_native_sql_mutations_pin_publication_and_reuse_one_allocation",
+    )
+)
 
 # Mixed helper/proof modules need an exact function-level partition. A new
 # function here also requires classification; module markers alone are too broad.
@@ -411,6 +444,8 @@ class LaneError(ValueError):
 def selectors(lane: str) -> tuple[str, ...]:
     files = {**PORTABLE_FILES, **SPECIAL_FILES}[lane]
     nodes = tuple(f"{path}::{name}" for path, groups in MIXED.items() for name in groups.get(lane, ()))
+    if lane == "hub-native-sql":
+        nodes += NATIVE_SQL_INSTANCE_NODES
     return tuple(sorted((*files, *nodes)))
 
 
@@ -661,7 +696,7 @@ def commands(
         argv = [sys.executable, "-m", "pytest", "-q"]
         if collect_only:
             argv.append("--collect-only")
-        if group == ("hub",):
+        if group[0] in {"hub", "hub-native-sql"}:
             argv.extend(("-c", "hub/pyproject.toml"))
         argv.extend(("-p", "scripts.test_lanes"))
         if group[0] in SPECIAL_FILES:

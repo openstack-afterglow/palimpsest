@@ -1,0 +1,36 @@
+---
+- name: Native offline | Require the full configured controller inventory and disabled API admission
+  ansible.builtin.assert:
+    that:
+      - not palimpsest_native_sql_enabled | bool
+      - groups.get('palimpsest', []) | length > 0
+      - groups.get('palimpsest', []) | difference(ansible_play_batch) | length == 0
+      - groups['palimpsest'] | map('extract', hostvars, 'palimpsest_native_sql_enabled') | map('default', false) | select('truthy', convert_bool=true) | list | length == 0
+    fail_msg: "Offline native changes require disabled native admission, all controllers in one batch, and reviewed barrier evidence"
+  run_once: true
+
+- name: Native offline | Read every controller's actual Docker state and legacy exclusion evidence
+  become: true
+  ansible.builtin.command:
+    argv:
+      - python3
+      - '-'
+      - docker
+      - '{{ palimpsest_native_offline_probe | to_json }}'
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    palimpsest_native_offline_probe:
+      operation: '{{ "stage" if kolla_action | default("") == "native_stage" else "offline" }}'
+      receipt: '{{ hostvars[native_controller].palimpsest_native_offline_receipt | default(palimpsest_native_offline_receipt) }}'
+      sha256: '{{ hostvars[native_controller].palimpsest_native_offline_receipt_sha256 | default(palimpsest_native_offline_receipt_sha256) }}'
+      controllers: '{{ groups["palimpsest"] | sort }}'
+      container: '{{ palimpsest_hub_api_service.container_name }}'
+  delegate_to: '{{ native_controller }}'
+  loop: '{{ groups["palimpsest"] | sort }}'
+  loop_control:
+    loop_var: native_controller
+  run_once: true
+  register: native_offline_controller_observations
+  any_errors_fatal: true
+  changed_when: false
+  check_mode: false

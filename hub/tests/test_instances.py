@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
 import hashlib
 import json
 from contextlib import asynccontextmanager
@@ -21,14 +20,13 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from palimpsest_hub.api import hub, instances
 from palimpsest_hub.auth import get_os_conn
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import Base, PalimpsestHubLayer, RuntimeBlobReference
-from palimpsest_hub.native_models import PalimpsestNativeInstance, PalimpsestNativeResumeRequest
 from palimpsest_hub.services import instances as service
 from palimpsest_hub.services.hub_store import (
     MEDIA_TYPE_LAYER_SQUASHFS,
@@ -4007,650 +4005,805 @@ async def test_cancelled_expired_nova_durably_preserves_no_call_and_prepared_roo
     await assert_expired_nova_root_cleanup(h, item, body, monkeypatch)
 
 
+NATIVE_PATH = "/v1/native-instances"
+
+
 @pytest.fixture
-async def native_hub(instance_hub, tmp_path, monkeypatch):
-    from palimpsest_local.image_manifest import manifest_digest, normalize_manifest
-
+async def native_routes(instance_hub, monkeypatch):
     from palimpsest_hub.api import native_instances as native_api
-    from palimpsest_hub.services import native_instances as native_service
-    from palimpsest_hub.services import published_images
-
-    operator_paths, original_execute = native_service._operator_paths, native_service._execute
-    storage_admission = native_service._published_storage_admission
 
     h = instance_hub
-    native_payload = PAYLOAD.ljust(128, b"\0")
-    native_digest = "sha256:" + hashlib.sha256(native_payload).hexdigest()
-    h.store.blob_path(native_digest).write_bytes(native_payload)
-    manifest = normalize_manifest(
-        {
-            "schema": "palimpsest.image-manifest.v1",
-            "mode": "oci-root",
-            "platform": "linux/amd64",
-            "os_family": "ubuntu",
-            "os_version": "22.04",
-            "source": {"kind": "local"},
-            "runtime": {
-                "entrypoint": [],
-                "cmd": [],
-                "env": ["PRIVATE=do-not-project"],
-                "working_dir": "/",
-                "user": "0",
-            },
-            "layers": [{"digest": native_digest, "size_bytes": len(native_payload)}],
-        }
-    )
-    share_id = str(uuid4())
-    scope_key = "user-" + hashlib.sha256(USER.encode()).hexdigest()[:32]
-    binding = {
-        "kind": "manila-namespace-v1",
-        "share_id": share_id,
-        "base_export": "10.0.0.1:6789:/share",
-        "export": "10.0.0.1:6789:/share/cas/" + scope_key,
-        "root": "blobs/sha256",
-        "scope_key": scope_key,
-        "fs_name": "cephfs",
-        "data_pool": "cephfs_data",
-        "namespace": "pal-" + hashlib.sha256(share_id.encode()).hexdigest()[:24] + "-" + scope_key,
-    }
-    profile = {
-        "enabled": True,
-        "root": str(tmp_path / "private"),
-        "environment": "prepared",
-        "grant_path": str(tmp_path / "approval.json"),
-        "project_id": PROJECT,
-        "user_id": USER,
-        "manifest_digest": manifest_digest(manifest),
-        "share_id": binding["share_id"],
-        "export": binding["base_export"],
-        "ceph_fs_name": binding["fs_name"],
-        "ceph_data_pool": binding["data_pool"],
-        "publication_root": str(h.store.root),
-    }
-    from pathlib import Path
-
-    Path(profile["root"]).mkdir(mode=0o700)
-    (Path(profile["root"]) / profile["environment"]).mkdir(mode=0o700)
-    from palimpsest_local.cloud_env import SCHEMA, CloudEnv
-
-    prepared = CloudEnv(profile["environment"], root=Path(profile["root"]))
-    prepared.state = {
-        "schema": SCHEMA,
-        "name": prepared.name,
-        "project_id": PROJECT,
-        "user_id": USER,
-        "native": {"preparation": {"config": {"dns": ["8.8.8.8", "8.8.4.4"]}}},
-    }
-    prepared.save()
-    h.settings.palimpsest_hub_native_profiles = {"approved": profile}
-    published = {
-        "id": str(uuid4()),
-        "manifest_digest": manifest_digest(manifest),
-        "manifest": manifest,
-        "nodes": manifest["layers"],
-        "leaf_id": manifest["layers"][-1]["id"],
-        "storage_binding": binding,
-        "project_id": PROJECT,
-        "created_by": USER,
-        "visibility": "private",
-    }
-    from palimpsest_hub.image_models import PalimpsestHubPublishedImage
-    from palimpsest_hub.migration_models import ImageOrigin
-
-    async with h.factory() as session:
-        session.add(
-            PalimpsestHubPublishedImage(
-                id=published["id"],
-                project_id=PROJECT,
-                created_by=USER,
-                request_id=str(uuid4()),
-                name="local",
-                manifest_digest=published["manifest_digest"],
-                manifest_json=manifest,
-                leaf_id=published["leaf_id"],
-                storage_binding_json=binding,
-            )
-        )
-        await session.flush()
-        session.add(
-            ImageOrigin(image_id=published["id"], manifest_digest=published["manifest_digest"], kind="ordinary")
-        )
-        await session.commit()
-
-    async def resolve(factory, identity, actor):
-        assert factory is h.factory and identity == published["id"]
-        assert actor["project_id"] == PROJECT and actor["user_id"] == USER
-        return published
-
-    monkeypatch.setattr(published_images, "resolve_image", resolve)
-
-    def verify_storage(store, profile, image):
-        from palimpsest_local.cloud_env import CloudEnvError
-
-        if (
-            binding["kind"] != "manila-namespace-v1"
-            or binding["share_id"] != profile["share_id"]
-            or binding["base_export"] != profile["export"]
-        ):
-            raise CloudEnvError("synthetic namespace binding mismatch")
-
-    monkeypatch.setattr(native_service, "_verify_published_storage", verify_storage)
-    monkeypatch.setattr(native_service, "_published_storage_admission", lambda *args: None)
-    expiry = int(datetime.now(UTC).timestamp()) + 3600
-    monkeypatch.setattr(
-        native_service,
-        "_operator_paths",
-        lambda profile: {
-            "grant_id": "explicit-fixture",
-            "boot_gib": 32,
-            "flavors": {"cpu": "small", "gpu": "small"},
-            "project_id": PROJECT,
-            "environment": profile["environment"],
-            "source_digest": profile["manifest_digest"],
-            "allow_retained": True,
-            "allow_path_scoped_ceph": True,
-            "expires_unix": expiry,
-        },
-    )
-    monkeypatch.setattr(native_api, "_factory_or_503", lambda: h.factory)
-    monkeypatch.setattr(native_api, "_store_or_503", lambda: h.store)
+    h.settings.palimpsest_hub_native_sql_enabled = True
     monkeypatch.setattr(native_api, "get_settings", lambda: h.settings)
-    h.provider._afterglow_token = "fixture-original-human-token"
-    from palimpsest_hub import auth as native_auth
+    h.app.include_router(native_api.router, prefix="/v1")
+    return h
 
-    def fresh_token(token, project):
-        return {"token": token, "project_id": project, "user_id": USER}
 
-    async def fresh_manager(token_info):
-        return {**token_info, "package_actions": ["packages:write", "packages:read", "packages:manage"]}
-
-    async def fresh_connection(token_info):
-        assert token_info["token"] == h.provider._afterglow_token
-        yield h.provider
-
-    monkeypatch.setattr(native_service, "validate_token", fresh_token)
-    monkeypatch.setattr(native_auth, "get_package_manager_info", fresh_manager)
-    monkeypatch.setattr(native_auth, "get_os_conn", fresh_connection)
-    h.client._transport.app.include_router(native_api.router, prefix="/v1")
-    calls = []
-    runs = {}
-    server_id = str(uuid4())
-
-    def execute(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        assert conn is h.provider and actor["token"] == conn._afterglow_token
-        assert image["id"] == published["id"] and image["manifest"] == manifest
-        calls.append((run_id, deleting))
-        resume_request_id = getattr(checkpoint, "resume_request_id", None)
-        if resume_request_id is not None:
-            run = runs[run_id]
-            state = {"native": {"runs": {run_id: run}, "grants": {"explicit-fixture": {"used": {"cpu_servers": 1}}}}}
-            checkpoint(state)
-            for status in ("pending", "confirmed"):
-                run["last_resume"] = {"request_id": resume_request_id, "status": status}
-                checkpoint(state)
-            return
-        run = {
-            "run_id": run_id,
-            "status": "cleaned" if deleting or not request["keep"] else "retained",
-            "server_id": server_id,
-            "source_digest": published["manifest_digest"],
-            "keep": request["keep"],
-            "outcome": "success",
-            "enrolled": True,
-            "deadline": expiry,
-            "verified_result": {"command": {"exit_code": 0}},
-        }
-        runs[run_id] = run
-        checkpoint(
-            {
-                "native": {
-                    "runs": {run_id: run},
-                    "grants": {"explicit-fixture": {"used": {"cpu_servers": 1}}},
-                },
-                "resources": {},
-            }
-        )
-
-    monkeypatch.setattr(native_service, "_execute", execute)
-    body = {
+def native_body(**overrides):
+    return {
         "request_id": str(uuid4()),
         "name": "native",
-        "image_id": published["id"],
+        "image_id": str(uuid4()),
         "profile": "approved",
         "timeout": 120,
         "command": ["/bin/true"],
-        "keep": True,
+        **overrides,
     }
-    return SimpleNamespace(
-        h=h,
-        body=body,
-        calls=calls,
-        service=native_service,
-        binding=binding,
-        profile=profile,
-        operator_paths=operator_paths,
-        original_execute=original_execute,
-        published=published,
-        digest=native_digest,
-        storage_admission=storage_admission,
+
+
+@pytest.fixture
+async def native_hub(native_mariadb, native_routes, native_private_tmp_path, monkeypatch):
+    from palimpsest_hub.image_models import (
+        PalimpsestHubImageMembership,
+        PalimpsestHubLayerNode,
+        PalimpsestHubPublishedImage,
     )
+    from palimpsest_hub.migration_models import (
+        CompositionAudit,
+        CompositionRecord,
+        ImageOrigin,
+        MigrationAudit,
+        MigrationRecord,
+    )
+    from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection
+    from palimpsest_hub.services import native_state_reads, native_state_runtime
+    from palimpsest_hub.services.native_state_admission import install_admission_routines
+    from palimpsest_hub.services.native_state_cleanup import install_cleanup_routines
+    from palimpsest_hub.services.native_state_effects import install_transition_routine
+    from palimpsest_hub.services.native_state_grants import install_grant_routine
+    from palimpsest_hub.services.native_state_hold import install_hold_release
+    from palimpsest_hub.services.native_state_journal import install_journal_routine
+    from palimpsest_hub.services.native_state_keys import install_key_routine
 
-
-async def test_native_api_has_durable_hub_image_refs_and_idempotent_retained_lifecycle(native_hub):
-    n = native_hub
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code == 202, response.text
-    item = response.json()
-    assert item["status"] == "creating" and item["image_id"] == n.body["image_id"]
-    assert (await n.h.client.get("/v1/native-instances/" + item["id"])).json()["status"] == "retained"
-    assert "PRIVATE" not in response.text and "do-not-project" not in response.text
-    retry = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert retry.json()["id"] == item["id"] and len(n.calls) == 1
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, item["id"])
-        assert row.created_by == USER and row.project_id == PROJECT
-        assert row.spec_json["published"]["manifest"]["source"] == {"kind": "local"}
-        refs = (
-            await session.scalars(
-                select(RuntimeBlobReference.digest).where(
-                    RuntimeBlobReference.resource_kind == "native-instance",
-                    RuntimeBlobReference.resource_id == item["id"],
-                )
-            )
-        ).all()
-        assert refs == [n.digest]
-    deletion = await n.h.client.delete("/v1/native-instances/" + item["id"])
-    assert deletion.json()["status"] == "deleting" and len(n.calls) == 2
-    assert (await n.h.client.delete("/v1/native-instances/" + item["id"])).json()["status"] == "deleted"
-    assert len(n.calls) == 2
-
-
-async def test_native_managed_start_and_retained_resume_require_distinct_exact_intent(native_hub, monkeypatch):
-    from contextlib import asynccontextmanager
-
-    from palimpsest_hub.services import base_migrations
-
-    n = native_hub
-    report_digest = "sha256:" + "a" * 64
-    summary = {
-        "report_id": str(uuid4()),
-        "report_digest": report_digest,
-        "verdict": "conflict",
-        "requires_risk_acknowledgement": True,
-        "package_state_conflict": 2,
-        "statement": "Structure only; test execution separately.",
-        "original_image_id": str(uuid4()),
-    }
-    n.published["migration"] = summary
-    checked = []
-    provider_checked = []
-    proof = object()
-    mutex_held = False
-    real_mutex = n.service.sql_mutex
+    db = native_mariadb
+    admin = db.engine(db.native)
+    general = db.engine(db.general)
+    api = db.engine(db.native, "palimpsest_native_api")
+    body = native_body()
+    tables = [
+        PalimpsestHubLayer,
+        PalimpsestHubLayerNode,
+        PalimpsestHubPublishedImage,
+        PalimpsestHubImageMembership,
+        ImageOrigin,
+        MigrationRecord,
+        MigrationAudit,
+        CompositionRecord,
+        CompositionAudit,
+        RuntimeBlobReference,
+    ]
+    async with general.begin() as conn:
+        await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=[model.__table__ for model in tables]))
+        await conn.execute(
+            PalimpsestHubLayer.__table__.insert(),
+            {
+                "blob_digest": DIGEST,
+                "size_bytes": len(PAYLOAD),
+                "media_type": MEDIA_TYPE_LAYER_SQUASHFS,
+                "config_digest": DIGEST,
+                "name": "native fixture",
+                "kind": "squashfs",
+                "config_json": {},
+                "project_id": PROJECT,
+            },
+        )
+        await conn.execute(
+            PalimpsestHubLayerNode.__table__.insert(),
+            {
+                "project_id": PROJECT,
+                "id": DIGEST,
+                "blob_digest": DIGEST,
+                "size_bytes": len(PAYLOAD),
+                "compatibility_json": {},
+            },
+        )
+        await conn.execute(
+            PalimpsestHubPublishedImage.__table__.insert(),
+            {
+                "id": body["image_id"],
+                "project_id": PROJECT,
+                "created_by": USER,
+                "request_id": str(uuid4()),
+                "name": "native fixture",
+                "manifest_digest": BASE,
+                "leaf_id": DIGEST,
+                "manifest_json": {"fixture": True},
+                "storage_binding_json": {"kind": "manila-namespace-v1"},
+            },
+        )
+        await conn.execute(
+            ImageOrigin.__table__.insert(),
+            {
+                "image_id": body["image_id"],
+                "manifest_digest": BASE,
+                "kind": "ordinary",
+            },
+        )
+        await conn.execute(
+            PalimpsestHubImageMembership.__table__.insert(),
+            {
+                "image_id": body["image_id"],
+                "ordinal": 0,
+                "project_id": PROJECT,
+                "node_id": DIGEST,
+                "blob_digest": DIGEST,
+            },
+        )
+    async with admin.connect() as conn:
+        installation = await bootstrap_schema(conn, general_database=db.general)
+        await grant_schema_projection(conn)
+        await install_grant_routine(conn)
+        await install_transition_routine(conn)
+        await install_hold_release(conn)
+        await install_key_routine(conn)
+        await install_cleanup_routines(conn)
+        await install_admission_routines(conn, db.general)
+        await install_journal_routine(conn)
+    await _activate_native_fixture(admin, installation)
+    keys = native_private_tmp_path / "journal"
+    keys.mkdir(mode=0o700)
+    key = keys / "fixture-key.key"
+    key.touch(mode=0o600)
+    key.write_text((b"k" * 32).hex(), encoding="ascii")
+    native_routes.settings.palimpsest_hub_native_journal_active_key_id = "fixture-key"
 
     @asynccontextmanager
-    async def watched_mutex(factory, key):
-        nonlocal mutex_held
-        assert key == n.service._ADMISSION_MUTEX and not mutex_held
-        async with real_mutex(factory, key) as session:
-            mutex_held = True
-            try:
-                yield session
-            finally:
-                mutex_held = False
+    async def api_connection(_path, *, account):
+        assert account == "palimpsest_native_api"
+        async with api.connect() as conn:
+            yield conn
 
-    async def verify_payloads(factory, store, actor, published):
-        assert not mutex_held
-        assert factory is n.h.factory and store is n.h.store and published == n.published and actor["user_id"] == USER
-        return proof
+    def native_engine(_path, *, account):
+        assert account == "palimpsest_native_api"
+        return api
 
-    async def gate(session, store, actor, published, request, *, action, instance_id, prepared):
-        assert mutex_held and prepared is proof
-        assert published == n.published and store is n.h.store and actor["user_id"] == USER
-        checked.append((action, instance_id, dict(request)))
-        if request.get("restart_policy") == "unless-stopped":
-            raise HTTPException(409, "restart refused")
-        if request.get("acknowledge_compatibility_risk") is not True or request.get("report_digest") != report_digest:
-            raise HTTPException(409, "fresh acknowledgement required")
-        return SimpleNamespace(effective_risk="conflict")
-
-    def observe(profile, actor, conn, published, request, row, approval_digest):
-        assert conn is n.h.provider and actor["user_id"] == row.created_by
-        assert profile == n.profile and approval_digest == row.spec_json["approval_digest"]
-        provider_checked.append(request["request_id"])
-
-    monkeypatch.setattr(n.service, "sql_mutex", watched_mutex)
-    monkeypatch.setattr(base_migrations, "prepare_launch", verify_payloads)
-    monkeypatch.setattr(base_migrations, "admit_launch", gate)
-    monkeypatch.setattr(n.service, "_verify_resume", observe)
-    create = "/v1/native-instances"
-    ack = {"report_digest": report_digest, "acknowledge_compatibility_risk": True}
-    assert (await n.h.client.post(create, json=n.body)).status_code == 409
-    assert (
-        await n.h.client.post(create, json={**n.body, **ack, "restart_policy": "unless-stopped"})
-    ).status_code == 409
-    assert n.calls == []
-    assert (await n.h.client.get(create)).json() == []
-    accepted = await n.h.client.post(create, json={**n.body, **ack})
-    assert accepted.status_code == 202, accepted.text
-    item = accepted.json()
-    assert item["migration"] == summary and item["restart_policy"] == "no"
-    assert checked[-1][:2] == ("start", item["id"])
-    url = create + "/" + item["id"]
-    assert (await n.h.client.get(url)).json()["resume_eligible"] is True
-    assert (await n.h.client.post(url + "/resume", json={"request_id": n.body["request_id"], **ack})).status_code == 409
-    body = {"request_id": str(uuid4())}
-    assert (await n.h.client.post(url + "/resume", json=body)).status_code == 409
-    assert provider_checked == [body["request_id"]]
-    assert checked[-1] == ("resume", item["id"], body)
-    assert (
-        await n.h.client.post(url + "/resume", json={**body, "acknowledge_compatibility_risk": "true"})
-    ).status_code == 422
-    assert (await n.h.client.post(url + "/resume", json={**body, **ack, "force": True})).status_code == 422
-    assert len(n.calls) == 1
-    resumed = await n.h.client.post(url + "/resume", json={**body, **ack})
-    assert resumed.status_code == 202, resumed.text
-    assert resumed.json()["status"] == "resuming" and resumed.json()["resume_request_id"] == body["request_id"]
-    retained = (await n.h.client.get(url)).json()
-    assert retained["status"] == "retained" and retained["server_id"] == resumed.json()["server_id"]
-    assert retained["run_id"] == item["run_id"] and n.calls == [(item["run_id"], False)] * 2
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, item["id"])
-        intent = await session.get(PalimpsestNativeResumeRequest, (PROJECT, body["request_id"]))
-        assert row.spec_json["migration_launch"]["effective_verdict"] == "conflict"
-        assert intent.instance_id == item["id"]
-        assert row.journal_json["run"]["last_resume"]["status"] == "confirmed"
-    last_checked = len(checked)
-    n.published.pop("migration")  # The current actor no longer reads all report inputs.
-    retry = await n.h.client.post(url + "/resume", json={**body, **ack})
-    assert retry.status_code == 202 and retry.json()["status"] == "retained" and "migration" not in retry.json()
-    create_retry = await n.h.client.post(create, json={**n.body, **ack})
-    assert create_retry.status_code == 202 and "migration" not in create_retry.json()
-    assert len(checked) == last_checked and len(n.calls) == 2
-    assert (await n.h.client.post(url + "/resume", json=body)).status_code == 409
-    assert (await n.h.client.post(create, json={**n.body, **body})).status_code == 409
-
-
-async def test_native_unknown_resume_is_held_without_automatic_retry(native_hub, monkeypatch):
-    n = native_hub
-    created = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    url = "/v1/native-instances/" + created["id"]
-    body = {"request_id": str(uuid4())}
-    monkeypatch.setattr(n.service, "_verify_resume", lambda *args: None)
-
-    def uncertain(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        assert checkpoint.resume_request_id == body["request_id"] and not deleting
-        n.calls.append((run_id, deleting))
-        raise TimeoutError("Nova resume outcome unknown")
-
-    monkeypatch.setattr(n.service, "_execute", uncertain)
-    accepted = await n.h.client.post(url + "/resume", json=body)
-    assert accepted.status_code == 202 and accepted.json()["status"] == "resuming"
-    assert (await n.h.client.get(url)).json()["status"] == "held"
-    assert (await n.h.client.post(url + "/resume", json=body)).json()["status"] == "held"
-    assert (await n.h.client.post(url + "/resume", json={"request_id": str(uuid4())})).status_code == 409
-    assert (await n.h.client.post(url + "/resume", json=body, headers={"X-User": OTHER})).status_code == 404
-    assert len(n.calls) == 2
-
-
-async def test_native_pending_resume_replay_cannot_dispatch_again_or_race_delete(native_hub, monkeypatch):
-    n = native_hub
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    instance = "/v1/native-instances/" + item["id"]
-    body = {"request_id": str(uuid4())}
-    driver = n.service._execute
-    entered, release = Event(), Event()
-    monkeypatch.setattr(n.service, "_verify_resume", lambda *args: None)
-
-    def blocked(*args):
-        entered.set()
-        assert release.wait(5)
-        return driver(*args)
-
-    monkeypatch.setattr(n.service, "_execute", blocked)
-    task = asyncio.create_task(n.h.client.post(instance + "/resume", json=body))
-    try:
-        assert await asyncio.to_thread(entered.wait, 5)
-        exact = await n.h.client.post(instance + "/resume", json=body)
-        assert exact.status_code == 202 and exact.json()["status"] == "resuming"
-        assert (await n.h.client.delete(instance)).status_code == 409
-        fresh = await n.h.client.post(instance + "/resume", json={"request_id": str(uuid4())})
-        assert fresh.status_code == 409 and len(n.calls) == 1
-    finally:
-        release.set()
-        result = await asyncio.wait_for(task, 5)
-    assert result.status_code == 202 and len(n.calls) == 2
-
-
-async def test_native_resume_refuses_missing_exact_private_state_before_acceptance(native_hub):
-    n = native_hub
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    url = "/v1/native-instances/" + item["id"]
-    body = {"request_id": str(uuid4())}
-    refused = await n.h.client.post(url + "/resume", json=body)
-    assert refused.status_code == 409 and "resumable retained provider state" in refused.text
-    assert (await n.h.client.get(url)).json()["status"] == "retained"
-    async with n.h.factory() as session:
-        assert await session.get(PalimpsestNativeResumeRequest, (PROJECT, body["request_id"])) is None
-    assert len(n.calls) == 1
-
-
-async def test_native_preflight_network_calls_never_run_on_the_event_loop_thread(native_hub):
-    import threading
-
-    n = native_hub
-    loop_thread = threading.get_ident()
-    seen = []
-    endpoint = n.h.provider.session.get_endpoint
-    n.h.provider.session.get_endpoint = lambda service_type, interface=None, region_name=None: (
-        seen.append(threading.get_ident()) or endpoint(service_type, interface, region_name)
+    monkeypatch.setattr(native_state_reads, "connection_scope", api_connection)
+    monkeypatch.setattr(native_state_runtime, "native_engine", native_engine)
+    monkeypatch.setattr(native_state_reads, "NATIVE_SECRETS", native_private_tmp_path)
+    monkeypatch.setattr(native_state_runtime, "NATIVE_SECRETS", native_private_tmp_path)
+    return SimpleNamespace(
+        h=native_routes, body=body, admin=admin, api=api, general=general, db=db, installation=installation, key=key
     )
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code == 202, response.text
-    assert seen and loop_thread not in seen
 
 
-async def test_native_api_unknown_create_is_held_and_never_replayed(native_hub, monkeypatch):
+@pytest.fixture
+async def native_mutation_hub(native_hub, monkeypatch):
+    from palimpsest_hub.config import NativeSQLProfile
+    from palimpsest_hub.services import native_state_runtime as runtime
+    from palimpsest_hub.services.native_state_evidence import JournalBinding, JournalCipher, JournalKey, digest
+
     n = native_hub
-
-    def uncertain(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        n.calls.append((run_id, deleting))
-        checkpoint(
-            {
-                "native": {"runs": {run_id: {"status": "creating"}}, "grants": {}},
-                "resources": {"native_servers": {run_id: {"id": None, "status": "creating"}}},
-            }
+    environment, share, worker = (str(uuid4()) for _ in range(3))
+    expiry = int(datetime.now(UTC).timestamp()) + 3600
+    approval = {
+        "preparation_generation": "prep",
+        "actions": ["run", "cleanup"],
+        "limits": {"access_rules": 1, "images": 1, "ports": 1, "volumes": 1, "cpu_servers": 1, "gpu_servers": 0},
+        "max_seconds": 300,
+        "max_gpu_seconds": 0,
+        "cleanup_reserve_seconds": 60,
+        "boot_gib": 12,
+        "allow_retained": True,
+        "allow_path_scoped_ceph": True,
+        "flavors": {"cpu": str(uuid4()), "gpu": None},
+        "source_digest": BASE,
+    }
+    export = "10.0.0.1:6789:/fixture"
+    values = {
+        "env": environment,
+        "marker": uuid4().hex,
+        "deployment": str(uuid4()),
+        "worker": worker,
+        "share": share,
+        "project": PROJECT,
+        "actor": USER,
+        "export": export,
+        "prep": BASE,
+        "grant": digest(approval),
+        "approval": json.dumps(approval),
+        "expires": expiry * 1000000,
+        "cleanup": (expiry + 600) * 1000000,
+    }
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_environments "
+                "(environment_id, marker, deployment_id, project_id, user_id, worker_id, share_id, export_path, "
+                "preparation_generation, grant_id, state) "
+                "VALUES (:env, :marker, :deployment, :project, :actor, :worker, :share, :export, 'prep', 'fixture', 'ready')"
+            ),
+            values,
         )
-        raise TimeoutError("provider create outcome unknown")
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_preparations "
+                "(environment_id,generation,credential_generation,preparation_digest,evidence_json,created_us) "
+                "VALUES (:env,'prep','creds',:prep,'{}',1)"
+            ),
+            values,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_grants (environment_id,grant_id,digest,approval_json,expires_us,"
+                "cleanup_expires_us) VALUES (:env,'fixture',:grant,:approval,:expires,:cleanup)"
+            ),
+            values,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_grant_usage (environment_id,grant_id,state,usage_json) "
+                "VALUES (:env,'fixture','eligible','{}')"
+            ),
+            values,
+        )
+    n.h.settings.palimpsest_hub_native_profiles = {
+        "approved": NativeSQLProfile(
+            enabled=True,
+            environment_id=environment,
+            preparation_generation="prep",
+            credentials_generation="creds",
+            project_id=PROJECT,
+            user_id=USER,
+            manifest_digest=BASE,
+            share_id=share,
+            export=export,
+            publication_root=n.h.store.root,
+            ceph_fs_name="cephfs",
+            ceph_data_pool="cephfs_data",
+            ceph_issuer_client="client.fixture",
+        ),
+    }
+    async with n.admin.begin() as conn:
+        profile = n.h.settings.palimpsest_hub_native_profiles["approved"]
+        await conn.execute(
+            text(
+                "UPDATE palimpsest_native_admin_receipts "
+                "SET evidence_json=JSON_OBJECT('profiles',JSON_OBJECT('approved',:digest)) "
+                "WHERE installation_id=:installation AND action='activate'"
+            ),
+            {"digest": digest(profile.model_dump(mode="json")), "installation": n.installation},
+        )
+    n.h.settings.palimpsest_hub_native_controller_id = "fixture-controller"
+    n.runtime = runtime
+    n.environment = environment
+    n.preflights = []
+    n.calls = []
+    n.server = str(uuid4())
 
-    monkeypatch.setattr(n.service, "_execute", uncertain)
-    first = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert first.status_code == 202 and first.json()["status"] == "creating"
-    assert (await n.h.client.get("/v1/native-instances/" + first.json()["id"])).json()["status"] == "held"
-    again = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert again.json()["id"] == first.json()["id"] and len(n.calls) == 1
-    second = await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})
-    assert second.status_code == 409 and len(n.calls) == 1
+    async def preflight(actor, plan):
+        assert actor["project_id"] == PROJECT and actor["user_id"] == USER
+        assert actor["token"] == "fixture-original-human-token"
+        assert plan["environment"] == environment and plan["image"] == n.body["image_id"]
+        n.preflights.append(plan["action"])
+        if plan["action"] != "delete":
+            async with n.general.connect() as conn:
+                row = (
+                    await conn.execute(
+                        text(
+                            "SELECT manifest_digest, SHA2(manifest_json,256), SHA2(storage_binding_json,256) "
+                            "FROM palimpsest_hub_published_images WHERE id=:id"
+                        ),
+                        {"id": plan["image"]},
+                    )
+                ).one()
+            plan.update(manifest=row[0], publication_sha=row[1], storage_sha=row[2], blobs=[DIGEST])
+        if plan["action"] == "create":
+            cipher = JournalCipher("fixture-key", {"fixture-key": JournalKey(b"k" * 32, 1)})
+            binding = JournalBinding(n.installation, environment, PROJECT, plan["run"], "command", 1, plan["epoch"])
+            plan["command"] = cipher.encrypt(binding, plan["request_data"]["command"])
+        return {}
+
+    async def run(engine, claim, prepared):
+        from palimpsest_hub.services.native_state_effects import TerminalOutcome, settle_operation, transition
+        from palimpsest_hub.services.native_state_journal import save_run
+
+        assert engine is n.api and claim.environment == environment
+        action = prepared["plan"]["action"]
+        n.calls.append(action)
+        await transition(engine, claim, "claim")
+        plan = prepared["plan"]
+        async with n.admin.connect() as conn:
+            journal = json.loads(
+                await conn.scalar(
+                    text("SELECT sql_journal_json FROM palimpsest_native_instances WHERE id=:instance"), plan
+                )
+            )
+        if action == "create":
+            await save_run(
+                engine, claim, plan["run"], journal, None, ("native_servers", "planned", None, {"status": "creating"})
+            )
+        effects = {
+            "create": (("nova-create", "confirmed"), ("nova-suspend", "confirmed")),
+            "resume": (("nova-resume", "confirmed"),),
+            "delete": (("nova-delete", "absent"),),
+        }[action]
+        for sequence, (effect, state) in enumerate(effects, 1):
+            proof = digest({"operation": claim.operation, "effect": effect})
+            intent = {"sequence": sequence, "action": effect, "key": proof, "binding": proof}
+            await transition(engine, claim, "arm", **intent)
+            await transition(
+                engine, claim, "checkpoint", **intent, resource=n.server, receipt=proof, result_state=state
+            )
+        if action == "create":
+            journal["server_id"] = n.server
+            journal["run"] = {"status": "retained", "keep": True, "enrolled": True, "outcome": "success"}
+            journal["verified_result"] = {"success": True}
+            evidence = await save_run(
+                engine,
+                claim,
+                plan["run"],
+                journal,
+                None,
+                ("native_servers", "confirmed", n.server, {"id": n.server, "status": "confirmed"}),
+            )
+        elif action == "delete":
+            evidence = await save_run(
+                engine,
+                claim,
+                plan["run"],
+                journal,
+                None,
+                ("native_servers", "absent", n.server, {"id": n.server, "status": "confirmed"}),
+            )
+        else:
+            evidence = digest(journal)
+        outcome = (
+            TerminalOutcome("deleted", evidence_digest=evidence)
+            if action == "delete"
+            else TerminalOutcome("retained", server_id=n.server, evidence_digest=evidence)
+        )
+        await settle_operation(engine, claim, outcome)
+
+    n.run_with_fresh_authority = runtime._run
+    monkeypatch.setattr(runtime, "_prepare", preflight)
+    monkeypatch.setattr(runtime, "_run", run)
+    return n
 
 
-async def test_native_public_get_and_list_never_invoke_runtime_or_publish_results(native_hub, monkeypatch):
+async def _activate_native_fixture(admin, installation):
+    from palimpsest_hub.services.native_state_evidence import digest
+
+    async with admin.begin() as conn:
+        receipt = digest({"action": "activate", "installation": installation})
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_admin_receipts "
+                "(receipt_id, installation_id, actor, action, receipt_digest, evidence_json, created_us) "
+                "VALUES (:id, :installation, 'fixture', 'activate', :receipt, '{}', 1)"
+            ),
+            {"id": str(uuid4()), "installation": installation, "receipt": receipt},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                "SELECT 1,'fixture-key',receipt_id FROM palimpsest_native_admin_receipts WHERE receipt_digest=:receipt"
+            ),
+            {"receipt": receipt},
+        )
+        await conn.execute(
+            text("UPDATE palimpsest_native_state_schema SET custody_mode='sql_active', activation_receipt=:receipt"),
+            {"receipt": receipt},
+        )
+
+
+async def _seed_native_route_row(n, *, status="retained", historical=False, journal=None, request=None):
+    from palimpsest_hub.api.native_instances import NativeInstanceRequest
+    from palimpsest_hub.services.native_state_evidence import digest
+
+    body = NativeInstanceRequest.model_validate(request or n.body).request_body()
+    environment = str(uuid4())
+    identity, server = str(uuid4()), str(uuid4())
+    values = {
+        "identity": identity,
+        "environment": environment,
+        "marker": uuid4().hex,
+        "deployment": str(uuid4()),
+        "worker": str(uuid4()),
+        "share": str(uuid4()),
+        "project": PROJECT,
+        "actor": USER,
+        "image": body["image_id"],
+        "request": body["request_id"],
+        "request_digest": digest(body),
+        "digest": BASE,
+        "run": f"native-{uuid4().hex}",
+        "server": server,
+        "historical": historical,
+        "status": status,
+        "journal": json.dumps(journal) if journal is not None else None,
+    }
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_environments "
+                "(environment_id, marker, deployment_id, project_id, user_id, worker_id, share_id, export_path, "
+                "preparation_generation, state) "
+                "VALUES (:environment, :marker, :deployment, :project, :actor, :worker, :share, '/fixture', 'prep', 'ready')"
+            ),
+            values,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_preparations "
+                "(environment_id, generation, credential_generation, preparation_digest, evidence_json, created_us) "
+                "VALUES (:environment, 'prep', 'creds', :digest, '{}', 1)"
+            ),
+            values,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_grants "
+                "(environment_id, grant_id, digest, approval_json, expires_us, cleanup_expires_us) "
+                "VALUES (:environment, 'fixture', :digest, '{}', 1, 2)"
+            ),
+            values,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_instances "
+                "(id, environment_id, preparation_generation, grant_id, project_id, created_by, request_id, request_digest, "
+                "display_name, image_id, manifest_digest, profile, profile_digest, status, run_id, server_id, "
+                "retain_requested, historical, created_at, updated_at, sql_journal_json, protected_command) "
+                "VALUES (:identity, :environment, 'prep', 'fixture', :project, :actor, :request, :request_digest, "
+                "'native', :image, :digest, 'approved', :digest, :status, :run, :server, 1, :historical, "
+                "UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), :journal, JSON_OBJECT('ciphertext','synthetic-unprojectable'))"
+            ),
+            values,
+        )
+    return SimpleNamespace(id=identity, path=f"{NATIVE_PATH}/{identity}", server=server, run=values["run"])
+
+
+async def test_native_list_get_use_active_sql_and_do_not_project_private_inputs(native_hub):
     n = native_hub
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
+    journal = {"verified_result": {"command": {"exit_code": 0, "stdout": "not-public"}}}
+    row = await _seed_native_route_row(n, journal=journal)
+    client = n.h.client
+    response = await client.get(row.path)
+    assert response.status_code == 200, response.text
+    projected = response.json()
+    assert (projected["id"], projected["server_id"], projected["run_id"]) == (row.id, row.server, row.run)
+    assert projected["status"] == "retained" and projected["command_exit_code"] == 0
+    assert "not-public" not in response.text and "synthetic-unprojectable" not in response.text
+    assert (await client.get(NATIVE_PATH)).json() == [projected]
+    for headers in ({"X-User": OTHER}, {"X-Project": OTHER}):
+        assert (await client.get(row.path, headers=headers)).status_code == 404
+        assert (await client.get(NATIVE_PATH, headers=headers)).json() == []
+    assert n.h.provider.creates == n.h.provider.deletes == []
+
+
+async def test_native_sql_create_resume_and_delete_replay_use_sealed_intent(native_hub):
+    from palimpsest_hub.api.native_instances import NativeLaunchIntent
+    from palimpsest_hub.services.native_state_evidence import digest
+
+    n = native_hub
+    row = await _seed_native_route_row(n, status="resuming")
+    resume = {"request_id": str(uuid4()), "report_digest": BASE, "acknowledge_compatibility_risk": True}
+    fingerprint = digest(NativeLaunchIntent.model_validate(resume).request_body())
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_resume_requests "
+                "(project_id, request_id, instance_id, request_digest, approval_digest, created_at) "
+                "VALUES (:project, :request, :id, :digest, :digest, UTC_TIMESTAMP(6))"
+            ),
+            {"project": PROJECT, "request": resume["request_id"], "id": row.id, "digest": fingerprint},
+        )
+
+    client = n.h.client
+    created = await client.post(NATIVE_PATH, json=n.body)
+    assert created.status_code == 202 and created.json()["id"] == row.id
+    assert (await client.post(NATIVE_PATH, json={**n.body, "name": "changed"})).status_code == 409
+    assert (await client.post(NATIVE_PATH, json=n.body, headers={"X-User": OTHER})).status_code == 409
+    assert (await client.post(NATIVE_PATH, json={**n.body, "request_id": resume["request_id"]})).status_code == 409
+    exact = await client.post(row.path + "/resume", json=resume)
+    assert exact.status_code == 202 and exact.json()["status"] == "resuming", exact.text
+    assert exact.json()["resume_request_id"] == resume["request_id"]
+    assert (await client.post(row.path + "/resume", json={**resume, "report_digest": DIGEST})).status_code == 409
+    assert (await client.post(row.path + "/resume", json={"request_id": str(uuid4())})).status_code == 409
+    assert (await client.post(row.path + "/resume", json=resume, headers={"X-User": OTHER})).status_code == 404
+    assert (await client.delete(row.path)).status_code == 409
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_instances SET status='deleted' WHERE id=:id"), {"id": row.id})
+    for _ in range(2):
+        deleted = await client.delete(row.path)
+        assert deleted.status_code == 202 and deleted.json()["status"] == "deleted"
+    assert n.h.provider.creates == n.h.provider.deletes == []
+
+
+async def test_native_sql_authority_rechecks_epoch_key_and_material_for_reads_replay_and_fresh_plan(
+    native_mutation_hub,
+):
+    from palimpsest_hub.api.native_instances import NativeLaunchIntent
+    from palimpsest_hub.services.native_state_evidence import digest
+
+    n = native_mutation_hub
+    row = await _seed_native_route_row(n, status="deleted")
+    resume = {"request_id": str(uuid4())}
+    fingerprint = digest(NativeLaunchIntent.model_validate(resume).request_body())
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_resume_requests "
+                "(project_id,request_id,instance_id,request_digest,approval_digest,created_at) "
+                "VALUES (:project,:request,:id,:digest,:digest,UTC_TIMESTAMP(6))"
+            ),
+            {"project": PROJECT, "request": resume["request_id"], "id": row.id, "digest": fingerprint},
+        )
+
+    client = n.h.client
+    requests = (
+        ("GET", NATIVE_PATH, {}, 200),
+        ("GET", row.path, {}, 200),
+        ("POST", NATIVE_PATH, {"json": n.body}, 202),
+        ("POST", row.path + "/resume", {"json": resume}, 202),
+        ("DELETE", row.path, {}, 202),
+    )
+    for method, path, kwargs, status in requests:
+        assert (await client.request(method, path, **kwargs)).status_code == status
+
+    async def assert_unavailable():
+        for method, path, kwargs, _ in requests:
+            response = await client.request(method, path, **kwargs)
+            assert (response.status_code, response.json()) == (503, {"detail": "Native SQL authority unavailable"})
+        response = await client.post(NATIVE_PATH, json={**n.body, "request_id": str(uuid4())})
+        assert (response.status_code, response.json()) == (503, {"detail": "Native SQL authority unavailable"})
+
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_state_schema SET journal_epoch=2"))
+    await assert_unavailable()
+    newest = n.key.with_name("key-2.key")
+    newest.touch(mode=0o600)
+    newest.write_bytes(b"ab" * 32)
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                "SELECT 2,'key-2',receipt_id FROM palimpsest_native_admin_receipts WHERE action='activate'"
+            )
+        )
+    await assert_unavailable()
+
+    n.h.settings.palimpsest_hub_native_journal_active_key_id = "key-2"
+    assert (await client.get(row.path)).status_code == 200
+    newest.unlink()
+    await assert_unavailable()
+    newest.touch(mode=0o600)
+    newest.write_bytes(b"malformed")
+    await assert_unavailable()
+    newest.write_bytes(b"ab" * 32)
+    newest.chmod(0o644)
+    await assert_unavailable()
+    newest.chmod(0o600)
+
+    for method, path, kwargs, status in requests:
+        assert (await client.request(method, path, **kwargs)).status_code == status
+    assert n.preflights == n.calls == []
+
+
+async def test_native_sql_mutations_pin_publication_and_reuse_one_allocation(native_mutation_hub):
+    n = native_mutation_hub
+    client = n.h.client
+    created = await client.post(NATIVE_PATH, json=n.body)
+    assert created.status_code == 202, created.text
+    item = created.json()
+    assert item["status"] == "creating" and item["image_id"] == n.body["image_id"]
+    path = f"{NATIVE_PATH}/{item['id']}"
+    retained = (await client.get(path)).json()
+    assert retained["status"] == "retained" and retained["server_id"] == n.server
+    assert "fixture-original-human-token" not in created.text
+    replay = await client.post(NATIVE_PATH, json=n.body)
+    assert replay.status_code == 202 and replay.json()["id"] == item["id"]
+    assert n.preflights == n.calls == ["create"]
+    async with n.general.connect() as conn:
+        refs = await conn.scalars(
+            select(RuntimeBlobReference.digest).where(
+                RuntimeBlobReference.resource_kind == "native-instance",
+                RuntimeBlobReference.resource_id == item["id"],
+            )
+        )
+        assert refs.all() == [DIGEST]
+
+    assert (await client.post(path + "/resume", json={"request_id": n.body["request_id"]})).status_code == 409
+    resume = {"request_id": str(uuid4())}
+    resumed = await client.post(path + "/resume", json=resume)
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["status"] == "resuming" and resumed.json()["resume_request_id"] == resume["request_id"]
+    replay = await client.post(path + "/resume", json=resume)
+    assert replay.status_code == 202 and replay.json()["status"] == "retained"
+    assert replay.json()["server_id"] == n.server and replay.json()["run_id"] == retained["run_id"]
+    denied = await client.delete(path, headers={"X-Actions": "packages:write,packages:inventory"})
+    assert denied.status_code == 403
+    member = {"X-Actions": "packages:manage_own,packages:inventory"}
+    assert (await client.delete(path, headers={**member, "X-User": OTHER})).status_code == 404
+    deletion = await client.delete(path, headers=member)
+    assert deletion.status_code == 202, deletion.text
+    assert deletion.json()["status"] == "deleting"
+    assert (await client.delete(path, headers=member)).json()["status"] == "deleted"
+    assert n.preflights == n.calls == ["create", "resume", "delete"]
+    async with n.admin.connect() as conn:
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_grant_debits")) == 1
+        assert (
+            await conn.execute(
+                text("SELECT state, operation_id, fence FROM palimpsest_native_environments WHERE environment_id=:id"),
+                {"id": n.environment},
+            )
+        ).one() == ("ready", None, 3)
+    assert n.h.provider.creates == n.h.provider.deletes == []
+
+
+async def test_native_preflight_refusal_leaves_no_sql_intent_or_dispatch(native_mutation_hub, monkeypatch):
+    n = native_mutation_hub
+    original = n.runtime._prepare
+
+    async def refuse(actor, plan):
+        assert plan["action"] == "create"
+        async with n.admin.connect() as conn:
+            assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_operations")) == 0
+        raise HTTPException(409, "Synthetic preflight refusal")
+
+    monkeypatch.setattr(n.runtime, "_prepare", refuse)
+    response = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert response.status_code == 409, response.text
+    assert (await n.h.client.get(NATIVE_PATH)).json() == []
+    assert n.calls == []
+    async with n.admin.connect() as conn:
+        for table in ("instances", "operations", "grant_debits"):
+            assert await conn.scalar(text(f"SELECT COUNT(*) FROM palimpsest_native_{table}")) == 0
+    async with n.general.connect() as conn:
+        assert (await conn.scalars(select(RuntimeBlobReference.digest))).all() == []
+    monkeypatch.setattr(n.runtime, "_prepare", original)
+    retried = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert retried.status_code == 202, retried.text
+    assert n.calls == ["create"]
+
+
+@pytest.mark.parametrize("failure", ["expired-token", "changed-user", "missing-journal-key"])
+async def test_native_fresh_authority_failure_holds_without_provider_connection(
+    native_mutation_hub, monkeypatch, failure
+):
+    n = native_mutation_hub
+
+    def refresh(token, project):
+        if failure == "missing-journal-key":
+            pytest.fail("Missing journal key must block caller refresh")
+        assert token == "fixture-original-human-token" and project == PROJECT
+        if failure == "expired-token":
+            raise HTTPException(401, "Synthetic expiry")
+        return {"token": token, "project_id": project, "user_id": OTHER}
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("observation path cannot execute or reconcile native state")
+        pytest.fail("Changed or expired authority must not reach the provider")
 
-    monkeypatch.setattr(n.service, "_execute", forbidden)
-    before = len(n.calls)
-    assert (await n.h.client.get("/v1/native-instances/" + item["id"])).json()["status"] == "retained"
-    assert len((await n.h.client.get("/v1/native-instances")).json()) == 1
-    assert (await n.h.client.get("/v1/native-instances/" + item["id"], headers={"X-User": OTHER})).status_code == 404
-    assert len(n.calls) == before
+    async def run(engine, fence, prepared):
+        if failure != "missing-journal-key":
+            await n.run_with_fresh_authority(engine, fence, prepared)
+            return
+        unmounted = n.key.rename(n.key.with_suffix(".unmounted"))
+        try:
+            await n.run_with_fresh_authority(engine, fence, prepared)
+        finally:
+            unmounted.rename(n.key)
+
+    monkeypatch.setattr(n.runtime, "_run", run)
+    monkeypatch.setattr(n.runtime, "validate_token", refresh)
+    monkeypatch.setattr(n.runtime, "get_package_manager_info", forbidden)
+    monkeypatch.setattr(n.runtime, "get_os_conn", forbidden)
+    response = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert response.status_code == 202 and response.json()["status"] == "creating", response.text
+    path = f"{NATIVE_PATH}/{response.json()['id']}"
+    assert (await n.h.client.get(path)).json()["status"] == "held"
+    replay = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert replay.status_code == 202 and replay.json()["status"] == "held"
+    assert (await n.h.client.delete(path)).status_code == 409
+    assert n.preflights == ["create"] and n.calls == []
+    async with n.admin.connect() as conn:
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_effects")) == 0
+        assert await conn.scalar(text("SELECT state FROM palimpsest_native_environments")) == "held"
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("profile", "inactive"),
+async def test_native_pending_resume_sends_202_before_dispatch_and_blocks_delete(native_mutation_hub, monkeypatch):
+    n = native_mutation_hub
+    created = await n.h.client.post(NATIVE_PATH, json=n.body)
+    assert created.status_code == 202, created.text
+    path = f"{NATIVE_PATH}/{created.json()['id']}"
+    resume = {"request_id": str(uuid4())}
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = asyncio.get_running_loop().create_future()
+    original = n.runtime._run
+
+    async def blocked(engine, claim, prepared):
+        assert sent.done() and prepared["plan"]["action"] == "resume"
+        entered.set()
+        await release.wait()
+        await original(engine, claim, prepared)
+
+    async def observe_response(scope, receive, send):
+        status = None
+
+        async def watch(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                sent.set_result((status, json.loads(message["body"])))
+
+        await n.h.app(scope, receive, watch)
+
+    monkeypatch.setattr(n.runtime, "_run", blocked)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=observe_response), base_url="https://hub.example.test"
+    ) as client:
+        request = asyncio.create_task(client.post(path + "/resume", json=resume))
+        try:
+            status, pending = await asyncio.wait_for(sent, 5)
+            assert status == 202 and pending["status"] == "resuming"
+            await asyncio.wait_for(entered.wait(), 5)
+            exact = await n.h.client.post(path + "/resume", json=resume)
+            assert exact.status_code == 202 and exact.json()["status"] == "resuming"
+            assert (await n.h.client.delete(path)).status_code == 409
+            assert (await n.h.client.post(path + "/resume", json={"request_id": str(uuid4())})).status_code == 409
+            assert n.calls == ["create"] and n.preflights == ["create", "resume"]
+        finally:
+            release.set()
+            await asyncio.wait_for(request, 5)
+    assert (await n.h.client.get(path)).json()["status"] == "retained"
+    assert n.calls == ["create", "resume"]
+
+
+async def test_native_historical_sql_rows_remain_visible_but_cannot_be_replayed(native_hub):
+    n = native_hub
+    row = await _seed_native_route_row(n, status="deleted", historical=True)
+    assert (await n.h.client.get(row.path)).json()["status"] == "deleted"
+    assert (await n.h.client.post(NATIVE_PATH, json=n.body)).status_code == 409
+    assert (await n.h.client.post(row.path + "/resume", json={"request_id": str(uuid4())})).status_code == 409
+    assert (await n.h.client.delete(row.path)).status_code == 409
+
+
+async def test_native_corrupt_sql_projection_and_inactive_installation_fail_closed(native_hub):
+    n = native_hub
+    row = await _seed_native_route_row(n, journal=[])
+    client = n.h.client
+    for path in (row.path, NATIVE_PATH):
+        response = await client.get(path)
+        assert (response.status_code, response.json()) == (503, {"detail": "Native SQL authority unavailable"})
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_instances SET sql_journal_json=NULL"))
+        await conn.execute(text("UPDATE palimpsest_native_state_schema SET writer_protocol=writer_protocol+1"))
+    assert (await client.get(row.path)).status_code == 503
+    assert (await client.post(NATIVE_PATH, json=n.body)).status_code == 503
+    ordinary = await client.get("/v1/instances")
+    assert ordinary.status_code == 200 and ordinary.json() == []
+
+
+async def test_native_delete_requires_cleanup_permission_and_original_owner(native_hub):
+    n = native_hub
+    row = await _seed_native_route_row(n, status="deleted")
+    member = "packages:write,packages:inventory,packages:read"
+    assert (await n.h.client.delete(row.path, headers={"X-Actions": member})).status_code == 403
+    own = {"X-Actions": f"{member},packages:manage_own"}
+    assert (await n.h.client.delete(row.path, headers={**own, "X-User": OTHER})).status_code == 404
+    assert (await n.h.client.delete(row.path, headers=own)).status_code == 202
+
+
+async def test_native_api_rejects_caller_paths_and_invalid_intents(native_routes):
+    from palimpsest_hub.api.native_instances import NativeInstanceRequest
+
+    body = native_body()
+    assert NativeInstanceRequest.model_validate(body).keep is True
+    for field, value in (
         ("image_path", "/caller/image.json"),
         ("grant_path", "/caller/approval.json"),
         ("keep", "true"),
         ("command", []),
-    ],
-)
-async def test_native_api_rejects_caller_paths_and_implicit_approval(native_hub, field, value):
-    n = native_hub
-    response = await n.h.client.post("/v1/native-instances", json={**n.body, field: value})
-    assert response.status_code in {422, 503}
-    assert n.calls == []
-
-
-def test_native_sql_uncertainty_closes_original_caller_adapter_without_cloud_fallback(tmp_path):
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    from palimpsest_hub.services.native_instances import _CallerEnvironment
-
-    env = object.__new__(_CallerEnvironment)
-    env.state, env.sql_held = {}, False
-    env.profile = {"root": str(tmp_path), "environment": "private"}
-    (tmp_path / "private").mkdir(mode=0o700)
-
-    def uncertain(state):
-        raise RuntimeError("SQL commit disposition unknown")
-
-    env.checkpoint = uncertain
-    with pytest.raises(RuntimeError, match="SQL commit"):
-        env._checkpoint()
-    assert env.sql_held
-    sentinel = tmp_path / "private" / "hub-sql-hold.json"
-    assert json.loads(sentinel.read_text())["status"] == "hold"
-    assert sentinel.stat().st_mode & 0o777 == 0o600
-    with pytest.raises(CloudEnvError, match="no further effects"):
-        env._authenticate("never-use-clouds-yaml")
-
-
-async def test_native_driver_cancellation_drains_before_releasing_pending_lifecycle(native_hub, monkeypatch):
-    n = native_hub
-    started, release = Event(), Event()
-
-    def driver(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        n.calls.append((run_id, deleting))
-        checkpoint(
-            {
-                "native": {"runs": {run_id: {"status": "retained", "server_id": str(uuid4())}}, "grants": {}},
-                "resources": {},
-            }
-        )
-        started.set()
-        assert release.wait(5), "test must drain native driver custody"
-
-    monkeypatch.setattr(n.service, "_execute", driver)
-    request = asyncio.create_task(n.h.client.post("/v1/native-instances", json=n.body))
-    try:
-        assert await asyncio.to_thread(started.wait, 5)
-        pending = (await n.h.client.get("/v1/native-instances")).json()[0]
-        assert pending["status"] == "creating"
-        deletion = await n.h.client.delete("/v1/native-instances/" + pending["id"])
-        assert deletion.status_code == 409
-        retry = await n.h.client.post("/v1/native-instances", json=n.body)
-        assert retry.json()["id"] == pending["id"] and len(n.calls) == 1
-        request.cancel()
-        await asyncio.sleep(0)
-        assert not request.done()
-    finally:
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(request, timeout=5)
-    settled = (await n.h.client.get("/v1/native-instances/" + pending["id"])).json()
-    assert settled["status"] == "retained"
-
-
-async def test_native_preflight_refusal_ends_terminally_and_frees_the_environment(native_hub, monkeypatch):
-    n = native_hub
-
-    def refused(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        n.calls.append((run_id, deleting))
-        raise n.service._PreflightRefused("native preflight refused before any allocation")
-
-    monkeypatch.setattr(n.service, "_execute", refused)
-    created = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert created.status_code == 202
-    settled = (await n.h.client.get("/v1/native-instances/" + created.json()["id"])).json()
-    assert settled["status"] == "deleted" and settled["error_code"] == "preflight_failed"
-    # A refused intent holds no consumer slot: a fresh request is admitted, not blocked by HOLD.
-    second = await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})
-    assert second.status_code == 202 and len(n.calls) == 2
-
-
-async def test_native_api_create_defaults_to_retained_but_requires_explicit_operator_retention(native_hub, monkeypatch):
-    n = native_hub
-    from palimpsest_hub.api.native_instances import NativeInstanceRequest
-
-    body = {key: value for key, value in n.body.items() if key != "keep"}
-    assert NativeInstanceRequest.model_validate(body).keep is True
-    monkeypatch.setattr(
-        n.service,
-        "_operator_paths",
-        lambda profile: {
-            "grant_id": "no-retention",
-            "project_id": PROJECT,
-            "environment": profile["environment"],
-            "source_digest": profile["manifest_digest"],
-            "expires_unix": int(datetime.now(UTC).timestamp()) + 3600,
-        },
-    )
-    response = await n.h.client.post("/v1/native-instances", json=body)
-    assert response.status_code == 409 and n.calls == []
-
-
-@pytest.mark.parametrize("mismatch", ["local-store", "other-share", "other-actor", "expired-approval"])
-async def test_native_api_never_falls_back_on_storage_identity_or_grant_failure(native_hub, monkeypatch, mismatch):
-    n = native_hub
-    headers = {}
-    if mismatch == "local-store":
-        n.binding["kind"] = "local"
-    elif mismatch == "other-share":
-        n.profile["share_id"] = str(uuid4())
-    elif mismatch == "other-actor":
-        headers["X-User"] = OTHER
-    else:
-        monkeypatch.setattr(
-            n.service,
-            "_operator_paths",
-            lambda profile: {
-                "project_id": PROJECT,
-                "environment": profile["environment"],
-                "source_digest": profile["manifest_digest"],
-                "expires_unix": 1,
-                "allow_retained": True,
-            },
-        )
-    response = await n.h.client.post("/v1/native-instances", json=n.body, headers=headers)
-    assert response.status_code in {403, 409} and n.calls == []
-
-
-async def test_native_sql_unknown_intent_cannot_disappear_or_be_adopted_on_resume(native_hub):
-    n = native_hub
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    actor = {"project_id": PROJECT, "user_id": USER}
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, item["id"])
-        profile_digest, run_id = row.profile_digest, row.run_id
-        run = row.journal_json["run"]
-        row.journal_json = {
-            "run": run,
-            "resources": {"native_servers": {"id": None, "status": "creating"}},
-            "grant": {},
-        }
-        await session.commit()
-    state = {"native": {"runs": {run_id: run}, "grants": {}}, "resources": {}}
-    with pytest.raises(CloudEnvError, match="disappeared"):
-        await n.service._checkpoint(n.h.factory, item["id"], actor, profile_digest, state, resuming=True)
-    state["resources"] = {"native_servers": {run_id: {"id": str(uuid4()), "status": "confirmed"}}}
-    with pytest.raises(CloudEnvError, match="never adopt"):
-        await n.service._checkpoint(n.h.factory, item["id"], actor, profile_digest, state, resuming=True)
+        ("command", ["x" * 8193]),
+    ):
+        response = await native_routes.client.post(NATIVE_PATH, json={**body, field: value})
+        assert response.status_code == 422, response.text
+    resume = f"{NATIVE_PATH}/{uuid4()}/resume"
+    for field, value in (("force", True), ("acknowledge_compatibility_risk", "true")):
+        response = await native_routes.client.post(resume, json={"request_id": str(uuid4()), field: value})
+        assert response.status_code == 422, response.text
 
 
 def test_native_result_projection_excludes_manifest_credentials_and_arbitrary_output():
@@ -4669,337 +4822,6 @@ def test_native_result_projection_excludes_manifest_credentials_and_arbitrary_ou
     assert safe["command"] == {"exit_code": 0, "uid": 1000, "gid": 1001}
     assert "private" not in json.dumps(safe) and "SECRET" not in json.dumps(safe)
     assert _result_projection({"command": [], "gpu": [], "checks": []}) == {}
-
-
-async def test_native_sql_checkpoint_never_refunds_operator_grant_budget(native_hub):
-    n = native_hub
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, item["id"])
-        run, run_id, profile_digest = row.journal_json["run"], row.run_id, row.profile_digest
-    state = {
-        "native": {"runs": {run_id: run}, "grants": {"explicit-fixture": {"used": {"cpu_servers": 0}}}},
-        "resources": {},
-    }
-    with pytest.raises(CloudEnvError, match="no budget refund"):
-        await n.service._checkpoint(
-            n.h.factory, item["id"], {"project_id": PROJECT, "user_id": USER}, profile_digest, state
-        )
-
-
-def test_native_sql_hold_sentinel_fences_a_fresh_process_before_any_operation(tmp_path):
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    from palimpsest_hub.services.native_instances import _hold, _operator_paths
-
-    root, publication, grant = tmp_path / "private", tmp_path / "payloads", tmp_path / "grant.json"
-    root.mkdir(mode=0o700)
-    (root / "prepared").mkdir(mode=0o700)
-    publication.mkdir()
-    grant.write_text('{"grant_id":"explicit"}')
-    grant.chmod(0o600)
-    profile = {
-        "root": str(root),
-        "environment": "prepared",
-        "publication_root": str(publication),
-        "grant_path": str(grant),
-    }
-    assert _operator_paths(profile)["grant_id"] == "explicit"
-    _hold(profile)
-    with pytest.raises(CloudEnvError, match="explicit operator reconciliation"):
-        _operator_paths(profile)
-
-
-async def test_native_visible_terminal_commit_with_lost_ack_cannot_admit_second_consumer(native_hub, monkeypatch):
-    n = native_hub
-    from pathlib import Path
-
-    grant = {
-        "grant_id": "explicit-fixture",
-        "boot_gib": 32,
-        "flavors": {"cpu": "small", "gpu": "small"},
-        "project_id": PROJECT,
-        "environment": n.profile["environment"],
-        "source_digest": n.profile["manifest_digest"],
-        "allow_retained": True,
-        "allow_path_scoped_ceph": True,
-        "expires_unix": int(datetime.now(UTC).timestamp()) + 3600,
-    }
-    grant_path = Path(n.profile["grant_path"])
-    grant_path.write_text(json.dumps(grant))
-    grant_path.chmod(0o600)
-    monkeypatch.setattr(n.service, "_operator_paths", n.operator_paths)
-    committed, release = asyncio.Event(), asyncio.Event()
-    original_commit = n.service._commit_settlement
-
-    async def lost_ack(factory, actor, identity, held):
-        await original_commit(factory, actor, identity, held)
-        committed.set()
-        await release.wait()
-        raise RuntimeError("terminal COMMIT acknowledgement lost")
-
-    monkeypatch.setattr(n.service, "_commit_settlement", lost_ack)
-    first = asyncio.create_task(n.h.client.post("/v1/native-instances", json={**n.body, "keep": False}))
-    try:
-        await asyncio.wait_for(committed.wait(), timeout=5)
-        visible = (await n.h.client.get("/v1/native-instances")).json()[0]
-        assert visible["status"] == "deleted"  # COMMIT is visible before acknowledgement.
-        pending = Path(n.profile["root"]) / n.profile["environment"] / "hub-settlement-pending.json"
-        assert pending.exists()
-        second = await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})
-        assert second.status_code == 409 and len(n.calls) == 1
-    finally:
-        release.set()
-        accepted = await asyncio.wait_for(first, timeout=5)
-        assert accepted.status_code == 202
-    assert pending.exists()
-    assert pending.with_name("hub-sql-hold.json").exists()
-
-
-async def test_native_completed_consumer_budget_survives_private_journal_rollback(native_hub, monkeypatch):
-    n = native_hub
-    first = await n.h.client.post("/v1/native-instances", json={**n.body, "keep": False})
-    assert first.json()["status"] == "creating"
-    assert (await n.h.client.get("/v1/native-instances/" + first.json()["id"])).json()["status"] == "deleted"
-
-    def rolled_back(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        # The actual adapter performs this checkpoint before its first provider
-        # observation/effect; model the restored pre-A private grant ledger.
-        checkpoint(
-            {"native": {"runs": {}, "grants": {"explicit-fixture": {"used": {"cpu_servers": 0}}}}, "resources": {}}
-        )
-        raise AssertionError("rolled-back budget must never reach a provider effect")
-
-    monkeypatch.setattr(n.service, "_execute", rolled_back)
-    second = await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})
-    assert second.status_code == 202 and second.json()["status"] == "creating"
-    assert (await n.h.client.get("/v1/native-instances/" + second.json()["id"])).json()["status"] == "held"
-    assert len(n.calls) == 1
-
-
-async def test_native_rechecks_durable_hold_after_waiting_for_environment_lock(native_hub, monkeypatch):
-    n = native_hub
-    import fcntl
-    import os
-    from contextlib import contextmanager
-    from pathlib import Path
-
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    directory = Path(n.profile["root"]) / n.profile["environment"]
-    grant_path = Path(n.profile["grant_path"])
-    grant_path.write_text("{}")
-    grant_path.chmod(0o600)
-    monkeypatch.setattr(n.service, "_operator_paths", n.operator_paths)
-    original_lock = n.service._operation_lock
-    waiting = Event()
-
-    @contextmanager
-    def signaled_lock(profile):
-        waiting.set()
-        with original_lock(profile) as parent:
-            yield parent
-
-    monkeypatch.setattr(n.service, "_operation_lock", signaled_lock)
-    lock = os.open(directory / "operation.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    driver = asyncio.create_task(
-        asyncio.to_thread(
-            n.original_execute, n.profile, {}, None, None, "native-" + "1" * 32, {}, {}, "unreached", False
-        )
-    )
-    try:
-        assert await asyncio.to_thread(waiting.wait, 5)
-        n.service._hold(n.profile)
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
-    with pytest.raises(CloudEnvError, match="uncertainty sentinel"):
-        await asyncio.wait_for(driver, timeout=5)
-
-
-@pytest.mark.parametrize("case", ["oversized", "metadata-key", "descriptor-key", "command"])
-async def test_native_consumer_bounds_reject_before_sql_intent_or_driver(native_hub, case):
-    n = native_hub
-    from palimpsest_local.image_manifest import manifest_digest, normalize_manifest
-
-    manifest = n.published["manifest"]
-    if case == "oversized":
-        manifest["metadata"] = {str(index): "x" * 16384 for index in range(16)}
-    elif case == "metadata-key":
-        manifest["metadata"] = {"x" * 129: "valid publication, invalid bootstrap key"}
-    elif case == "descriptor-key":
-        manifest["layers"][0]["source"] = {"annotations": {"x" * 129: "valid descriptor metadata"}}
-    else:
-        n.body["command"] = ["x" * 8193]
-    n.published["manifest"] = normalize_manifest(manifest)
-    n.published["manifest_digest"] = manifest_digest(manifest)
-    n.profile["manifest_digest"] = n.published["manifest_digest"]
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code in {409, 422}, response.text
-    assert n.calls == []
-    assert n.h.provider.creates == n.h.provider.volume_creates == []
-    async with n.h.factory() as session:
-        assert (await session.scalars(select(PalimpsestNativeInstance))).all() == []
-        refs = (
-            await session.scalars(
-                select(RuntimeBlobReference).where(RuntimeBlobReference.resource_kind == "native-instance")
-            )
-        ).all()
-        assert refs == []
-
-
-@pytest.mark.parametrize("prior_journal", [None, [], "", 0, False, {"grant": []}, {"resources": None}])
-async def test_native_prior_sql_json_null_is_empty_but_other_corruption_holds(native_hub, prior_journal):
-    n = native_hub
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    first = (await n.h.client.post("/v1/native-instances", json={**n.body, "keep": False})).json()
-    async with n.h.factory() as session:
-        previous = await session.get(PalimpsestNativeInstance, first["id"])
-        previous.journal_json = prior_journal
-        await session.commit()
-    second = (await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})).json()
-    assert second["status"] == "creating"
-    terminal = (await n.h.client.get("/v1/native-instances/" + second["id"])).json()
-    assert terminal["status"] == ("retained" if prior_journal is None else "held")
-    if prior_journal is None:
-        assert len(n.calls) == 2
-    else:
-        with pytest.raises(CloudEnvError, match="corrupt; HOLD"):
-            n.service._journal(prior_journal)
-
-
-async def test_native_exact_delete_reloads_large_private_journal_after_two_successful_runs(native_hub, monkeypatch):
-    n = native_hub
-    import copy
-    from pathlib import Path
-
-    from palimpsest_local.cloud_env import SCHEMA, CloudEnv, CloudEnvError
-    from palimpsest_local.nova_native_cloud import _private_json
-
-    initial = CloudEnv(n.profile["environment"], root=Path(n.profile["root"]))
-    initial.state = {
-        "schema": SCHEMA,
-        "name": initial.name,
-        "cloud": "unused-original-caller-only",
-        "project_id": PROJECT,
-        "user_id": USER,
-        "resources": {},
-        "history": [],
-        "native": {
-            "preparation": {"config": {"dns": ["8.8.8.8"]}},
-            "runs": {},
-            "grants": {
-                "explicit-fixture": {
-                    "digest": "fixture-approval",
-                    "used": {"cpu_servers": 0},
-                    "gpu_seconds": 0,
-                }
-            },
-        },
-    }
-    initial.save()
-    expected_servers, deleted_servers, observed_prior_runs = {}, [], []
-
-    def driver(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        env = n.service._CallerEnvironment(profile, actor, conn, checkpoint)
-        runs = env.state["native"]["runs"]
-        if deleting:
-            # This lookup must use the newly opened actual journal, not SQL's
-            # projection, a cached state, a reconstructed run, or a new grant.
-            assert env.state_path.stat().st_size > 1024 * 1024
-            record = env.state["resources"]["native_servers"][run_id]
-            assert record["id"] == expected_servers[run_id]
-            deleted_servers.append(record["id"])
-            del env.state["resources"]["native_servers"][run_id]
-            env.state["history"].append(
-                {
-                    "kind": "native_servers",
-                    "role": run_id,
-                    "resource": record,
-                    "absent_at": 1234567890,
-                }
-            )
-            runs[run_id]["status"] = "cleaned"
-            env.save()
-            return
-        observed_prior_runs.append(len(runs))
-        server_id = str(uuid4())
-        expected_servers[run_id] = server_id
-        env.state["native"]["grants"]["explicit-fixture"]["used"]["cpu_servers"] += 1
-        runs[run_id] = {
-            "run_id": run_id,
-            "status": "retained" if request["keep"] else "cleaned",
-            "server_id": server_id,
-            "outcome": "success",
-            "command": request["command"],
-            "keep": request["keep"],
-            "plan": {"image": copy.deepcopy(image["manifest"])},
-            "verified_result": {"command": {"exit_code": 0}, "chunks": ["x" * 65536] * 9},
-        }
-        if request["keep"]:
-            env.state["resources"].setdefault("native_servers", {})[run_id] = {
-                "id": server_id,
-                "status": "confirmed",
-            }
-        else:
-            deleted_servers.append(server_id)
-            env.state["history"].append(
-                {
-                    "kind": "native_servers",
-                    "role": run_id,
-                    "resource": {"id": server_id},
-                    "absent_at": 1234567890,
-                }
-            )
-        env.save()
-
-    monkeypatch.setattr(n.service, "_execute", driver)
-    for _ in range(2):
-        response = await n.h.client.post(
-            "/v1/native-instances", json={**n.body, "request_id": str(uuid4()), "keep": False}
-        )
-        assert response.status_code == 202 and response.json()["status"] == "creating", response.text
-        assert (await n.h.client.get("/v1/native-instances/" + response.json()["id"])).json()["status"] == "deleted"
-    assert initial.state_path.stat().st_size > 1024 * 1024
-    with pytest.raises(CloudEnvError, match="owned private"):
-        _private_json(initial.state_path)  # Grant/config limits remain unchanged.
-    retained = await n.h.client.post("/v1/native-instances", json={**n.body, "request_id": str(uuid4())})
-    assert retained.status_code == 202 and retained.json()["status"] == "creating", retained.text
-    assert (await n.h.client.get("/v1/native-instances/" + retained.json()["id"])).json()["status"] == "retained"
-    response = await n.h.client.delete("/v1/native-instances/" + retained.json()["id"])
-    assert response.status_code == 202 and response.json()["status"] == "deleting", response.text
-    assert (await n.h.client.get("/v1/native-instances/" + retained.json()["id"])).json()["status"] == "deleted"
-    assert observed_prior_runs == [0, 1, 2]
-    reread = n.service._CallerEnvironment(n.profile, {}, None, None).state
-    assert len(reread["native"]["runs"]) == 3 and len(reread["history"]) == 3
-    assert reread["native"]["grants"]["explicit-fixture"]["used"]["cpu_servers"] == 3
-    assert reread["resources"]["native_servers"] == {}
-    assert deleted_servers == list(expected_servers.values())
-
-
-async def test_native_nine_prepared_resolvers_rejected_before_sql_intent_or_driver(native_hub):
-    n = native_hub
-    from pathlib import Path
-
-    from palimpsest_local.cloud_env import CloudEnv
-
-    env = CloudEnv(n.profile["environment"], root=Path(n.profile["root"]))
-    env.state["native"]["preparation"]["config"]["dns"] = [f"10.0.0.{index}" for index in range(1, 10)]
-    env.save()
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code == 409, response.text
-    assert n.calls == [] and n.h.provider.creates == n.h.provider.volume_creates == []
-    async with n.h.factory() as session:
-        assert (await session.scalars(select(PalimpsestNativeInstance))).all() == []
-        assert (
-            await session.scalars(
-                select(RuntimeBlobReference).where(RuntimeBlobReference.resource_kind == "native-instance")
-            )
-        ).all() == []
 
 
 @pytest.mark.parametrize(
@@ -5063,443 +4885,6 @@ def test_native_project_image_approval_does_not_rewrite_grant_for_new_digests():
     for digest in ("sha256:" + "a" * 64, "sha256:" + "b" * 64):
         _approval_source(profile, approval, "cpu", digest)
     assert json.dumps(approval, sort_keys=True) == original
-
-
-async def test_native_published_requires_explicit_namespace_permission_before_sql_intent(native_hub, monkeypatch):
-    n = native_hub
-    monkeypatch.setattr(
-        n.service,
-        "_operator_paths",
-        lambda profile: {
-            "grant_id": "old-manila-approval",
-            "project_id": PROJECT,
-            "environment": profile["environment"],
-            "source_digest": profile["manifest_digest"],
-            "allow_retained": True,
-            "expires_unix": int(datetime.now(UTC).timestamp()) + 3600,
-        },
-    )
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code == 409 and n.calls == []
-    async with n.h.factory() as session:
-        assert (await session.scalars(select(PalimpsestNativeInstance))).all() == []
-
-
-@pytest.mark.parametrize(
-    "visibility,source_project,source_user",
-    [
-        ("private", OTHER, USER),
-        ("internal", PROJECT, OTHER),
-        ("public", OTHER, OTHER),
-    ],
-)
-async def test_native_namespace_manager_receives_original_target_and_authorized_source_scope(
-    native_hub,
-    monkeypatch,
-    visibility,
-    source_project,
-    source_user,
-):
-    from palimpsest_local import ceph_path_access
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    n = native_hub
-    issued = []
-    from palimpsest_hub.services.ceph_scoped_store import namespace_for, scope_for
-
-    n.published.update(project_id=source_project, created_by=source_user, visibility=visibility)
-    scope = scope_for({"project_id": source_project, "user_id": source_user}, visibility, n.profile["share_id"])
-    n.binding.update(
-        scope_key=scope,
-        export=n.profile["export"] + "/cas/" + scope,
-        namespace=namespace_for(n.profile["share_id"], scope),
-    )
-
-    class Manager:
-        def __init__(self, env, configuration, binding):
-            self.env, self.configuration, self.binding = env, configuration, binding
-            self.preflight_called = False
-
-        def preflight(self):
-            self.preflight_called = True
-
-        def issue(self, role):
-            issued.append(role)
-            return {"id": "synthetic-ceph-client", "type": "ceph-path"}
-
-        def access(self, role):
-            assert role in issued
-            return {
-                "export": self.binding["export"],
-                "access_to": "synthetic-ceph-client",
-                "access_key": "synthetic-private-key",
-                "fs_name": self.binding["fs_name"],
-            }
-
-        def revoke(self, role):
-            issued.remove(role)
-
-    monkeypatch.setattr(ceph_path_access, "CephPathAccessManager", Manager)
-    env = n.service._CallerEnvironment(n.profile, {}, None, None)
-    n.storage_admission(n.profile, {"allow_path_scoped_ceph": True}, env, n.published)
-    assert env._native_capability_manager.preflight_called
-    assert env._native_capability_manager.configuration["fs_name"] == n.profile["ceph_fs_name"]
-    env._native_authorize = lambda: None
-    env.grant("native-synthetic", "ro")
-    env.state.setdefault("resources", {}).setdefault("access_rules", {})["native-synthetic"] = {
-        "provider": "ceph-namespace-v1",
-        "binding": n.binding,
-    }
-    credential = env.native_ceph_access({"run_id": "native-synthetic"})
-    assert credential == {
-        "export": n.binding["export"],
-        "name": "synthetic-ceph-client",
-        "secret": "synthetic-private-key",
-        "fs_name": n.binding["fs_name"],
-    }
-    with pytest.raises(CloudEnvError):
-        env.grant("native-rw", "rw")
-    env._revoke("native-synthetic")
-    assert issued == []
-    assert env.state["project_id"] == PROJECT
-    assert env._native_capability_manager.binding["scope_key"] == scope
-    for field in ("export", "namespace", "data_pool", "fs_name"):
-        changed = copy.deepcopy(n.published)
-        changed["storage_binding"][field] += "-foreign"
-        with pytest.raises(CloudEnvError):
-            n.storage_admission(n.profile, {"allow_path_scoped_ceph": True}, env, changed)
-
-
-async def test_native_asgi_sends_pending_202_before_driver_and_uses_fresh_closed_connections(native_hub, monkeypatch):
-    from palimpsest_hub import auth as native_auth
-
-    n = native_hub
-    started, release = Event(), Event()
-    opened, closed = [], []
-    server_id = str(uuid4())
-    response_sent = asyncio.get_running_loop().create_future()
-
-    async def fresh_connection(token_info):
-        conn = Provider()
-        conn._afterglow_token = token_info["token"]
-        opened.append(conn)
-        try:
-            yield conn
-        finally:
-            closed.append(conn)
-
-    def driver(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        assert conn is not n.h.provider and conn in opened
-        n.calls.append((run_id, deleting))
-        if not deleting:
-            started.set()
-            assert release.wait(5), "protocol test must release native driver custody"
-        checkpoint(
-            {
-                "native": {
-                    "runs": {
-                        run_id: {
-                            "run_id": run_id,
-                            "status": "cleaned" if deleting else "retained",
-                            "server_id": server_id,
-                            "keep": True,
-                        }
-                    },
-                    "grants": {},
-                },
-                "resources": {},
-            }
-        )
-
-    app = n.h.client._transport.app
-
-    async def observed(scope, receive, send):
-        status, body = None, bytearray()
-
-        async def captured(message):
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-            elif message["type"] == "http.response.body":
-                body.extend(message.get("body", b""))
-                if not message.get("more_body", False) and not response_sent.done():
-                    response_sent.set_result((status, bytes(body)))
-            await send(message)
-
-        await app(scope, receive, captured)
-
-    monkeypatch.setattr(native_auth, "get_os_conn", fresh_connection)
-    monkeypatch.setattr(n.service, "_execute", driver)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=observed),
-        base_url="http://test",
-        headers=n.h.client.headers,
-    ) as client:
-        request = asyncio.create_task(client.post("/v1/native-instances", json=n.body))
-        try:
-            status, body = await asyncio.wait_for(response_sent, 5)
-            pending = json.loads(body)
-            assert status == 202 and pending["status"] == "creating"
-            assert await asyncio.to_thread(started.wait, 5)
-            assert not request.done()
-            current = (await n.h.client.get("/v1/native-instances/" + pending["id"])).json()
-            assert current["status"] == "creating"
-            duplicate = await n.h.client.post("/v1/native-instances", json=n.body)
-            assert duplicate.json()["id"] == pending["id"] and duplicate.json()["status"] == "creating"
-            assert len(n.calls) == len(opened) == 1 and closed == []
-            assert (await n.h.client.delete("/v1/native-instances/" + pending["id"])).status_code == 409
-        finally:
-            release.set()
-            await asyncio.wait_for(request, 5)
-    assert closed == opened
-    assert (await n.h.client.get("/v1/native-instances/" + pending["id"])).json()["status"] == "retained"
-    deletion = await n.h.client.delete("/v1/native-instances/" + pending["id"])
-    assert deletion.status_code == 202 and deletion.json()["status"] == "deleting"
-    assert (await n.h.client.get("/v1/native-instances/" + pending["id"])).json()["status"] == "deleted"
-    assert len(opened) == len(closed) == len(n.calls) == 2
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, pending["id"])
-        assert "fixture-original-human-token" not in json.dumps(row.spec_json)
-
-
-@pytest.mark.parametrize("failure", ["expired-token", "changed-user", "lost-membership"])
-async def test_native_background_fresh_authority_failure_holds_without_connection_or_effects(
-    native_hub,
-    monkeypatch,
-    failure,
-):
-    from palimpsest_hub import auth as native_auth
-
-    n = native_hub
-
-    def refresh(token, project):
-        if failure == "expired-token":
-            raise HTTPException(401, "expired")
-        return {"token": token, "project_id": project, "user_id": OTHER if failure == "changed-user" else USER}
-
-    async def membership(token_info):
-        return {**token_info, "package_actions": []}
-
-    async def forbidden_connection(token_info):
-        raise AssertionError("invalid fresh authority must not open an OpenStack connection")
-        yield
-
-    monkeypatch.setattr(n.service, "validate_token", refresh)
-    monkeypatch.setattr(native_auth, "get_os_conn", forbidden_connection)
-    if failure == "lost-membership":
-        monkeypatch.setattr(native_auth, "get_package_manager_info", membership)
-    response = await n.h.client.post("/v1/native-instances", json=n.body)
-    assert response.status_code == 202 and response.json()["status"] == "creating"
-    assert (await n.h.client.get("/v1/native-instances/" + response.json()["id"])).json()["status"] == "held"
-    assert n.calls == [] and n.h.provider.creates == n.h.provider.volume_creates == []
-
-
-async def test_native_delete_asgi_sends_pending_before_exact_cleanup_and_never_reschedules(native_hub, monkeypatch):
-    n = native_hub
-    created = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    identity = created["id"]
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, identity)
-        run = copy.deepcopy(row.journal_json["run"])
-        grants = copy.deepcopy(row.journal_json["grant"])
-    started, release = Event(), Event()
-    sent = asyncio.get_running_loop().create_future()
-
-    def cleanup(profile, actor, conn, checkpoint, run_id, image, request, approval_digest, deleting):
-        assert deleting and run_id == run["run_id"]
-        n.calls.append((run_id, deleting))
-        started.set()
-        assert release.wait(5)
-        checkpoint({"native": {"runs": {run_id: {**run, "status": "cleaned"}}, "grants": grants}, "resources": {}})
-
-    app = n.h.client._transport.app
-
-    async def observed(scope, receive, send):
-        status = None
-
-        async def captured(message):
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-            elif message["type"] == "http.response.body" and not message.get("more_body", False) and not sent.done():
-                sent.set_result((status, json.loads(message["body"])))
-            await send(message)
-
-        await app(scope, receive, captured)
-
-    monkeypatch.setattr(n.service, "_execute", cleanup)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=observed),
-        base_url="http://test",
-        headers=n.h.client.headers,
-    ) as client:
-        deletion = asyncio.create_task(client.delete("/v1/native-instances/" + identity))
-        try:
-            status, pending = await asyncio.wait_for(sent, 5)
-            assert status == 202 and pending["status"] == "deleting"
-            assert await asyncio.to_thread(started.wait, 5)
-            assert not deletion.done()
-            assert (await n.h.client.get("/v1/native-instances/" + identity)).json()["status"] == "deleting"
-            assert (await n.h.client.delete("/v1/native-instances/" + identity)).status_code == 409
-            assert len(n.calls) == 2
-        finally:
-            release.set()
-            await asyncio.wait_for(deletion, 5)
-    assert (await n.h.client.get("/v1/native-instances/" + identity)).json()["status"] == "deleted"
-    assert (await n.h.client.delete("/v1/native-instances/" + identity)).json()["status"] == "deleted"
-    assert len(n.calls) == 2
-
-
-async def test_native_background_never_overwrites_a_terminal_row(native_hub, monkeypatch):
-    n = native_hub
-    created = (await n.h.client.post("/v1/native-instances", json={**n.body, "keep": False})).json()
-    identity = created["id"]
-    async with n.h.factory() as session:
-        row = await session.get(PalimpsestNativeInstance, identity)
-        assert row.status == "deleted"
-        digest = row.profile_digest
-    calls = list(n.calls)
-    original = {"project_id": PROJECT, "user_id": USER, "token": n.h.provider._afterglow_token}
-    await n.service._background_run(n.h.factory, n.h.settings, original, identity, digest, False)
-    await n.service._commit_settlement(n.h.factory, original, identity, True)
-    assert (await n.h.client.get("/v1/native-instances/" + identity)).json()["status"] == "deleted"
-    assert n.calls == calls
-
-
-async def test_real_native_execute_refuses_on_exhausted_quota_before_controller_run(native_hub, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    import pytest
-
-    n = native_hub
-    approval = {
-        "grant_id": "explicit-fixture",
-        "boot_gib": 32,
-        "flavors": {"cpu": "small", "gpu": "small"},
-        "source_digest": n.profile["manifest_digest"],
-        "project_id": PROJECT,
-        "environment": n.profile["environment"],
-    }
-
-    class Environment:
-        def __init__(self, profile, actor, conn, checkpoint):
-            self.state = {"cloud": "original"}
-
-        def _authenticate(self, cloud):
-            pass
-
-        def _confirmed(self, kind, name):
-            return {"id": n.profile["share_id"], "export": n.profile["export"]}
-
-    run = Mock()
-
-    class Controller:
-        def __init__(self, env):
-            self.state = {"runs": {}}
-            self.run = run
-
-    monkeypatch.setattr(n.service, "_CallerEnvironment", Environment)
-    monkeypatch.setattr(n.service, "NativeCloud", Controller)
-    monkeypatch.setattr(n.service, "_operator_paths", lambda profile: approval)
-    monkeypatch.setattr(n.service, "_published_storage_admission", Mock())
-    monkeypatch.setattr(n.service, "_approval_source", Mock())
-    n.h.provider.get_limits = lambda: SimpleNamespace(
-        absolute=SimpleNamespace(
-            instances=-1, instances_used=0, total_cores=0, total_cores_used=0, total_ram=-1, total_ram_used=0
-        )
-    )
-    published = {**n.published, "storage_binding": {"kind": "manila"}}
-    checkpoint = SimpleNamespace(settings=n.h.settings)
-    request = {"phase": "cpu", "timeout": 60, "command": ["/bin/true"], "keep": True}
-    actor = {"project_id": PROJECT, "user_id": USER, "package_actions": ["packages:write"]}
-    with pytest.raises(n.service._PreflightRefused):
-        n.original_execute(
-            n.profile,
-            actor,
-            n.h.provider,
-            checkpoint,
-            "native-" + "2" * 32,
-            published,
-            request,
-            n.service._digest(approval),
-            False,
-        )
-    run.assert_not_called()
-
-
-async def test_real_native_delete_skips_new_image_admission_for_legacy_run(native_hub, monkeypatch):
-    n = native_hub
-    from unittest.mock import Mock
-
-    role = "native-" + "1" * 32
-    approval = {
-        "grant_id": "historical-cleanup",
-        "source_digest": n.profile["manifest_digest"],
-        "project_id": PROJECT,
-        "environment": n.profile["environment"],
-        "actions": ["cleanup"],
-    }
-
-    class Environment:
-        def __init__(self, profile, actor, conn, checkpoint):
-            self.state = {"cloud": "original"}
-
-        def _authenticate(self, cloud):
-            assert cloud == "original"
-
-        def _confirmed(self, kind, name):
-            assert (kind, name) == ("shares", "layers")
-            return {"id": n.profile["share_id"], "export": n.profile["export"]}
-
-    cleanup = Mock(return_value={"status": "cleaned"})
-
-    class Controller:
-        def __init__(self, env):
-            self.state = {"runs": {role: {"source_digest": approval["source_digest"]}}}
-            self.cleanup = cleanup
-
-    monkeypatch.setattr(n.service, "_CallerEnvironment", Environment)
-    monkeypatch.setattr(n.service, "NativeCloud", Controller)
-    monkeypatch.setattr(n.service, "_operator_paths", lambda profile: approval)
-    monkeypatch.setattr(
-        n.service,
-        "_published_storage_admission",
-        Mock(
-            side_effect=AssertionError("cleanup must not require new namespace/run admission"),
-        ),
-    )
-    published = {**n.published, "storage_binding": {"kind": "manila"}}
-    result = n.original_execute(
-        n.profile,
-        {},
-        n.h.provider,
-        lambda state: None,
-        role,
-        published,
-        {"phase": "cpu"},
-        n.service._digest(approval),
-        True,
-    )
-    assert result == {"status": "cleaned"}
-    from pathlib import Path
-
-    cleanup.assert_called_once_with(grant_path=Path(n.profile["grant_path"]), run_id=role)
-
-
-def test_native_legacy_access_cleanup_dispatches_to_original_manila_path(monkeypatch):
-    from unittest.mock import Mock
-
-    from palimpsest_local.cloud_env import CloudEnv
-
-    from palimpsest_hub.services.native_instances import _CallerEnvironment
-
-    env = object.__new__(_CallerEnvironment)
-    env.state = {"resources": {"access_rules": {"native-old": {"id": "old-manila-rule", "access_to": "old"}}}}
-    legacy = Mock()
-    monkeypatch.setattr(CloudEnv, "_revoke", legacy)
-    env._revoke("native-old")
-    legacy.assert_called_once_with("native-old")
 
 
 async def test_worker_published_payload_remains_consumable_without_private_result_leak(instance_hub, monkeypatch):
@@ -5606,65 +4991,6 @@ async def test_withdrawn_self_cleanup_action_cannot_stop_delete_or_dispose_volum
     assert h.provider.stops == h.provider.deletes == h.provider.volume_deletes == []
     assert (await h.client.post(path + "/stop")).status_code == 202
     assert (await h.client.delete(path)).status_code == 202
-
-
-async def test_native_member_without_self_cleanup_action_cannot_delete_retained_consumer(native_hub):
-    n = native_hub
-    member = {"X-Actions": "packages:write,packages:inventory,packages:read"}
-    created = await n.h.client.post("/v1/native-instances", headers=member, json=n.body)
-    assert created.status_code == 202
-    path = "/v1/native-instances/" + created.json()["id"]
-    calls = list(n.calls)
-    assert (await n.h.client.delete(path, headers=member)).status_code == 403
-    assert n.calls == calls
-
-
-async def test_native_delete_background_withdrawn_cleanup_action_holds_without_effect(native_hub, monkeypatch):
-    from palimpsest_hub import auth
-
-    n = native_hub
-    item = (await n.h.client.post("/v1/native-instances", json=n.body)).json()
-    calls = list(n.calls)
-
-    async def current_member(token_info):
-        return {**token_info, "package_actions": {"packages:write", "packages:read"}}
-
-    monkeypatch.setattr(auth, "get_package_manager_info", current_member)
-    path = "/v1/native-instances/" + item["id"]
-    accepted = await n.h.client.delete(path)
-    assert accepted.status_code == 202
-    assert (await n.h.client.get(path)).json()["status"] == "held"
-    assert n.calls == calls
-
-
-@pytest.mark.parametrize("fence", ["missing", "revoked"])
-def test_native_effect_authentication_requires_current_action_fence(monkeypatch, fence):
-    from palimpsest_local.cloud_env import CloudEnvError
-
-    from palimpsest_hub.services import native_instances as native
-
-    env = object.__new__(native._CallerEnvironment)
-    env.actor = {"token": "original", "project_id": PROJECT}
-    env.caller, env.sql_held = object(), False
-    env.profile = {"project_id": PROJECT, "user_id": USER}
-    env.state = {"project_id": PROJECT, "user_id": USER}
-    observed = []
-
-    def checkpoint(state):
-        observed.append(state)
-
-    if fence == "revoked":
-
-        def deny():
-            raise CloudEnvError("current manager action revoked")
-
-        checkpoint.authorize_actor = deny
-    env.checkpoint = checkpoint
-    monkeypatch.setattr(native, "_scope", lambda *args: None)
-    monkeypatch.setattr(native, "validate_token", lambda *args: {"project_id": PROJECT, "user_id": USER})
-    with pytest.raises(CloudEnvError, match="action"):
-        env._authenticate("original")
-    assert observed == []
 
 
 @pytest.mark.parametrize("mismatch", [None, "request", "volume", "ownership"])
@@ -5780,66 +5106,6 @@ async def test_creator_cleanup_action_withdrawal_before_effect_never_mutates_pro
     )
     assert response.status_code == 403 and checks == 2
     assert h.provider.stops == h.provider.deletes == h.provider.volume_deletes == []
-
-
-async def test_native_profile_bound_member_can_delete_own_retained_consumer(native_hub, monkeypatch):
-    from palimpsest_hub import auth
-
-    n = native_hub
-    actions = {"packages:write", "packages:read", "packages:inventory", "packages:manage_own"}
-
-    async def current_member(token_info):
-        return {**token_info, "package_actions": actions}
-
-    monkeypatch.setattr(auth, "get_package_manager_info", current_member)
-    member = {"X-Actions": ",".join(sorted(actions))}
-    accepted = await n.h.client.post("/v1/native-instances", json=n.body, headers=member)
-    assert accepted.status_code == 202
-    path = "/v1/native-instances/" + accepted.json()["id"]
-    calls = list(n.calls)
-    n.h.provider._afterglow_user_id = OTHER
-    assert (await n.h.client.delete(path, headers={**member, "X-User": OTHER})).status_code == 404
-    assert n.calls == calls
-    n.h.provider._afterglow_user_id = USER
-    assert (await n.h.client.delete(path, headers=member)).status_code == 202
-    assert (await n.h.client.get(path, headers=member)).json()["status"] == "deleted"
-    assert len(n.calls) == len(calls) + 1 and n.calls[-1][1] is True
-
-
-async def test_native_self_cleanup_fresh_effect_callback_cannot_reuse_withdrawn_action(native_hub, monkeypatch):
-    from palimpsest_hub import auth
-
-    n = native_hub
-    actions = {"packages:write", "packages:read", "packages:manage_own"}
-
-    async def current_member(token_info):
-        return {**token_info, "package_actions": actions}
-
-    monkeypatch.setattr(auth, "get_package_manager_info", current_member)
-    member = {"X-Actions": ",".join(sorted(actions))}
-    accepted = await n.h.client.post("/v1/native-instances", json=n.body, headers=member)
-    assert accepted.status_code == 202
-    path = "/v1/native-instances/" + accepted.json()["id"]
-    calls = list(n.calls)
-    original = service.fresh_instance_controller
-    withdrawn = False
-
-    async def authority(actor, conn, row):
-        if withdrawn:
-            actor = {**actor, "package_actions": set(actor["package_actions"]) - {"packages:manage_own"}}
-        return await original(actor, conn, row)
-
-    def driver(profile, actor, conn, checkpoint, *args):
-        nonlocal withdrawn
-        withdrawn = True
-        checkpoint.authorize_actor()
-        raise AssertionError("withdrawn self cleanup cannot reach a provider effect")
-
-    monkeypatch.setattr(service, "fresh_instance_controller", authority)
-    monkeypatch.setattr(n.service, "_execute", driver)
-    assert (await n.h.client.delete(path, headers=member)).status_code == 202
-    assert (await n.h.client.get(path, headers=member)).json()["status"] == "held"
-    assert n.calls == calls
 
 
 @pytest.mark.parametrize("operation,observation", [("stop", "server"), ("delete", "server"), ("delete", "volume")])

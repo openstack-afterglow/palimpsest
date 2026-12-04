@@ -1,0 +1,6 @@
+---
+- name: Native drain probe | Recheck every controller without changing the database
+  ansible.builtin.include_tasks: native_offline_guard.yml
+
+- name: Native drain probe | Write private aggregate proof
+  ansible.builtin.include_tasks: native_drain_receipt.yml

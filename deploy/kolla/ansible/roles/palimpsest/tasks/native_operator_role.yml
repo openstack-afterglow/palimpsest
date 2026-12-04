@@ -1,0 +1,32 @@
+---
+- name: Native DB | Read effective named operator role definition
+  kolla_toolbox:
+    container_engine: '{{ kolla_container_engine }}'
+    module_name: mysql_query
+    module_args:
+      login_host: '{{ palimpsest_database_address }}'
+      login_port: '{{ palimpsest_database_port }}'
+      login_user: '{{ palimpsest_database_admin_user }}'
+      login_password: '{{ palimpsest_database_admin_password }}'
+      ca_cert: '{{ palimpsest_native_db_toolbox_ca_path }}'
+      check_hostname: true
+      query: SHOW GRANTS FOR `palimpsest_native_operator`
+  register: native_operator_role_readback
+  changed_when: false
+  no_log: true
+
+- name: Native DB | Require only the three lifecycle EXECUTE grants on the operator role
+  ansible.builtin.assert:
+    that:
+      - native_operator_role_readback.query_result | length == 1
+      - operator_grants | sort == expected_operator_grants | sort
+    fail_msg: "Native operator role is missing, unreadable, or differs from the exact lifecycle permission allowlist"
+  vars:
+    operator_grants: '{{ native_operator_role_readback.query_result[0] | map("dict2items") | map("first") | map(attribute="value") | list }}'
+    # Match MariaDB's role output and the schema producers: native_state_hold/keys/cleanup.
+    expected_operator_grants:
+      - 'GRANT USAGE ON *.* TO `palimpsest_native_operator`'
+      - 'GRANT EXECUTE ON PROCEDURE `palimpsest_native`.`palimpsest_native_reconcile_hold` TO `palimpsest_native_operator`'
+      - 'GRANT EXECUTE ON PROCEDURE `palimpsest_native`.`palimpsest_native_rotate_journal_key` TO `palimpsest_native_operator`'
+      - 'GRANT EXECUTE ON PROCEDURE `palimpsest_native`.`palimpsest_native_authorize_cleanup` TO `palimpsest_native_operator`'
+  no_log: true

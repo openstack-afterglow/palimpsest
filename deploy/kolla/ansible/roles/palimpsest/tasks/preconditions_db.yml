@@ -15,6 +15,7 @@
   no_log: true
   when:
     - not use_preconfigured_databases | bool
+    - kolla_action | default('deploy') != 'native_offline'
     - '"palimpsest-hub-api" in palimpsest_local_services'
     - inventory_hostname == (groups.get('palimpsest', []) | first)
 
@@ -30,10 +31,34 @@
       name: "{{ palimpsest_database_user }}"
       password: "{{ palimpsest_database_password }}"
       host: "%"
-      priv: "{{ palimpsest_database_name }}.*:ALL"
+      priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_runtime_privileges }}"
       state: present
   no_log: true
   when:
     - not use_preconfigured_databases | bool
-    - '"palimpsest-hub-api" in palimpsest_local_services'
     - inventory_hostname == (groups.get('palimpsest', []) | first)
+    - (kolla_action | default('deploy') == 'native_offline') or ("palimpsest-hub-api" in palimpsest_local_services)
+
+- name: DB | Create separate Palimpsest bootstrap user
+  kolla_toolbox:
+    container_engine: "{{ kolla_container_engine }}"
+    module_name: mysql_user
+    module_args:
+      login_host: "{{ palimpsest_database_address }}"
+      login_port: "{{ palimpsest_database_port }}"
+      login_user: "{{ palimpsest_database_admin_user }}"
+      login_password: "{{ palimpsest_database_admin_password }}"
+      name: "{{ palimpsest_database_bootstrap_user }}"
+      password: "{{ palimpsest_database_bootstrap_password }}"
+      host: "%"
+      priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_bootstrap_privileges }}"
+      state: present
+  no_log: true
+  when:
+    - not use_preconfigured_databases | bool
+    - inventory_hostname == (groups.get('palimpsest', []) | first)
+    - (kolla_action | default('deploy') == 'native_offline') or ("palimpsest-hub-api" in palimpsest_local_services)
+
+- name: Native DB | Provision or verify only after the explicit offline guard
+  ansible.builtin.include_tasks: native_database.yml
+  when: kolla_action | default('deploy') == 'native_offline'

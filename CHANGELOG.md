@@ -4,6 +4,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Add offline MariaDB native custody with fenced API create, retained resume and deletion, atomic publication pins, audited handoff and HOLD reconciliation. Native remains disabled until explicit qualification and activation.
+
 ## [0.3.34] - 2026-12-02 (prepared)
 
 Hub upgrades require offline bootstrap for the additive schema. Preserve

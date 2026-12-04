@@ -1,0 +1,46 @@
+---
+- name: Native profile | Check the complete generation before storing it
+  ansible.builtin.assert:
+    that:
+      - native_profile_files.values() | reject('string') | list | length == 0
+      - native_profile_files.values() | map('length') | select('equalto', 0) | list | length == 0
+      - not native_profile_files['ceph.conf'] is search('(?im)^\s*(include|!include|keyring|keyfile)\b')
+  vars:
+    native_profile_files: &controller_files
+      issuer.keyring: '{{ palimpsest_native_issuer_keyring[native_profile.key][native_profile.value] }}'
+      ceph.conf: '{{ palimpsest_native_ceph_conf[native_profile.key][native_profile.value] }}'
+      worker-ssh.key: '{{ palimpsest_native_worker_ssh_private_key[native_profile.key][native_profile.value] }}'
+      ca.key: '{{ palimpsest_native_ca_key[native_profile.key][native_profile.value] }}'
+      ca.pem: '{{ palimpsest_native_ca_cert[native_profile.key][native_profile.value] }}'
+  no_log: true
+
+- name: Native profile | Render or verify exact API credential files
+  ansible.builtin.copy:
+    content: '{{ native_profile_files[native_file] }}'
+    dest: '{{ native_profile_directory }}/{{ native_file }}'
+    owner: '1000'
+    group: '1000'
+    mode: '0600'
+    follow: false
+  vars:
+    native_profile_files: *controller_files
+    native_profile_directory: '{{ palimpsest_native_secrets_host_path }}/profiles/{{ native_profile.key }}/{{ native_profile.value }}'
+  loop: '{{ native_profile_files.keys() | list }}'
+  loop_control:
+    loop_var: native_file
+  register: native_profile_content
+  failed_when: native_profile_content.failed or (not (native_material_write | bool) and native_profile_content.changed)
+  check_mode: '{{ ansible_check_mode or not (native_material_write | bool) }}'
+  become: true
+  no_log: true
+  diff: false
+
+- name: Native profile | Check CA purpose, key binding and validity
+  ansible.builtin.command:
+    argv: [python3, '-', certs, '{{ {"path": native_profile_directory, "preparer": false} | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_profile_directory: '{{ palimpsest_native_secrets_host_path }}/profiles/{{ native_profile.key }}/{{ native_profile.value }}'
+  become: true
+  changed_when: false
+  when: not ansible_check_mode

@@ -1260,6 +1260,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     admin = commands.add_parser("admin", help="human system administrator commands; requires system:manage")
     admin_commands = admin.add_subparsers(dest="admin_operation", required=True)
+    from .native_material import add_parser as add_native_admin_parser
+
+    add_native_admin_parser(admin_commands)
     quota = admin_commands.add_parser(
         "image-quota", help="set/remove subject overrides without changing tier policies or deleting images"
     )
@@ -3274,6 +3277,10 @@ def dispatch_args(args: argparse.Namespace) -> int:
     if op == "image" and args.image_operation == "compose":
         return _dispatch_image_composition(args)
     if op == "admin":
+        if args.admin_operation == "native":
+            from .native_material import dispatch as dispatch_native_admin
+
+            return dispatch_native_admin(args)
         return _dispatch_image_quota(args)
     if op == "published" and args.published_operation == "quota":
         print(json.dumps(hub_client(args.url, args.hub_cloud).image_quota_usage(), indent=2, sort_keys=True))

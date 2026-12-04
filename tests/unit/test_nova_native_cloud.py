@@ -231,6 +231,23 @@ def test_grant_scope_refuses_effects(setup, key, value):
     assert not conn.compute.mock_calls and not conn.network.mock_calls and not conn.block_storage.mock_calls
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"schema": "palimpsest.nova-native-sql-grant.v1"},
+        {"recovery": {"version": "sql-recovery-v1"}},
+    ],
+)
+def test_standalone_refuses_sql_grant_or_proof_before_effects(setup, fields):
+    controller, env, conn, grant, path = setup
+    before = env.state_path.read_bytes()
+    private_json(path, grant | fields)
+    with pytest.raises(CloudEnvError, match="not standalone authority"):
+        controller._grant(path, "run", "cuda")
+    assert env.state_path.read_bytes() == before
+    assert not conn.compute.mock_calls and not conn.network.mock_calls and not conn.block_storage.mock_calls
+
+
 def test_grant_file_mode_and_duplicate_keys_are_rejected(setup):
     controller, _, _, _, path = setup
     path.chmod(0o644)

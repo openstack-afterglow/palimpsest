@@ -3,6 +3,10 @@
   ansible.builtin.include_tasks: storage_check.yml
   when: item.key in ['palimpsest-hub-api', 'palimpsest-hub-worker']
 
+- name: Start | Verify native API storage immediately before binding it
+  ansible.builtin.include_tasks: native_runtime.yml
+  when: item.key == 'palimpsest-hub-api'
+
 - name: Start | Start enabled local Palimpsest container
   become: true
   community.docker.docker_container:

@@ -2695,6 +2695,29 @@ The separate administrator gate uses the reader's fresh direct `user=SUBJECT, sy
 
 `GET /v1/catalog/assets` adds SQL-only named complete visible SquashFS leaf bundles through unchanged native inventory policy and public/site/project/shared visibility. Only visible children determine leaves; private children and hidden/missing/cyclic ancestors are not disclosed. Declared bases must be visible valid cloud images. Download permission is independent of CAS/boot readiness. Global `/v1/admin/catalog/layers` list/detail use fresh human `require_global_admin` plus system:manage without fabricated project targets; original subject/home-domain/service/delegation/system-graph checks and existing target-bound contracts remain. DTOs expose root-to-parent ancestry and at most50direct children, not config/recipes/paths. Completed Hub-build/export output SQL links establish recorded origin; legacy registrations remain unknown. Bounded escaped package q search binds cursors while absent-query bindings stay compatible. No model/schema/CAS/external-registry/cloud/VM mutation. Final source-only qualification and rollout boundary: `openspec/changes/archive/2026-10-25-add-dashboard-asset-catalog/verification.md`.
 
+The operator-native SQL lane (`/v1/native-instances`) is separate from build and
+ordinary cloud instance execution. Kolla never hands the API a writable operator
+tree. It stages generation-scoped files owned by API UID/GID 1000 in a private
+controller-local read-only bind. The worker TLS leaf key stays on the preparer
+and pinned worker; publisher and evidence-mount keys remain host-only. A distinct
+controller-scoped encrypted CephFS or Ceph RBD bind holds immutable response
+receipts; Ceph availability is a dispatch prerequisite. This bind is not shared
+with other controllers' identities, publication or CAS, and never authorizes
+retry/resume or clears HOLD.
+
+The native schema is on the general Hub's MariaDB cluster but uses separate
+TLS accounts and causal writer-only ProxySQL routes. The general runtime login
+cannot change schema objects. Its dedicated bootstrap login does not perform
+native bootstrap, import or activation. The explicit `native_offline` role
+action verifies complete stopped controller inventory plus the legacy-writer
+barrier before provisioning the database and logins. Native remains disabled
+until compatible SQL activation and approved ingress; absence of native schema
+does not fail ordinary Hub readiness. The standalone CLI still uses its own
+private file backend until handoff. See the [operator runbook](docs/install.md#sdk-imagenative-integration-operator-prerequisites)
+and [NI-01 design](openspec/changes/native-kolla-secrets-sql-state/design.md).
+The 0.3.35 publication transition puts future writes in Manila namespace
+storage while preserving existing CAS bindings and their read path.
+
 ## Data and contracts
 
 ### 정본과 cache 분리
@@ -2717,7 +2740,7 @@ The separate administrator gate uses the reader's fresh direct `user=SUBJECT, sy
 | image API key | Hub SQL `palimpsest_image_keys`(secret SHA-256·owner·project·actions·expiry·revocation·last use) | 없음 | secret 1회 반환, 평문 저장 없음; last-use는 5분 단위로만 기록 |
 | local Hub publication/pull facts | selected state의 catalog v2 `publications`, `pulled_images`, `pulled_layers` | rebuilt OCI layout `<state>/published/<id>/layout` | request id는 첫 network 호출 전에 기록; 비밀 미저장, 공개 `ppi_v1_` key id만 `hub_credential`에 저장; 실제 bytes 정본은 store/SourceCAS이며 catalog는 discovery만 담당 |
 | published images and logical graph | Hub SQL `palimpsest_hub_published_images`(project·creator·request_id·name·visibility·manifest·leaf·storage binding), `palimpsest_hub_image_memberships`(image·ordinal·node·digest·reuse ceilings), `palimpsest_hub_layer_nodes`(project-visible logical occurrence, parent), `palimpsest_hub_publication_payloads`(user·project별 staged digest) | 없음 | `(project_id, request_id)` unique; membership이 logical node 읽기를 승인하며 CAS 소유권이 아님; staging은 project-wide CAS grant가 아님 |
-| Hub native instance intents | Hub SQL `palimpsest_native_instances`(request/profile/environment digest·image·manifest·run·journal·server·status) | private native journal | `(project_id, request_id)` unique; SQL 불확실성은 replay를 승인하지 않음 |
+| Hub native instance intents | dedicated `palimpsest_native` MariaDB schema; original general-Hub rows remain historical only | controller-scoped receipt evidence, never authority | SQL owner/fence, monotonic spend and exact intent/settlement receipts; missing acknowledgment is not replay permission |
 | local discovery catalog | selected state `catalog-v1/metadata.sqlite3`(`local_catalog.py`, `user_version` 2) | 없음; JSON/CAS/ledger가 정본 | discovery/read model만 담당하며 lifecycle·payload·lease 권위 아님; v1 catalog는 publication/pull write 안에서만 v2로 upgrade |
 
 ### Identity와 contract
@@ -3138,6 +3161,20 @@ uv run python scripts/test_lanes.py run gate2
 구조 영향이 없는 bugfix/refactor도 source를 읽은 뒤 이 문서 `Maintenance`의 최신 summary에 영향 없음과 이유를 남긴다. 계획 문서나 roadmap만 갱신하고 구현 상태를 승격하지 않는다.
 
 ## Maintenance
+
+2026-12-03 Hub native SQL CI review: an independent hosted Ubuntu job runs the
+registered native Hub tests against job-local MariaDB 10.11. `Pure contracts
+(Python 3.12)` fails without SQL job success. Existing protected KVM gates,
+concurrency, check names, and publication permissions stay unchanged. This
+lane does not prove Kolla deployment behavior or Galera/ProxySQL failover.
+
+2026-12-03 native Kolla custody review: replace the legacy writable operator
+bind with controller-local read-only static material and a separately verified
+encrypted CephFS/RBD receipt bind. Split general DDL from runtime SQL and
+route distinct native users to the single Galera writer. Native provisioning
+is explicit and offline; normal deploy/upgrade never bootstraps native state.
+Synthetic role evidence does not qualify Ceph, ProxySQL/Galera failover or
+live external-API execution.
 
 2026-12-02 0.3.34 rollback review: the offline downgrade check refuses
 migration and composition records and non-legacy publication origins, in
@@ -4464,9 +4501,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "a0da3bab1f004bd09794dccf32466b0589a09b5372577a930db8c4a81dfc0c4b",
-  "reviewed_at": "2026-12-02T18:34:19Z",
-  "summary": "Release 0.3.34 rollback guards"
+  "source_sha256": "d113b857ebe4c660fa72c92073a4a8dce8de57504f4cc5f920f39a4a25622447",
+  "reviewed_at": "2026-12-04T12:27:32Z",
+  "summary": "Fix NI-01 hosted validator and Kolla regressions"
 }
 ```
 <!-- architecture-review:end -->

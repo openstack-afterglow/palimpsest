@@ -30,6 +30,9 @@ def _settings(**overrides):
         "palimpsest_package_forbidden_user_ids": ["service-user"],
         "palimpsest_api_listen_address": "127.0.0.1",
         "palimpsest_database_url": "mysql+asyncmy://hub:controller-db-secret@db/hub",
+        "palimpsest_database_address": "db",
+        "palimpsest_database_port": 3306,
+        "palimpsest_database_bootstrap_password": "controller-bootstrap-secret",
         "palimpsest_redis_url": "redis://:controller-redis-secret@redis:6379/9",
         "palimpsest_database_password": "controller-db-secret",
         "palimpsest_keystone_password": "controller-keystone-secret",
@@ -191,13 +194,36 @@ def test_three_controller_verified_mount_reaches_bootstrap_and_api_export_writer
     )
     containers = _docker_records(records)
     assert {host for host, _ in containers} == set(CONTROLLERS)
-    assert sum(args["name"] == "palimpsest_bootstrap" for _, args in containers) == 1
+    bootstrap = [args for _, args in containers if args["name"] == "palimpsest_bootstrap"]
+    assert len(bootstrap) == 1
+    assert "palimpsest_bootstrap:controller-bootstrap-secret@db:3306/" in bootstrap[0]["env"]["DATABASE_URL"]
+    for _, args in containers:
+        if args["name"] in {"palimpsest_hub_api", "palimpsest_hub_worker"}:
+            assert args["env"]["DATABASE_URL"] == "mysql+asyncmy://hub:controller-db-secret@db/hub"
     for host in CONTROLLERS:
         assert {args["name"] for candidate, args in containers if candidate == host} >= {
             "palimpsest_hub_api",
             "palimpsest_hub_worker",
         }
     assert all(args["name"] != "palimpsest_hub_volume_owner" for _, args in containers)
+
+
+def test_direct_controller_precheck_guards_native_custody_only_on_api_hosts(tmp_path):
+    for enabled in (False, True):
+        path = tmp_path / str(enabled)
+        path.mkdir()
+        records, transcript = _run_lifecycle(
+            path,
+            ["precheck_controller"],
+            _settings(
+                enable_palimpsest_hub_api=enabled,
+                palimpsest_native_operator_host_path="/legacy-native-operator",
+            ),
+            hosts=CONTROLLERS,
+            expect_success=not enabled,
+        )
+        assert not _docker_records(records)
+        assert ("Remove the legacy native operator bind" in transcript) is enabled
 
 
 @pytest.mark.parametrize("lost_before", ["bootstrap", "start", "export"])

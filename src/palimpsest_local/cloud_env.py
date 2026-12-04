@@ -47,6 +47,7 @@ from .image_source_policy import ImageSourcePolicy, ImageSourcePolicyError, load
 from .state import resolve_roots
 
 SCHEMA = "palimpsest.cloud-env.v1"
+HANDOFF_SCHEMA = "palimpsest.cloud-env.sql-handoff.v1"
 STORE_MOUNT = "/mnt/palimpsest-layers"
 WORKER_SCRATCH = "/var/lib/palimpsest-cloud"
 BUILDKIT_URL = "https://github.com/moby/buildkit/releases/download/v0.34.1/buildkit-v0.34.1.linux-amd64.tar.gz"
@@ -375,7 +376,13 @@ class CloudEnv:
         self.state = {}
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text())
-            if self.state.get("schema") != SCHEMA or self.state.get("name") != self.name:
+            if isinstance(self.state, dict) and self.state.get("schema") == HANDOFF_SCHEMA:
+                raise CloudEnvError("environment was permanently handed off to native SQL; standalone access refused")
+            if (
+                not isinstance(self.state, dict)
+                or self.state.get("schema") != SCHEMA
+                or self.state.get("name") != self.name
+            ):
                 raise CloudEnvError("environment state file does not belong to this environment")
 
     def _authenticate(self, cloud: str) -> None:
@@ -1028,6 +1035,7 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
         worker_boot_gib: int,
         dns: list[str],
         buildkit_archive: Path,
+        worker_ssh_key: Path | None = None,
     ) -> dict:
         recorded_source = self.state.get("worker_package_sha256")
         if recorded_source is not None and recorded_source != package_archive()[1]:
@@ -1064,6 +1072,15 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
         archive = buildkit_archive.read_bytes()
         if hashlib.sha256(archive).hexdigest() != BUILDKIT_SHA256:
             raise CloudEnvError("BuildKit archive digest differs from the pinned release")
+        if worker_ssh_key is not None:
+            from .native_material import stage_worker_key
+
+            recorded_key = self.resource("keypairs", "env")
+            stage_worker_key(
+                worker_ssh_key,
+                self.key_path,
+                sealed_public=recorded_key["public_key"] if recorded_key is not None else None,
+            )
         if self._connection is None:
             self._authenticate(cloud)
         conn = self.conn
@@ -1715,6 +1732,7 @@ def add_parser(operations) -> None:
     up.add_argument("--share-type", default="cephfs", help="Manila share type with the CEPHFS protocol")
     up.add_argument("--ssh-cidr", action="append", default=[], help="allowed SSH source CIDR for an owned group")
     up.add_argument("--security-group", help="reuse an existing project security group (not modified or deleted)")
+    up.add_argument("--worker-ssh-key", type=Path, help="pregenerated private Ed25519 key from operator custody")
     up.add_argument("--dns", action="append", default=[], help="guest DNS server override (repeatable)")
     for operation in ("status", "down"):
         env_ops.add_parser(operation).add_argument("name", help="environment name")
@@ -1761,6 +1779,7 @@ def dispatch(args) -> dict:
                 dns=args.dns,
                 worker_boot_gib=args.worker_boot_gib,
                 buildkit_archive=fetch_buildkit(resolve_roots().state / "cache" / "buildkit"),
+                worker_ssh_key=args.worker_ssh_key,
             )
         if args.env_operation == "status":
             return environment.status()

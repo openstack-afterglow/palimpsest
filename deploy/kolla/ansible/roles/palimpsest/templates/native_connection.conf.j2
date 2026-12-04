@@ -1,0 +1,8 @@
+{{ {
+  'host': palimpsest_database_address,
+  'port': palimpsest_database_port | int,
+  'user': palimpsest_native_db_api_user,
+  'database': palimpsest_native_db_name,
+  'password': palimpsest_native_db_password,
+  'ssl_ca': palimpsest_native_secrets_container_path ~ '/sql/ca.pem'
+} | to_json }}

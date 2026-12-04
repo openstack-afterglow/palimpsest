@@ -8,16 +8,10 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from palimpsest_hub.api.hub import (
-    _factory_or_503,
-    _instance_controller,
-    _legacy_inventory,
-    _legacy_writer,
-    _store_or_503,
-)
-from palimpsest_hub.auth import get_os_conn
+from palimpsest_hub.api.hub import _instance_controller, _legacy_inventory, _legacy_writer
 from palimpsest_hub.config import get_settings
-from palimpsest_hub.services import native_instances as service
+from palimpsest_hub.services import native_state_reads as service
+from palimpsest_hub.services.native_state_runtime import mutate
 
 router = APIRouter()
 
@@ -61,21 +55,8 @@ class NativeInstanceRequest(NativeLaunchIntent):
 
 
 @router.post("/native-instances", status_code=202, operation_id="create_native_instance")
-async def create(
-    req: NativeInstanceRequest,
-    background: BackgroundTasks,
-    actor: dict = Depends(_legacy_writer),
-    conn=Depends(get_os_conn),
-):
-    return await service.create(
-        _factory_or_503(),
-        _store_or_503(),
-        get_settings(),
-        actor,
-        conn,
-        req.request_body(),
-        background=background,
-    )
+async def create(req: NativeInstanceRequest, background: BackgroundTasks, actor: dict = Depends(_legacy_writer)):
+    return await mutate(get_settings(), actor, "create", background, request=req.request_body())
 
 
 @router.post("/native-instances/{instance_id}/resume", status_code=202, operation_id="resume_native_instance")
@@ -84,42 +65,22 @@ async def resume(
     req: NativeLaunchIntent,
     background: BackgroundTasks,
     actor: dict = Depends(_legacy_writer),
-    conn=Depends(get_os_conn),
 ):
-    return await service.resume(
-        _factory_or_503(),
-        _store_or_503(),
-        get_settings(),
-        actor,
-        conn,
-        str(instance_id),
-        req.request_body(),
-        background=background,
+    return await mutate(
+        get_settings(), actor, "resume", background, identity=str(instance_id), request=req.request_body()
     )
 
 
 @router.get("/native-instances", operation_id="list_native_instances")
 async def list_instances(limit: int = Query(50, ge=1, le=100), actor: dict = Depends(_legacy_inventory)):
-    return await service.list_instances(_factory_or_503(), actor, limit)
+    return await service.list_instances(get_settings(), actor, limit)
 
 
 @router.get("/native-instances/{instance_id}", operation_id="get_native_instance")
 async def get(instance_id: UUID, actor: dict = Depends(_legacy_inventory)):
-    return await service.get(_factory_or_503(), actor, str(instance_id))
+    return await service.get(get_settings(), actor, str(instance_id))
 
 
 @router.delete("/native-instances/{instance_id}", status_code=202, operation_id="delete_native_instance")
-async def delete(
-    instance_id: UUID,
-    background: BackgroundTasks,
-    actor: dict = Depends(_instance_controller),
-    conn=Depends(get_os_conn),
-):
-    return await service.delete(
-        _factory_or_503(),
-        get_settings(),
-        actor,
-        conn,
-        str(instance_id),
-        background=background,
-    )
+async def delete(instance_id: UUID, background: BackgroundTasks, actor: dict = Depends(_instance_controller)):
+    return await mutate(get_settings(), actor, "delete", background, identity=str(instance_id))

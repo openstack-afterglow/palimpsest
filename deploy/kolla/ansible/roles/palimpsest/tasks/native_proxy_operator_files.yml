@@ -1,0 +1,61 @@
+---
+- name: Native ProxySQL | Bind offline rendering to the verified controller roster
+  ansible.builtin.assert:
+    that:
+      - native_proxy_proof.enabled == (palimpsest_native_db_proxy_users_enabled | bool)
+      - native_proxy_proof.shard == (palimpsest_database_shard_id | int)
+      - native_proxy_proof.roster == (palimpsest_native_db_operator_users | sort(attribute='user'))
+    fail_msg: "Frontend operator settings differ from the offline-verified controller roster"
+  vars:
+    native_proxy_proof: '{{ hostvars[groups["palimpsest"] | first].native_proxy_verified_operators }}'
+  when: native_proxy_offline | default(false) | bool
+  any_errors_fatal: true
+  no_log: true
+
+- name: Native ProxySQL | Detect changes to the previously verified named-operator files
+  become: true
+  ansible.builtin.stat:
+    path: '{{ node_config_directory }}/proxysql/{{ native_proxy_file.dest }}/palimpsest-native-operators.yaml'
+    follow: false
+    get_checksum: false
+  loop: '{{ native_proxy_files }}'
+  loop_control:
+    loop_var: native_proxy_file
+  register: native_proxy_operator_file_stats
+  when: not native_proxy_offline | default(false) | bool
+
+- name: Native ProxySQL | Refuse named-operator publication changes outside the offline action
+  become: true
+  ansible.builtin.template:
+    src: '{{ native_proxy_file.src }}'
+    dest: '{{ node_config_directory }}/proxysql/{{ native_proxy_file.dest }}/palimpsest-native-operators.yaml'
+    mode: '0660'
+  vars:
+    native_proxy_file: '{{ native_proxy_existing.native_proxy_file }}'
+    native_proxy_operator_only: true
+  loop: '{{ native_proxy_operator_file_stats.results | default([]) }}'
+  loop_control:
+    loop_var: native_proxy_existing
+  register: native_proxy_drift
+  check_mode: true
+  failed_when: native_proxy_drift.failed or native_proxy_drift.changed
+  when:
+    - not native_proxy_offline | default(false) | bool
+    - native_proxy_existing.stat.exists or (palimpsest_native_db_proxy_users_enabled | bool and palimpsest_native_db_operator_users | length > 0)
+  no_log: true
+  diff: false
+
+- name: Native ProxySQL | Publish the offline-verified named-operator files
+  become: true
+  ansible.builtin.template:
+    src: '{{ native_proxy_file.src }}'
+    dest: '{{ node_config_directory }}/proxysql/{{ native_proxy_file.dest }}/palimpsest-native-operators.yaml'
+    mode: '0660'
+  vars:
+    native_proxy_operator_only: true
+  loop: '{{ native_proxy_files }}'
+  loop_control:
+    loop_var: native_proxy_file
+  when: native_proxy_offline | default(false) | bool
+  no_log: true
+  diff: false

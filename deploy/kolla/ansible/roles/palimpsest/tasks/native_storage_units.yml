@@ -1,0 +1,82 @@
+---
+- name: Native storage | Validate safe systemd values and a dedicated Ceph source
+  ansible.builtin.assert:
+    that:
+      - palimpsest_native_evidence_host_path is match('^(/[a-zA-Z0-9._-]+)+\Z')
+      - palimpsest_native_evidence_host_path.split('/') | intersect(['.', '..']) | length == 0
+      - palimpsest_native_evidence_mount_type in ['ceph', 'ext4', 'xfs']
+      - inventory_hostname is match('^[a-zA-Z0-9._-]+\Z')
+      - palimpsest_native_evidence_cephx_secretfile is match('^(/[a-zA-Z0-9._-]+)+\Z')
+      - >-
+        palimpsest_native_evidence_mount_what is match('^/dev/mapper/[a-zA-Z0-9_.-]+\Z')
+        if palimpsest_native_evidence_mount_type != 'ceph' else
+        (palimpsest_native_evidence_mount_what is match('^palimpsest-native-evidence-[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+=(/[a-zA-Z0-9_.-]+)+\Z') and
+         palimpsest_native_evidence_mount_what.startswith('palimpsest-native-evidence-' ~ inventory_hostname ~ '@'))
+
+- name: Native storage | Verify dedicated private CephX key directory
+  ansible.builtin.command:
+    argv: [python3, '-', tree, '{{ native_key_tree | to_json }}']
+    stdin: '{{ lookup("ansible.builtin.file", "native_custody.py") }}'
+  vars:
+    native_key_tree:
+      path: '{{ palimpsest_native_evidence_cephx_secretfile | dirname }}'
+      owner: 0
+      allow_missing: true
+      files: ['{{ palimpsest_native_evidence_cephx_secretfile | basename }}']
+      excluded:
+        - '{{ palimpsest_native_secrets_host_path }}'
+        - '{{ palimpsest_native_publisher_secretfile }}'
+        - '{{ palimpsest_native_evidence_host_path }}'
+        - '{{ palimpsest_publication_manila_host_path }}'
+        - '{{ palimpsest_hub_shared_path }}'
+        - '{{ palimpsest_config_dir }}'
+        - '{{ palimpsest_native_operator_host_path | default("") }}'
+  become: true
+  check_mode: false
+  changed_when: false
+
+- name: Native storage | Stage existing controller CephX secret outside all binds
+  ansible.builtin.copy:
+    content: '{{ palimpsest_native_evidence_cephx_secret[inventory_hostname] }}'
+    dest: '{{ palimpsest_native_evidence_cephx_secretfile }}'
+    owner: root
+    group: root
+    mode: '0600'
+    follow: false
+  become: true
+  no_log: true
+  diff: false
+
+- name: Native storage | Derive the mount unit name
+  ansible.builtin.command:
+    argv: [systemd-escape, --path, --suffix=mount, '{{ palimpsest_native_evidence_host_path }}']
+  register: native_evidence_mount_unit
+  changed_when: false
+  check_mode: false
+
+- name: Native storage | Render the pre-provisioned storage mount definition
+  ansible.builtin.template:
+    src: native-evidence.mount.j2
+    dest: '/etc/systemd/system/{{ native_evidence_mount_unit.stdout }}'
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+
+- name: Native storage | Ensure Docker dependency drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: true
+
+- name: Native storage | Require the receipt mount before Docker starts
+  ansible.builtin.template:
+    src: native-evidence-docker.conf.j2
+    dest: /etc/systemd/system/docker.service.d/palimpsest-native-evidence.conf
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
