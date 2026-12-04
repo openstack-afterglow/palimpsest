@@ -53,6 +53,7 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.33 (prepared; publication and deployment pending):** Kolla database preconditions use the configured shard-root account when ProxySQL is enabled, the role supplies its ProxySQL user default, Keystone reader modules pass the named cloud profile when available, and release checks require the CLI version to match distribution metadata. No Hub schema change.
 
 - **0.3.34 (prepared; publication and deployment pending):** Adds base migration registration, layer composition, linked GitHub source, and opt-in devcontainer build import. Managed runtime stays fail-closed. Hub upgrades require [offline bootstrap](docs/install.md#0334-transition-note--2026-12-02-prepared).
+- **0.3.35 (release candidate; not deployed):** Moves native Hub state and effect custody into MariaDB and provisions static credentials through Kolla. Native remains disabled by default. See the [transition procedure](docs/install.md#0335-transition-note--not-rollout-authorization).
 
 
 ## Install from PyPI
@@ -60,24 +61,24 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 Requires Python 3.11 or newer. Prefer an isolated uv tool, or a pip virtual environment:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.34"
+uv tool install --python 3.11 "palimpsest-client==0.3.35"
 palimpsest --version
 
 # Alternative: pip, without modifying the system Python.
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.34"
+.venv/bin/python -m pip install "palimpsest-client==0.3.35"
 .venv/bin/palimpsest --version
 ```
 
 If uv's tool directory is not on `PATH`, run `uv tool update-shell` explicitly
 and open a new terminal. One-off use: `uvx --python 3.11 --from
-palimpsest-client==0.3.34 palimpsest --version`.
+palimpsest-client==0.3.35 palimpsest --version`.
 
 Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the
 root wheel alone does not update running Kolla containers.
 
-The commands above select version 0.3.34 after its formal publication. Check the
+The commands above select version 0.3.35 after its formal publication. Check the
 [release handoff](docs/development-handoff.md) for actual PyPI/image receipts and
 the deployment-server package/lock selection. Older release and production
 receipts remain historical and do not establish the currently running version.
