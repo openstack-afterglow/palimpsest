@@ -1,6 +1,6 @@
 # Detailed installation and configuration guide
 
-## 0.3.35 transition note — draft, not rollout authorization
+## 0.3.35 transition note — not rollout authorization
 
 The approved publication cutover applies to **all future publications** at the
 0.3.35 deployment. New writes use the qualified namespace-backed Manila share.
@@ -897,7 +897,7 @@ image digests in Kolla globals; a Python update does not change running containe
 ### Install the Kolla role from PyPI
 
 In the existing operator project's dependency array, pin
-`palimpsest-client==0.3.34` and remove only the `palimpsest-client` Git entry from
+`palimpsest-client==0.3.35` and remove only the `palimpsest-client` Git entry from
 `[tool.uv.sources]`. Keep Kolla and the other packages' existing pins unchanged.
 Normal release installation does not require GitHub access to Palimpsest and
 does not enable a source-image build.

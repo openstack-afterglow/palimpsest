@@ -4,9 +4,16 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-### Added
+## [0.3.35] - 2026-12-04 (prepared)
 
-- Add offline MariaDB native custody with fenced API create, retained resume and deletion, atomic publication pins, audited handoff and HOLD reconciliation. Native remains disabled until explicit qualification and activation.
+- Store native Hub grants, execution custody, and settlement in a dedicated
+  MariaDB schema. Keep native disabled by default and use explicit offline
+  setup for activation.
+- Render static native credentials privately through Kolla and bind operator
+  routes to the verified ProxySQL writer. Separate bootstrap and runtime SQL
+  credentials.
+- Guard ordinary MariaDB copies with endpoint-bound, direction-aware preflight
+  checks, and require hosted MariaDB coverage for native SQL contracts.
 
 ## [0.3.34] - 2026-12-02 (prepared)
 

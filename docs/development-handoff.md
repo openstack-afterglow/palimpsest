@@ -24,6 +24,16 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-04 Release 0.3.35 candidate
+
+- [PR #145](https://github.com/openstack-afterglow/palimpsest/pull/145) merged
+  into `dev` at `e9a73533384b7ee5536fc7dfc888d1459be65195`; its final head
+  `c9b2412` passed the six required checks and hosted MariaDB 10.11. Native KVM
+  jobs were skipped. The release bump is based on this merge.
+- Publication does not authorize production rollout or native activation.
+  Existing CAS reads must be preserved. NI-01 remains unchecked until live
+  CPU execution and exact cleanup are verified.
+
 ## 2026-12-04 NI-01 hosted CI follow-up
 
 - PR #145 at `08cbf4c` failed Test run `47330607370`. The hosted native

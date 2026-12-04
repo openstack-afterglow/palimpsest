@@ -584,7 +584,7 @@ wheels = [
 
 [[package]]
 name = "palimpsest-client"
-version = "0.3.34"
+version = "0.3.35"
 source = { editable = "." }
 
 [package.optional-dependencies]
