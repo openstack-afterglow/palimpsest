@@ -16,4 +16,6 @@
 
 - name: Native offline | Render ProxySQL identities on every frontend without restarting it
   ansible.builtin.include_tasks: native_proxysql.yml
+  vars:
+    native_proxy_offline: true
   when: inventory_hostname in groups['loadbalancer']

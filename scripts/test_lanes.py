@@ -216,6 +216,7 @@ NATIVE_SQL_INSTANCE_NODES = tuple(
         "test_native_project_image_approval_does_not_rewrite_grant_for_new_digests",
         "test_native_project_image_approval_rejects_scope_expansion_before_effects",
         "test_native_result_projection_excludes_manifest_credentials_and_arbitrary_output",
+        "test_native_sql_authority_rechecks_epoch_key_and_material_for_reads_replay_and_fresh_plan",
         "test_native_sql_create_resume_and_delete_replay_use_sealed_intent",
         "test_native_sql_mutations_pin_publication_and_reuse_one_allocation",
     )

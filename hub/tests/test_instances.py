@@ -4032,7 +4032,7 @@ def native_body(**overrides):
 
 
 @pytest.fixture
-async def native_hub(native_mariadb, native_routes, monkeypatch):
+async def native_hub(native_mariadb, native_routes, native_private_tmp_path, monkeypatch):
     from palimpsest_hub.image_models import (
         PalimpsestHubImageMembership,
         PalimpsestHubLayerNode,
@@ -4140,6 +4140,12 @@ async def native_hub(native_mariadb, native_routes, monkeypatch):
         await install_admission_routines(conn, db.general)
         await install_journal_routine(conn)
     await _activate_native_fixture(admin, installation)
+    keys = native_private_tmp_path / "journal"
+    keys.mkdir(mode=0o700)
+    key = keys / "fixture-key.key"
+    key.touch(mode=0o600)
+    key.write_text((b"k" * 32).hex(), encoding="ascii")
+    native_routes.settings.palimpsest_hub_native_journal_active_key_id = "fixture-key"
 
     @asynccontextmanager
     async def api_connection(_path, *, account):
@@ -4153,8 +4159,10 @@ async def native_hub(native_mariadb, native_routes, monkeypatch):
 
     monkeypatch.setattr(native_state_reads, "connection_scope", api_connection)
     monkeypatch.setattr(native_state_runtime, "native_engine", native_engine)
+    monkeypatch.setattr(native_state_reads, "NATIVE_SECRETS", native_private_tmp_path)
+    monkeypatch.setattr(native_state_runtime, "NATIVE_SECRETS", native_private_tmp_path)
     return SimpleNamespace(
-        h=native_routes, body=body, admin=admin, api=api, general=general, db=db, installation=installation
+        h=native_routes, body=body, admin=admin, api=api, general=general, db=db, installation=installation, key=key
     )
 
 
@@ -4256,7 +4264,6 @@ async def native_mutation_hub(native_hub, monkeypatch):
             {"digest": digest(profile.model_dump(mode="json")), "installation": n.installation},
         )
     n.h.settings.palimpsest_hub_native_controller_id = "fixture-controller"
-    n.h.settings.palimpsest_hub_native_journal_active_key_id = "fixture-key"
     n.runtime = runtime
     n.environment = environment
     n.preflights = []
@@ -4503,6 +4510,76 @@ async def test_native_sql_create_resume_and_delete_replay_use_sealed_intent(nati
     assert n.h.provider.creates == n.h.provider.deletes == []
 
 
+async def test_native_sql_authority_rechecks_epoch_key_and_material_for_reads_replay_and_fresh_plan(
+    native_mutation_hub,
+):
+    from palimpsest_hub.api.native_instances import NativeLaunchIntent
+    from palimpsest_hub.services.native_state_evidence import digest
+
+    n = native_mutation_hub
+    row = await _seed_native_route_row(n, status="deleted")
+    resume = {"request_id": str(uuid4())}
+    fingerprint = digest(NativeLaunchIntent.model_validate(resume).request_body())
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_resume_requests "
+                "(project_id,request_id,instance_id,request_digest,approval_digest,created_at) "
+                "VALUES (:project,:request,:id,:digest,:digest,UTC_TIMESTAMP(6))"
+            ),
+            {"project": PROJECT, "request": resume["request_id"], "id": row.id, "digest": fingerprint},
+        )
+
+    client = n.h.client
+    requests = (
+        ("GET", NATIVE_PATH, {}, 200),
+        ("GET", row.path, {}, 200),
+        ("POST", NATIVE_PATH, {"json": n.body}, 202),
+        ("POST", row.path + "/resume", {"json": resume}, 202),
+        ("DELETE", row.path, {}, 202),
+    )
+    for method, path, kwargs, status in requests:
+        assert (await client.request(method, path, **kwargs)).status_code == status
+
+    async def assert_unavailable():
+        for method, path, kwargs, _ in requests:
+            response = await client.request(method, path, **kwargs)
+            assert (response.status_code, response.json()) == (503, {"detail": "Native SQL authority unavailable"})
+        response = await client.post(NATIVE_PATH, json={**n.body, "request_id": str(uuid4())})
+        assert (response.status_code, response.json()) == (503, {"detail": "Native SQL authority unavailable"})
+
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_state_schema SET journal_epoch=2"))
+    await assert_unavailable()
+    newest = n.key.with_name("key-2.key")
+    newest.touch(mode=0o600)
+    newest.write_bytes(b"ab" * 32)
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                "SELECT 2,'key-2',receipt_id FROM palimpsest_native_admin_receipts WHERE action='activate'"
+            )
+        )
+    await assert_unavailable()
+
+    n.h.settings.palimpsest_hub_native_journal_active_key_id = "key-2"
+    assert (await client.get(row.path)).status_code == 200
+    newest.unlink()
+    await assert_unavailable()
+    newest.touch(mode=0o600)
+    newest.write_bytes(b"malformed")
+    await assert_unavailable()
+    newest.write_bytes(b"ab" * 32)
+    newest.chmod(0o644)
+    await assert_unavailable()
+    newest.chmod(0o600)
+
+    for method, path, kwargs, status in requests:
+        assert (await client.request(method, path, **kwargs)).status_code == status
+    assert n.preflights == n.calls == []
+
+
 async def test_native_sql_mutations_pin_publication_and_reuse_one_allocation(native_mutation_hub):
     n = native_mutation_hub
     client = n.h.client
@@ -4580,13 +4657,15 @@ async def test_native_preflight_refusal_leaves_no_sql_intent_or_dispatch(native_
     assert n.calls == ["create"]
 
 
-@pytest.mark.parametrize("failure", ["expired-token", "changed-user"])
+@pytest.mark.parametrize("failure", ["expired-token", "changed-user", "missing-journal-key"])
 async def test_native_fresh_authority_failure_holds_without_provider_connection(
     native_mutation_hub, monkeypatch, failure
 ):
     n = native_mutation_hub
 
     def refresh(token, project):
+        if failure == "missing-journal-key":
+            pytest.fail("Missing journal key must block caller refresh")
         assert token == "fixture-original-human-token" and project == PROJECT
         if failure == "expired-token":
             raise HTTPException(401, "Synthetic expiry")
@@ -4595,7 +4674,17 @@ async def test_native_fresh_authority_failure_holds_without_provider_connection(
     def forbidden(*args, **kwargs):
         pytest.fail("Changed or expired authority must not reach the provider")
 
-    monkeypatch.setattr(n.runtime, "_run", n.run_with_fresh_authority)
+    async def run(engine, fence, prepared):
+        if failure != "missing-journal-key":
+            await n.run_with_fresh_authority(engine, fence, prepared)
+            return
+        unmounted = n.key.rename(n.key.with_suffix(".unmounted"))
+        try:
+            await n.run_with_fresh_authority(engine, fence, prepared)
+        finally:
+            unmounted.rename(n.key)
+
+    monkeypatch.setattr(n.runtime, "_run", run)
     monkeypatch.setattr(n.runtime, "validate_token", refresh)
     monkeypatch.setattr(n.runtime, "get_package_manager_info", forbidden)
     monkeypatch.setattr(n.runtime, "get_os_conn", forbidden)

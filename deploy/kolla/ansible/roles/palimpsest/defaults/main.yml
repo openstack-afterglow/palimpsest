@@ -122,6 +122,8 @@ palimpsest_native_db_proxy_users:
   - user: "{{ palimpsest_native_db_inspector_user }}"
     password: "{{ palimpsest_native_db_inspector_password }}"
     shard_id: "{{ palimpsest_database_shard_id }}"
+# Preconfigured named operator logins, each with only the native operator role.
+palimpsest_native_db_operator_users: []
 palimpsest_native_profiles: {}
 # Optional exact hostname -> IP pins for the worker container only, e.g. when
 # the service network's DNS lacks the public Hub name. TLS still verifies the
@@ -147,21 +149,17 @@ palimpsest_database_address: "{{ database_address }}"
 palimpsest_database_port: "{{ database_port }}"
 palimpsest_database_shard_id: "{{ mariadb_default_database_shard_id | int }}"
 palimpsest_database_admin_user: "{% if enable_proxysql | bool %}root_shard_{{ palimpsest_database_shard_id }}{% else %}{{ database_user }}{% endif %}"
-palimpsest_database_shard:
-  users: >-
-    {{ [{'user': palimpsest_database_user, 'password': palimpsest_database_password,
-         'shard_id': palimpsest_database_shard_id},
-        {'user': palimpsest_database_bootstrap_user, 'password': palimpsest_database_bootstrap_password,
-         'shard_id': palimpsest_database_shard_id}]
-       + (palimpsest_native_db_proxy_users if palimpsest_native_db_proxy_users_enabled | bool else []) }}
-  rules: >-
-    {%- set routes = [] -%}
-    {%- if palimpsest_native_db_proxy_users_enabled | bool -%}
-    {%- for entry in palimpsest_native_db_proxy_users -%}
-    {%- set _ = routes.append({'user': entry.user, 'shard_id': entry.shard_id}) -%}
-    {%- endfor -%}
-    {%- endif -%}
-    {{ routes }}
+# Existing inventory overrides can supply additional nonreserved ProxySQL rows.
+palimpsest_database_shard: {}
+palimpsest_database_proxy_builtin_users: >-
+  {{ [{'user': palimpsest_database_user, 'password': palimpsest_database_password,
+       'shard_id': palimpsest_database_shard_id},
+      {'user': palimpsest_database_bootstrap_user, 'password': palimpsest_database_bootstrap_password,
+       'shard_id': palimpsest_database_shard_id}]
+     + (palimpsest_native_db_proxy_users if palimpsest_native_db_proxy_users_enabled | bool else []) }}
+palimpsest_database_proxy_reserved_users: >-
+  {{ [palimpsest_database_user, palimpsest_database_bootstrap_user, palimpsest_native_db_api_user,
+      palimpsest_native_db_admin_user, palimpsest_native_db_inspector_user] + palimpsest_native_db_definer_names }}
 palimpsest_database_admin_password: "{{ database_password }}"
 palimpsest_database_url: "mysql+asyncmy://{{ palimpsest_database_user }}:{{ palimpsest_database_password }}@{{ palimpsest_database_address }}:{{ palimpsest_database_port }}/{{ palimpsest_database_name }}"
 palimpsest_database_bootstrap_url: "mysql+asyncmy://{{ palimpsest_database_bootstrap_user }}:{{ palimpsest_database_bootstrap_password }}@{{ palimpsest_database_address }}:{{ palimpsest_database_port }}/{{ palimpsest_database_name }}"

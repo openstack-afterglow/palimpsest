@@ -24,6 +24,7 @@ NATIVE_ADMIN = "palimpsest_native_admin"
 NATIVE_DEFINER = "palimpsest_native_definer"
 NATIVE_INSPECTOR = "palimpsest_native_inspector"
 NATIVE_PROBE = "palimpsest_native_migration_preflight"
+NATIVE_PROBE_PROTOCOL = "native-copy-preflight-v3"
 NATIVE_SCHEMA_VERSION = 1
 
 
@@ -148,30 +149,65 @@ async def require_mariadb(connection: AsyncConnection) -> None:
         raise NativeStateError("native SQL state requires MariaDB/InnoDB")
 
 
+_ACTIVE_MARKER_FROM = f"""
+FROM {NATIVE_DATABASE}.palimpsest_native_state_schema AS marker
+JOIN {NATIVE_DATABASE}.palimpsest_native_admin_receipts AS receipt
+    ON receipt.installation_id = marker.installation_id AND receipt.receipt_digest = marker.activation_receipt
+    AND receipt.action = 'activate'
+"""
+_ACTIVE_MARKER_WHERE = """
+WHERE marker.singleton = 1 AND marker.schema_version = :version AND marker.writer_protocol = :version
+    AND marker.custody_mode = 'sql_active'
+"""
+_ACTIVE_INSTALLATION = text(f"SELECT marker.installation_id {_ACTIVE_MARKER_FROM} {_ACTIVE_MARKER_WHERE}")
+_ACTIVE_AUTHORITY = text(f"""
+SELECT marker.installation_id, marker.journal_epoch, journal_key.key_id
+{_ACTIVE_MARKER_FROM}
+JOIN {NATIVE_DATABASE}.palimpsest_native_journal_keys AS journal_key
+    ON journal_key.epoch = marker.journal_epoch AND journal_key.cutoff IS NULL
+{_ACTIVE_MARKER_WHERE} AND marker.journal_epoch > 0
+""")
+
+
 async def active_installation(connection: AsyncConnection) -> str:
+    """Check only the active marker and receipt for offline tooling, not API authority."""
     await require_mariadb(connection)
-    row = (
-        await connection.execute(
-            text(
-                "SELECT marker.installation_id FROM palimpsest_native.palimpsest_native_state_schema AS marker "
-                "JOIN palimpsest_native.palimpsest_native_admin_receipts AS receipt "
-                "ON receipt.installation_id = marker.installation_id AND receipt.receipt_digest = marker.activation_receipt "
-                "AND receipt.action = 'activate' "
-                "WHERE marker.singleton = 1 AND marker.schema_version = :version AND marker.writer_protocol = :version "
-                "AND marker.custody_mode = 'sql_active'"
-            ),
-            {"version": NATIVE_SCHEMA_VERSION},
-        )
-    ).one_or_none()
-    if row is None:
+    installation = (
+        await connection.execute(_ACTIVE_INSTALLATION, {"version": NATIVE_SCHEMA_VERSION})
+    ).scalar_one_or_none()
+    if installation is None:
         raise NativeStateError("native SQL installation is not active")
-    return row[0]
+    return installation
+
+
+async def require_sql_authority(connection: AsyncConnection, settings, *, secrets_root: Path) -> tuple[str, int]:
+    """Require the active SQL marker and a usable mounted key for its current writer epoch."""
+    from palimpsest_hub.services.native_state_evidence import NativeEvidenceError
+    from palimpsest_hub.services.native_state_keys import _material
+
+    await require_mariadb(connection)
+    row = (await connection.execute(_ACTIVE_AUTHORITY, {"version": NATIVE_SCHEMA_VERSION})).one_or_none()
+    if row is None or row.key_id != settings.palimpsest_hub_native_journal_active_key_id:
+        raise NativeStateError("native SQL journal writer is not configured for the active epoch")
+    try:
+        _material(secrets_root, row.key_id)
+    except NativeEvidenceError:
+        raise NativeStateError("native SQL journal writer material is unavailable") from None
+    return row.installation_id, row.journal_epoch
 
 
 @asynccontextmanager
-async def connection_scope(path: Path, *, account: str | None):
+async def connection_scope(path: Path, *, account: str | None, expected_endpoint: tuple[str, int] | None = None):
     engine = native_engine(path, account=account)
     try:
+        if expected_endpoint is not None:
+            from palimpsest_hub.ordinary_copy_drain import sql_endpoint
+
+            if (
+                engine.url.query.get("unix_socket")
+                or sql_endpoint(engine.url.host, engine.url.port) != expected_endpoint
+            ):
+                raise NativeStateError("ordinary copy proof is for another SQL endpoint")
         async with engine.connect() as connection:
             await require_mariadb(connection)
             yield connection

@@ -244,14 +244,34 @@ def add_parser(admin_commands) -> None:
     bootstrap = schema_commands.add_parser(
         "bootstrap", help="add offline native ledgers to an empty dedicated database"
     )
-    bootstrap.add_argument("--connection-file", type=Path, required=True, help="private MariaDB DDL account settings")
-    bootstrap.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
-    bootstrap.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
-    bootstrap.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
-    bootstrap.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
-    bootstrap.add_argument(
-        "--probe-file", type=Path, required=True, help="private current all-controller drain receipt"
+    probe = schema_commands.add_parser(
+        "install-copy-probe", help="install the ordinary Hub migration inspector without bootstrapping native state"
     )
+    observe = schema_commands.add_parser(
+        "observe-copy-drain", help="read local stopped-writer state for the reviewed ordinary Hub copy inventory"
+    )
+    for command in (bootstrap, probe):
+        command.add_argument("--connection-file", type=Path, required=True, help="private MariaDB DDL account settings")
+        command.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
+        command.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+        command.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+        command.add_argument(
+            "--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes"
+        )
+        command.add_argument(
+            "--probe-file", type=Path, required=True, help="private current all-controller drain receipt"
+        )
+    for command in (probe, observe):
+        command.add_argument(
+            "--inventory-file", type=Path, required=True, help="private reviewed ordinary writer inventory"
+        )
+        command.add_argument(
+            "--inventory-sha256", required=True, help="reviewed lowercase SHA-256 of exact inventory bytes"
+        )
+    observe.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
+    observe.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    observe.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    observe.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
     history = commands.add_parser("import", help="inventory or reserve historical SQL instance and resume identities")
     history.add_argument("--connection-file", type=Path, required=True, help="private offline MariaDB import settings")
     history.add_argument("--ordinary-database", required=True, help="exact source ordinary Hub database")

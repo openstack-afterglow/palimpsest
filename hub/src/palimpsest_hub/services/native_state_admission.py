@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
+from types import SimpleNamespace
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -19,6 +22,7 @@ from palimpsest_hub.services.native_state_connection import (
 )
 from palimpsest_hub.services.native_state_evidence import canonical_json
 from palimpsest_hub.services.native_state_grants import NATIVE_INNER_DEFINER
+from palimpsest_hub.services.native_state_reads import _project
 
 _UUID = r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
 _SHA = r"^sha256:[0-9a-f]{64}$"
@@ -73,11 +77,31 @@ _BOUNDS = " OR ".join(f"{_LIMITS[key]} IS NULL OR {_NEXT[key]} > {_LIMITS[key]}"
 _SET_USAGE = ", ".join(f"'$.{key}', {_NEXT[key]}" for key in _RESOURCES)
 _DEBIT = ", ".join(f"'{key}', {_CHARGE[key]}" for key in _RESOURCES)
 
+# Both accept paths project only the state written by their own transaction.
+# The SQL definer never returns command envelopes, run details or approval data.
+_PROJECTION_COLUMNS = (
+    "id, request_id, display_name, image_id, manifest_digest, profile, status, server_id, run_id, error_code, "
+    "retain_requested, historical, created_at, updated_at, sql_journal_json, project_id, created_by"
+)
+_INITIAL_PROJECTION = """
+    JSON_OBJECT(
+        'id',id,'request_id',request_id,'display_name',display_name,'image_id',image_id,
+        'manifest_digest',manifest_digest,'profile',profile,'status',status,'server_id',server_id,
+        'run_id',run_id,'error_code',error_code,'retain_requested',retain_requested,'historical',historical,
+        'created_at',created_at,'updated_at',updated_at,
+        'sql_journal_json',CAST(JSON_OBJECT(
+            'allocation_deadline',JSON_EXTRACT(sql_journal_json,'$.allocation_deadline'),
+            'verified_result',JSON_EXTRACT(sql_journal_json,'$.verified_result')
+        ) AS CHAR)
+    )
+"""
+
+
 _INNER = f"""
 CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_admit_inner(
     {_DECL}, IN p_migration_pin CHAR(71), IN p_composition_pin CHAR(71),
     IN p_publication_sha CHAR(64), IN p_storage_sha CHAR(64),
-    OUT o_result VARCHAR(16), OUT o_instance CHAR(36), OUT o_fence BIGINT UNSIGNED
+    OUT o_result VARCHAR(16), OUT o_instance CHAR(36), OUT o_fence BIGINT UNSIGNED, OUT o_projection LONGTEXT
 ) SQL SECURITY DEFINER MODIFIES SQL DATA
 admit: BEGIN
     DECLARE v_installation CHAR(36);
@@ -103,7 +127,7 @@ admit: BEGIN
     DECLARE v_deadline BIGINT UNSIGNED;
     DECLARE v_max_seconds INT UNSIGNED;
     DECLARE v_now BIGINT UNSIGNED DEFAULT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS UNSIGNED);
-    SET o_result='conflict', o_instance=NULL, o_fence=NULL;
+    SET o_result='conflict', o_instance=NULL, o_fence=NULL, o_projection=NULL;
     IF NOT COALESCE(p_action IN ('create','resume','delete'), FALSE)
        OR NOT COALESCE(p_instance REGEXP '{_UUID}' AND p_operation REGEXP '{_UUID}' AND p_owner REGEXP '{_UUID}', FALSE)
        OR NOT COALESCE(p_actor REGEXP '^[0-9a-f]{{32}}$' AND p_project REGEXP '^[0-9a-f]{{32}}$', FALSE)
@@ -241,7 +265,8 @@ admit: BEGIN
              status, protected_command, sql_journal_json, created_at, updated_at)
             VALUES (p_instance,p_environment,p_generation,v_grant,p_run,p_project,p_actor,p_request,
                     p_fingerprint,p_profile,p_profile_digest,p_image,p_manifest,p_display,p_keep,'creating',p_command,
-                    JSON_OBJECT('phase',p_phase,'timeout',p_timeout,'journal_epoch',p_epoch,
+                    JSON_OBJECT('phase',p_phase,'timeout',CAST(p_timeout AS UNSIGNED),
+                                'journal_epoch',CAST(p_epoch AS UNSIGNED),
                                 'allocation_deadline',v_deadline DIV 1000000,
                                 'migration_report',p_migration_pin,'composition_report',p_composition_pin,
                                 'publication_sha',p_publication_sha,'storage_sha',p_storage_sha),
@@ -293,6 +318,8 @@ admit: BEGIN
          phase,deadline_us,resume_request_id)
         VALUES (p_operation,p_environment,o_fence,p_instance,p_owner,p_project,p_actor,p_controller,v_grant,p_action,
                 p_fingerprint,'accepted',v_deadline,IF(p_action='resume',p_request,NULL));
+    SELECT {_INITIAL_PROJECTION} INTO o_projection FROM palimpsest_native_instances
+        WHERE id=p_instance AND project_id=p_project AND created_by=p_actor AND NOT historical;
     SET o_result='accepted', o_instance=p_instance;
 END
 """
@@ -346,6 +373,7 @@ BEGIN
     DECLARE v_result VARCHAR(16);
     DECLARE v_instance CHAR(36);
     DECLARE v_fence BIGINT UNSIGNED;
+    DECLARE v_projection LONGTEXT;
     DECLARE v_publication_sha CHAR(64);
     DECLARE v_storage_sha CHAR(64);
     DECLARE v_origin VARCHAR(24);
@@ -355,7 +383,7 @@ BEGIN
     DECLARE v_composition_report CHAR(71);
     DECLARE v_ack CHAR(71);
     CALL palimpsest_native_admit_inner({_VARS}, p_migration_report, p_composition_report, p_publication_sha,
-                                      p_storage_sha, v_result, v_instance, v_fence);
+                                      p_storage_sha, v_result, v_instance, v_fence, v_projection);
     IF v_result='accepted' AND p_action<>'delete' THEN
         IF NOT (({fingerprint_sql}) <=> '{schema_fingerprint}') THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native admission ordinary schema contract changed';
@@ -403,7 +431,7 @@ BEGIN
                         v_composition_report,v_ack,UTC_TIMESTAMP(6));
         END IF;
     END IF;
-    SELECT v_result AS verdict, v_instance AS instance_id, v_fence AS fence;
+    SELECT v_result AS verdict, v_instance AS instance_id, v_fence AS fence, v_projection AS projection;
 END
 """
 
@@ -425,8 +453,7 @@ async def install_admission_routines(ddl: AsyncConnection, general_database: str
         "admin_receipts": "SELECT (evidence_json)",
         "environments": "SELECT (share_id, export_path), UPDATE (fence, operation_id, state, revision)",
         "preparations": "SELECT (preparation_digest, credential_generation)",
-        "instances": "SELECT (created_by, project_id, request_id, request_digest, grant_id, image_id, manifest_digest, "
-        "profile, profile_digest, preparation_generation, sql_journal_json), INSERT",
+        "instances": f"SELECT (request_digest, grant_id, profile_digest, preparation_generation, {_PROJECTION_COLUMNS}), INSERT",
         "resume_requests": "SELECT (project_id, request_id, instance_id, request_digest), INSERT",
         "grant_usage": "SELECT (usage_json), UPDATE (usage_json)",
         "grant_debits": "INSERT",
@@ -465,6 +492,22 @@ class Admission:
     verdict: str
     instance_id: str | None
     fence: int | None
+    projection: dict | None = None
+
+    @classmethod
+    def from_row(cls, row, *, accepted_status: str) -> Admission:
+        if row.verdict != "accepted":
+            return cls(row.verdict, row.instance_id, row.fence)
+        try:
+            document = json.loads(row.projection)
+            if document["id"] != row.instance_id or document["status"] != accepted_status:
+                raise ValueError
+            for key in ("created_at", "updated_at"):
+                document[key] = datetime.fromisoformat(document[key])
+            projection = _project(SimpleNamespace(**document))
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise NativeStateError("native admission returned a mismatched initial projection") from None
+        return cls(row.verdict, row.instance_id, row.fence, projection)
 
 
 _PUBLIC_ARGS = (
@@ -486,7 +529,7 @@ _CALL = text(
 
 
 async def admit(engine: AsyncEngine, plan: dict) -> Admission:
-    """Return an accepted fence only after commit acknowledgement; never dispatch within SQL retry."""
+    """Return the fence and initial projection only after commit acknowledgement."""
     parameters = {key: plan.get(key) for key in (*[name for name, _ in _ARGS], *_PUBLIC_ARGS)}
     for key in ("command", "blobs"):
         if parameters[key] is not None:
@@ -498,6 +541,8 @@ async def admit(engine: AsyncEngine, plan: dict) -> Admission:
             row.instance_id != plan["instance"] or type(row.fence) is not int or row.fence < 1
         ):
             raise NativeStateError("native admission returned a mismatched fence")
-        return Admission(row.verdict, row.instance_id, row.fence)
+        return Admission.from_row(
+            row, accepted_status={"create": "creating", "resume": "resuming", "delete": "deleting"}[plan["action"]]
+        )
 
     return await acknowledged_transaction(engine, execute)

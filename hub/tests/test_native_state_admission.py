@@ -13,9 +13,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_instances import (  # noqa: F401 - pytest discovers imported fixtures
     NATIVE_PATH,
     PROJECT,
@@ -25,9 +26,14 @@ from test_instances import (  # noqa: F401 - pytest discovers imported fixtures
     native_mutation_hub,
     native_routes,
 )
+from test_native_state_cleanup import _authorization, _claim, _held
 
+from palimpsest_hub.api import hub as hub_api
 from palimpsest_hub.api.native_instances import NativeInstanceRequest
+from palimpsest_hub.services import native_state_runtime as runtime
+from palimpsest_hub.services import published_images
 from palimpsest_hub.services.native_state_admission import admit
+from palimpsest_hub.services.native_state_cleanup import authorize_cleanup
 from palimpsest_hub.services.native_state_connection import NativeStateError, UnknownNativeCommit
 from palimpsest_hub.services.native_state_effects import ExecutorFence, transition
 from palimpsest_hub.services.native_state_evidence import ReceiptSpool, digest
@@ -371,3 +377,153 @@ async def test_delete_uses_one_linked_cleanup_grant_after_original_expires(nativ
         assert operation_grant == "cleanup-a"
         assert await conn.scalar(text("SELECT grant_id FROM palimpsest_native_instances")) == "fixture"
         assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_grant_debits")) == 1
+
+
+@pytest.fixture
+def postcommit_fault(monkeypatch):
+    listeners = []
+
+    def inject(engine, routine):
+        accept, run = getattr(runtime, routine), runtime._run
+        outages = []
+
+        def reject(*args):
+            if outages and outages[-1]:
+                raise NativeStateError("synthetic outage after admission commit")
+
+        async def lose_sql(*args, **kwargs):
+            decision = await accept(*args, **kwargs)
+            if decision.verdict == "accepted":
+                outages.append(True)
+            return decision
+
+        async def dispatch(*args):
+            assert outages[-1]
+            outages[-1] = False
+            await run(*args)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", reject)
+        listeners.append((engine.sync_engine, reject))
+        monkeypatch.setattr(runtime, routine, lose_sql)
+        monkeypatch.setattr(runtime, "_run", dispatch)
+        return outages
+
+    yield inject
+    for engine, listener in listeners:
+        event.remove(engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.parametrize("report_readable", [True, False])
+async def test_native_mutations_dispatch_during_postcommit_response_outage(
+    native_mutation_hub, postcommit_fault, monkeypatch, report_readable
+):
+    n = native_mutation_hub
+    outages = postcommit_fault(n.api, "admit")
+    client = n.h.client
+
+    created = await client.post(NATIVE_PATH, json=n.body)
+    assert created.status_code == 202, created.text
+    initial = created.json()
+    path = f"{NATIVE_PATH}/{initial['id']}"
+    assert initial["status"] == "creating"
+    assert initial["request_id"] == n.body["request_id"]
+    assert initial["allocation_deadline"] > 0
+    assert initial["server_id"] is None and initial["result"] == {}
+    assert "fixture-original-human-token" not in created.text
+    replay = await client.post(NATIVE_PATH, json=n.body)
+    assert replay.status_code == 202 and replay.json()["status"] == "retained"
+    assert replay.json()["created_at"] == initial["created_at"]
+
+    resume = {"request_id": str(uuid4())}
+    resumed = await client.post(path + "/resume", json=resume)
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["status"] == "resuming"
+    assert resumed.json()["resume_request_id"] == resume["request_id"]
+    assert resumed.json()["server_id"] == n.server
+    assert not resumed.json()["resume_eligible"]
+    replay = await client.post(path + "/resume", json=resume)
+    assert replay.status_code == 202 and replay.json()["status"] == "retained"
+
+    migration = {"report_digest": digest("pinned migration report")}
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE palimpsest_native_instances SET sql_journal_json=JSON_SET(sql_journal_json,"
+                "'$.migration_report',:migration,'$.composition_report',:composition) WHERE id=:instance"
+            ),
+            {
+                "instance": initial["id"],
+                "migration": migration["report_digest"],
+                "composition": digest("pinned composition report"),
+            },
+        )
+
+    general_factory = async_sessionmaker(n.general)
+    monkeypatch.setattr(hub_api, "get_session_factory", lambda: general_factory)
+
+    async def resolve_reports(factory, image_id, actor):
+        assert factory is general_factory
+        assert (actor["user_id"], actor["project_id"], actor["token"]) == (
+            USER,
+            PROJECT,
+            "fixture-original-human-token",
+        )
+        assert image_id == initial["image_id"] and not outages[-1]
+        if not report_readable:
+            raise HTTPException(404, "published image not found")
+        return {
+            "manifest_digest": initial["manifest_digest"],
+            "migration": migration,
+            "composition": {"report_digest": digest("replaced composition report")},
+        }
+
+    monkeypatch.setattr(published_images, "resolve_image", resolve_reports)
+    deleted = await client.delete(path)
+    assert deleted.status_code == 202 and deleted.json()["status"] == "deleting", deleted.text
+    assert deleted.json().get("migration") == (migration if report_readable else None)
+    assert "composition" not in deleted.json()
+    replay = await client.delete(path)
+    assert replay.status_code == 202 and replay.json()["status"] == "deleted"
+    assert outages == [False, False, False]
+    assert n.calls == ["create", "resume", "delete"]
+
+
+async def test_held_cleanup_dispatches_during_postcommit_response_outage(native_mariadb, postcommit_fault, monkeypatch):
+    test, resource, review = await _held(native_mariadb)
+    authorization = _authorization(test, resource, review)
+    await authorize_cleanup(test.alice, *authorization)
+    claim = _claim(test, authorization[4])
+    plan = claim | {
+        "action": "delete",
+        "journal": {},
+        "journal_digest": claim["journal_digest"].removeprefix("sha256:"),
+        "cleanup_permit": {"permit": claim["permit"], "operation": claim["old_operation"], "fence": claim["old_fence"]},
+    }
+    actor = {"project_id": claim["project"], "user_id": claim["actor"]}
+    dispatched = []
+
+    async def planned(*args):
+        return None, plan
+
+    async def prepared(*args):
+        return {}
+
+    async def run(engine, fence, prepared):
+        assert prepared["original"] == actor
+        await transition(engine, fence, "claim")
+        dispatched.append((fence.operation, fence.fence))
+
+    monkeypatch.setattr(runtime, "native_engine", lambda *args, **kwargs: test.api)
+    monkeypatch.setattr(runtime, "_plan", planned)
+    monkeypatch.setattr(runtime, "_prepare", prepared)
+    monkeypatch.setattr(runtime, "_run", run)
+    outages = postcommit_fault(test.api, "claim_cleanup")
+    background = BackgroundTasks()
+    settings = SimpleNamespace(palimpsest_hub_native_sql_enabled=True)
+
+    response = await runtime.mutate(settings, actor, "delete", background, identity=claim["instance"])
+    assert response["id"] == claim["instance"] and response["status"] == "deleting"
+    assert not response["resume_eligible"]
+    assert outages == [True] and dispatched == []
+    await background()
+    assert outages == [False] and dispatched == [(claim["operation"], claim["old_fence"] + 1)]

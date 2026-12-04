@@ -3,7 +3,7 @@
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from palimpsest_hub.services.native_state_admission import Admission
+from palimpsest_hub.services.native_state_admission import _INITIAL_PROJECTION, _PROJECTION_COLUMNS, Admission
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
     NATIVE_DATABASE,
@@ -395,7 +395,9 @@ BEGIN
         WHERE environment_id=p_environment;
     UPDATE palimpsest_native_instances SET status='deleting',error_code=NULL,
         server_id=IF(v_absent_server IS NULL,server_id,NULL),updated_at=UTC_TIMESTAMP(6) WHERE id=v_instance;
-    SELECT 'accepted' AS verdict,v_instance AS instance_id,p_fence+1 AS fence;
+    SELECT 'accepted' AS verdict,v_instance AS instance_id,p_fence+1 AS fence,{_INITIAL_PROJECTION} AS projection
+        FROM palimpsest_native_instances
+        WHERE id=v_instance AND project_id=p_project AND created_by=p_actor AND NOT historical;
 END
 """
 
@@ -440,7 +442,7 @@ async def install_cleanup_routines(ddl: AsyncConnection) -> None:
     for suffix, privilege in {
         "admission_mutex": "SELECT (name, revision), UPDATE (revision)",
         "environments": "SELECT (user_id, project_id, worker_id), UPDATE (fence)",
-        "instances": "SELECT (preparation_generation, profile_digest), UPDATE (server_id)",
+        "instances": f"SELECT (preparation_generation, profile_digest, {_PROJECTION_COLUMNS}), UPDATE (server_id)",
         "preparations": "SELECT (environment_id, generation, evidence_json)",
         "grants": "SELECT (environment_id, grant_id, digest, approval_json, cleanup_expires_us)",
         "grant_usage": "SELECT (state)",
@@ -546,6 +548,6 @@ async def claim_cleanup(
         ).one()
         if row.verdict != "accepted" or row.instance_id != instance or row.fence != old_fence + 1:
             raise NativeStateError("native cleanup returned a mismatched fence")
-        return Admission(row.verdict, row.instance_id, row.fence)
+        return Admission.from_row(row, accepted_status="deleting")
 
     return await acknowledged_transaction(engine, execute)

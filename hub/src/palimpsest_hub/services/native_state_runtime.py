@@ -56,8 +56,8 @@ from palimpsest_hub.services.native_state_connection import (
     NATIVE_SECRETS,
     NativeStateError,
     UnknownNativeCommit,
-    active_installation,
     native_engine,
+    require_sql_authority,
 )
 from palimpsest_hub.services.native_state_effects import ExecutorFence, TerminalOutcome, settle_operation, transition
 from palimpsest_hub.services.native_state_evidence import (
@@ -254,7 +254,7 @@ async def _replay(connection, actor, action, identity, request):
 
 
 async def _plan(connection, settings, actor, action, identity, request):
-    installation = await active_installation(connection)
+    installation, authority_epoch = await require_sql_authority(connection, settings, secrets_root=NATIVE_SECRETS)
     if actor["project_id"] != reads._scope(actor)["project"]:
         raise HTTPException(403, "Native lifecycle requires the original project scope")
     replay, row = await _replay(connection, actor, action, identity, request)
@@ -280,6 +280,7 @@ async def _plan(connection, settings, actor, action, identity, request):
     plan = dict(
         action=action,
         installation=installation,
+        authority_epoch=authority_epoch,
         instance=identity or str(uuid4()),
         operation=str(uuid4()),
         owner=str(uuid4()),
@@ -319,11 +320,16 @@ async def _plan(connection, settings, actor, action, identity, request):
     snapshot = (await connection.execute(_SNAPSHOT, plan)).one_or_none()
     if snapshot is None:
         raise reads._conflict()
+    if snapshot.journal_epoch != authority_epoch:
+        raise NativeStateError("native SQL authority changed during planning")
     if "cleanup_permit" in plan and snapshot.grant_digest != plan["cleanup_permit"]["grant_digest"]:
         raise reads._conflict()
     journal = {} if row is None else _json(row.sql_journal_json)
+    epoch = authority_epoch if row is None else journal["journal_epoch"]
+    if type(epoch) is not int or not 1 <= epoch <= authority_epoch:
+        raise NativeStateError("native journal epoch is outside the active SQL authority")
     plan.update(
-        epoch=snapshot.journal_epoch if row is None else journal["journal_epoch"],
+        epoch=epoch,
         grant_digest=snapshot.grant_digest,
         preparation_digest=snapshot.preparation_digest,
         preparation=_json(snapshot.evidence_json),
@@ -527,6 +533,28 @@ async def _prepare(actor, plan):
     return prepared
 
 
+async def _initial_reports(plan, actor):
+    """Resolve pinned report metadata under the original response audience before admission."""
+    source = plan if plan["action"] == "create" else plan["journal"]
+    pins = {kind: source[f"{kind}_report"] for kind in ("migration", "composition") if source.get(f"{kind}_report")}
+    if not pins:
+        return {}
+    from palimpsest_hub.api.hub import _factory_or_503
+    from palimpsest_hub.services.published_images import resolve_image
+
+    try:
+        published = await resolve_image(_factory_or_503(), plan["image"], actor)
+    except (HTTPException, SQLAlchemyError):
+        return {}
+    if published["manifest_digest"] != plan["manifest"]:
+        return {}
+    return {
+        kind: report
+        for kind, pin in pins.items()
+        if isinstance(report := published.get(kind), dict) and report.get("report_digest") == pin
+    }
+
+
 async def mutate(settings, actor, action, background, *, identity=None, request=None):
     if not settings.palimpsest_hub_native_sql_enabled:
         raise reads.unavailable()
@@ -543,6 +571,7 @@ async def mutate(settings, actor, action, background, *, identity=None, request=
             return result
         plan["engine"] = engine
         prepared = await _prepare(actor, plan)
+        reports = await _initial_reports(plan, actor)
         permit = plan.get("cleanup_permit")
         if permit is None:
             admission = await admit(engine, plan)
@@ -577,17 +606,20 @@ async def mutate(settings, actor, action, background, *, identity=None, request=
                 plan["project"],
             )
             prepared.update(plan=plan, original=original)
+            response = admission.projection
+            response.update(reports)
             if background is None:
                 await _run(engine, fence, prepared)
-        async with engine.connect() as connection:
-            await active_installation(connection)
-            row = await reads._owned(connection, actor, admission.instance_id)
-        response = await reads.project_for_actor(row, actor)
+            else:
+                background.add_task(_run_and_close, engine, fence, prepared)
+                queued = True
+        else:
+            async with engine.connect() as connection:
+                await require_sql_authority(connection, settings, secrets_root=NATIVE_SECRETS)
+                row = await reads._owned(connection, actor, admission.instance_id)
+            response = await reads.project_for_actor(row, actor)
         if action == "resume":
             response["resume_request_id"] = request["request_id"]
-        if admission.verdict == "accepted" and background is not None:
-            background.add_task(_run_and_close, engine, fence, prepared)
-            queued = True
         return response
     except (CloudEnvError, HubStoreError, NativeEvidenceError):
         raise reads._conflict() from None
@@ -1089,7 +1121,9 @@ async def _run(engine, fence, prepared):
     plan = prepared["plan"]
     try:
         async with engine.connect() as connection:
-            await active_installation(connection)
+            authority = await require_sql_authority(connection, plan["settings"], secrets_root=NATIVE_SECRETS)
+            if authority != (plan["installation"], plan["authority_epoch"]):
+                raise NativeStateError("native SQL authority changed after admission")
             row = await reads._owned(connection, prepared["original"], plan["instance"])
             plan["journal"] = _json(row.sql_journal_json)
             prepared["allocation_deadline"] = plan["journal"]["allocation_deadline"]

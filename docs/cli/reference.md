@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **212 command paths**, **640 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **214 command paths**, **654 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1457,10 +1457,10 @@ usage: palimpsest admin native inventory [-h] directory
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native schema [-h] {bootstrap} ...
+usage: palimpsest admin native schema [-h] {bootstrap,install-copy-probe,observe-copy-drain} ...
 ```
 
-Subcommands: `bootstrap`.
+Subcommands: `bootstrap`, `install-copy-probe`, `observe-copy-drain`.
 
 ### `palimpsest admin native schema bootstrap`
 
@@ -1480,6 +1480,46 @@ usage: palimpsest admin native schema bootstrap [-h] --connection-file CONNECTIO
 | `--barrier-file` | Path | required | private reviewed operator drain barrier |
 | `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
 | `--probe-file` | Path | required | private current all-controller drain receipt |
+
+### `palimpsest admin native schema install-copy-probe`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema install-copy-probe [-h] --connection-file CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --inventory-file INVENTORY_FILE --inventory-sha256 INVENTORY_SHA256
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private MariaDB DDL account settings |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--inventory-file` | Path | required | private reviewed ordinary writer inventory |
+| `--inventory-sha256` | string | required | reviewed lowercase SHA-256 of exact inventory bytes |
+
+### `palimpsest admin native schema observe-copy-drain`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema observe-copy-drain [-h] --inventory-file INVENTORY_FILE --inventory-sha256 INVENTORY_SHA256 --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--inventory-file` | Path | required | private reviewed ordinary writer inventory |
+| `--inventory-sha256` | string | required | reviewed lowercase SHA-256 of exact inventory bytes |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
 
 ### `palimpsest admin native import`
 

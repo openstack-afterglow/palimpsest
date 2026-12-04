@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -14,15 +16,22 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from palimpsest_local.cloud_env import SCHEMA, CloudEnv, CloudEnvError
+from palimpsest_local.native_material import add_parser
 from palimpsest_local.nova_native_cloud import _digest as legacy_digest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
+from palimpsest_hub import native_state_admin, ordinary_copy_drain
 from palimpsest_hub.api import native_instances as routes
 from palimpsest_hub.migrate import MigrationError, _require_no_native_state
 from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection, install_copy_probe
-from palimpsest_hub.services import native_state_effects, native_state_reads, native_state_runtime
+from palimpsest_hub.services import (
+    native_state_connection,
+    native_state_effects,
+    native_state_reads,
+    native_state_runtime,
+)
 from palimpsest_hub.services.native_state_connection import (
     NativeStateError,
     UnknownNativeCommit,
@@ -50,6 +59,7 @@ from palimpsest_hub.services.native_state_evidence import (
 from palimpsest_hub.services.native_state_grants import SQL_GRANT_SCHEMA, grant_command, install_grant_routine
 from palimpsest_hub.services.native_state_hold import OPERATOR_ROLE, install_hold_release, release_no_call_hold
 from palimpsest_hub.services.native_state_import import import_sql_history, locked_legacy, sql_history_inventory
+from palimpsest_hub.services.native_state_keys import install_key_routine
 
 
 def test_journal_envelope_binds_epoch_identity_and_typed_field():
@@ -308,6 +318,525 @@ async def _assert_effective_privileges(db, ddl_engine, api, inspector, ordinary)
 
 
 @pytest.mark.asyncio
+async def test_ordinary_copy_cli_accepts_only_exact_complete_stopped_writer_proof(
+    native_mariadb,
+    native_private_tmp_path,
+    monkeypatch,
+):
+    db = native_mariadb
+    private = native_private_tmp_path
+    parser = argparse.ArgumentParser()
+    add_parser(parser.add_subparsers(required=True))
+    now = int(time.time())
+
+    def write(name, contents):
+        path = private / name
+        path.touch(mode=0o600, exist_ok=True)
+        path.write_text(json.dumps(contents))
+        return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
+    inventory, inventory_hash = write(
+        "inventory.json",
+        {
+            "schema": "palimpsest.ordinary-copy-inventory.v1",
+            "ordinary_database": db.general,
+            "ordinary_user": "ordinary_hub",
+            "sql_endpoint": {"host": db.root.url.host, "port": db.root.url.port},
+            "controllers": {"hub-one": {"docker": ["palimpsest-api"], "systemd": ["palimpsest-worker.service"]}},
+        },
+    )
+    barrier, barrier_hash = write(
+        "barrier.json",
+        {
+            "controllers": ["hub-one"],
+            "inventory_sha256": inventory_hash,
+            "maintenance_barrier": True,
+            "legacy_writers_excluded": True,
+            "native_disabled": True,
+            "expires_at": now + 300,
+        },
+    )
+    reviewed = [
+        "--ordinary-database",
+        db.general,
+        "--ordinary-user",
+        "ordinary_hub",
+        "--inventory-file",
+        inventory,
+        "--inventory-sha256",
+        inventory_hash,
+        "--barrier-file",
+        barrier,
+        "--barrier-sha256",
+        barrier_hash,
+    ]
+    calls = []
+
+    def observe(*command):
+        calls.append(command)
+        if command[0] == "docker":
+            return objects["docker"]
+        return objects["systemd"]
+
+    opens = []
+
+    ddl_url = db.engine(db.general).url
+    selected_url = ddl_url
+
+    def choose_engine(path, *, account):
+        opens.append((path, account))
+        return create_async_engine(selected_url)
+
+    monkeypatch.setattr(native_state_connection, "native_engine", choose_engine)
+    monkeypatch.setattr(ordinary_copy_drain.socket, "gethostname", lambda: "hub-one")
+    monkeypatch.setattr(ordinary_copy_drain, "_command", observe)
+    monkeypatch.setattr(ordinary_copy_drain.time, "time", lambda: now)
+    observe_args = parser.parse_args(["native", "schema", "observe-copy-drain", *reviewed])
+    objects = {
+        "docker": '"/palimpsest-api" "running"',
+        "systemd": "\n".join(
+            (
+                "Id=palimpsest-worker.service",
+                "LoadState=loaded",
+                "ActiveState=inactive",
+                "SubState=dead",
+                "MainPID=0",
+                "ControlPID=0",
+                "Job=0",
+            )
+        ),
+    }
+    with pytest.raises(CloudEnvError):
+        await native_state_admin.run(observe_args)
+    objects["docker"] = '"/palimpsest-api" "exited"'
+    stopped_worker = objects["systemd"]
+    objects["systemd"] += "\nActiveState=active"
+    with pytest.raises(CloudEnvError):
+        await native_state_admin.run(observe_args)
+    objects["systemd"] = stopped_worker
+    observation = await native_state_admin.run(observe_args)
+    assert observation["controller"] == "hub-one" and observation["writers_stopped"] is True
+    assert {item[0] for item in calls} == {"docker", "systemctl"} and not opens
+
+    probe, _ = write("probe.json", [observation])
+    arguments = [
+        "native",
+        "schema",
+        "install-copy-probe",
+        *reviewed,
+        "--connection-file",
+        str(private / "ddl.conf"),
+        "--probe-file",
+        probe,
+    ]
+    install_args = parser.parse_args(arguments)
+    for bad in (
+        [],
+        [observation | {"controller": "unreviewed"}],
+        [observation | {"inventory_sha256": "a" * 64}],
+        [observation | {"barrier_sha256": "a" * 64}],
+        [observation | {"observed_unix": now - 301}],
+        [observation | {"writers_stopped": False}],
+    ):
+        write("probe.json", bad)
+        with pytest.raises(CloudEnvError):
+            await native_state_admin.run(install_args)
+        assert not opens
+
+    write("probe.json", [observation])
+    bad_args = parser.parse_args([*arguments, "--inventory-sha256", "a" * 64])
+    with pytest.raises(CloudEnvError):
+        await native_state_admin.run(bad_args)
+    assert not opens
+    _, mismatch_hash = write(
+        "barrier.json",
+        {
+            "controllers": ["hub-one", "hub-two"],
+            "inventory_sha256": inventory_hash,
+            "maintenance_barrier": True,
+            "legacy_writers_excluded": True,
+            "native_disabled": True,
+            "expires_at": now + 300,
+        },
+    )
+    with pytest.raises(CloudEnvError):
+        await native_state_admin.run(parser.parse_args([*arguments, "--barrier-sha256", mismatch_hash]))
+    assert not opens
+
+    write(
+        "barrier.json",
+        {
+            "controllers": ["hub-one"],
+            "inventory_sha256": inventory_hash,
+            "maintenance_barrier": True,
+            "legacy_writers_excluded": True,
+            "native_disabled": True,
+            "expires_at": now + 300,
+        },
+    )
+    # Same database and login: neither a host alias nor a different port is authorized.
+    for wrong in (ddl_url.set(host="localhost"), ddl_url.set(port=1 if ddl_url.port != 1 else 2)):
+        selected_url = wrong
+        with pytest.raises(CloudEnvError):
+            await native_state_admin.run(install_args)
+    assert len(opens) == 2
+    selected_url = ddl_url
+    check_writers = native_state_admin._check_connected_writers
+
+    with monkeypatch.context() as scoped:
+
+        async def expire(connection, username):
+            await check_writers(connection, username)
+            scoped.setattr(ordinary_copy_drain.time, "time", lambda: now + 300)
+
+        scoped.setattr(native_state_admin, "_check_connected_writers", expire)
+        with pytest.raises(CloudEnvError):
+            await native_state_admin.run(install_args)
+    async with db.root.connect() as ddl:
+        assert (
+            await ddl.scalar(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=:database "
+                    "AND ROUTINE_NAME='palimpsest_native_migration_preflight'"
+                ),
+                {"database": db.general},
+            )
+            == 0
+        )
+    writer = db.engine(db.general, "ordinary_hub")
+    async with writer.connect():
+        with pytest.raises(CloudEnvError):
+            await native_state_admin.run(install_args)
+    await writer.dispose()
+    assert len(opens) == 4
+    async with db.root.connect() as ddl:
+        await ddl.execute(text(f"DROP DATABASE `{db.native}`"))
+        try:
+            assert await native_state_admin.run(install_args) == {
+                "database": db.general,
+                "probe": "native-copy-preflight-v3",
+                "scope": "source-and-destination",
+            }
+        finally:
+            await ddl.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db.native}`"))
+
+    native_probe, _ = write(
+        "native-probe.json",
+        {
+            "schema": "palimpsest.native-drain-probe.v1",
+            "controllers": ["hub-one"],
+            "barrier_sha256": barrier_hash,
+            "observed_unix": now,
+            "api_stopped": True,
+            "native_disabled": True,
+        },
+    )
+    bootstrap = parser.parse_args(
+        [
+            "native",
+            "schema",
+            "bootstrap",
+            "--ordinary-database",
+            db.general,
+            "--ordinary-user",
+            "ordinary_hub",
+            "--barrier-file",
+            barrier,
+            "--barrier-sha256",
+            barrier_hash,
+            "--probe-file",
+            native_probe,
+            "--connection-file",
+            str(private / "ddl.conf"),
+        ]
+    )
+    with pytest.raises(CloudEnvError):
+        await native_state_admin.run(bootstrap)
+    assert len(opens) == 5
+
+
+@pytest.mark.asyncio
+async def test_copy_inspector_independent_of_native_bootstrap(native_mariadb):
+    db = native_mariadb
+    runtime = db.engine(db.general, "ordinary_hub")
+    inspector = db.engine(db.general, "palimpsest_native_inspector")
+    url = inspector.url.render_as_string(hide_password=False)
+
+    async def require_empty():
+        async with runtime.connect() as connection:
+            await _require_no_native_state(connection, url)
+
+    async with db.root.connect() as ddl:
+        await ddl.execute(text(f"DROP DATABASE `{db.native}`"))
+        try:
+            await install_copy_probe(ddl, db.general)
+            await require_empty()
+            assert (
+                await ddl.scalar(
+                    text("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=:schema"),
+                    {"schema": db.native},
+                )
+                == 0
+            )
+            await ddl.execute(text(f"CREATE DATABASE `{db.native}`"))
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+            await install_copy_probe(ddl, db.general)
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+            await ddl.execute(text(f"DROP DATABASE `{db.native}`"))
+            await install_copy_probe(ddl, db.general)
+            await require_empty()
+
+            await ddl.execute(
+                text(f"CREATE TABLE `{db.general}`.palimpsest_native_instances (id CHAR(36)) ENGINE=InnoDB")
+            )
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+            await install_copy_probe(ddl, db.general)
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+            await ddl.execute(
+                text(
+                    f"CREATE TABLE `{db.general}`.palimpsest_native_resume_requests (project_id CHAR(32)) ENGINE=InnoDB"
+                )
+            )
+            await install_copy_probe(ddl, db.general)
+            await require_empty()
+            await ddl.execute(
+                text(
+                    f"REVOKE SELECT (id) ON `{db.general}`.palimpsest_native_instances FROM 'palimpsest_native_probe_definer'@'%'"
+                )
+            )
+            with pytest.raises(MigrationError, match="visibility is unavailable"):
+                await require_empty()
+            await install_copy_probe(ddl, db.general)
+            await ddl.execute(text(f"REVOKE SHOW VIEW ON `{db.native}`.* FROM 'palimpsest_native_probe_definer'@'%'"))
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+            await install_copy_probe(ddl, db.general)
+            await ddl.execute(text(f"INSERT INTO `{db.general}`.palimpsest_native_instances VALUES (NULL)"))
+            await ddl.commit()
+            with pytest.raises(MigrationError, match="not proven empty"):
+                await require_empty()
+        finally:
+            await ddl.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db.native}`"))
+
+
+@pytest.mark.asyncio
+async def test_mariadb_copy_without_native_bootstrap_checks_destination_before_writes(
+    native_mariadb, native_private_tmp_path, monkeypatch
+):
+    from test_migrate import create_database
+
+    from palimpsest_hub import bootstrap
+    from palimpsest_hub import migrate as migration
+    from palimpsest_hub.config import DatabaseSettings
+
+    db = native_mariadb
+    destination = db.general + "_copy"
+    runtime_source, runtime_destination = (db.engine(schema, "ordinary_hub") for schema in (db.general, destination))
+    source_probe, destination_probe = (
+        db.engine(schema, "palimpsest_native_inspector") for schema in (db.general, destination)
+    )
+
+    def url(engine):
+        return engine.url.render_as_string(hide_password=False)
+
+    checked = []
+
+    async def observe_preflight(connection, inspector_url, *, destination=False):
+        checked.append(connection.engine.url.database)
+        await _require_no_native_state(connection, inspector_url, destination=destination)
+
+    monkeypatch.setattr(migration, "_require_no_native_state", observe_preflight)
+
+    async with db.root.connect() as ddl:
+        await ddl.execute(text(f"DROP DATABASE `{db.native}`"))
+        try:
+            await ddl.execute(text(f"CREATE DATABASE `{destination}`"))
+            await ddl.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON `{destination}`.* TO 'ordinary_hub'@'%'"))
+            await create_database(url(db.engine(db.general)), with_rows=True)
+            settings = DatabaseSettings(database_url=url(db.engine(destination)))
+            monkeypatch.setattr(bootstrap, "get_settings", lambda: settings)
+            await bootstrap.main()
+            await install_copy_probe(ddl, db.general)
+            await install_copy_probe(ddl, destination)
+            await ddl.execute(
+                text(
+                    f"REVOKE EXECUTE ON PROCEDURE `{destination}`.palimpsest_native_migration_preflight "
+                    "FROM 'palimpsest_native_inspector'@'%'"
+                )
+            )
+            arguments = {
+                "source_inspector_url": url(source_probe),
+                "destination_inspector_url": url(destination_probe),
+            }
+            await ddl.execute(
+                text(
+                    f"REVOKE EXECUTE ON PROCEDURE `{db.general}`.palimpsest_native_migration_preflight "
+                    "FROM 'palimpsest_native_inspector'@'%'"
+                )
+            )
+            with pytest.raises(MigrationError, match="visibility is unavailable"):
+                await migration.migrate(url(runtime_source), url(runtime_destination), **arguments)
+            assert checked == [db.general]
+            checked.clear()
+            await install_copy_probe(ddl, db.general)
+            with pytest.raises(MigrationError, match="visibility is unavailable"):
+                await migration.migrate(url(runtime_source), url(runtime_destination), **arguments)
+            assert checked == [db.general, destination]
+            async with runtime_destination.connect() as connection:
+                assert await connection.scalar(text("SELECT COUNT(*) FROM palimpsest_hub_layers")) == 0
+            await runtime_destination.dispose()  # The proof rejects even an idle ordinary writer session.
+            private = native_private_tmp_path
+
+            def write(name, content):
+                path = private / name
+                raw = json.dumps(content).encode()
+                path.touch(mode=0o600, exist_ok=True)
+                path.write_bytes(raw)
+                return str(path), hashlib.sha256(raw).hexdigest()
+
+            inventory, inventory_digest = write(
+                "isolated.json",
+                {
+                    "schema": "palimpsest.ordinary-copy-inventory.v1",
+                    "mode": "isolated-bootstrap-destination",
+                    "ordinary_database": destination,
+                    "ordinary_user": "ordinary_hub",
+                    "controllers": {},
+                    "sql_endpoint": {"host": db.root.url.host, "port": db.root.url.port},
+                },
+            )
+            barrier_document = {
+                "controllers": [],
+                "inventory_sha256": inventory_digest,
+                "maintenance_barrier": True,
+                "legacy_writers_excluded": True,
+                "native_disabled": True,
+                "expires_at": int(time.time()) + 300,
+                "isolated_destination": True,
+                "bootstrap_complete": True,
+                "no_deployed_writers": True,
+            }
+            barrier, barrier_digest = write("barrier.json", barrier_document)
+            probe, _ = write("probe.json", [])
+            parser = argparse.ArgumentParser()
+            add_parser(parser.add_subparsers(required=True))
+            cli = [
+                "native",
+                "schema",
+                "install-copy-probe",
+                "--ordinary-database",
+                destination,
+                "--ordinary-user",
+                "ordinary_hub",
+                "--inventory-file",
+                inventory,
+                "--inventory-sha256",
+                inventory_digest,
+                "--barrier-file",
+                barrier,
+                "--barrier-sha256",
+                barrier_digest,
+                "--probe-file",
+                probe,
+                "--connection-file",
+                str(private / "ddl.conf"),
+            ]
+            monkeypatch.setattr(
+                native_state_connection, "native_engine", lambda path, *, account: db.engine(destination)
+            )
+            _, bad_digest = write("barrier.json", barrier_document | {"no_deployed_writers": False})
+            with pytest.raises(CloudEnvError):
+                await native_state_admin.run(parser.parse_args([*cli, "--barrier-sha256", bad_digest]))
+            write("barrier.json", barrier_document)
+            assert (await native_state_admin.run(parser.parse_args(cli)))["scope"] == "destination-only"
+            checked.clear()
+            with pytest.raises(MigrationError, match="copy direction"):
+                await migration.migrate(
+                    url(runtime_destination),
+                    url(runtime_source),
+                    source_inspector_url=url(destination_probe),
+                    destination_inspector_url=url(source_probe),
+                )
+            assert checked == [destination]
+            unavailable = runtime_source.url.set(port=1).render_as_string(hide_password=False)
+            real_engine = migration.create_async_engine
+
+            def reject_destination(target, **options):
+                assert target != unavailable, "destination engine created before source probe succeeded"
+                return real_engine(target, **options)
+
+            checked.clear()
+            with monkeypatch.context() as override:
+                override.setattr(migration, "create_async_engine", reject_destination)
+                with pytest.raises(MigrationError, match="copy direction"):
+                    await migration.migrate(
+                        url(runtime_destination), unavailable, source_inspector_url=url(destination_probe)
+                    )
+            assert checked == [destination]
+            alias = "localhost" if runtime_destination.url.host != "localhost" else "127.0.0.1"
+            aliased_destination = runtime_destination.url.set(host=alias).render_as_string(hide_password=False)
+            aliased_inspector = destination_probe.url.set(host=alias).render_as_string(hide_password=False)
+            with pytest.raises(MigrationError, match="reviewed SQL writer endpoint"):
+                await migration.migrate(
+                    url(runtime_source),
+                    aliased_destination,
+                    **(arguments | {"destination_inspector_url": aliased_inspector}),
+                )
+            with pytest.raises(MigrationError, match="reviewed SQL writer endpoint"):
+                await migration.migrate(url(runtime_source), url(db.engine(destination)), **arguments)
+
+            endpoints = (runtime_source.url, runtime_destination.url, source_probe.url, destination_probe.url)
+            for option in ("init_command", "host", "read_default_file"):
+                for position in range(len(endpoints)):
+                    input_urls = [
+                        (value.update_query_dict({option: "dummy"}) if index == position else value).render_as_string(
+                            hide_password=False
+                        )
+                        for index, value in enumerate(endpoints)
+                    ]
+                    opened = []
+
+                    def reject_unsafe_engine(target, *, denied_option=option, engines=opened, **options):
+                        assert denied_option not in migration.make_url(target).query, (
+                            "unsafe URL reached engine construction"
+                        )
+                        engines.append(target)
+                        return real_engine(target, **options)
+
+                    with monkeypatch.context() as override:
+                        override.setattr(migration, "create_async_engine", reject_unsafe_engine)
+                        with pytest.raises(MigrationError, match="unsupported MariaDB copy URL options"):
+                            await migration.migrate(
+                                *input_urls[:2],
+                                source_inspector_url=input_urls[2],
+                                destination_inspector_url=input_urls[3],
+                                dry_run=True,
+                            )
+                    assert len(opened) == (2 if position in (1, 3) else 0)
+
+            # Positive coverage for the URL guard only; the loopback fixture is not a TLS server.
+            migration._validate_copy_urls(
+                runtime_destination.url.update_query_dict({"ssl_ca": "/fixture/ca.pem", "ssl_check_hostname": "true"})
+            )
+            dry_run = await migration.migrate(url(runtime_source), url(runtime_destination), dry_run=True, **arguments)
+            assert dry_run["palimpsest_hub_layers"] == 1
+            async with runtime_destination.connect() as connection:
+                assert await connection.scalar(text("SELECT COUNT(*) FROM palimpsest_hub_layers")) == 0
+            result = await migration.migrate(url(runtime_source), url(runtime_destination), **arguments)
+            assert result["palimpsest_hub_layers"] == 1
+            async with runtime_destination.connect() as connection:
+                assert await connection.scalar(text("SELECT COUNT(*) FROM palimpsest_hub_layers")) == 1
+        finally:
+            await runtime_destination.dispose()
+            await ddl.execute(text(f"DROP DATABASE IF EXISTS `{destination}`"))
+            await ddl.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db.native}`"))
+
+
+@pytest.mark.asyncio
 async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native_private_tmp_path, native_mariadb):
     root, general, native, engine = (
         native_mariadb.root,
@@ -357,9 +886,13 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native
         await _assert_effective_privileges(native_mariadb, ddl_engine, api, inspector, ordinary)
         async with inspector.connect() as conn:
             assert tuple((await conn.execute(text("CALL palimpsest_native_migration_preflight()"))).one()) == (
-                "native-copy-preflight-v1",
+                "native-copy-preflight-v3",
                 general,
                 "empty",
+                "source-and-destination",
+                None,
+                None,
+                None,
             )
             with pytest.raises(DBAPIError):
                 await conn.execute(text("SELECT journal_json FROM palimpsest_native_instances"))
@@ -554,6 +1087,8 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native
             "image": str(uuid4()),
             "digest": act_digest,
         }
+        async with ddl_engine.connect() as ddl:
+            await install_key_routine(ddl)
         async with ddl_engine.begin() as ddl:
             await ddl.execute(
                 text(f"INSERT INTO {general}.palimpsest_hub_published_images (id) VALUES (:id)"),
@@ -596,6 +1131,13 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native
                 {"id": str(uuid4()), "installation": identity, "digest": act_digest},
             )
             await ddl.execute(
+                text(
+                    "INSERT INTO palimpsest_native_journal_keys (epoch,key_id,activated_receipt_id) "
+                    "SELECT 1,'fixture-key',receipt_id FROM palimpsest_native_admin_receipts WHERE receipt_digest=:digest"
+                ),
+                {"digest": act_digest},
+            )
+            await ddl.execute(
                 text("UPDATE palimpsest_native_state_schema SET custody_mode='sql_active', activation_receipt=:digest"),
                 {"digest": act_digest},
             )
@@ -610,7 +1152,16 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native
 
         scoped.setattr(native_state_reads, "connection_scope", api_connection)
         scoped.setattr(native_state_runtime, "native_engine", lambda _path, *, account: api)
-        settings = SimpleNamespace(palimpsest_hub_native_sql_enabled=True)
+        keys = native_private_tmp_path / "journal"
+        keys.mkdir(mode=0o700)
+        key = keys / "fixture-key.key"
+        key.touch(mode=0o600)
+        key.write_bytes(b"ab" * 32)
+        scoped.setattr(native_state_reads, "NATIVE_SECRETS", native_private_tmp_path)
+        scoped.setattr(native_state_runtime, "NATIVE_SECRETS", native_private_tmp_path)
+        settings = SimpleNamespace(
+            palimpsest_hub_native_sql_enabled=True, palimpsest_hub_native_journal_active_key_id="fixture-key"
+        )
         actor = {"project_id": "a" * 32, "user_id": "b" * 32}
         assert (await native_state_reads.get(settings, actor, historical))["status"] == "deleted"
         for request_id in (old_create, old_resume):

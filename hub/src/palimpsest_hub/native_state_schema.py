@@ -13,6 +13,7 @@ from palimpsest_hub.services.native_state_connection import (
     NATIVE_DATABASE,
     NATIVE_INSPECTOR,
     NATIVE_PROBE,
+    NATIVE_PROBE_PROTOCOL,
     NATIVE_SCHEMA_VERSION,
     NativeStateError,
     require_mariadb,
@@ -152,48 +153,101 @@ _PRESENCE_KEYS = {
 }
 
 
-async def install_copy_probe(connection: AsyncConnection, general_database: str) -> None:
-    """Grant inspection of presence predicates, never native payloads."""
+async def install_copy_probe(
+    connection: AsyncConnection,
+    general_database: str,
+    *,
+    destination_only: bool = False,
+    reviewed_writer: tuple[str, int, str] | None = None,
+) -> None:
+    """Install a presence-only probe without creating native state or legacy tables."""
     await require_mariadb(connection)
     if not _DB_NAME.fullmatch(general_database) or general_database == NATIVE_DATABASE:
         raise NativeStateError("native copy probe needs the exact ordinary Hub database")
+    if destination_only and reviewed_writer is None:
+        raise NativeStateError("destination-only copy probe requires a reviewed SQL writer endpoint")
     general = f"`{general_database}`"
     native = f"`{NATIVE_DATABASE}`"
     probe_user = f"'{_PROBE_DEFINER}'@'%'"
     inspector_user = f"'{NATIVE_INSPECTOR}'@'%'"
     qualify = f"{general}.{NATIVE_PROBE}"
-    # Probe definer is locked/no-login. It sees known identity columns and table
-    # metadata; only the fixed presence verdict is visible to the inspector.
-    await connection.execute(text(f"GRANT SHOW VIEW ON {native}.* TO {probe_user}"))
-    await connection.execute(text(f"GRANT SHOW VIEW ON {general}.* TO {probe_user}"))
-    conditions = []
-    for schema, table, column in (
-        (general, _PREFIX + "instances", "id"),
-        (general, _PREFIX + "resume_requests", "project_id"),
-        *((native, _PREFIX + name, column) for name, column in _PRESENCE_KEYS.items()),
+    legacy_keys = {_PREFIX + "instances": "id", _PREFIX + "resume_requests": "project_id"}
+    native_keys = {_PREFIX + name: column for name, column in _PRESENCE_KEYS.items()}
+    marker = _PREFIX + "state_schema"
+    native_tables = {_PREFIX + name for name in _TABLES}
+    # The locked definer can discover every object in these two schemas, even
+    # when neither native state nor legacy tables have ever been installed.
+    for schema in (general, native):
+        await connection.execute(text(f"GRANT SHOW VIEW ON {schema}.* TO {probe_user}"))
+    metadata = text(
+        "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=:schema"
+    )
+    conditions = [
+        "(SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES "
+        f"WHERE GRANTEE=CONCAT(QUOTE('{_PROBE_DEFINER}'),'@',QUOTE('%')) AND PRIVILEGE_TYPE='SHOW VIEW' "
+        f"AND BINARY TABLE_SCHEMA IN ('{general_database}','{NATIVE_DATABASE}'))<>2"
+    ]
+    for name, schema, expected, catalog_filter in (
+        (general_database, general, set(legacy_keys), f"AND LEFT(TABLE_NAME,{len(_PREFIX)})='{_PREFIX}'"),
+        (NATIVE_DATABASE, native, native_tables, ""),
     ):
-        await connection.execute(text(f"GRANT SELECT (`{column}`) ON {schema}.{table} TO {probe_user}"))
-        conditions.append(f"EXISTS (SELECT 1 FROM {schema}.{table} WHERE `{column}` IS NOT NULL LIMIT 1)")
-    marker = f"{native}.{_PREFIX}state_schema"
-    marker_columns = "singleton, schema_version, writer_protocol, custody_mode, activation_receipt"
-    await connection.execute(text(f"GRANT SELECT ({marker_columns}) ON {marker} TO {probe_user}"))
-    conditions.append(
-        f"NOT EXISTS (SELECT 1 FROM {marker} WHERE singleton = 1 AND schema_version = {NATIVE_SCHEMA_VERSION} "
-        f"AND writer_protocol = {NATIVE_SCHEMA_VERSION} AND custody_mode = 'offline' AND activation_receipt IS NULL)"
-    )
-    expected_tables = ", ".join(f"'{_PREFIX}{table}'" for table in _TABLES)
-    conditions.append(
-        f"(SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{NATIVE_DATABASE}' "
-        f"AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME IN ({expected_tables})) <> {len(_TABLES)}"
-    )
-    conditions.append(
-        f"EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{NATIVE_DATABASE}' "
-        f"AND (TABLE_TYPE <> 'BASE TABLE' OR TABLE_NAME NOT IN ({expected_tables})))"
-    )
+        observed = {
+            row.TABLE_NAME: (row.TABLE_TYPE, row.ENGINE)
+            for row in await connection.execute(metadata, {"schema": name})
+            if schema == native or row.TABLE_NAME.startswith(_PREFIX)
+        }
+        catalog = f"FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA='{name}' {catalog_filter}"
+        exists = await connection.scalar(
+            text("SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME=:schema)"),
+            {"schema": name},
+        )
+        if not observed and (schema == general or not exists):
+            conditions.append(f"EXISTS (SELECT 1 {catalog})")
+            if schema == native:
+                # An explicitly created but uninitialized native schema is not
+                # evidence that an offline bootstrap or restore finished.
+                conditions.append(
+                    f"EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME='{name}')"
+                )
+            continue
+        if observed.keys() != expected or any(
+            kind != "BASE TABLE" or engine != "InnoDB" for kind, engine in observed.values()
+        ):
+            conditions.append("TRUE")
+            continue
+        names = ", ".join(f"'{table}'" for table in sorted(expected))
+        conditions.extend(
+            (
+                f"(SELECT COUNT(*) {catalog})<>{len(expected)}",
+                f"EXISTS (SELECT 1 {catalog} AND (BINARY TABLE_NAME NOT IN ({names}) "
+                "OR TABLE_TYPE<>'BASE TABLE' OR NOT (ENGINE <=> 'InnoDB')))",
+            )
+        )
+        for table, column in (legacy_keys if schema == general else native_keys).items():
+            await connection.execute(text(f"GRANT SELECT (`{column}`) ON {schema}.{table} TO {probe_user}"))
+            conditions.append(f"EXISTS (SELECT `{column}` FROM {schema}.{table} LIMIT 1)")
+        if schema == native:
+            marker_columns = "singleton, schema_version, writer_protocol, custody_mode, activation_receipt"
+            await connection.execute(text(f"GRANT SELECT ({marker_columns}) ON {schema}.{marker} TO {probe_user}"))
+            conditions.extend(
+                (
+                    f"(SELECT COUNT(singleton) FROM {schema}.{marker})<>1",
+                    f"NOT EXISTS (SELECT singleton FROM {schema}.{marker} WHERE singleton=1 "
+                    f"AND schema_version={NATIVE_SCHEMA_VERSION} AND writer_protocol={NATIVE_SCHEMA_VERSION} "
+                    "AND custody_mode='offline' AND activation_receipt IS NULL)",
+                )
+            )
+    scope = "destination-only" if destination_only else "source-and-destination"
+    binding = "NULL, NULL, NULL"
+    if reviewed_writer is not None:
+        host, port, login = reviewed_writer
+        # Hex literals embed reviewed text without relying on server SQL escaping modes.
+        binding = f"CONVERT(0x{host.encode().hex()} USING utf8mb4), {int(port)}, CONVERT(0x{login.encode().hex()} USING utf8mb4)"
     await connection.execute(
         text(
-            f"CREATE DEFINER={probe_user} PROCEDURE {qualify}() SQL SECURITY DEFINER READS SQL DATA "
-            f"SELECT 'native-copy-preflight-v1', '{general_database}', IF({' OR '.join(conditions)}, 'blocked', 'empty')"
+            f"CREATE OR REPLACE DEFINER={probe_user} PROCEDURE {qualify}() SQL SECURITY DEFINER READS SQL DATA "
+            f"SELECT '{NATIVE_PROBE_PROTOCOL}', '{general_database}', IF({' OR '.join(conditions)}, 'blocked', 'empty'), "
+            f"'{scope}', {binding}"
         )
     )
     await connection.execute(text(f"GRANT EXECUTE ON PROCEDURE {qualify} TO {inspector_user}"))

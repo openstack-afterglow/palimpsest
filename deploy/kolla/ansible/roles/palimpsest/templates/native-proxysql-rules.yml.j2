@@ -1,7 +1,29 @@
-mysql_query_rules:{{ ' []' if not palimpsest_database_shard.rules else '' }}
-{% for route in palimpsest_database_shard.rules %}
+{% set operator_only = native_proxy_operator_only | default(false) | bool %}
+{% if operator_only %}
+{% set routes = (palimpsest_native_db_operator_users | sort(attribute='user')) if palimpsest_native_db_proxy_users_enabled | bool else [] %}
+{% else %}
+{% set routes = [] %}
+{% if palimpsest_native_db_proxy_users_enabled | bool %}
+{% for account in palimpsest_native_db_proxy_users %}
+{% set _ = routes.append({'user': account.user, 'shard_id': palimpsest_database_shard_id}) %}
+{% endfor %}
+{% endif %}
+{% for route in palimpsest_database_shard.rules | default([]) %}
+{% if route.user is defined and route.user not in palimpsest_database_proxy_reserved_users and not (route.user is match('^palimpsest_native_op_')) %}
+{% set _ = routes.append(route) %}
+{% elif route.user is undefined and route.schema is defined and route.schema not in [palimpsest_database_name, palimpsest_native_db_name] %}
+{% set _ = routes.append(route) %}
+{% endif %}
+{% endfor %}
+{% endif %}
+mysql_query_rules:{{ ' []' if not routes else '' }}
+{% for route in routes %}
+{% if route.user is defined %}
   - username: {{ route.user | to_json }}
-    destination_hostgroup: {{ route.shard_id | int * 10 }}
+{% else %}
+  - schemaname: {{ route.schema | to_json }}
+{% endif %}
+    destination_hostgroup: {{ (palimpsest_database_shard_id if operator_only else route.shard_id) | int * 10 }}
     apply: 1
     active: 1
 {% endfor %}

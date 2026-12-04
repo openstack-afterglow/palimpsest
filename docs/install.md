@@ -779,17 +779,33 @@ See [qualification boundaries](testing.md#published-031-verification).
    capture SQL and CAS from the same no-writers interval. Keep backup/restore
    evidence and verify an isolated restore before production cutover. Do not
    delete volumes, retained jobs, unknown guest state or Keystone Trusts.
-3. Use the reviewed release API image's `palimpsest-hub-bootstrap` to create missing
-   tables. It is additive `create_all`, not an ALTER migration. For a separate
-   database, bootstrap an empty destination, run
-   `palimpsest-hub-migrate-data --source-url "$SOURCE_DATABASE_URL" \
+3. For an ordinary database copy, prepare an empty destination with the
+   reviewed release's ordinary `palimpsest-hub-bootstrap`. Keep the writer
+   barrier closed on **both** endpoints. If either uses MariaDB, install the
+   [independent native-copy probe](testing.md#ordinary-mariadb-copy-preflight)
+   on the corresponding ordinary database using
+   `palimpsest admin native schema install-copy-probe`. Provision the locked
+   probe definer and separate migration-inspector login first. Use a private
+   ordinary-database DDL connection with `PROCESS` visibility, routine/grant
+   authority, and current barrier and drain proof. Full native SQL bootstrap
+   is **not** required; the probe can prove that native state is absent.
+   Reinstall older inspector procedures using the current v3 installer. For a
+   new isolated destination that has only run the one-shot bootstrap and has
+   no deployed writers, use the reviewed destination-only evidence described
+   in the linked runbook. It cannot authorize a copy source.
+   Before any MariaDB dry-run, supply both
+   `PALIMPSEST_SOURCE_NATIVE_INSPECTOR_URL` and
+   `PALIMPSEST_DESTINATION_NATIVE_INSPECTOR_URL` privately in the operator
+   environment for a MariaDB-to-MariaDB copy. Each inspector must address its
+   matching copy endpoint and ordinary database. For a mixed-backend copy,
+   supply the inspector for the MariaDB endpoint only.
+   Run `palimpsest-hub-migrate-data --source-url "$SOURCE_DATABASE_URL" \
    --destination-url "$DESTINATION_DATABASE_URL" --dry-run`, then the same
-   command without `--dry-run`, with credentials supplied privately and output
-   restricted. Migration rejects a nonempty destination and incomplete native
-   package schema; it copies all package tables, exports/delegations, builds,
-   layers/grants/uploads, skipping optional legacy tables only when absent.
-   Review private URI handling because this legacy CLI accepts URLs on argv;
-   do not put a real password in shell history or diagnostic logs.
+   command without `--dry-run` only after reviewing the verdict. The copy
+   rejects a nonempty destination, any native data, and unreadable or partial
+   native layouts before writes. Do not create placeholders or drop state to
+   pass. The two ordinary copy URLs are command-line arguments; keep credentials
+   out of shell history and diagnostic logs.
 4. API and export worker must use the same SQL and exact absolute store path
    with a coherent filesystem/locking view. Default Docker named volumes are
    host-local: multi-host API/export placements do **not** become shared CAS
@@ -2110,13 +2126,38 @@ legacy container that still carries enabled native settings.
   for the verified CA bundle already present inside Kolla toolbox.
   `palimpsest_native_db_proxy_users_enabled` maps `palimpsest_native_api`,
   `palimpsest_native_admin` and `palimpsest_native_inspector` separately to
-  the same TLS Galera writer hostgroup; none may share passwords. The
-  stock ProxySQL lifecycle loads those files in a separately approved step.
+  the same TLS Galera writer hostgroup; none may share passwords.
+  A legacy `palimpsest_database_shard` mapping is additive: reserved usernames
+  use the role's canonical credentials and writer mapping, not override rows.
+  Set `palimpsest_database_shard_id` explicitly if the target Hub shard is not
+  the stock Kolla default. Named operators are rendered only from the verified
+  named roster, never from that legacy mapping.
+  The stock ProxySQL lifecycle loads those files in a separately approved step.
   Verify runtime TLS, writer-only routing and loaded privileges, not just
   rendered YAML. The locked outer, inner and probe definers have no frontend
   mapping. Install tables, exact routine/table grants, import and activation
   separately through native admin tools with private connection files.
   Never grant the general runtime login a native role or a DDL privilege.
+- For HOLD release, reconciliation, held-cleanup authorization and journal-key
+  rotation, use one accountable `palimpsest_native_op_<name>` login per operator.
+  After native schema bootstrap creates `palimpsest_native_operator`, provision
+  each login as a TLS-required MariaDB account at host `%`, grant **only**
+  `palimpsest_native_operator` without admin option, and set it as the default
+  role (`SET DEFAULT ROLE palimpsest_native_operator FOR 'palimpsest_native_op_<name>'@'%'`).
+  Do not grant direct table or routine access or additional roles to the login.
+  Add the matching `{user, password}` entries to
+  `palimpsest_native_db_operator_users` in protected `passwords.yml`, with a
+  unique password per identity. Keep the roster empty until native schema
+  bootstrap completes. Rerun `native_offline` under the maintenance barrier.
+  Before rendering routes, it requires each login's exact grant and default
+  role, and the role's three grants (`reconcile_hold`, `authorize_cleanup`,
+  `rotate_journal_key`) with no inherited role or grant option. All frontends
+  must match the approved controller's roster and shard. Normal load-balancer
+  actions verify the dedicated operator route files without changing them;
+  add, remove or rotate operators only through the offline action.
+  Apply via the stock ProxySQL lifecycle before using the private
+  operator connection file. Never connect directly to a Galera node as a
+  workaround or give operator credentials to a Hub container.
 - `native_drain_probe` rechecks stopped controllers and emits short-lived
   `palimpsest.native-drain-probe.v1` proof to `palimpsest_native_drain_probe_path`
   on the first `palimpsest` inventory host. Set that path in its own root-owned

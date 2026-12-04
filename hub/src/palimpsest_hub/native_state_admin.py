@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_projection, install_copy_probe
+from palimpsest_hub.ordinary_copy_drain import observe_copy_drain, require_copy_drain
 from palimpsest_hub.services.native_state_activation import activate_enrollment
 from palimpsest_hub.services.native_state_admission import install_admission_routines
 from palimpsest_hub.services.native_state_cleanup import authorize_cleanup, install_cleanup_routines
@@ -21,6 +22,7 @@ from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
     NATIVE_API,
     NATIVE_DATABASE,
+    NATIVE_PROBE_PROTOCOL,
     NativeStateError,
     connection_scope,
     native_engine,
@@ -133,9 +135,29 @@ async def run(args) -> dict:
             with locked_legacy(args.directory) as snapshot:
                 return snapshot.inventory()
         if args.native_admin_operation == "schema":
-            _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
-            async with connection_scope(args.connection_file, account=None) as ddl:
+            if args.native_schema_operation == "observe-copy-drain":
+                return observe_copy_drain(args)
+            copy_probe = args.native_schema_operation == "install-copy-probe"
+            if copy_probe:
+                endpoint, isolated, expires = require_copy_drain(args)
+            else:
+                _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+            options = {"expected_endpoint": endpoint} if copy_probe else {}
+            async with connection_scope(args.connection_file, account=None, **options) as ddl:
                 await _check_connected_writers(ddl, args.ordinary_user)
+                if copy_probe:
+                    if await ddl.scalar(text("SELECT DATABASE()")) != args.ordinary_database:
+                        raise NativeStateError("ordinary copy probe requires a DDL connection to the reviewed database")
+                    if time.time() >= expires:
+                        raise NativeStateError("ordinary copy drain proof expired during SQL preflight")
+                    await install_copy_probe(
+                        ddl,
+                        args.ordinary_database,
+                        destination_only=isolated,
+                        reviewed_writer=(*endpoint, args.ordinary_user),
+                    )
+                    scope = "destination-only" if isolated else "source-and-destination"
+                    return {"database": args.ordinary_database, "probe": NATIVE_PROBE_PROTOCOL, "scope": scope}
                 identity = await bootstrap_schema(ddl, general_database=args.ordinary_database)
                 await grant_schema_projection(ddl)
                 await install_copy_probe(ddl, args.ordinary_database)

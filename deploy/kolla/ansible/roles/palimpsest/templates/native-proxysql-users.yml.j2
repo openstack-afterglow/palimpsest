@@ -1,11 +1,20 @@
-mysql_users:
-{% for account in palimpsest_database_shard.users %}
+{% set operator_only = native_proxy_operator_only | default(false) | bool %}
+{% if operator_only %}
+{% set accounts = (palimpsest_native_db_operator_users | sort(attribute='user')) if palimpsest_native_db_proxy_users_enabled | bool else [] %}
+{% else %}
+{% set accounts = palimpsest_database_proxy_builtin_users + (palimpsest_database_shard.users | default([])
+   | rejectattr('user', 'in', palimpsest_database_proxy_reserved_users)
+   | rejectattr('user', 'match', '^palimpsest_native_op_') | list) %}
+{% endif %}
+mysql_users:{{ ' []' if not accounts else '' }}
+{% for account in accounts %}
+{% set native_service = not operator_only and palimpsest_native_db_proxy_users_enabled | bool and account.user in (palimpsest_native_db_proxy_users | map(attribute='user') | list) %}
   - username: {{ account.user | to_json }}
     password: {{ account.password | to_json }}
-    default_hostgroup: {{ account.shard_id | int * 10 }}
+    default_hostgroup: {{ (palimpsest_database_shard_id if operator_only or native_service else account.shard_id) | int * 10 }}
     transaction_persistent: 1
     active: 1
-{% if account.user in [palimpsest_native_db_api_user, palimpsest_native_db_admin_user, palimpsest_native_db_inspector_user] %}
+{% if operator_only or native_service %}
     use_ssl: 1
 {% endif %}
 {% endfor %}

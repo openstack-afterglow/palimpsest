@@ -19,6 +19,107 @@ existing `Pure contracts (Python 3.12)` check requires this job to succeed. The
 regular Hub test run does not require MariaDB. This lane does not qualify Kolla,
 Galera or ProxySQL failover, KVM, or live provider execution.
 
+### Ordinary MariaDB copy preflight
+
+Drain both ordinary Hub endpoints; hold the maintenance barrier through the
+copy, including provider/native and publication writers. Use the offline DDL
+identity to install the probe separately on each ordinary database. Provision
+the locked `palimpsest_native_probe_definer` and a separate
+`palimpsest_native_inspector` login first. The DDL identity needs `PROCESS`
+visibility to check for live writers and authority to create/replace the
+fixed definer procedure and install its scoped grants. Point its private
+connection file at the ordinary database, not `palimpsest_native`.
+
+Create a private, reviewed inventory from the deployment's complete writer
+inventory, with schema `palimpsest.ordinary-copy-inventory.v1`, the exact
+`ordinary_database` and `ordinary_user`, nonsecret `sql_endpoint` containing
+the `host` and explicit integer `port` from the DDL connection file, and a
+`controllers` object keyed by the hostnames returned by the controllers
+themselves. Each entry names exact
+`systemd` service IDs and `docker` container names in sorted unique arrays.
+Include every ordinary API and worker, not just the API. A genuinely
+single-controller deployment has one inventory entry; do not omit
+controllers or unmanaged writers to satisfy the check. The maintenance
+barrier records the reviewed `inventory_sha256`, the sorted `controllers`
+list, `expires_at` in Unix seconds, and true `maintenance_barrier`,
+`legacy_writers_excluded`, and `native_disabled` assertions.
+
+After stopping writers and preventing restarts, have the operator run
+`observe-copy-drain` on **each** listed controller and save its JSON result:
+
+```sh
+umask 077
+palimpsest admin native schema observe-copy-drain \
+  --ordinary-database "$ORDINARY_DATABASE" --ordinary-user "$ORDINARY_USER" \
+  --inventory-file "$INVENTORY_FILE" --inventory-sha256 "$INVENTORY_SHA256" \
+  --barrier-file "$BARRIER_FILE" --barrier-sha256 "$BARRIER_SHA256" \
+  > "$LOCAL_OBSERVATION_FILE"
+```
+
+The command reads the local systemd manager or Docker Unix socket and refuses
+missing or non-stopped writers. Collect those exact JSON observations into a
+private array (for one controller, `jq -s . "$LOCAL_OBSERVATION_FILE" >
+"$DRAIN_PROBE_FILE"`); do not synthesize stopped flags. Keep the inventory,
+barrier, and probe files owner-only mode 0600 under private directories.
+Install within five minutes of the oldest observation and before the barrier
+expires. This is operator-supplied maintenance evidence, not cryptographic
+remote attestation or a writer fence. Keep the barrier in force through the
+copy. The installer also checks for live ordinary and native SQL sessions.
+Native bootstrap, import, and activation keep their separate three-controller
+requirements. A different port, DNS alias, or proxy name needs separate
+review and observations; hostname case and IP text are normalized without
+DNS resolution. Prefer the exact MariaDB writer endpoint. A ProxySQL endpoint
+is not interchangeable with the backend: use it only if the reviewed routing
+and maintenance barrier guarantee writer affinity and the DDL login can
+inspect the relevant server's writer sessions. The probe does not qualify
+proxy topology or fence writers.
+
+**New bootstrap-only destination:** If no API or worker resources have ever
+been deployed at the isolated destination and only the ordinary one-shot
+bootstrap has run, an operator may instead review an inventory with
+`mode: "isolated-bootstrap-destination"` and `controllers: {}`. Bind it to
+that destination's exact SQL endpoint, schema, and ordinary login. Use the
+same barrier fields with `controllers: []` and additionally set
+`isolated_destination`, `bootstrap_complete`, and `no_deployed_writers` to
+true. Use a private file containing the empty JSON array `[]` for
+`--probe-file`. Those facts are operator assertions, not observed provider
+isolation. Keep ingress closed and never deploy or start writers through
+the copy. Do not use this mode for an existing deployment or as source
+evidence. SQL writer visibility and positive native emptiness are still
+required. The resulting probe has `destination-only` scope; the migration
+tool rejects it at source preflight. The ordinary installer embeds the
+reviewed SQL endpoint and login in the probe; copy preflight also checks
+these against the copy URL, including when two aliases reach the same
+server. Reinstall older inspectors with the current v3 procedure before
+using this copy tool.
+
+For MariaDB copy and inspector URLs, put the host, port, database, and login
+in the URL itself. Only TLS, charset, and timeout query options are allowed;
+connection initialization commands, option files, and routing overrides
+are refused before the connection opens.
+
+```sh
+palimpsest admin native schema install-copy-probe \
+  --connection-file "$DDL_CONNECTION_FILE" \
+  --ordinary-database "$ORDINARY_DATABASE" --ordinary-user "$ORDINARY_USER" \
+  --inventory-file "$INVENTORY_FILE" --inventory-sha256 "$INVENTORY_SHA256" \
+  --barrier-file "$BARRIER_FILE" --barrier-sha256 "$BARRIER_SHA256" \
+  --probe-file "$DRAIN_PROBE_FILE"
+```
+
+Set `PALIMPSEST_SOURCE_NATIVE_INSPECTOR_URL` and
+`PALIMPSEST_DESTINATION_NATIVE_INSPECTOR_URL` in the private operator
+environment before invoking `palimpsest-hub-migrate-data`. Each inspector
+must address the same endpoint and ordinary database as its copy connection.
+An absent dedicated schema and absent legacy table pair can be proven empty;
+no native bootstrap is needed. If present, the dedicated schema must have
+the complete empty offline layout, and both legacy tables must be empty.
+The probe checks current metadata and row presence, not a cached verdict.
+Partial layouts, lost visibility, rows, or offline setup interrupted after
+creating the native database block the copy before writes. A change from an
+absent layout to a present layout requires a fresh offline probe install.
+Do not create placeholder tables or drop native state to make the probe pass.
+
 ## Native Kolla custody contracts (NI-01)
 
 The existing Kolla role test file exercises synthetic Ansible rendering,

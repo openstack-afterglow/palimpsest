@@ -1,0 +1,32 @@
+---
+- name: Native DB | Validate named operator entries before rendering or introspection
+  ansible.builtin.assert:
+    that:
+      - operator is mapping
+      - operator.keys() | sort == ['password', 'user']
+      - operator.user is string and operator.user is match('^palimpsest_native_op_[a-z0-9][a-z0-9_-]{0,40}\Z')
+      - operator.password is string and operator.password | length > 0
+    fail_msg: "Named native operators require an accountable username and a private password; the Hub shard is fixed"
+  loop: '{{ palimpsest_native_db_operator_users }}'
+  loop_control:
+    loop_var: operator
+  no_log: true
+
+- name: Native DB | Refuse duplicate operators and shared credentials
+  ansible.builtin.assert:
+    that:
+      - operator_names | intersect(service_users) | length == 0
+      - operator_names | unique | length == operator_names | length
+      - operator_passwords | unique(case_sensitive=true) | length == operator_passwords | length
+      - operator_passwords | intersect(service_passwords) | length == 0
+  vars:
+    service_users: >-
+      {{ [palimpsest_database_user, palimpsest_database_bootstrap_user, palimpsest_database_admin_user]
+         + palimpsest_native_db_definer_names + (palimpsest_native_db_proxy_users | map(attribute='user') | list) }}
+    operator_names: '{{ palimpsest_native_db_operator_users | map(attribute="user") | list }}'
+    operator_passwords: '{{ palimpsest_native_db_operator_users | map(attribute="password") | list }}'
+    service_passwords: >-
+      {{ [palimpsest_database_password, palimpsest_database_bootstrap_password, palimpsest_database_admin_password]
+         + (palimpsest_native_db_proxy_users | map(attribute='password') | list) }}
+  when: palimpsest_native_db_operator_users | length > 0
+  no_log: true

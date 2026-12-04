@@ -1,4 +1,15 @@
 ---
+- name: Palimpsest ProxySQL | Validate the private named operator roster
+  ansible.builtin.import_tasks: native_operator_users.yml
+  when: palimpsest_native_db_proxy_users_enabled | bool
+
+- name: Palimpsest ProxySQL | Guard named operator publication before rendering
+  ansible.builtin.include_tasks: native_proxy_operator_files.yml
+  vars:
+    native_proxy_files:
+      - {src: native-proxysql-users.yml.j2, dest: users}
+      - {src: native-proxysql-rules.yml.j2, dest: rules}
+
 - name: Palimpsest ProxySQL | Render independent logins and pin native traffic to the Galera writer
   become: true
   ansible.builtin.template:
@@ -8,6 +19,8 @@
   loop:
     - {src: native-proxysql-users.yml.j2, dest: users}
     - {src: native-proxysql-rules.yml.j2, dest: rules}
+  vars:
+    native_proxy_operator_only: false
   loop_control:
     loop_var: native_proxy_file
   no_log: true

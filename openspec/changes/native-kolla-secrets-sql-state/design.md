@@ -141,6 +141,9 @@ Lock order: `build-api:native-admission` **first** for create/resume/delete, the
 - Use `sql-recovery-v1` over ordered absence events and exact settled failed runs. Verify the current proof under the admission fence and repeat read-only provider absence checks before dispatch. Recovery grants inherit the monotonic spend floor; linked cleanup-only grants cannot become default or allocate.
 - Initialize the journal key ledger before enrollment and activation. Later rotation requires a named operator and a drained installation. SQL inventories the exact ciphertext digest, original binding and field-version cutoff; Kolla retains only the eligible material for current operation and the restore window.
 - A named operator can authorize one reviewed cleanup after proving the old executor terminal and accounting for every effect. Only the original caller's fresh DELETE consumes that permit. The cleanup fence checks action, binding digest and provider ID against immutable receipt scope and does not resume a failed launch.
+- Install the ordinary-copy inspector independently of native bootstrap. Its versioned procedure proves absent schemas or complete empty offline layouts, rechecking metadata visibility and row presence on both endpoints under the operator drain barrier.
+- Return the initial instance projection from the admission transaction and attach background execution only after acknowledgement. A response-only database read must not strand an acknowledged intent.
+- Require the SQL journal epoch, compatible active key ID, and safe mounted key material on all native API entry points, including projections and exact replays.
 
 ## Remaining rollout questions
 

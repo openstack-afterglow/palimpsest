@@ -1,4 +1,7 @@
 ---
+- name: Native DB | Validate the private named operator roster
+  ansible.builtin.import_tasks: native_operator_users.yml
+
 - name: Native DB | Require distinct reviewed SQL users, TLS and causal ProxySQL mapping
   ansible.builtin.assert:
     that:
@@ -23,7 +26,7 @@
       native_db_principals: >-
         {{ [palimpsest_database_user, palimpsest_database_bootstrap_user, palimpsest_database_admin_user]
            + palimpsest_native_db_definer_names
-           + (palimpsest_native_db_proxy_users | map(attribute='user') | list) }}
+           + ((palimpsest_native_db_proxy_users + palimpsest_native_db_operator_users) | map(attribute='user') | list) }}
       native_db_passwords: >-
         {{ [palimpsest_database_password, palimpsest_database_bootstrap_password, palimpsest_database_admin_password]
            + (palimpsest_native_db_proxy_users | map(attribute='password') | list) }}
@@ -94,7 +97,8 @@
         - SHOW GRANTS FOR %(user)s@'%%'
       named_args: {user: '{{ native_db_account.user }}'}
   loop: >-
-    {%- set accounts = [{'user': palimpsest_database_user}, {'user': palimpsest_database_bootstrap_user}] + palimpsest_native_db_proxy_users -%}
+    {%- set accounts = [{'user': palimpsest_database_user}, {'user': palimpsest_database_bootstrap_user}]
+        + palimpsest_native_db_proxy_users + palimpsest_native_db_operator_users -%}
     {%- for definer in palimpsest_native_db_definer_names -%}
     {%- set _ = accounts.append({'user': definer}) -%}
     {%- endfor -%}
@@ -116,43 +120,70 @@
       - native_grants | length > 0
       - native_grants | reject('match', native_grant_pattern) | list | length == 0
       - not native_is_general or native_grants | reject('match', native_usage) | list | length == 1
+      - not native_is_operator or native_grants | select('match', native_operator_role_grant) | list | length == 1
+      - not native_is_operator or native_grants | select('match', native_operator_default_role) | list | length == 1
+      - not native_is_operator or native_grants | select('match', native_operator_usage) | list | length == 1
       - native_grants | select('search', 'WITH GRANT OPTION') | list | length == 0
-    vars:
-      native_login: '{{ native_db_result.native_db_account.user }}'
-      native_is_general: '{{ native_login in [palimpsest_database_user, palimpsest_database_bootstrap_user] }}'
-      native_is_definer: '{{ native_login in palimpsest_native_db_definer_names }}'
-      native_account: '{{ native_db_result.query_result[0][0] }}'
-      native_grants: '{{ native_db_result.query_result[1] | map("dict2items") | map("first") | map(attribute="value") | list }}'
-      native_general_privileges: >-
-        {{ (palimpsest_database_runtime_privileges if native_login == palimpsest_database_user
-            else palimpsest_database_bootstrap_privileges).split(',') | join('|') }}
-      native_usage: '^GRANT USAGE ON \*\.\* TO '
-      native_db_object: '\x60?{{ palimpsest_native_db_name }}\x60?\.\x60?[A-Za-z0-9_]+\x60?'
-      general_db_object: '\x60?{{ palimpsest_database_name }}\x60?\.\x60?[A-Za-z0-9_]+\x60?'
-      native_routines: '^GRANT EXECUTE ON PROCEDURE {{ native_db_object }} TO '
-      migration_probe: '^GRANT EXECUTE ON PROCEDURE \x60?{{ palimpsest_database_name }}\x60?\.\x60?palimpsest_native_migration_preflight\x60? TO '
-      native_grant_pattern: >-
-        {{ native_usage ~ '|' }}
-        {%- if native_is_general -%}
-        {{ '^GRANT (?:' ~ native_general_privileges ~ ')(?:, (?:' ~ native_general_privileges ~
-           '))* ON \x60?' ~ palimpsest_database_name ~ '\x60?\.\* TO ' }}
-        {%- elif native_login == palimpsest_native_db_inspector_user -%}
-        {{ migration_probe }}
-        {%- elif native_login == palimpsest_native_db_definer_user -%}
-        {{ native_routines ~ '|^GRANT (?:SELECT|INSERT)(?: \([^)]*\))?(?:, (?:SELECT|INSERT)(?: \([^)]*\))?)* ON ' ~
-           general_db_object ~ ' TO |^GRANT (?:DELETE|(?:SELECT|INSERT|DELETE)(?: \([^)]*\))?(?:, (?:SELECT|INSERT|DELETE)(?: \([^)]*\))?)*) ON \x60?' ~
-           palimpsest_database_name ~ '\x60?\.\x60?palimpsest_runtime_blob_references\x60? TO ' }}
-        {%- elif native_login == 'palimpsest_native_probe_definer' -%}
-        {{ migration_probe ~ '|^GRANT SELECT \([^)]*\) ON (?:' ~ general_db_object ~ '|' ~ native_db_object ~
-           ') TO |^GRANT SHOW VIEW ON \x60?(?:' ~ palimpsest_database_name ~ '|' ~ palimpsest_native_db_name ~
-           ')\x60?\.\* TO ' }}
-        {%- elif native_login == 'palimpsest_native_inner_definer' -%}
-        {{ native_routines ~ '|^GRANT (?:SELECT|INSERT|UPDATE)(?: \([^)]*\))?(?:, (?:SELECT|INSERT|UPDATE)(?: \([^)]*\))?)* ON ' ~
-           native_db_object ~ ' TO ' }}
-        {%- else -%}
-        {{ native_routines ~ '|^GRANT SELECT(?: \([^)]*\))? ON ' ~ native_db_object ~ ' TO ' }}
-        {%- endif -%}
-    loop: '{{ native_database_accounts.results }}'
-    loop_control:
-      loop_var: native_db_result
-    no_log: true
+  vars:
+    native_login: '{{ native_db_result.native_db_account.user }}'
+    native_is_general: '{{ native_login in [palimpsest_database_user, palimpsest_database_bootstrap_user] }}'
+    native_is_definer: '{{ native_login in palimpsest_native_db_definer_names }}'
+    native_is_operator: '{{ native_login in (palimpsest_native_db_operator_users | map(attribute="user") | list) }}'
+    native_account: '{{ native_db_result.query_result[0][0] }}'
+    native_grants: '{{ native_db_result.query_result[1] | map("dict2items") | map("first") | map(attribute="value") | list }}'
+    native_general_privileges: >-
+      {{ (palimpsest_database_runtime_privileges if native_login == palimpsest_database_user
+          else palimpsest_database_bootstrap_privileges).split(',') | join('|') }}
+    native_usage: '^GRANT USAGE ON \*\.\* TO '
+    native_operator_grantee: >-
+      (?:`{{ native_login }}`|'{{ native_login }}'|{{ native_login }})@(?:`%`|'%'|%)
+    native_operator_role: "(?:`palimpsest_native_operator`|'palimpsest_native_operator'|palimpsest_native_operator)"
+    native_operator_role_grant: '^GRANT {{ native_operator_role }} TO {{ native_operator_grantee }}\Z'
+    native_operator_default_role: '^SET DEFAULT ROLE {{ native_operator_role }} FOR {{ native_operator_grantee }}\Z'
+    native_operator_usage: '{{ native_usage }}{{ native_operator_grantee }}(?: .*)?\Z'
+    native_db_object: '\x60?{{ palimpsest_native_db_name }}\x60?\.\x60?[A-Za-z0-9_]+\x60?'
+    general_db_object: '\x60?{{ palimpsest_database_name }}\x60?\.\x60?[A-Za-z0-9_]+\x60?'
+    native_routines: '^GRANT EXECUTE ON PROCEDURE {{ native_db_object }} TO '
+    migration_probe: '^GRANT EXECUTE ON PROCEDURE \x60?{{ palimpsest_database_name }}\x60?\.\x60?palimpsest_native_migration_preflight\x60? TO '
+    native_grant_pattern: >-
+      {%- if native_is_operator -%}
+      {{ native_operator_usage ~ '|' ~ native_operator_role_grant ~ '|' ~ native_operator_default_role }}
+      {%- else -%}
+      {{ native_usage ~ '|' }}
+      {%- if native_is_general -%}
+      {{ '^GRANT (?:' ~ native_general_privileges ~ ')(?:, (?:' ~ native_general_privileges ~
+         '))* ON \x60?' ~ palimpsest_database_name ~ '\x60?\.\* TO ' }}
+      {%- elif native_login == palimpsest_native_db_inspector_user -%}
+      {{ migration_probe }}
+      {%- elif native_login == palimpsest_native_db_definer_user -%}
+      {{ native_routines ~ '|^GRANT (?:SELECT|INSERT)(?: \([^)]*\))?(?:, (?:SELECT|INSERT)(?: \([^)]*\))?)* ON ' ~
+         general_db_object ~ ' TO |^GRANT (?:DELETE|(?:SELECT|INSERT|DELETE)(?: \([^)]*\))?(?:, (?:SELECT|INSERT|DELETE)(?: \([^)]*\))?)*) ON \x60?' ~
+         palimpsest_database_name ~ '\x60?\.\x60?palimpsest_runtime_blob_references\x60? TO ' }}
+      {%- elif native_login == 'palimpsest_native_probe_definer' -%}
+      {{ migration_probe ~ '|^GRANT SELECT \([^)]*\) ON (?:' ~ general_db_object ~ '|' ~ native_db_object ~
+         ') TO |^GRANT SHOW VIEW ON \x60?(?:' ~ palimpsest_database_name ~ '|' ~ palimpsest_native_db_name ~
+         ')\x60?\.\* TO ' }}
+      {%- elif native_login == 'palimpsest_native_inner_definer' -%}
+      {{ native_routines ~ '|^GRANT (?:SELECT|INSERT|UPDATE)(?: \([^)]*\))?(?:, (?:SELECT|INSERT|UPDATE)(?: \([^)]*\))?)* ON ' ~
+         native_db_object ~ ' TO ' }}
+      {%- else -%}
+      {{ native_routines ~ '|^GRANT SELECT(?: \([^)]*\))? ON ' ~ native_db_object ~ ' TO ' }}
+      {%- endif -%}
+      {%- endif -%}
+  loop: '{{ native_database_accounts.results }}'
+  loop_control:
+    loop_var: native_db_result
+  no_log: true
+
+- name: Native DB | Verify the named role after schema bootstrap and before operator publication
+  ansible.builtin.include_tasks: native_operator_role.yml
+  when: palimpsest_native_db_operator_users | length > 0
+
+- name: Native DB | Bind this run's frontend configuration to the verified roster
+  ansible.builtin.set_fact:
+    native_proxy_verified_operators:
+      enabled: '{{ palimpsest_native_db_proxy_users_enabled | bool }}'
+      shard: '{{ palimpsest_database_shard_id | int }}'
+      roster: '{{ palimpsest_native_db_operator_users | sort(attribute="user") }}'
+  when: not ansible_check_mode
+  no_log: true

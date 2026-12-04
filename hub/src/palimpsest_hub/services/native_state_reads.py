@@ -16,8 +16,8 @@ from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
     NATIVE_SECRETS,
     NativeStateError,
-    active_installation,
     connection_scope,
+    require_sql_authority,
 )
 
 _FIELDS = (
@@ -43,7 +43,7 @@ async def authority(settings):
         raise unavailable()
     try:
         async with connection_scope(NATIVE_SECRETS / "sql/connection.conf", account=NATIVE_API) as connection:
-            await active_installation(connection)
+            await require_sql_authority(connection, settings, secrets_root=NATIVE_SECRETS)
             yield connection
     except (NativeStateError, SQLAlchemyError, OSError):
         raise unavailable() from None
