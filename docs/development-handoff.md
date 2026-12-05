@@ -48,8 +48,25 @@ files_modified:
   architecture guard (115 passed, 3 skipped), Ruff, both `uv lock --check
   --offline`, release version check `0.3.36`, lane manifest and
   `git diff --check`. Diagnostic directories created on the worker were
-  removed. Release, deployment and a live rebuild are pending; native remains
-  disabled.
+  removed. `cloud_layer_worker._buildkit` uses `--oci-worker-net=host`, so it
+  creates no CNI pool and is not affected.
+- Published: PR #147 passed six required checks and merged as
+  `a681ed6dadb43caa209a896ab46e42718030b79f`; tag `0.3.36`, Release run
+  `47523714746` and Hub image run `47523714714` succeeded. Build-worker
+  `linux/amd64` digest
+  `sha256:5a1efaa406cc4142b5cf0c8f07f9d79652527cd052f3b158d36452b82b14539e`.
+  The unmodified released worker image passed the forced BuildKit-stop
+  reproduction and left no loop devices.
+- Deployed to the build worker only: after confirming no active jobs, only
+  its image pin changed, then the packaged worker playbook reconfigured the
+  exact host with zero failures. Its scratch volume, work path and retired
+  journal were preserved. Controllers and the operator client remain 0.3.35.
+- Live rebuild with the 0.3.36 client: private job
+  `1555ce69-66e2-4c2c-a141-733033208536` completed and published to the
+  Manila namespace. Its 4,096-byte payload digest and COPY receipt matched.
+  Afterwards the worker was idle with no job scratch or loop devices, and
+  the three APIs logged no 5xx or warnings (`memory:2660`). Native remains
+  disabled; NI-01 stays open.
 
 ## 2026-12-04 Release 0.3.35 candidate
 
