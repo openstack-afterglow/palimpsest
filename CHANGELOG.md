@@ -4,6 +4,16 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.37] - 2026-12-05 (prepared)
+
+- Add `palimpsest cloud env up --share <ID>` to bind an existing CephFS share
+  in the authenticated project by exact canonical ID instead of creating one.
+  This lets a native preparation environment use the Hub publication share.
+  The share is checked by ID, project and protocol, never adopted by name, and
+  never mounted, resized, retagged or deleted. `env down` revokes only the
+  environment's own access rule. Layer build, pull and run are refused for such
+  an environment. No Hub schema or API change.
+
 ## [0.3.36] - 2026-12-05 (prepared)
 
 - Fix Dockerfile image builds failing with a `scratch` cleanup error after a

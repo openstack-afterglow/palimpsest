@@ -3162,6 +3162,18 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-05 0.3.37 CloudEnv share reuse review: native SQL activation requires
+the preparation environment's share to equal the Hub publication share, but
+`cloud env up` always created its own share. `--share <UUID>` now binds an
+existing CephFS share in the authenticated project by exact canonical ID. ID,
+project and protocol are checked before the record is written, and the record
+is `owned: false`. The worker still gets its recorded RW access rule, which
+native import requires, but the share is never mounted, resized, retagged or
+deleted. Layer build, pull and run refuse such an environment, and `env down`
+revokes only its access rule and releases the reference. Owned shares keep the
+marker check. Independent review `ReviewShareReuse` returned READY; its two P3
+test gaps were added.
+
 2026-12-05 0.3.36 BuildKit cleanup review: a live 0.3.35 Dockerfile job
 exported successfully, then failed in `scratch` cleanup. A disposable
 production-image reproduction showed a BuildKit daemon stopped before CNI pool
@@ -4514,9 +4526,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "90c69ff33e707f841850fe05f03d719c2cf9387f573d21a3b18fc1f870bc3a57",
-  "reviewed_at": "2026-12-05T12:56:00Z",
-  "summary": "Release 0.3.36 BuildKit netns scratch cleanup fix (independently reviewed READY)"
+  "source_sha256": "dc14cf148c62f79c7a75eaad549da3365aceaeb448bd68361be106e62539c12a",
+  "reviewed_at": "2026-12-05T15:31:29Z",
+  "summary": "Release 0.3.37 cloud env exact-ID share reuse (independently reviewed READY)"
 }
 ```
 <!-- architecture-review:end -->

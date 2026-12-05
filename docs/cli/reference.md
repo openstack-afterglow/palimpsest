@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **214 command paths**, **654 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **214 command paths**, **655 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -343,7 +343,7 @@ Subcommands: `up`, `status`, `down`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-network EXTERNAL_NETWORK --image IMAGE --worker-flavor WORKER_FLAVOR [--worker-boot-gib WORKER_BOOT_GIB] [--share-gib SHARE_GIB] [--share-type SHARE_TYPE] [--ssh-cidr SSH_CIDR] [--security-group SECURITY_GROUP] [--worker-ssh-key WORKER_SSH_KEY] [--dns DNS] name
+usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-network EXTERNAL_NETWORK --image IMAGE --worker-flavor WORKER_FLAVOR [--worker-boot-gib WORKER_BOOT_GIB] [--share-gib SHARE_GIB] [--share-type SHARE_TYPE] [--ssh-cidr SSH_CIDR] [--security-group SECURITY_GROUP] [--share SHARE] [--worker-ssh-key WORKER_SSH_KEY] [--dns DNS] name
 ```
 
 | Argument | Value | Parser default | Description |
@@ -359,6 +359,7 @@ usage: palimpsest cloud env up [-h] --cloud CLOUD --network NETWORK --external-n
 | `--share-type` | string | `'cephfs'` | Manila share type with the CEPHFS protocol |
 | `--ssh-cidr` | string; repeatable | `[]` | allowed SSH source CIDR for an owned group |
 | `--security-group` | string | `None` | reuse an existing project security group (not modified or deleted) |
+| `--share` | string | `None` | bind an existing project CephFS share by exact ID for native preparation (never mounted, modified or deleted; layer build/pull/run are refused) |
 | `--worker-ssh-key` | Path | `None` | pregenerated private Ed25519 key from operator custody |
 | `--dns` | string; repeatable | `[]` | guest DNS server override (repeatable) |
 

@@ -687,10 +687,36 @@ class CloudEnv:
             self.record("security_group_rules", role, {**pending, "id": created.id, "status": "confirmed"})
         return group.id
 
+    def _reused_share(self) -> bool:
+        record = self.resource("shares", "layers")
+        return record is not None and record.get("owned") is False
+
+    def _check_share(self, share) -> None:
+        """An adopted share is bound by exact ID and project; only owned shares carry our marker."""
+        record = self.resource("shares", "layers")
+        if record is None or record.get("owned") is not False or share.id != record["id"]:
+            self._owned(share)
+            return
+        self._project(share)
+        if str(share.share_proto).upper() != "CEPHFS":
+            raise CloudEnvError("reused share is not a CephFS share; HOLD")
+
     def _ensure_share(self) -> dict:
         existing = self._confirmed("shares", "layers")
         sfs = self.conn.shared_file_system
-        if existing is None:
+        reuse = self.state.get("settings", {}).get("share")
+        if existing is None and reuse:
+            # Exact ID only; never adopt by name, resize, retag or delete it later.
+            share = sfs.get_share(reuse)
+            self._project(share)
+            if share.id != reuse or str(share.share_proto).upper() != "CEPHFS":
+                raise CloudEnvError("reused share is not the exact CephFS share requested")
+            existing = self.record(
+                "shares",
+                "layers",
+                {"id": reuse, "status": "confirmed", "owned": False, "project_id": self.state["project_id"]},
+            )
+        elif existing is None:
             pending = self._intent("shares", "layers", size_gib=self.state["share_gib"])
             share = sfs.create_share(
                 name=f"pal-cloud-{self.name}-layers",
@@ -704,7 +730,7 @@ class CloudEnv:
         deadline = time.monotonic() + 600
         while True:
             share = sfs.get_share(existing["id"])
-            self._owned(share)
+            self._check_share(share)
             if share.status == "available":
                 break
             if share.status in {"error", "error_deleting", "deleting"} or time.monotonic() > deadline:
@@ -715,11 +741,13 @@ class CloudEnv:
             raise CloudEnvError("share has no export location")
         export = locations[0].path
         self._validate_export(export)
+        if existing.get("owned") is False and existing.get("export") not in (None, export):
+            raise CloudEnvError("reused share export differs from the recorded binding; HOLD")
         return self.record("shares", "layers", {**existing, "export": export})
 
     def grant(self, role: str, level: str) -> dict:
         share = self._confirmed("shares", "layers")
-        self._owned(self.conn.shared_file_system.get_share(share["id"]))
+        self._check_share(self.conn.shared_file_system.get_share(share["id"]))
         access_to = f"pal-{self.state['marker'][:12]}-{role}"
         existing = self._confirmed("access_rules", role)
         sfs = self.conn.shared_file_system
@@ -921,7 +949,7 @@ class CloudEnv:
         sfs = self.conn.shared_file_system
         share = self._get(sfs.get_share, record["share_id"])
         if share is not None:
-            self._owned(share)
+            self._check_share(share)
             rules = {rule.id: rule for rule in sfs.access_rules(record["share_id"])}
             if record["id"] in rules:
                 self._check_rule(record, rules[record["id"]])
@@ -975,6 +1003,8 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
 """
 
     def _send_mount(self, address: str, role: str) -> None:
+        if self._reused_share():
+            raise CloudEnvError("a reused share is never mounted as a worker or consumer layer store")
         rule = self._confirmed("access_rules", role)
         share = self._confirmed("shares", "layers")
         self._owned(self.conn.shared_file_system.get_share(share["id"]))
@@ -1036,6 +1066,7 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
         dns: list[str],
         buildkit_archive: Path,
         worker_ssh_key: Path | None = None,
+        share: str | None = None,
     ) -> dict:
         recorded_source = self.state.get("worker_package_sha256")
         if recorded_source is not None and recorded_source != package_archive()[1]:
@@ -1052,6 +1083,12 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
                 uuid.UUID(security_group)
             except ValueError:
                 raise CloudEnvError("--security-group must be an exact UUID") from None
+        if share is not None:
+            try:
+                if str(uuid.UUID(share)) != share:
+                    raise ValueError
+            except ValueError:
+                raise CloudEnvError("--share must be an exact canonical UUID") from None
         settings = dict(
             cloud=cloud,
             network=network,
@@ -1065,6 +1102,9 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
             worker_boot_gib=worker_boot_gib,
             dns=dns,
         )
+        if share is not None:
+            # Absent for created-share environments so their recorded settings stay valid.
+            settings["share"] = share
         if self.state and self.state.get("settings") != settings:
             raise CloudEnvError(
                 "environment settings are immutable; changed arguments or legacy unbound state require a new environment"
@@ -1139,7 +1179,8 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
             ),
         )
         self._sync_worker_package(address)
-        self._send_mount(address, "worker")
+        if not self._reused_share():
+            self._send_mount(address, "worker")
         timings["worker_provision"] = round(time.monotonic() - mark, 3)
         self.state["worker_ready"] = True
         self.save()
@@ -1214,6 +1255,8 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
 
     @_operation
     def build(self, *, dockerfile: Path, context: Path, tag: str, timeout: float) -> dict:
+        if self._reused_share():
+            raise CloudEnvError("a reused share is not a worker layer store; build is refused")
         if not isinstance(tag, str) or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", tag) is None:
             raise CloudEnvError("image name must be lowercase [a-z0-9._-], at most 128 characters")
         if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not 0 < timeout < 604800:
@@ -1295,6 +1338,8 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
         """Acquire on the worker only; an interrupted publication never auto-replays."""
         from .registry_intake import resolve_anonymous_reference
 
+        if self._reused_share():
+            raise CloudEnvError("a reused share is not a worker layer store; pull is refused")
         if not isinstance(tag, str) or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", tag) is None:
             raise CloudEnvError("image name must be lowercase [a-z0-9._-], at most 128 characters")
         if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not 0 < timeout < 604800:
@@ -1400,6 +1445,8 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
 
     @_operation
     def run(self, *, tag: str, command: list[str], flavor: str, boot_gib: int, keep: bool, verify_blobs: bool) -> dict:
+        if self._reused_share():
+            raise CloudEnvError("a reused share is not a consumer layer store; layer-run is refused")
         if not self.state or not self.state.get("project_id") or not self.state.get("marker"):
             raise CloudEnvError(
                 "environment is not initialized with project-bound ownership; run env up with a new name"
@@ -1540,7 +1587,14 @@ python3 -c {shlex.quote(check)} {STORE_MOUNT} {shlex.quote(export)} {shlex.quote
             self._revoke(role)
             result[f"access:{role}"] = "revoked"
         share = self._confirmed("shares", "layers")
-        if share:
+        if share and share.get("owned") is False:
+            # Never modify or delete an adopted share; only our access rule was revoked above.
+            fresh = self._get(self.conn.shared_file_system.get_share, share["id"])
+            if fresh is not None:
+                self._check_share(fresh)
+            self.forget("shares", "layers", absent=False)
+            result["share"] = "retained"
+        elif share:
             sfs = self.conn.shared_file_system
             fresh = self._get(sfs.get_share, share["id"])
             if fresh is not None:
@@ -1732,6 +1786,11 @@ def add_parser(operations) -> None:
     up.add_argument("--share-type", default="cephfs", help="Manila share type with the CEPHFS protocol")
     up.add_argument("--ssh-cidr", action="append", default=[], help="allowed SSH source CIDR for an owned group")
     up.add_argument("--security-group", help="reuse an existing project security group (not modified or deleted)")
+    up.add_argument(
+        "--share",
+        help="bind an existing project CephFS share by exact ID for native preparation "
+        "(never mounted, modified or deleted; layer build/pull/run are refused)",
+    )
     up.add_argument("--worker-ssh-key", type=Path, help="pregenerated private Ed25519 key from operator custody")
     up.add_argument("--dns", action="append", default=[], help="guest DNS server override (repeatable)")
     for operation in ("status", "down"):
@@ -1780,6 +1839,7 @@ def dispatch(args) -> dict:
                 worker_boot_gib=args.worker_boot_gib,
                 buildkit_archive=fetch_buildkit(resolve_roots().state / "cache" / "buildkit"),
                 worker_ssh_key=args.worker_ssh_key,
+                share=args.share,
             )
         if args.env_operation == "status":
             return environment.status()
