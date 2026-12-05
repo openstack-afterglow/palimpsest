@@ -25,6 +25,12 @@
 
 ### 재개용 실행 기록
 
+**2026-12-06 Iteration 46: NI-01 DB TLS 1~2단계 (83/111 유지).** native 비밀 10개를 운영자 `passwords.yml`에 등록했다. 다만 `native_offline`은 DB TLS 미설정 때문에 실행하지 않았다(MariaDB는 Kolla 밖 호스트 패키지, `use_preconfigured_databases: yes`). 소유자 결정: loadbalancer role 미실행(수동 수정된 HAProxy 외부 프런트엔드 보존), CA는 ProxySQL 디렉터리에 직접 배치, TLS는 Palimpsest 전용 hostgroup으로 한정.
+- 1단계: 세 Galera 노드에 TLS 선택 설정과 `[sst] encrypt=0`·`ssl-mode=DISABLED` 고정을 추가하고, 쓰기 노드를 마지막으로 순차 재시작했다. 노드마다 IST로 약 15초 만에 재합류했고, 매번 세 노드 동기화를 확인했다. 세 노드 모두 `have_ssl=YES`(`memory:3134`).
+- 2단계: ProxySQL에 TLS 쓰기 hostgroup 90을 추가하고 hostgroup 0은 평문으로 유지했다. ProxySQL 파일만 렌더링하고, VIP 보유 노드를 마지막으로 순차 재시작했다. hostgroup 90 TLS ONLINE, VIP 프런트엔드 TLS 검증 통과, 평문 접속 유지.
+- 장애: VIP가 controller3으로 옮겨간 뒤 그곳의 API 컨테이너 7개가 헬스체크에 실패해 해당 컨테이너만 재시작으로 복구했다. 원인(오래된 DB 연결)은 가설이다. 원격 빌드 워커는 불확실한 claim으로 두 번 중단됐다가 재시작 정책으로 복구됐다. 0.3.36 컨트롤러 배포 중 중단 1건도 이번에 확인했다. Export worker 오류는 재시작 순간에만 있었다(`memory:3155`, `memory:3161`).
+- 남은 일: Palimpsest shard 9 전환, DBA의 `palimpsest_native` 스키마·TLS 계정 생성, `palimpsest_native_db_ca` 등록, 쓰기 차단 백업과 `native_offline`, 이후 native 활성화와 CPU 실행. NI-01 미체크 유지.
+
 **2026-12-05~06 Iteration 45: NI-01 운영 선행 자원과 실행 환경 준비 (83/111 유지).** 소유자 선택(2026-12-05): 공유 재사용 플래그를 0.3.37로 추가, 준비 워커 `cpu.4c_8g`, 컨트롤러별 RBD+LUKS 증거 저장소, 운영자 호스트를 preparer로 사용. 소유 프로젝트는 처음 SYSTEM으로 골랐으나 게시 공유가 `palimpsest-service` 프로젝트에 있어 `palimpsest-service` + `plm-verify-0334`(member만 추가)로 다시 결정했다.
 - Ceph 발급 계정 `client.palimpsest-native-issuer`: mon 권한은 `client.pal-<32hex>-<역할>` 형식 계정에 대한 `auth get/add/del`뿐이다. 검증 계정 생성·조회·삭제는 성공했고, admin·기존 worker 계정·`auth ls`·`auth caps`·`status`는 EACCES였다. 키링과 최소 설정은 운영자 호스트 root 0600에 보관했다(`memory:2705`).
 - 증거 저장소: 전용 풀 `palimpsest_native_evidence`에 컨트롤러별 RBD namespace와 4 GiB LUKS2 이미지, 이미지 범위 CephX를 만들고 exclusive 매핑 후 `/srv/palimpsest/native-evidence`(1000:1000 0700)에 마운트했다. 다른 컨트롤러 namespace·기본 namespace·`manila_data` 접근은 모두 EPERM이었다. receipt는 30일 유효(`memory:2738`). crypttab은 `_netdev,nofail,x-systemd.device-timeout=60s`, mount unit은 Install 없음, `local-fs.target` 의존 없음, `systemd-analyze verify` 통과(재부팅은 하지 않음). 기존 `rbdmap.service`의 무제한 시작 시간은 그대로 남은 노출이다(`memory:2868`). Docker drop-in(native_storage_config)은 아직 적용하지 않았다.
