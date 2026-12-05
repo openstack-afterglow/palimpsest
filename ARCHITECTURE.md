@@ -4526,9 +4526,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "90c69ff33e707f841850fe05f03d719c2cf9387f573d21a3b18fc1f870bc3a57",
-  "reviewed_at": "2026-12-05T12:56:00Z",
-  "summary": "Release 0.3.36 BuildKit netns scratch cleanup fix (independently reviewed READY)"
+  "source_sha256": "dc14cf148c62f79c7a75eaad549da3365aceaeb448bd68361be106e62539c12a",
+  "reviewed_at": "2026-12-05T15:31:29Z",
+  "summary": "Release 0.3.37 cloud env exact-ID share reuse (independently reviewed READY)"
 }
 ```
 <!-- architecture-review:end -->

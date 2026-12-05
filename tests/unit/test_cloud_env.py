@@ -252,6 +252,62 @@ def test_repeated_up_rejects_changed_immutable_arguments(environment, tmp_path):
     assert not conn.network.mock_calls and not conn.compute.mock_calls
 
 
+@pytest.mark.parametrize(
+    "stored,requested", [(None, "f06640f3-34e8-4112-b49c-0395ff506a79"), ("f06640f3-34e8-4112-b49c-0395ff506a79", None)]
+)
+def test_adding_or_removing_share_binding_is_an_immutable_change(environment, tmp_path, stored, requested):
+    env, conn = environment
+    args = up_args(tmp_path)
+    env.state["settings"] = {key: value for key, value in args.items() if key != "buildkit_archive"}
+    if stored:
+        env.state["settings"]["share"] = stored
+    env.save()
+    with pytest.raises(CloudEnvError, match="immutable"):
+        env.up(**args, share=requested)
+    assert not conn.network.mock_calls and not conn.compute.mock_calls and not conn.shared_file_system.mock_calls
+
+
+def test_up_with_reused_share_grants_worker_rule_but_never_sends_a_mount(environment, tmp_path, monkeypatch):
+    env, conn = environment
+    args = up_args(tmp_path)
+    monkeypatch.setattr(cloud_env, "BUILDKIT_SHA256", hashlib.sha256(b"archive").hexdigest())
+    share_id = "f06640f3-34e8-4112-b49c-0395ff506a79"
+    env.state["settings"] = {key: value for key, value in args.items() if key != "buildkit_archive"}
+    env.state["settings"]["share"] = share_id
+    env.save()
+    conn.image.get_image.return_value = Obj(status="active")
+    sfs = conn.shared_file_system
+    sfs.get_share.return_value = Obj(
+        id=share_id, project_id="project", share_proto="CEPHFS", status="available", metadata={}
+    )
+    sfs.export_locations.return_value = [Obj(path="192.0.2.1:6789:/volumes/_nogroup/pub", is_preferred=True)]
+    sfs.create_access_rule.return_value = Obj(id="rule")
+    sfs.access_rules.return_value = [
+        Obj(
+            id="rule",
+            access_to="pal-" + "a" * 12 + "-worker",
+            access_level="rw",
+            access_type="cephx",
+            state="active",
+            access_key="AQ" + "A" * 38 + "==",
+        )
+    ]
+    for name in ("_ensure_keypair", "_ensure_security_group", "_sync_worker_package"):
+        monkeypatch.setattr(env, name, Mock())
+    monkeypatch.setattr(env, "_create_server", Mock(return_value={"address": "192.0.2.10"}))
+    commands = []
+    monkeypatch.setattr(env, "ssh", lambda address, command, **kwargs: commands.append(command))
+    monkeypatch.setattr(env, "upload", Mock())
+    result = env.up(**args, share=share_id)
+    assert result["share"]["owned"] is False and result["share"]["id"] == share_id
+    sfs.create_share.assert_not_called()
+    sfs.create_access_rule.assert_called_once_with(
+        share_id, access_type="cephx", access_to="pal-" + "a" * 12 + "-worker", access_level="rw"
+    )
+    assert not any("mount -t ceph" in command for command in commands)
+    assert env.state["worker_ready"] is True
+
+
 @pytest.mark.parametrize("failure", ["lookup", "inactive-image"])
 def test_failed_initial_resolution_never_publishes_partial_state(tmp_path, monkeypatch, failure):
     env = CloudEnv("new", root=tmp_path)
