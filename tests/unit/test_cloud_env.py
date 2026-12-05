@@ -277,9 +277,7 @@ def test_up_with_reused_share_grants_worker_rule_but_never_sends_a_mount(environ
     env.save()
     conn.image.get_image.return_value = Obj(status="active")
     sfs = conn.shared_file_system
-    sfs.get_share.return_value = Obj(
-        id=share_id, project_id="project", share_proto="CEPHFS", status="available", metadata={}
-    )
+    sfs.get_share.return_value = sdk_share(id=share_id, project_id="project", share_proto="CEPHFS", status="available")
     sfs.export_locations.return_value = [Obj(path="192.0.2.1:6789:/volumes/_nogroup/pub", is_preferred=True)]
     sfs.create_access_rule.return_value = Obj(id="rule")
     sfs.access_rules.return_value = [
@@ -358,15 +356,15 @@ def test_uncertain_share_create_persists_intent_and_never_replays(environment):
 REUSED_SHARE = "f06640f3-34e8-4112-b49c-0395ff506a79"
 
 
+def sdk_share(**body):
+    """The real openstacksdk resource, so attribute names match the provider object."""
+    from openstack.shared_file_system.v2.share import Share
+
+    return Share.existing(**body)
+
+
 def reused_share(**values):
-    return Obj(
-        id=REUSED_SHARE,
-        project_id="project",
-        share_proto="CEPHFS",
-        status="available",
-        metadata={},
-        **values,
-    )
+    return sdk_share(id=REUSED_SHARE, project_id="project", share_proto="CEPHFS", status="available", **values)
 
 
 def test_reused_share_is_bound_by_exact_id_without_creation(environment):
@@ -389,7 +387,7 @@ def test_foreign_or_non_cephfs_reused_share_is_never_recorded(environment, chang
     env, conn = environment
     env.state["settings"] = {"share": REUSED_SHARE}
     values = {"project_id": "project", "share_proto": "CEPHFS", **change}
-    conn.shared_file_system.get_share.return_value = Obj(id=REUSED_SHARE, status="available", metadata={}, **values)
+    conn.shared_file_system.get_share.return_value = sdk_share(id=REUSED_SHARE, status="available", **values)
     with pytest.raises(CloudEnvError):
         env._ensure_share()
     assert env.resource("shares", "layers") is None

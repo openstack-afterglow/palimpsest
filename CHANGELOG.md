@@ -4,6 +4,13 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.38] - 2026-12-06 (prepared)
+
+- Fix `palimpsest cloud env up --share`: it read `share_proto` instead of the
+  openstacksdk `share_protocol` attribute, so every real Manila share was
+  rejected before binding. Tests now use the real SDK share resource. No Hub
+  schema or API change.
+
 ## [0.3.37] - 2026-12-05 (prepared)
 
 - Add `palimpsest cloud env up --share <ID>` to bind an existing CephFS share

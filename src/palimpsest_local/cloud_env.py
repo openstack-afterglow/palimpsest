@@ -698,7 +698,7 @@ class CloudEnv:
             self._owned(share)
             return
         self._project(share)
-        if str(share.share_proto).upper() != "CEPHFS":
+        if str(share.share_protocol).upper() != "CEPHFS":
             raise CloudEnvError("reused share is not a CephFS share; HOLD")
 
     def _ensure_share(self) -> dict:
@@ -709,7 +709,7 @@ class CloudEnv:
             # Exact ID only; never adopt by name, resize, retag or delete it later.
             share = sfs.get_share(reuse)
             self._project(share)
-            if share.id != reuse or str(share.share_proto).upper() != "CEPHFS":
+            if share.id != reuse or str(share.share_protocol).upper() != "CEPHFS":
                 raise CloudEnvError("reused share is not the exact CephFS share requested")
             existing = self.record(
                 "shares",

@@ -55,7 +55,8 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.34 (prepared; publication and deployment pending):** Adds base migration registration, layer composition, linked GitHub source, and opt-in devcontainer build import. Managed runtime stays fail-closed. Hub upgrades require [offline bootstrap](docs/install.md#0334-transition-note--2026-12-02-prepared).
 - **0.3.35 (deployed 2026-12-05):** Moves native Hub state and effect custody into MariaDB and provisions static credentials through Kolla. Native remains disabled by default. See the [transition procedure](docs/install.md#0335-transition-note--not-rollout-authorization).
 - **0.3.36 (deployed 2026-12-05):** Fixes Dockerfile builds that failed after export when BuildKit left a network namespace mounted in job scratch. No Hub schema or API change.
-- **0.3.37 (release candidate; not deployed):** `palimpsest cloud env up --share` binds an existing project CephFS share by exact ID for native preparation. The share is never mounted, modified or deleted. No Hub schema or API change.
+- **0.3.37 (published 2026-12-05; superseded):** `palimpsest cloud env up --share` binds an existing project CephFS share by exact ID for native preparation. The share is never mounted, modified or deleted. No Hub schema or API change.
+- **0.3.38 (release candidate; not deployed):** Fixes `env up --share`, which read a nonexistent share attribute and rejected every real Manila share. No Hub schema or API change.
 
 
 ## Install from PyPI
@@ -63,24 +64,24 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 Requires Python 3.11 or newer. Prefer an isolated uv tool, or a pip virtual environment:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.37"
+uv tool install --python 3.11 "palimpsest-client==0.3.38"
 palimpsest --version
 
 # Alternative: pip, without modifying the system Python.
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.37"
+.venv/bin/python -m pip install "palimpsest-client==0.3.38"
 .venv/bin/palimpsest --version
 ```
 
 If uv's tool directory is not on `PATH`, run `uv tool update-shell` explicitly
 and open a new terminal. One-off use: `uvx --python 3.11 --from
-palimpsest-client==0.3.37 palimpsest --version`.
+palimpsest-client==0.3.38 palimpsest --version`.
 
 Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the
 root wheel alone does not update running Kolla containers.
 
-The commands above select version 0.3.37 after its formal publication. Check the
+The commands above select version 0.3.38 after its formal publication. Check the
 [release handoff](docs/development-handoff.md) for actual PyPI/image receipts and
 the deployment-server package/lock selection. Older release and production
 receipts remain historical and do not establish the currently running version.
