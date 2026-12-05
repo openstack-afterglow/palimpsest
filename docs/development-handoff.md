@@ -57,16 +57,32 @@ files_modified:
   `sha256:5a1efaa406cc4142b5cf0c8f07f9d79652527cd052f3b158d36452b82b14539e`.
   The unmodified released worker image passed the forced BuildKit-stop
   reproduction and left no loop devices.
-- Deployed to the build worker only: after confirming no active jobs, only
+- Deployed to the build worker first: after confirming no active jobs, only
   its image pin changed, then the packaged worker playbook reconfigured the
   exact host with zero failures. Its scratch volume, work path and retired
-  journal were preserved. Controllers and the operator client remain 0.3.35.
+  journal were preserved.
 - Live rebuild with the 0.3.36 client: private job
   `1555ce69-66e2-4c2c-a141-733033208536` completed and published to the
   Manila namespace. Its 4,096-byte payload digest and COPY receipt matched.
   Afterwards the worker was idle with no job scratch or loop devices, and
-  the three APIs logged no 5xx or warnings (`memory:2660`). Native remains
-  disabled; NI-01 stays open.
+  the three APIs logged no 5xx or warnings (`memory:2660`).
+- Controllers and operator client aligned to 0.3.36: 0.3.35→0.3.36 changes
+  for the controllers are version strings only, with no schema or
+  bootstrap change. The operator lock was regenerated in isolation; only
+  `palimpsest-client` changed, the hash-verified PyPI wheel was installed,
+  and a locked dry run then proposed no changes (`palimpsest --version`
+  0.3.36). With no active builds, exports or uploads, only the API
+  (`sha256:a720ded0…29db`) and export-worker (`sha256:7d7a60b9…feb4`) pins
+  changed. Kolla reconfigured one controller at a time
+  (`kolla_serial=1`, `--skip-tags haproxy`) with zero failures.
+- After the controller rollout all three APIs ran 0.3.36, were healthy with
+  zero restarts, kept native SQL disabled, and still mounted both the legacy
+  and publication CephFS exports. No 5xx or warnings were logged. Both VIP
+  `/v1/ready` probes returned 200 and anonymous `/v1/me` returned 401. The
+  0.3.36 client downloaded the new publication payload and a legacy CAS blob
+  with matching SHA-256. No new SQL/CAS backup was taken for this
+  schema-free image swap; rollback restores the 0.3.35 pins from the backed
+  up globals file (`memory:2688`). Native remains disabled; NI-01 stays open.
 
 ## 2026-12-04 Release 0.3.35 candidate
 
