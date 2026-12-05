@@ -4,6 +4,15 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.36] - 2026-12-05 (prepared)
+
+- Fix Dockerfile image builds failing with a `scratch` cleanup error after a
+  successful export. When BuildKit stopped before releasing its CNI network
+  namespace pool, the namespace stayed mounted inside job scratch and blocked
+  its unmount. The builder now waits up to 30 seconds for BuildKit to stop and
+  then unmounts only leftover namespace mounts under that job's BuildKit root.
+  Cleanup still fails closed if one remains. No Hub schema or API change.
+
 ## [0.3.35] - 2026-12-04 (prepared)
 
 - Store native Hub grants, execution custody, and settlement in a dedicated

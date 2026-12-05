@@ -59,6 +59,9 @@ DEFAULT_HOSTS = ("docker.io", "registry-1.docker.io", "ghcr.io", "quay.io")
 MAX_LAYERS = 128
 JOURNAL_RESERVE_BYTES = 8 * 1024**2
 LOG_TAIL_BYTES = 65536
+# Graceful exit lets BuildKit run CNI DEL and unmount its pooled namespaces.
+BUILDKIT_STOP_SECONDS = 30
+MOUNTINFO = "/proc/self/mountinfo"
 
 # Never accept arbitrary exception codes, even from a known exception class.
 # These literals are diagnostic identifiers, not exception text or source data.
@@ -379,6 +382,34 @@ def cleanup_image(directory: Path) -> None:
     marker.unlink()
 
 
+def _mount_path(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), field)
+
+
+def _buildkit_netns_mounts(root: Path) -> list[str]:
+    """BuildKit's CNI pool bind-mounts each namespace at ``<root>/net/cni/<id>``."""
+    parent = os.path.join(os.fspath(root), "net", "cni")
+    found = []
+    with open(MOUNTINFO, encoding="utf-8", errors="surrogateescape") as table:
+        for line in table:
+            left, separator, right = line.partition(" - ")
+            fields = left.split()
+            if not separator or len(fields) < 5:
+                continue
+            target = _mount_path(fields[4])
+            if os.path.dirname(target) == parent and right.split(" ", 1)[0] == "nsfs":
+                found.append(target)
+    return found
+
+
+def _release_buildkit_netns(root: Path) -> None:
+    # Only exact nsfs binds under this job's BuildKit root; never a lazy unmount.
+    for target in reversed(_buildkit_netns_mounts(root)):
+        _command(["umount", target], time.monotonic() + 15)
+    if _buildkit_netns_mounts(root):
+        raise RuntimeError("BuildKit network namespace cleanup failed")
+
+
 def _private_log(process, path: Path) -> threading.Thread:
     # Open on the host-side job directory, never inside disposable mounted
     # scratch. Persist each bounded tail so a killed executor still leaves it.
@@ -665,13 +696,16 @@ def _buildkit(manifest: dict, directory: Path, deadline: float, log_directory: P
         if daemon.poll() is None:
             daemon.terminate()
         try:
-            daemon.wait(timeout=10)
+            daemon.wait(timeout=BUILDKIT_STOP_SECONDS)
         except subprocess.TimeoutExpired:
             daemon.kill()
             daemon.wait(timeout=5)
         daemon_log.join(timeout=5)
         if daemon_log.is_alive():
             raise RuntimeError("build daemon cleanup uncertain")
+        # A daemon that exits before its CNI pool shutdown leaves netns binds
+        # inside scratch, and the later non-lazy scratch unmount fails busy.
+        _release_buildkit_netns(root)
         # Kernel cgroup fence is performed by the distinct cleanup helper; until
         # then no output is publishable, including on successful daemon exit.
 

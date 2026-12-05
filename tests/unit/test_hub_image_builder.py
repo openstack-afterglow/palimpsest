@@ -957,6 +957,7 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
 
         monkeypatch.setattr(builder, "Path", private_path)
         monkeypatch.setattr(builder, "_require_overlayfs", lambda *args: None)
+        monkeypatch.setattr(builder, "_release_buildkit_netns", lambda root: None)
         monkeypatch.setattr(builder.subprocess, "Popen", launch)
         manifest = {
             **policy_manifest(),
@@ -974,6 +975,50 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
         assert not (scratch / "buildkit.sock").exists()
         assert (job / "buildkitd.log").stat().st_mode & 0o777 == 0o600
         assert (job / "buildctl.log").stat().st_mode & 0o777 == 0o600
+
+
+def test_buildkit_netns_release_unmounts_only_exact_leaked_pool_binds(tmp_path, monkeypatch):
+    # Reproduced on the 0.3.35 worker: a daemon killed before CNI pool shutdown
+    # left <root>/net/cni/<id> bound as nsfs, so the scratch ext4 stayed busy.
+    root = tmp_path / "scratch dir" / "buildkit"
+    escaped = str(root).replace(" ", "\\040")
+    table = tmp_path / "mountinfo"
+    mounted = {
+        f"{escaped}/net/cni/leaked1": "nsfs",
+        f"{escaped}/net/cni/leaked2": "nsfs",
+        f"{escaped}/runc-overlayfs/snapshots/1/fs": "overlay",
+        "/run/netns/foreign": "nsfs",
+    }
+
+    def write():
+        table.write_text(
+            "".join(f"{n} 1 0:1 / {target} rw - {kind} {kind} rw\n" for n, (target, kind) in enumerate(mounted.items()))
+        )
+
+    commands = []
+
+    def umount(argv, deadline, **kwargs):
+        commands.append(argv)
+        mounted.pop(argv[1].replace(" ", "\\040"))
+        write()
+        return b""
+
+    write()
+    monkeypatch.setattr(builder, "MOUNTINFO", str(table))
+    monkeypatch.setattr(builder, "_command", umount)
+    builder._release_buildkit_netns(root)
+    assert commands == [["umount", f"{root}/net/cni/leaked2"], ["umount", f"{root}/net/cni/leaked1"]]
+    assert f"{escaped}/runc-overlayfs/snapshots/1/fs" in mounted and "/run/netns/foreign" in mounted
+
+
+def test_buildkit_netns_release_fails_closed_when_bind_remains(tmp_path, monkeypatch):
+    root = tmp_path / "buildkit"
+    table = tmp_path / "mountinfo"
+    table.write_text(f"1 1 0:1 / {root}/net/cni/stuck rw - nsfs nsfs rw\n")
+    monkeypatch.setattr(builder, "MOUNTINFO", str(table))
+    monkeypatch.setattr(builder, "_command", lambda argv, deadline, **kwargs: b"")
+    with pytest.raises(RuntimeError, match="network namespace cleanup failed"):
+        builder._release_buildkit_netns(root)
 
 
 @pytest.mark.parametrize("explicit", [False, True])

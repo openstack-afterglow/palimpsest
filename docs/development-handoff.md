@@ -24,6 +24,26 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-05 Release 0.3.36 candidate — BuildKit scratch cleanup fix
+
+- Cause, reproduced: the failed live job (`99404b8e…`) exported its OCI
+  image, then failed `scratch` cleanup. A disposable container from the exact
+  0.3.35 worker image ran the real executor twice. The normal run passed.
+  With BuildKit forced to stop before its CNI pool shutdown, scratch unmount
+  failed with `target is busy`: the only submount was nsfs at
+  `scratch/buildkit/net/cni/<id>`. The loop then stayed attached with
+  autoclear, giving the same summary as production. Worker kernel logs
+  showed that bridge veth outliving the scratch unmount only in the failed job.
+- Fix: `hub_image_builder._buildkit` waits up to 30 seconds for BuildKit to
+  stop, then unmounts only nsfs mounts directly under that job's
+  `buildkit/net/cni`, failing closed if any remain. The same forced-stop
+  reproduction passed with the patched module; no loop devices remained.
+- Checks: `tests/unit/test_hub_image_builder.py` and the architecture guard
+  (115 passed, 3 skipped), Ruff, both `uv lock --check --offline`, release
+  version check `0.3.36`, lane manifest and `git diff --check`. Diagnostic
+  directories created on the worker were removed. Release, deployment and a
+  live rebuild are pending; native remains disabled.
+
 ## 2026-12-04 Release 0.3.35 candidate
 
 - [PR #145](https://github.com/openstack-afterglow/palimpsest/pull/145) merged
@@ -33,6 +53,260 @@ files_modified:
 - Publication does not authorize production rollout or native activation.
   Existing CAS reads must be preserved. NI-01 remains unchecked until live
   CPU execution and exact cleanup are verified.
+
+### Publication result
+
+- [Release PR #146](https://github.com/openstack-afterglow/palimpsest/pull/146)
+  passed all six required checks in run `47339096381` and was squash-merged
+  into `dev` at `65d27b4bb6b028253957f54b220916ad1d162cfe`. The annotated
+  `0.3.35` tag points to that exact commit.
+- [Release run 47341666135](https://github.com/openstack-afterglow/palimpsest/actions/runs/47341666135)
+  and [Hub image run 47341666172](https://github.com/openstack-afterglow/palimpsest/actions/runs/47341666172)
+  succeeded at the tag SHA. Native KVM was skipped with the repository gate
+  set to `false`; this release has no native KVM qualification.
+- Downloaded [PyPI wheel and sdist](https://pypi.org/project/palimpsest-client/0.3.35/)
+  matched the SHA-256 digests in both PyPI and
+  [GitHub Release](https://github.com/openstack-afterglow/palimpsest/releases/tag/0.3.35)
+  metadata: wheel `beb92a1e61d9742fcad951479ef4538289d78454b870d55ee0a2e0b904b2aebd`;
+  sdist `9fffb6d4a6687677e2b2a6f9d8c21ec16912520388b53f76c1eaf612e978de7f`.
+- GHCR `linux/amd64` manifest digests for `0.3.35`: API
+  `sha256:74a466baed767fab12912135f07807676e982e4107213b60020cc0eaa9b584ad`,
+  worker `sha256:bc6113b5e2ded8f19ecd9946165f7f01d104eefaa45c73954032d2dc099db780`,
+  and build worker
+  `sha256:4161795070b95d6ee625d97f9a9687149115736daa371e268c7b58d30cbee046`.
+  Receipts: `memory:2248` and `memory:2267`.
+- No production deployment, native activation, live CPU run, or cleanup was
+  performed. Next: obtain separate rollout approval, verify prerequisites
+  and paired backups, preserve original CAS reads, then qualify native
+  execution and exact resource cleanup under a separate grant. NI-01 remains
+  open; checklist remains 83/111.
+
+### Production preflight — blocked before cutover
+
+- The owner authorized the 0.3.35 rollout after publishing the handoff.
+  The publication handoff was pushed to `release/0.3.35` at `529fd3f4a2`;
+  the release tag did not move.
+- Strict SSH from `wireguard-dmslab` refused the changed ED25519 host key
+  for `dms-controller2` (exit 255). No host trust was changed. Direct SSH
+  resolution of `palimpsest-hub-build-worker-034` failed; its Kolla inventory
+  connection endpoint was not verified.
+- Read-only container inspection found the existing API healthy and worker
+  running on controllers 1 and 3. The operator client reported `0.3.34`.
+  Container health alone does not establish DB or CAS readiness.
+- Before resuming, verify the controller key via a trusted console, resolve
+  the worker endpoint from the operator inventory, and verify the offline
+  transition gates, including the restorable paired SQL/CAS recovery point
+  and qualified Manila publication destination. No services, packages,
+  credentials, or storage were changed. Evidence: `memory:2281`.
+- Follow-up: `dms-controller2` authenticated through Kolla's configured
+  `ansible_host` (`172.30.0.12`) with its pre-existing IP pin. Strict SSH
+  confirmed the hostname and ED25519 fingerprint; the mismatched alias pin
+  was not changed. The build worker authenticated at `172.30.103.130` with
+  its dedicated pin and configured identity; its container was running with
+  17 recorded restarts. However, the worker group and host are commented
+  out in `/etc/kolla/multinode:656–657` and absent from effective inventory.
+  Public `/v1/ready` reported database, Redis, and blob store OK. The
+  intended worker inventory and offline transition gates still block
+  cutover. No production configuration or services changed (`memory:2285`).
+- Manila preflight: inventory plus `globals.yml` and sorted `globals.d/*.yml`
+  set none of the six publication Manila inputs on any controller. No
+  configured exact CephFS mount point could be checked. With a blank root,
+  Kolla skips the Manila assertion; existing readiness is not evidence of
+  the new publication route. Require the approved destination and mount
+  verification before reopening publication (`memory:2287`).
+- The owner authorized restoring the existing build worker. Backed up
+  `multinode` to `~/palimpsest-035-inventory.Fw5WWUOW/multinode.before`
+  (mode 0600; byte match) and uncommented only the worker group and host.
+  `ansible-inventory --host` confirmed `172.30.103.130` with strict SSH;
+  `ansible --list-hosts` selected exactly that host.
+- All three controllers mount the same CephFS source at the existing CAS
+  root `/srv/palimpsest/hub`. No qualified new publication destination was
+  identified. Both offline SQL bootstrap credential inputs were unset in
+  the inspected Kolla configuration. No writer drain, paired SQL/CAS
+  backup, service upgrade, or native activation ran (`memory:2292`).
+- Manila service-project API showed two available CephFS shares. The
+  512 GiB `palimpsest-hub-ha037-20261018` export matches the existing CAS
+  mount; the preserved 500 GiB `palimpsest-hub-data` export does not.
+  Neither was qualified or assigned as the new publication destination
+  in this check. The released role defaults the bootstrap username to
+  `palimpsest_bootstrap`; its secret is not configured. Apply the role's
+  SQL provisioning only after draining writers and securing a paired
+  recovery point because the same task path changes runtime grants.
+  No share, credentials, SQL grants, or services changed (`memory:2295`).
+- The owner selected evaluating the retained 500 GiB share for safe reuse.
+  Manila and Ceph report it private, available, empty, and without
+  snapshots. Its sole active CephX RW identity is export- and
+  namespace-scoped but lacks MDS layout permission `p`. Do not reuse
+  that rule as the publisher or broaden it; a dedicated path- and
+  namespace-scoped publisher identity needs a separate authorization.
+- `upgrade.yml` does not provision the new SQL login. After verified
+  paired backup, run reviewed Palimpsest-only DB provisioning and verify
+  the new bootstrap and restricted runtime logins through the actual
+  ProxySQL endpoint before ordinary bootstrap. Do not enable generic
+  deploy preconditions (which also update Keystone) or run native
+  bootstrap. No production mutation in this follow-up (`memory:2300`).
+- After explicit owner approval, created `client.palimpsest-publication-035`
+  with MDS `rwp` on only the selected export and OSD RW on only
+  `manila_data` / `pal-b04f7a728b40906410c2a1be-*`. Left the existing rule
+  and CAS mount unchanged. Enabled the dedicated systemd Ceph mount at
+  `/srv/palimpsest/publication-035` on all three controllers with root-only
+  secret files. Public and project scope write/read/fsync and exact layout
+  passed on controller 2; an outside namespace write returned EPERM.
+  Removed probe paths and verified the exact mount is writable as UID 1000
+  on all controllers. Kolla binding, ingress, paired backup, SQL and
+  deployment remain unapplied (`memory:2302`).
+- Controller 1 passed a synthetic MariaDB 10.11 dump/import and exact
+  row check in a bounded, socket-only systemd unit with private network.
+  This is not a restore of production data. The prior 0.3.34 CAS capture
+  explicitly says `restore_not_tested`; no matching SQL dump was observed.
+  A read-only runtime SQL check saw 47 general-schema tables and no
+  active work in the sampled build, image job, export, upload, or
+  instance tables. It does not rule out other writers or a separate
+  native schema. The Palimpsest HAProxy backends were located; no
+  ingress fence was applied. Before reopening ingress, verify the
+  candidate publisher bind inside each API mount namespace, including
+  exact export and filesystem; readiness alone covers legacy storage.
+  Record: `memory:2306`.
+- ProxySQL preflight: all three controller-specific admin endpoints
+  answered read-only queries. The existing Palimpsest runtime account
+  uses hostgroup 0; the bootstrap account is absent from memory,
+  runtime, and disk everywhere. Managed YAML alone does not load a live
+  user, and Kolla's shared load-balancer handlers stop/start ProxySQL.
+  After the paired backup and DB-only provisioning, stage the scoped
+  account in the managed config, guard unrelated user state, then load
+  and persist the new user through ProxySQL Admin without a restart.
+  Verify its login on each actual frontend before Hub bootstrap. No
+  load, restart, or SQL write was performed (`memory:2308`).
+- Outage preflight: the Palimpsest HAProxy public/internal backends
+  are up, but all three sockets are operator-level. A maintenance
+  command against a deliberately nonexistent backend was denied;
+  no route was changed. Do not stop writers until a Palimpsest-only
+  ingress fence is available and verified.
+- The configured shard-root proxy login returned 1045 and Kolla is
+  in preconfigured DB mode. Existing controller 1 local MariaDB
+  socket access did work: Galera Primary/Synced/3, general schema
+  present, separate native schema and bootstrap login absent. A
+  metadata-only SQL dump with routines/events/triggers passed; this
+  is not a data backup or restore. No outage, SQL changes, or
+  deployment started (`memory:2311`).
+- Owner approved a Palimpsest-only graceful HAProxy reload and temporary
+  fences for only the three controller API IPs on TCP 18021. `haproxy -c`
+  accepted isolated copies with 503 rules on the two Palimpsest backends.
+  `nft --check` accepted the per-host new-connection fence on each host.
+  Running routes and firewall tables were not changed. A private candidate
+  operator lock resolved, and locked dry-run proposed only client
+  `0.3.34` → `0.3.35`; the live lock and venv are unchanged. The real
+  no-writers interval, paired capture/restore, and cutover have not run
+  (`memory:2325`).
+- Owner selected a fresh AES256 backup key. Generated it in a separate
+  root-only controller 1 directory, then encrypted and byte-verified a
+  synthetic marker with GPG under `PrivateNetwork=yes`. The encrypted
+  probe is in `/var/backups/palimpsest/pre-0.3.35.QTLgqyq3`; this is
+  same-host custody, not offsite recovery or a production backup.
+- The running build worker explicitly selects the
+  `claim-cursor-20261030-02` subdirectory and its journal was `idle`.
+  The retired top-level `claim_pending` journal is still present and
+  must not be replayed or removed. Recheck after fencing. Production
+  writers, data, SQL accounts, and versions were not changed
+  (`memory:2334`).
+- Effective operator inventory/globals and live Docker inspection
+  agree on `PALIMPSEST_HUB_BUILD_WORK_PATH` ending in
+  `/claim-cursor-20261030-02`. Docker mounts the existing
+  `palimpsest_build_worker_scratch_57ab180_20261030_01` volume at
+  `/var/lib/palimpsest/build-worker`. Verify both identities in the
+  released render before replacement; never start at the default
+  scratch root with the retired claim. No candidate config was
+  rendered or started (`memory:2337`).
+- A detached systemd executor decrypted the AES256 fixture and recorded
+  an atomic success verdict (`memory:2340`). A separate private-network
+  rehearsal injected failure 42 after stopping an HTTP fixture. The
+  first run lacked its receipt. The corrected run proved old-service
+  readiness while nft still blocked ordinary traffic, removed the exact
+  fixture fence, and confirmed ordinary readiness before writing the
+  durable failure and recovery verdict (`memory:2343`). These do not
+  exercise production HAProxy reload, multi-host Docker rollback, or
+  paired data capture. Close the real detached backup/restore phase
+  before applying SQL account changes; never use SSH exit as its verdict.
+- Captured private before-state manifests on all four hosts under
+  `~/palimpsest-035-before.86gdr1ay` on the operator. The worker
+  `df -B1` capacity check returned 5,464,432,640 bytes free and exit 1
+  against the prior observed rollout floor of 31,146,901,504 bytes.
+  `docker system df` estimated only 822.7 MB reclaimable image data.
+  The candidate's 352,443,384 compressed registry bytes do not bound
+  unpacked images and build workspace. Do not start the outage,
+  prune, or delete rollback images to clear the gate. Agree on
+  worker storage remediation or a newly verified capacity envelope
+  first. No pull, fence, paired backup, SQL change, or deployment
+  occurred in this checkpoint (`memory:2345`).
+- The existing build worker boot volume was extended online from 40 to
+  80 GiB. `growpart /dev/vda 1` and `resize2fs /dev/vda1` succeeded; the
+  worker process did not restart during extension or image pull. After
+  pulling the exact 0.3.35 `linux/amd64` build-worker digest, Docker had
+  45,825,642,496 bytes available (`memory:2381`).
+- The real detached backup phase applied all three Palimpsest-only direct
+  ingress fences, observed 503 on both VIP routes, and saw no established
+  backend sessions. It then aborted before stopping writers: the build
+  worker's start timestamp changed and restart count advanced to 18.
+  Compensation restored ingress; both VIPs returned 200, all six
+  controller writers and three HAProxy processes retained their original
+  IDs/start timestamps, and the temporary nft tables were absent.
+  The active worker cursor was observed in `claim_pending`; preserve it
+  and verify supported recovery before retrying with the worker drained
+  while the API remains available. No SQL/CAS data was captured or
+  restored, SQL grants were unchanged, and no candidate service started
+  (`memory:2383`).
+
+### 2026-12-05 production cutover — verified
+
+- Release SHA `65d27b4bb6b028253957f54b220916ad1d162cfe`. In the
+  successful detached phase the idle worker stopped before ingress
+  fencing; both VIP routes returned 503, direct ingress was blocked,
+  existing connections drained, and the exact controller writers
+  stopped cleanly. `/var/backups/palimpsest/pre-0.3.35.QTLgqyq3`
+  contains the AES256-encrypted SQL, runtime grants, legacy CAS and
+  publication CAS. Ciphertext checksums passed. The socket-only
+  isolated MariaDB re-dump matched byte-for-byte and both restored
+  CAS trees passed archive comparison. The privileged baseline
+  confirmed `palimpsest_native` did not exist. No production restore
+  and no offsite backup were performed (`memory:2392`).
+- Preserved operator changes by regenerating the candidate lock from
+  current inputs; the only installed package change was
+  `palimpsest-client` 0.3.34 to 0.3.35. The locked dry run now
+  proposes no changes. Created the schema-local bootstrap login;
+  verified both logins through each ProxySQL frontend without
+  restarting ProxySQL. Ordinary offline bootstrap succeeded, then
+  verified runtime SQL was limited to SELECT/INSERT/UPDATE/DELETE.
+- Kolla reconfigured three controllers and the exact build-worker
+  host with zero failures using the released image digests. The six
+  controller Hub containers were running without restarts, and API
+  health was healthy. Before reopening, verified the exact legacy
+  and publication CephFS mounts inside each API and read and hashed
+  a legacy blob. Also verified unprivileged CephFS write/read/fsync
+  and exact probe removal in each API. HAProxy was not restarted. Both VIPs
+  returned 200 after exact fences were removed; anonymous `/v1/me`
+  returned 401. The new build worker retained its exact volume and
+  work path, and its idle claim sequence advanced 683441 to 683447
+  without restarts or touching the retired journal (`memory:2393`).
+- The released 0.3.35 client with the existing scoped verification
+  identity listed 20 visible legacy layers through the public API and
+  downloaded a 4,096-byte legacy blob. The response matched the size
+  and SHA-256 `244d502b076048ca5d39003d0b71b00b5b667661bfe0ce8c1248362b08249cee`;
+  the temporary local payload was removed. No API write (`memory:2398`).
+- Follow-up using the exact released client and existing member: one
+  approved private Dockerfile `FROM scratch`/`COPY` job,
+  `99404b8e-6519-4298-87cf-c11473c24efd`, was claimed and reached OCI
+  export, then ended `build_failed`. The exact executor diagnostic
+  reports `scratch` / `RuntimeError`; the cause within that stage is
+  unresolved. Published image lookup returned 404 and the exact
+  worker scratch attempt was absent. No second build was submitted.
+- A separately approved private `POST /v1/published-images` succeeded:
+  image `3c2c0361-f1e6-4549-b5ed-be8cd549c4dc`. Authenticated readback,
+  4,096-byte payload digest and the extracted SquashFS receipt matched.
+  Controller 1 verified the exact CephFS file and its private namespace;
+  anonymous image lookup returned 404. Local temp files were removed.
+  The private image and failed build records remain (`memory:2630`).
+- Native remains disabled. No reboot probe, VM, GPU, or NI-01
+  qualification ran. NI-01 stays open; checklist remains 83/111.
 
 ## 2026-12-04 NI-01 hosted CI follow-up
 
