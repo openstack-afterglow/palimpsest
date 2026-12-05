@@ -24,6 +24,57 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-06 NI-01 operator prerequisites and preparation environment (0.3.37/0.3.38)
+
+- Owner choices: reuse the publication share via a new `env up --share`
+  flag, `cpu.4c_8g` preparation worker, per-controller RBD+LUKS receipt spool,
+  operator host as preparer. The publication share `f06640f3…` belongs to
+  project `palimpsest-service`, so the native owner became
+  `palimpsest-service` with `plm-verify-0334` (member role only added); the
+  first SYSTEM-project attempt `native-cpu-01` stopped at the share lookup.
+  Its keypair was removed with `env down`; its state directory is retained.
+- Releases: 0.3.37 (PR #150, `6258204`) added `--share`. Its first live run
+  showed the reuse check read `share_proto`, which the openstacksdk `Share`
+  resource does not expose. 0.3.38 (PR #151, `038cce52`; reviewer READY;
+  tests now use the real SDK resource) fixed it. PyPI wheel
+  `1c795a44a8697615c7c55728228f5102f5e84280ee41750f85d701f9303812cc`.
+  Only the operator client runs 0.3.38; Hub images remain 0.3.36 (the changes
+  are client-only).
+- Ceph issuer `client.palimpsest-native-issuer`: mon caps allow only
+  `auth get/add/del` for entities matching `client.pal-<32 hex>-<role>`.
+  Create/read/delete of a probe entity succeeded; admin, legacy worker keys,
+  `auth ls`, `auth caps` and `status` returned EACCES. Keyring and minimal
+  conf are root 0600 in operator custody, not yet in `passwords.yml`.
+- Receipt spool: pool `palimpsest_native_evidence`, one RBD namespace and
+  4 GiB image per controller, image-scoped CephX, LUKS2 with a controller-
+  local keyfile (escrowed in operator custody), exclusive krbd map, ext4 at
+  `/srv/palimpsest/native-evidence` (1000:1000 0700). Cross-controller,
+  default-namespace and `manila_data` access returned EPERM. Receipts
+  `/etc/palimpsest-native-evidence-receipt/evidence.json` expire after 30 days.
+- Boot behaviour, verified from configuration without a reboot: crypttab uses
+  `luks,_netdev,nofail,x-systemd.device-timeout=60s`; the cryptsetup unit is
+  only wanted by `remote-cryptsetup.target`; the mount unit has no Install
+  section and is not in `local-fs.target`; `systemd-analyze verify` is clean
+  for both. Pre-existing exposure: `rbdmap.service` has no start timeout and
+  already maps the OpenSearch image. The Docker drop-in from
+  `native_storage_config` is not rendered; once it is, Docker on every
+  controller requires the spool at boot.
+- Preparation environment `native-cpu-02`: network `pal-native-net`
+  (192.168.50.0/24), router to `private_provider`, SG `789b8b9e…` (TCP22 from
+  the operator, the three controllers and the same group), project quota
+  raised to 12 cores / 24 GiB. Worker `9c6ef379…` (FIP 172.30.102.241) never
+  mounts the share. The 6.8.0-147 + NVIDIA 580.178.04 bundle was assembled
+  from ten size/SHA-256-pinned packages; three are no longer in the archive
+  index and came from the Launchpad librarian under the same pins. A
+  prepare-only, project-scope grant (all limits zero) ran `native prepare`:
+  service `palimpsest-native-b105db90….service` is active on 127.0.0.1:9443,
+  probe glibc maximum 2.34. No worker reboot or driver load.
+- Not done and separately approved: native `passwords.yml` entries, paired
+  SQL/CAS backup under a write barrier, `native_offline`, `native_storage_config`,
+  `native_stage`, Hub SQL import and activation, a production CPU native run
+  and exact cleanup. NI-01 stays open. Evidence: `memory:2705`, `memory:2738`,
+  `memory:2868`, `memory:2902`, `memory:2982`.
+
 ## 2026-12-05 Release 0.3.36 candidate — BuildKit scratch cleanup fix
 
 - Cause, reproduced: the failed live job (`99404b8e…`) exported its OCI
