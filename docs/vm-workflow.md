@@ -354,6 +354,12 @@ palimpsest cloud env down dev
 - Environment state, the SSH key, pinned host keys and cephx keys live under
   `<state>/cloud-envs/<name>/` with mode 0600. `env down` deletes only recorded resources; a reused
   `--security-group` is never modified or deleted.
+- `--share <UUID>` binds an existing CephFS share in the authenticated project by exact canonical
+  ID instead of creating one, for example the Hub publication share of a native preparation
+  environment. It is never adopted by name and never mounted, resized, retagged or deleted. The
+  worker still receives its recorded read-write access rule, which native import requires, but the
+  key is not sent to the worker. `dockerfile-build`, `image-pull` and `layer-run` are refused for
+  such an environment, and `env down` revokes only that access rule.
 - Packages are installed over SSH after boot. `--dns` overrides guest resolvers when the subnet's
   DHCP DNS cannot resolve public mirrors.
 - The worker serializes builds, retains each job's logs/OCI archive, and reports its

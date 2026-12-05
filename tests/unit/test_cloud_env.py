@@ -225,6 +225,8 @@ def up_args(tmp_path):
         ("dns", ["fe80::1%$(touch /tmp/no)"]),
         ("ssh_cidrs", ["192.0.2.1/24"]),
         ("worker_boot_gib", 0),
+        ("share", "not-a-uuid"),
+        ("share", "F06640F3-34E8-4112-B49C-0395FF506A79"),
     ],
 )
 def test_malformed_up_input_rejected_before_provider_calls(tmp_path, monkeypatch, field, value):
@@ -295,6 +297,81 @@ def test_uncertain_share_create_persists_intent_and_never_replays(environment):
         env.down()
     assert conn.shared_file_system.create_share.call_count == 1
     conn.shared_file_system.delete_share.assert_not_called()
+
+
+REUSED_SHARE = "f06640f3-34e8-4112-b49c-0395ff506a79"
+
+
+def reused_share(**values):
+    return Obj(
+        id=REUSED_SHARE,
+        project_id="project",
+        share_proto="CEPHFS",
+        status="available",
+        metadata={},
+        **values,
+    )
+
+
+def test_reused_share_is_bound_by_exact_id_without_creation(environment):
+    env, conn = environment
+    env.state["settings"] = {"share": REUSED_SHARE}
+    sfs = conn.shared_file_system
+    sfs.get_share.return_value = reused_share()
+    sfs.export_locations.return_value = [Obj(path="192.0.2.1:6789:/volumes/_nogroup/pub", is_preferred=True)]
+    record = env._ensure_share()
+    assert record["id"] == REUSED_SHARE and record["owned"] is False
+    assert record["export"] == "192.0.2.1:6789:/volumes/_nogroup/pub"
+    sfs.create_share.assert_not_called()
+    sfs.export_locations.return_value = [Obj(path="192.0.2.9:6789:/volumes/_nogroup/other", is_preferred=True)]
+    with pytest.raises(CloudEnvError, match="export differs"):
+        env._ensure_share()
+
+
+@pytest.mark.parametrize("change", [{"project_id": "foreign"}, {"share_proto": "NFS"}])
+def test_foreign_or_non_cephfs_reused_share_is_never_recorded(environment, change):
+    env, conn = environment
+    env.state["settings"] = {"share": REUSED_SHARE}
+    values = {"project_id": "project", "share_proto": "CEPHFS", **change}
+    conn.shared_file_system.get_share.return_value = Obj(id=REUSED_SHARE, status="available", metadata={}, **values)
+    with pytest.raises(CloudEnvError):
+        env._ensure_share()
+    assert env.resource("shares", "layers") is None
+    conn.shared_file_system.create_share.assert_not_called()
+
+
+def test_reused_share_down_revokes_only_its_access_and_retains_share(environment, monkeypatch):
+    env, conn = environment
+    sfs = conn.shared_file_system
+    recorded(env, "shares", "layers", id=REUSED_SHARE, owned=False, project_id="project", export="x")
+    recorded(env, "access_rules", "worker", id="rule", share_id=REUSED_SHARE, access_to="identity", level="rw")
+    sfs.get_share.return_value = reused_share()
+    rule = Obj(id="rule", access_to="identity", access_level="rw", access_type="cephx")
+    sfs.access_rules.side_effect = [[rule], []]
+    monkeypatch.setattr(cloud_env.time, "sleep", lambda seconds: None)
+    result = env.down()
+    assert result["share"] == "retained"
+    sfs.delete_access_rule.assert_called_once_with("rule", REUSED_SHARE, ignore_missing=False)
+    sfs.delete_share.assert_not_called()
+    assert env.resource("shares", "layers") is None and env.state["images"] == {"app": image()}
+
+
+@pytest.mark.parametrize("operation", ["build", "pull", "run"])
+def test_reused_share_refuses_layer_store_operations_before_effects(environment, tmp_path, operation):
+    env, conn = environment
+    recorded(env, "shares", "layers", id=REUSED_SHARE, owned=False, project_id="project", export="x")
+    calls = {
+        "build": lambda: env.build(dockerfile=tmp_path / "Dockerfile", context=tmp_path, tag="app", timeout=60),
+        "pull": lambda: env.pull(reference="docker.io/nvidia/cuda@sha256:" + "a" * 64, tag="app", timeout=60),
+        "run": lambda: env.run(
+            tag="app", command=["true"], flavor="flavor", boot_gib=20, keep=False, verify_blobs=True
+        ),
+    }
+    with pytest.raises(CloudEnvError, match="reused share"):
+        calls[operation]()
+    with pytest.raises(CloudEnvError, match="never mounted"):
+        env._send_mount("192.0.2.10", "worker")
+    assert not conn.compute.mock_calls and not conn.shared_file_system.mock_calls
 
 
 def test_keypair_collision_is_held_and_never_deleted(environment):
