@@ -3167,11 +3167,13 @@ exported successfully, then failed in `scratch` cleanup. A disposable
 production-image reproduction showed a BuildKit daemon stopped before CNI pool
 shutdown leaves `<buildkit root>/net/cni/<id>` bound as nsfs inside the
 scratch ext4. The non-lazy scratch unmount is then busy and the loop remains
-attached. The executor now allows BuildKit 30 seconds to stop. It then
-unmounts only remaining nsfs binds whose parent is exactly that job's
-`net/cni` directory and fails closed if any remain. Mount teardown order,
-loop identity checks and the output publication fence are unchanged. CNI DEL
-state of a killed daemon is still not replayed.
+attached. The executor now allows BuildKit up to 30 seconds, never past the
+job deadline, to stop. It then unmounts only remaining nsfs binds whose parent
+is exactly that job's resolved `net/cni` directory and fails closed if any
+remain. Mount teardown order, loop identity checks and the output publication
+fence are unchanged. CNI DEL state of a killed daemon, including bridge NAT
+rules in the worker network namespace, is still not replayed. Independent
+review `ReviewNetnsCleanup` returned READY for the fix and its follow-up delta.
 
 2026-12-03 Hub native SQL CI review: an independent hosted Ubuntu job runs the
 registered native Hub tests against job-local MariaDB 10.11. `Pure contracts
@@ -4512,9 +4514,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "b3506c2977e8c1577b9c8be4d59a8524df72fa72d9ec0a2946233a8efcc12e46",
-  "reviewed_at": "2026-12-05T12:44:42Z",
-  "summary": "Release 0.3.36 BuildKit netns scratch cleanup fix"
+  "source_sha256": "90c69ff33e707f841850fe05f03d719c2cf9387f573d21a3b18fc1f870bc3a57",
+  "reviewed_at": "2026-12-05T12:56:00Z",
+  "summary": "Release 0.3.36 BuildKit netns scratch cleanup fix (independently reviewed READY)"
 }
 ```
 <!-- architecture-review:end -->

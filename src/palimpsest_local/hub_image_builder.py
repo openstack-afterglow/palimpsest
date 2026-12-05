@@ -388,7 +388,8 @@ def _mount_path(field: str) -> str:
 
 def _buildkit_netns_mounts(root: Path) -> list[str]:
     """BuildKit's CNI pool bind-mounts each namespace at ``<root>/net/cni/<id>``."""
-    parent = os.path.join(os.fspath(root), "net", "cni")
+    # mountinfo lists resolved mount points; a symlinked ancestor must still match.
+    parent = os.path.join(os.path.realpath(root), "net", "cni")
     found = []
     with open(MOUNTINFO, encoding="utf-8", errors="surrogateescape") as table:
         for line in table:
@@ -696,7 +697,8 @@ def _buildkit(manifest: dict, directory: Path, deadline: float, log_directory: P
         if daemon.poll() is None:
             daemon.terminate()
         try:
-            daemon.wait(timeout=BUILDKIT_STOP_SECONDS)
+            # Graceful stop runs CNI DEL; never extend past the job deadline.
+            daemon.wait(timeout=min(BUILDKIT_STOP_SECONDS, max(1.0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
             daemon.kill()
             daemon.wait(timeout=5)

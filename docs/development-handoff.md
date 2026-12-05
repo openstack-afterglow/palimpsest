@@ -34,15 +34,22 @@ files_modified:
   `scratch/buildkit/net/cni/<id>`. The loop then stayed attached with
   autoclear, giving the same summary as production. Worker kernel logs
   showed that bridge veth outliving the scratch unmount only in the failed job.
-- Fix: `hub_image_builder._buildkit` waits up to 30 seconds for BuildKit to
-  stop, then unmounts only nsfs mounts directly under that job's
-  `buildkit/net/cni`, failing closed if any remain. The same forced-stop
-  reproduction passed with the patched module; no loop devices remained.
-- Checks: `tests/unit/test_hub_image_builder.py` and the architecture guard
-  (115 passed, 3 skipped), Ruff, both `uv lock --check --offline`, release
-  version check `0.3.36`, lane manifest and `git diff --check`. Diagnostic
-  directories created on the worker were removed. Release, deployment and a
-  live rebuild are pending; native remains disabled.
+- Fix: `hub_image_builder._buildkit` waits up to 30 seconds, bounded by the
+  job deadline, for BuildKit to stop. It then unmounts only nsfs mounts
+  directly under that job's resolved `buildkit/net/cni`, failing closed if any
+  remain. The same forced-stop reproduction passed with the patched module;
+  no loop devices remained.
+- Independent reviewer `ReviewNetnsCleanup` returned READY with two minor
+  findings: untested call wiring and an unresolved root path. Both were fixed,
+  plus the deadline bound; the delta re-review was also READY. Unverified
+  limit: a killed daemon may leave CNI bridge NAT rules in the worker network
+  namespace, as before.
+- Checks after the delta: `tests/unit/test_hub_image_builder.py` and the
+  architecture guard (115 passed, 3 skipped), Ruff, both `uv lock --check
+  --offline`, release version check `0.3.36`, lane manifest and
+  `git diff --check`. Diagnostic directories created on the worker were
+  removed. Release, deployment and a live rebuild are pending; native remains
+  disabled.
 
 ## 2026-12-04 Release 0.3.35 candidate
 

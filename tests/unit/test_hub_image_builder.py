@@ -925,6 +925,8 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
     actual_popen = subprocess.Popen
     original_path = builder.Path
     addresses = []
+    daemons = []
+    released = []
 
     with tempfile.TemporaryDirectory(prefix="pbs-", dir="/tmp") as runtime:
         short_socket = Path(runtime) / "buildkit.sock"
@@ -946,7 +948,8 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
                     "import socket,sys,time; s=socket.socket(socket.AF_UNIX); "
                     "s.bind(sys.argv[1]); s.listen(); time.sleep(60)"
                 )
-                return actual_popen([sys.executable, "-I", "-c", code, path], **kwargs)
+                daemons.append(actual_popen([sys.executable, "-I", "-c", code, path], **kwargs))
+                return daemons[-1]
             assert argv[0] == "buildctl"
             output = argv[argv.index("--output") + 1].split("dest=", 1)[1].split(",", 1)[0]
             code = (
@@ -957,7 +960,12 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
 
         monkeypatch.setattr(builder, "Path", private_path)
         monkeypatch.setattr(builder, "_require_overlayfs", lambda *args: None)
-        monkeypatch.setattr(builder, "_release_buildkit_netns", lambda root: None)
+        # Off-Linux there is no mountinfo; record the call and the daemon state.
+        monkeypatch.setattr(
+            builder,
+            "_release_buildkit_netns",
+            lambda root: released.append((str(root), [daemon.poll() is not None for daemon in daemons])),
+        )
         monkeypatch.setattr(builder.subprocess, "Popen", launch)
         manifest = {
             **policy_manifest(),
@@ -975,19 +983,25 @@ def test_buildkit_binds_short_private_socket_with_production_length_job_root(tmp
         assert not (scratch / "buildkit.sock").exists()
         assert (job / "buildkitd.log").stat().st_mode & 0o777 == 0o600
         assert (job / "buildctl.log").stat().st_mode & 0o777 == 0o600
+        assert released == [(str(scratch / "buildkit"), [True])]
 
 
 def test_buildkit_netns_release_unmounts_only_exact_leaked_pool_binds(tmp_path, monkeypatch):
     # Reproduced on the 0.3.35 worker: a daemon killed before CNI pool shutdown
     # left <root>/net/cni/<id> bound as nsfs, so the scratch ext4 stayed busy.
-    root = tmp_path / "scratch dir" / "buildkit"
-    escaped = str(root).replace(" ", "\\040")
+    real = tmp_path.resolve() / "scratch dir"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    root = tmp_path / "link" / "buildkit"
+    resolved = real / "buildkit"
+    escaped = str(resolved).replace(" ", "\\040")
     table = tmp_path / "mountinfo"
     mounted = {
         f"{escaped}/net/cni/leaked1": "nsfs",
         f"{escaped}/net/cni/leaked2": "nsfs",
         f"{escaped}/runc-overlayfs/snapshots/1/fs": "overlay",
         "/run/netns/foreign": "nsfs",
+        f"{escaped}-x/net/cni/other": "nsfs",
     }
 
     def write():
@@ -1007,12 +1021,13 @@ def test_buildkit_netns_release_unmounts_only_exact_leaked_pool_binds(tmp_path, 
     monkeypatch.setattr(builder, "MOUNTINFO", str(table))
     monkeypatch.setattr(builder, "_command", umount)
     builder._release_buildkit_netns(root)
-    assert commands == [["umount", f"{root}/net/cni/leaked2"], ["umount", f"{root}/net/cni/leaked1"]]
+    assert commands == [["umount", f"{resolved}/net/cni/leaked2"], ["umount", f"{resolved}/net/cni/leaked1"]]
     assert f"{escaped}/runc-overlayfs/snapshots/1/fs" in mounted and "/run/netns/foreign" in mounted
+    assert f"{escaped}-x/net/cni/other" in mounted
 
 
 def test_buildkit_netns_release_fails_closed_when_bind_remains(tmp_path, monkeypatch):
-    root = tmp_path / "buildkit"
+    root = tmp_path.resolve() / "buildkit"
     table = tmp_path / "mountinfo"
     table.write_text(f"1 1 0:1 / {root}/net/cni/stuck rw - nsfs nsfs rw\n")
     monkeypatch.setattr(builder, "MOUNTINFO", str(table))
