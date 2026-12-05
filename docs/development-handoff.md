@@ -24,7 +24,7 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
-## 2026-12-06 NI-01 database TLS stages 1-2 (native still disabled)
+## 2026-12-06 NI-01 database TLS stages 1-3 (native still disabled)
 
 - Secrets: ten native keys were appended to `/etc/kolla/passwords.yml` on the
   operator (DB passwords, journal key, issuer keyring/conf, worker SSH key,
@@ -63,24 +63,52 @@ files_modified:
   verified, and plaintext logins still worked. Backups are in
   `~/palimpsest-db-tls-plan/before-stage2` on the operator.
 - Incident: the render's CA copy failed after `config.json` had been updated.
-  The referenced files were placed within a minute, before any restart. After
-  the VIP moved to controller3, keystone, keystone_httpd, placement, nova_api,
-  neutron_server, gnocchi_api and cinder_api there failed health checks; HAProxy
-  served from the other nodes, though one Nova 502 and one timeout were seen.
-  Restarting only those containers recovered them. Stale pooled DB connections
-  are a hypothesis, not a proven cause. The remote build worker halted on
+  The referenced files were placed within a minute, before any restart. The
+  VIP holder's restart moved the VIP to controller3 only from 20:49:30Z to
+  20:50:02Z; keepalived then preempted it back to controller2 (priority 200),
+  which still holds it. From about 20:50Z keystone, keystone_httpd, placement,
+  nova_api, neutron_server, gnocchi_api and cinder_api on controller3 failed
+  health checks; HAProxy served from the other nodes, though one Nova 502 and
+  one timeout were seen. Restarting only those containers recovered them. Stale
+  pooled DB connections across the two VIP moves are a hypothesis, not a proven
+  cause. The remote build worker halted on
   uncertain claims at 20:49:25Z and 20:50:33Z, plus once at 14:36:38Z during the
   0.3.36 controller rollout (missed then). Its restart policy recovered it and the
   cursor advances; there are no job directories or loops. Export workers logged
   OperationalErrors only during 20:49:26-28Z. Hub 5xx stopped after the
   controller3 hang (`memory:3155`, `memory:3161`). Future ProxySQL restarts need
   a full container-health and build-worker check afterwards.
+- Stage 3, shard 9 without a ProxySQL restart: the globals file also sets
+  `palimpsest_database_shard_id: 9` and `palimpsest_database_admin_user:
+  root_shard_0` (the previously effective value). Only the role's
+  `native_proxysql.yml` was rendered: `users/palimpsest.yaml` moved
+  `palimpsest_kolla` and `palimpsest_bootstrap` from hostgroup 0 to 90, and a new
+  `rules/palimpsest.yaml` is empty. Each node's ProxySQL admin then applied the
+  same `default_hostgroup=90`, `LOAD MYSQL USERS TO RUNTIME` and `SAVE ... TO
+  DISK`, so files, disk and runtime agree. New sessions through the VIP use the
+  TLS backend controller3 (hostgroup 90 queries 0 -> 3). Existing Hub pooled
+  sessions stay on hostgroup 0 until they reconnect. Backups are in
+  `~/palimpsest-db-tls-plan/before-stage3`.
+- Stage 3, DBA objects on writer controller3: `palimpsest_native` schema
+  (utf8mb3, matching `palimpsest_kolla`; native tables declare their own
+  charsets); `palimpsest_native_api/admin/inspector` with the `passwords.yml`
+  values and `REQUIRE SSL`; the three definers with `REQUIRE SSL ACCOUNT LOCK`;
+  USAGE only on every account, which the role check accepts. All three nodes show
+  the same accounts. A verified TLS login by IP and by hostname used TLSv1.3;
+  `--skip-ssl` got 1045. Post-check at 21:40Z: no unhealthy containers, Hub API
+  and export worker restarts 0, no 5xx or export errors since 21:38Z, and no
+  build-worker halts (`memory:3166`).
+- Open: ProxySQL has `root_shard_0`, but MariaDB has no such account, so the
+  role's admin checks through the VIP cannot log in yet. Choose a working admin
+  login before `native_offline`.
 - Rollback: remove the MariaDB drop-in and restart rolling; restore the custom
   template, globals file and per-node `/etc/kolla/proxysql` and volume certs,
-  then restart ProxySQL serially.
-- Next, separately approved: move Palimpsest to shard 9 (admin user override,
-  ProxySQL user reload), DBA creation of `palimpsest_native` objects with TLS
-  accounts, `palimpsest_native_db_ca`, a fenced backup and `native_offline`.
+  then restart ProxySQL serially. For stage 3, restore `users/palimpsest.yaml`
+  and set hostgroup 0 through the ProxySQL admin; the native schema and accounts
+  are empty and can stay.
+- Next, separately approved: an admin login for the role checks,
+  `palimpsest_native_db_ca` and the toolbox CA path, native ProxySQL users, a
+  fenced backup and `native_offline`, then schema bootstrap.
 
 ## 2026-12-06 NI-01 operator prerequisites and preparation environment (0.3.37/0.3.38)
 
