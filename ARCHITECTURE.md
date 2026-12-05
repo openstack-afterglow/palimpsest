@@ -3162,6 +3162,11 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-06 0.3.38 share protocol fix: the first live `env up --share` showed
+that the reuse check read `share_proto`, but the openstacksdk `Share` resource
+exposes the protocol as `share_protocol`. The check now uses that attribute and
+the reuse tests construct the real SDK resource instead of a stand-in object.
+
 2026-12-05 0.3.37 CloudEnv share reuse review: native SQL activation requires
 the preparation environment's share to equal the Hub publication share, but
 `cloud env up` always created its own share. `--share <UUID>` now binds an
@@ -4526,9 +4531,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "dc14cf148c62f79c7a75eaad549da3365aceaeb448bd68361be106e62539c12a",
-  "reviewed_at": "2026-12-05T15:31:29Z",
-  "summary": "Release 0.3.37 cloud env exact-ID share reuse (independently reviewed READY)"
+  "source_sha256": "8132cf00adb14a6f988c22dc829c96f735a87f566cea02464f2cd02b380e6bad",
+  "reviewed_at": "2026-12-05T16:45:05Z",
+  "summary": "Release 0.3.38 env up --share SDK attribute fix"
 }
 ```
 <!-- architecture-review:end -->
