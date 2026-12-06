@@ -4537,9 +4537,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7fb21f1d77dd1bba27413a52eea6dcafe0e173126579d4c11f48ee6ffa2ac0d3",
-  "reviewed_at": "2026-12-06T08:10:52Z",
-  "summary": "Release 0.3.39 Kolla role assert vars placement fix (independently reviewed)"
+  "source_sha256": "38a9e351fbe975163bcf949ac18751863c15e5d3ee7e499575c096cee5a55c1c",
+  "reviewed_at": "2026-12-06T08:28:51Z",
+  "summary": "Release 0.3.39 Kolla role assert vars placement fix (independently reviewed; ruff format only after review)"
 }
 ```
 <!-- architecture-review:end -->

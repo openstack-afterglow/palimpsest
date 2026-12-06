@@ -88,9 +88,28 @@ def test_task_keywords_are_not_nested_under_module_arguments():
     # passed as a module argument. Current ansible-core rejects it at run time,
     # which made native_offline fail before any check ran.
     task_keywords = {
-        "any_errors_fatal", "become", "become_user", "changed_when", "check_mode", "delegate_facts",
-        "delegate_to", "diff", "environment", "failed_when", "ignore_errors", "loop", "loop_control",
-        "no_log", "notify", "register", "retries", "run_once", "tags", "until", "vars", "when",
+        "any_errors_fatal",
+        "become",
+        "become_user",
+        "changed_when",
+        "check_mode",
+        "delegate_facts",
+        "delegate_to",
+        "diff",
+        "environment",
+        "failed_when",
+        "ignore_errors",
+        "loop",
+        "loop_control",
+        "no_log",
+        "notify",
+        "register",
+        "retries",
+        "run_once",
+        "tags",
+        "until",
+        "vars",
+        "when",
     }
     task_lists = {"block", "rescue", "always", "tasks", "pre_tasks", "post_tasks", "handlers"}
 
