@@ -3162,6 +3162,12 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-06 0.3.39 role assert fix: the first live `native_offline` failed with
+"Unsupported parameters for assert module: vars". Two role asserts
+(`native_database.yml`, `native_api_material.yml`) had `vars:` indented as
+module arguments. They are task-level now, and a contract test scans every
+playbook and role task for task keywords nested under module arguments.
+
 2026-12-06 0.3.38 share protocol fix: the first live `env up --share` showed
 that the reuse check read `share_proto`, but the openstacksdk `Share` resource
 exposes the protocol as `share_protocol`. The check now uses that attribute and
@@ -4531,9 +4537,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "8132cf00adb14a6f988c22dc829c96f735a87f566cea02464f2cd02b380e6bad",
-  "reviewed_at": "2026-12-05T16:45:05Z",
-  "summary": "Release 0.3.38 env up --share SDK attribute fix"
+  "source_sha256": "38a9e351fbe975163bcf949ac18751863c15e5d3ee7e499575c096cee5a55c1c",
+  "reviewed_at": "2026-12-06T08:28:51Z",
+  "summary": "Release 0.3.39 Kolla role assert vars placement fix (independently reviewed; ruff format only after review)"
 }
 ```
 <!-- architecture-review:end -->

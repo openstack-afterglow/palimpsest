@@ -4,6 +4,15 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.39] - 2026-12-06 (prepared)
+
+- Fix the Kolla role's `native_offline` and native API material checks: two
+  `ansible.builtin.assert` tasks had `vars:` indented under the module
+  arguments, which current ansible-core rejects as an unsupported parameter, so
+  `native_offline` failed before any check ran. The variables are now task-level,
+  and a contract test rejects task keywords nested under any module's arguments.
+  No Hub schema or API change.
+
 ## [0.3.38] - 2026-12-06 (prepared)
 
 - Fix `palimpsest cloud env up --share`: it read `share_proto` instead of the

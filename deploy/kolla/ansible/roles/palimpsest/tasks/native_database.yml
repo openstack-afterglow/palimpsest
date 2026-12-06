@@ -22,14 +22,14 @@
       - native_db_passwords | reject('string') | list | length == 0
       - native_db_passwords | map('length') | select('equalto', 0) | list | length == 0
       - native_db_passwords | unique(case_sensitive=true) | length == native_db_passwords | length
-    vars:
-      native_db_principals: >-
-        {{ [palimpsest_database_user, palimpsest_database_bootstrap_user, palimpsest_database_admin_user]
-           + palimpsest_native_db_definer_names
-           + ((palimpsest_native_db_proxy_users + palimpsest_native_db_operator_users) | map(attribute='user') | list) }}
-      native_db_passwords: >-
-        {{ [palimpsest_database_password, palimpsest_database_bootstrap_password, palimpsest_database_admin_password]
-           + (palimpsest_native_db_proxy_users | map(attribute='password') | list) }}
+  vars:
+    native_db_principals: >-
+      {{ [palimpsest_database_user, palimpsest_database_bootstrap_user, palimpsest_database_admin_user]
+         + palimpsest_native_db_definer_names
+         + ((palimpsest_native_db_proxy_users + palimpsest_native_db_operator_users) | map(attribute='user') | list) }}
+    native_db_passwords: >-
+      {{ [palimpsest_database_password, palimpsest_database_bootstrap_password, palimpsest_database_admin_password]
+         + (palimpsest_native_db_proxy_users | map(attribute='password') | list) }}
   no_log: true
 
 - name: Native DB | Provision or check the dedicated schema namespace, not native tables or routines
