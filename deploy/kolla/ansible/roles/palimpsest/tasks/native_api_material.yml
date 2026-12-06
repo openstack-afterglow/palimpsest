@@ -45,9 +45,9 @@
       - native_profile.value.ceph_fs_name == palimpsest_publication_manila_fs_name
       - native_profile.value.ceph_data_pool == palimpsest_publication_manila_data_pool
       - native_profile.value.ceph_issuer_client is match('^client\.[a-zA-Z0-9_.-]+\Z')
-    vars:
-      native_profile_fields: [enabled, environment_id, preparation_generation, credentials_generation, project_id, user_id, manifest_digest, share_id, export, publication_root, ceph_fs_name, ceph_data_pool, ceph_issuer_client]
     fail_msg: "Native profile metadata must match its generation and namespace; no paths or credential values"
+  vars:
+    native_profile_fields: [enabled, environment_id, preparation_generation, credentials_generation, project_id, user_id, manifest_digest, share_id, export, publication_root, ceph_fs_name, ceph_data_pool, ceph_issuer_client]
   loop: '{{ palimpsest_native_profiles | dict2items }}'
   loop_control:
     loop_var: native_profile

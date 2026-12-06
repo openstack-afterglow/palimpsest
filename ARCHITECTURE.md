@@ -3162,6 +3162,12 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-06 0.3.39 role assert fix: the first live `native_offline` failed with
+"Unsupported parameters for assert module: vars". Two role asserts
+(`native_database.yml`, `native_api_material.yml`) had `vars:` indented as
+module arguments. They are task-level now, and a contract test scans every
+playbook and role task for task keywords nested under module arguments.
+
 2026-12-06 0.3.38 share protocol fix: the first live `env up --share` showed
 that the reuse check read `share_proto`, but the openstacksdk `Share` resource
 exposes the protocol as `share_protocol`. The check now uses that attribute and

@@ -83,6 +83,35 @@ def test_openstack_modules_run_inside_kolla_toolbox_not_on_deploy_hosts():
     assert reader_grant["become"] is True
 
 
+def test_task_keywords_are_not_nested_under_module_arguments():
+    # A task keyword indented under a module (e.g. `vars:` inside `assert:`) is
+    # passed as a module argument. Current ansible-core rejects it at run time,
+    # which made native_offline fail before any check ran.
+    task_keywords = {
+        "any_errors_fatal", "become", "become_user", "changed_when", "check_mode", "delegate_facts",
+        "delegate_to", "diff", "environment", "failed_when", "ignore_errors", "loop", "loop_control",
+        "no_log", "notify", "register", "retries", "run_once", "tags", "until", "vars", "when",
+    }
+    task_lists = {"block", "rescue", "always", "tasks", "pre_tasks", "post_tasks", "handlers"}
+
+    def nested(tasks):
+        for task in tasks or []:
+            if not isinstance(task, dict):
+                continue
+            for key, value in task.items():
+                if key in task_lists:
+                    yield from nested(value)
+                elif key not in task_keywords and isinstance(value, dict) and task_keywords & value.keys():
+                    yield task.get("name"), key, sorted(task_keywords & value.keys())
+
+    found = []
+    for path in sorted((REPO_ROOT / "deploy" / "kolla" / "ansible").rglob("*.yml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(document, list):
+            found += [(path.relative_to(REPO_ROOT).as_posix(), *hit) for hit in nested(document)]
+    assert found == []
+
+
 def test_keystone_provisioning_preserves_native_roles_without_service_role_creation_or_deletion():
     tasks = yaml.safe_load(keystone_text)
     registration = next(task for task in tasks if "ansible.builtin.import_role" in task)
