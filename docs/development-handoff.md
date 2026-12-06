@@ -24,6 +24,75 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-06 NI-01 native schema bootstrap (custody offline; native still disabled)
+
+- Image pin: the globals file now sets `palimpsest_image_tag: "0.3.36"`, so a
+  later reconfigure keeps the deployed Hub images rather than the installed
+  0.3.39 role default.
+- Runner: the operator client has no `palimpsest_hub` module, so
+  `palimpsest admin native schema bootstrap` cannot run there. It ran on
+  dms-controller1 as a one-off root container of the running API image
+  (0.3.36, `sha256:a720ded0b71c…`), with `--network host`. Two private root
+  0700 directories were mounted read-only:
+  - `/root/palimpsest-native-schema`: `connection.json`, `ca.crt` and
+    `barrier.json`. The connection uses `kolla_root` over TLS to writer
+    controller3:3306. The helper requires its 0600/0700 owner-matching files.
+  - `/root/palimpsest-native-drain`: only the drain probe, because the role's
+    output-tree check rejects any other file in that directory.
+- Window (11:13:29-11:15:05Z, API down about 79 s):
+  - Stopped the writers. ProxySQL still held 11 idle `palimpsest_kolla` backend
+    sessions on controller3, which the bootstrap refuses, so they were killed
+    first; 0 ordinary or native API sessions remained.
+  - Paired dump of `palimpsest_kolla` and `palimpsest_native`, sha256
+    `e6fae126f44aaa31e4f92c905644ad1caafaf38ad2368338c7af845b36a2f770`.
+  - Barrier on every controller. `native_drain_probe` returned rc 0; the probe
+    was 20 s old.
+  - Bootstrap: rc 0, `{"custody_mode": "offline", "installation_id":
+    "45b2a526-07e1-4e24-95ac-e8f2faf70aa6"}`.
+- Result: 16 native tables, 13 native routines and 1 routine in the ordinary
+  database; the marker shows schema version 1, custody offline.
+  `palimpsest_native_operator` is a role with exactly EXECUTE on
+  `authorize_cleanup`, `reconcile_hold` and `rotate_journal_key`. stderr also
+  printed "Can't create role 'palimpsest_native_operator'; it already exists",
+  but the exit code and the final state are correct. There are no events, the
+  event scheduler is off, and no native sessions or queries persist
+  (`memory:3240`).
+- Incident after the restart (11:15:39-about 11:37Z):
+  - Galera flapped, mostly controller2 and then controller3 (non-Primary views,
+    repeated IST). Controller load was 15-33, with cadvisor, dockerd and fluentd
+    busy. Hub readiness returned 503 and the export workers logged
+    OperationalErrors. On controller3, keystone, keystone_httpd, nova_api,
+    neutron_server, gnocchi_api, octavia_api and manila_share turned unhealthy.
+    The build worker looped halt and restart on uncertain claims (RestartCount
+    26, no job directories).
+  - Concurrent events outside this session: a `kolla-ansible reconfigure
+    --limit control --tags prometheus` (`agq`) from 11:15:44Z to about
+    11:28Z, and storage-node reboots (dms-storage3 up since 10:29Z, dms-storage2
+    up since 11:07Z, dms-storage1 not rebooted). Ceph mon, mgr and OSDs
+    restarted around 11:26Z; the `manila` CephFS MDS stayed in `clientreplay`
+    until about 11:30-11:37Z.
+  - Evidenced: Hub readiness 503 came from `check=blob_store` timeouts on the
+    CephFS-backed `/srv/palimpsest/hub`. The Hub recovered without a restart
+    once the MDS was active.
+  - Not established: the cause of the Galera flaps and the API hangs. The first
+    timeout (11:15:39Z) came 8 minutes after dms-storage2 returned and about 10
+    minutes before the Ceph daemon restarts. Controller-local Galera has no
+    obvious Ceph dependency. The flaps also overlap the Hub restart and the
+    Prometheus run on already loaded controllers. The storage reboots, the Hub
+    restart and that run are correlated candidates only (`memory:3252`).
+  - Recovery (owner option 1): waited until the Prometheus run ended and
+    Galera held 3/3 for 3 minutes (11:29Z), then restarted only the unhealthy
+    non-Palimpsest containers on controller3, serially, through their systemd
+    units. All became healthy.
+  - State at 11:37Z: no unhealthy containers, Galera 3/3 Synced, no Hub
+    503/5xx or export errors, build worker idle with its cursor advancing,
+    admin token issuance OK. Ceph remains HEALTH_WARN (OSD slow ops, 2 PGs
+    backfilling) and controller load stays high (`memory:3246`).
+- Next, separately approved and preferably after Ceph returns to HEALTH_OK and
+  storage work ends: Hub SQL import and activation, `native_storage_config`,
+  `native_stage`, then the CPU native run and exact cleanup. Named operator
+  logins can now be provisioned against `palimpsest_native_operator`.
+
 ## 2026-12-06 NI-01 native_offline completed on 0.3.39 (native still disabled)
 
 - Admin login: MariaDB `root_shard_0@%` now exists with the `database_password`
@@ -79,10 +148,7 @@ files_modified:
   Plaintext gets ProxySQL 1045 "SSL is required". Post-check: no unhealthy
   containers, no Hub 5xx or export errors, build worker without restarts or
   halts, public `/v1/ready` 200 (`memory:3201`).
-- Next, separately approved: native schema bootstrap (tables, routines and exact
-  grants via native admin tools), Hub SQL import and activation,
-  `native_storage_config`, `native_stage`, then the CPU native run and exact
-  cleanup. Consider pinning `palimpsest_image_tag` before any reconfigure.
+- Next: see the schema bootstrap section above.
 
 ## 2026-12-06 NI-01 database TLS stages 1-3 (native still disabled)
 

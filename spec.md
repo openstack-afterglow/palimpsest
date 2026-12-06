@@ -25,11 +25,16 @@
 
 ### 재개용 실행 기록
 
+**2026-12-06 Iteration 48: native 스키마 bootstrap (83/111 유지).** globals에 `palimpsest_image_tag: "0.3.36"`을 고정했다. 운영자 client에는 `palimpsest_hub`가 없으므로, 실행 중인 API 이미지(0.3.36)의 일회성 root 컨테이너를 controller1에서 띄워 bootstrap을 실행했다. 비공개 입력 디렉터리와 drain probe 전용 디렉터리를 읽기 전용으로 마운트했다.
+- 쓰기 차단(API 약 79초 중단) 아래에서 ProxySQL이 잡고 있던 유휴 일반 계정 세션 11개를 정리했다. 이어서 백업, barrier, `native_drain_probe`(rc 0)를 거쳐 bootstrap을 실행해 rc 0을 받았다. installation `45b2a526-07e1-4e24-95ac-e8f2faf70aa6`, custody offline, 테이블 16개, 루틴 13+1개가 만들어졌고, `palimpsest_native_operator` 권한은 정확했다(`memory:3240`).
+- 장애: 재시작 직후 Galera 흔들림, controller3 API unhealthy, Hub 503, 빌드 워커 반복 재시작이 이어졌다. 같은 시간대에 다른 작업자의 Prometheus 재구성과 스토리지 노드 재부팅이 있었다. Hub 503이 CephFS MDS `clientreplay` 때문에 blob store 점검이 타임아웃난 결과라는 점만 증거로 확인됐다. Galera와 API 이상의 원인은 확정하지 못했고, 위 사건들과 시간상 겹친다는 상관관계만 있다(`memory:3252`). 소유자 선택 1에 따라 안정을 기다린 뒤 controller3의 unhealthy 컨테이너만 재시작해 복구했다(`memory:3246`).
+- 남은 일: Ceph가 HEALTH_OK로 돌아오고 스토리지 작업이 끝난 뒤 Hub SQL import·활성화, `native_storage_config`, `native_stage`, CPU native 실행과 정리. NI-01 미체크 유지.
+
 **2026-12-06 Iteration 47: 0.3.39 릴리스와 `native_offline` 완료 (83/111 유지).** MariaDB에 `root_shard_0`을 최소 권한(`SELECT ON mysql.*`, `SHOW DATABASES`)으로 만들고, `palimpsest_native_db_ca`, native ProxySQL 사용자 활성화, toolbox CA 경로를 설정했다. CA는 kolla_toolbox 컨테이너 안에 넣었다.
 - 첫 실행(0.3.38)은 배포된 role의 assert에서 `vars:`가 모듈 인자로 들여쓰기된 결함 때문에 아무것도 바꾸지 못하고 실패했다(Hub 약 38초 중단, `memory:3176`). 같은 결함이 `native_api_material.yml`에도 있었다.
 - 0.3.39(PR #156, 독립 검토 READY): 두 곳을 고치고, 모듈 인자 아래 작업 키워드를 잡는 계약 테스트를 추가했다. 태그와 Release·Hub images 워크플로가 성공했고, 운영자 client를 해시 검증 후 0.3.39로 올렸다. 실행 중 Hub 컨테이너는 0.3.36이며, role 기본 이미지 태그는 이제 0.3.39다.
 - Hub를 띄운 채 리허설해 native DB 점검과 check 모드 렌더링을 먼저 통과시켰다(`memory:3192`). 이어서 쓰기 차단과 백업, receipt 아래에서 `native_offline`을 실행해 rc 0으로 끝냈다(API 약 89초 중단). native 계정 3개는 ProxySQL을 재시작하지 않고 런타임에 반영했다. VIP TLS 접속은 성공했고 평문은 `SSL is required`로 거부됐다. 사후 점검에서 오류는 없었다(`memory:3201`).
-- 남은 일: native 스키마 bootstrap, Hub SQL import·활성화, `native_storage_config`, `native_stage`, CPU native 실행과 정리. NI-01 미체크 유지.
+- 남은 일: Iteration 48에서 native 스키마 bootstrap까지 처리했다.
 
 **2026-12-06 Iteration 46: NI-01 DB TLS 1~3단계 (83/111 유지).** native 비밀 10개를 운영자 `passwords.yml`에 등록했다. 다만 `native_offline`은 DB TLS 미설정 때문에 실행하지 않았다(MariaDB는 Kolla 밖 호스트 패키지, `use_preconfigured_databases: yes`). 소유자 결정: loadbalancer role 미실행(수동 수정된 HAProxy 외부 프런트엔드 보존), CA는 ProxySQL 디렉터리에 직접 배치, TLS는 Palimpsest 전용 hostgroup으로 한정.
 - 1단계: 세 Galera 노드에 TLS 선택 설정과 `[sst] encrypt=0`·`ssl-mode=DISABLED` 고정을 추가하고, 쓰기 노드를 마지막으로 순차 재시작했다. 노드마다 IST로 약 15초 만에 재합류했고, 매번 세 노드 동기화를 확인했다. 세 노드 모두 `have_ssl=YES`(`memory:3134`).
