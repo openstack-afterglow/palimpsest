@@ -24,6 +24,66 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-06 NI-01 native_offline completed on 0.3.39 (native still disabled)
+
+- Admin login: MariaDB `root_shard_0@%` now exists with the `database_password`
+  that ProxySQL already maps. Its grants are least privilege for the role's
+  read-only preconfigured checks: `SELECT ON mysql.*` and `SHOW DATABASES`.
+  It is not the stock Kolla all-privileges shard root.
+- Inputs: `passwords.yml` gained `palimpsest_native_db_ca` (internal DB CA,
+  backup in root custody). The globals file gained
+  `palimpsest_native_db_proxy_users_enabled: true` and
+  `palimpsest_native_db_toolbox_ca_path: /etc/palimpsest/native-db-ca.crt`.
+  The CA is installed inside each `kolla_toolbox` container, because the
+  toolbox user `ansible` cannot traverse the root-only config bind mount.
+  Re-place it if that container is recreated; until then the role check fails
+  closed. The toolbox PyMySQL path to the VIP with hostname check worked on all
+  three controllers.
+- First attempt (07:06-07:07Z, 0.3.38): the guard passed, but the role failed at
+  the first native DB assert. ansible-core rejected `vars:` indented as an
+  `ansible.builtin.assert` argument. `native_api_material.yml` had the same
+  defect. Nothing changed; the Hub was down about 38 s (`memory:3176`).
+- 0.3.39: PR #156 moved both blocks to task level. A contract test now rejects
+  task keywords nested under module arguments in every playbook and role task;
+  it fails on the old code with exactly these two hits. Independent review
+  READY. Squash merge `bbce772`, annotated tag `0.3.39`. The Release and Hub
+  images runs succeeded. PyPI wheel sha256 `44996691b889d6708e060c4b72ac13d103b1fbb81e457fc93a819bd942f6c87f`,
+  sdist `54772790ee27ec9e37ea8efe4cddd0337f2d38e4567f8c7cadb14fe3ab0cec73`.
+  GHCR hub-api and hub-worker `0.3.39` exist but are not deployed.
+- Operator client: the `/etc/kolla` uv project pin moved to 0.3.39. The lock
+  changed only `palimpsest-client`, its hashes match PyPI, and a second locked
+  dry-run makes no changes. The installed role matches the wheel. Its default
+  `palimpsest_image_tag` is now `0.3.39` and globals has no override, while the
+  running Hub containers are 0.3.36. A future reconfigure would therefore move
+  the images to 0.3.39 (no schema or API change since 0.3.36).
+- Rehearsal with the Hub up, using a copy of the fixed role (`memory:3192`):
+  every native DB check passed for real (preconfigured mode only reads). The
+  offline ProxySQL render passed in check mode and wrote nothing. Only the
+  stopped-API guard and the real render were left for the outage window.
+- Run (09:14-09:16Z):
+  - Stopped the build worker (idle), the export workers and the APIs. ProxySQL
+    had no Palimpsest frontend sessions.
+  - Paired dump of `palimpsest_kolla`, sha256
+    `b394867498be3b050b856e8a2ffac0777de7a35c09f017ea83224ebf4ccb7678`.
+  - A root 0600 receipt went to every controller.
+  - `ansible-playbook` ran with kolla-ansible's argument order and
+    `kolla_action=native_offline`. `kolla-ansible genconfig` cannot be used:
+    its `kolla_action=config` overrides `-e`.
+  - Result: rc 0, failed 0. The API was down about 89 s.
+  - Rendered users: `palimpsest_kolla` and `palimpsest_bootstrap` on hostgroup
+    90, plus the three native logins on hostgroup 90 with `use_ssl: 1`. Empty
+    `palimpsest-native-operators.yaml` files.
+- ProxySQL: without a restart, the admin interface inserted the three native
+  logins on every node and saved them to runtime and disk. Through the VIP,
+  each login works with a verified TLSv1.3 connection to writer controller3.
+  Plaintext gets ProxySQL 1045 "SSL is required". Post-check: no unhealthy
+  containers, no Hub 5xx or export errors, build worker without restarts or
+  halts, public `/v1/ready` 200 (`memory:3201`).
+- Next, separately approved: native schema bootstrap (tables, routines and exact
+  grants via native admin tools), Hub SQL import and activation,
+  `native_storage_config`, `native_stage`, then the CPU native run and exact
+  cleanup. Consider pinning `palimpsest_image_tag` before any reconfigure.
+
 ## 2026-12-06 NI-01 database TLS stages 1-3 (native still disabled)
 
 - Secrets: ten native keys were appended to `/etc/kolla/passwords.yml` on the
@@ -98,17 +158,14 @@ files_modified:
   `--skip-ssl` got 1045. Post-check at 21:40Z: no unhealthy containers, Hub API
   and export worker restarts 0, no 5xx or export errors since 21:38Z, and no
   build-worker halts (`memory:3166`).
-- Open: ProxySQL has `root_shard_0`, but MariaDB has no such account, so the
-  role's admin checks through the VIP cannot log in yet. Choose a working admin
-  login before `native_offline`.
+- The `root_shard_0` admin gap and the remaining inputs were resolved in the
+  section above.
 - Rollback: remove the MariaDB drop-in and restart rolling; restore the custom
   template, globals file and per-node `/etc/kolla/proxysql` and volume certs,
   then restart ProxySQL serially. For stage 3, restore `users/palimpsest.yaml`
   and set hostgroup 0 through the ProxySQL admin; the native schema and accounts
   are empty and can stay.
-- Next, separately approved: an admin login for the role checks,
-  `palimpsest_native_db_ca` and the toolbox CA path, native ProxySQL users, a
-  fenced backup and `native_offline`, then schema bootstrap.
+- Next: see the section above.
 
 ## 2026-12-06 NI-01 operator prerequisites and preparation environment (0.3.37/0.3.38)
 

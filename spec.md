@@ -25,12 +25,18 @@
 
 ### 재개용 실행 기록
 
+**2026-12-06 Iteration 47: 0.3.39 릴리스와 `native_offline` 완료 (83/111 유지).** MariaDB에 `root_shard_0`을 최소 권한(`SELECT ON mysql.*`, `SHOW DATABASES`)으로 만들고, `palimpsest_native_db_ca`, native ProxySQL 사용자 활성화, toolbox CA 경로를 설정했다. CA는 kolla_toolbox 컨테이너 안에 넣었다.
+- 첫 실행(0.3.38)은 배포된 role의 assert에서 `vars:`가 모듈 인자로 들여쓰기된 결함 때문에 아무것도 바꾸지 못하고 실패했다(Hub 약 38초 중단, `memory:3176`). 같은 결함이 `native_api_material.yml`에도 있었다.
+- 0.3.39(PR #156, 독립 검토 READY): 두 곳을 고치고, 모듈 인자 아래 작업 키워드를 잡는 계약 테스트를 추가했다. 태그와 Release·Hub images 워크플로가 성공했고, 운영자 client를 해시 검증 후 0.3.39로 올렸다. 실행 중 Hub 컨테이너는 0.3.36이며, role 기본 이미지 태그는 이제 0.3.39다.
+- Hub를 띄운 채 리허설해 native DB 점검과 check 모드 렌더링을 먼저 통과시켰다(`memory:3192`). 이어서 쓰기 차단과 백업, receipt 아래에서 `native_offline`을 실행해 rc 0으로 끝냈다(API 약 89초 중단). native 계정 3개는 ProxySQL을 재시작하지 않고 런타임에 반영했다. VIP TLS 접속은 성공했고 평문은 `SSL is required`로 거부됐다. 사후 점검에서 오류는 없었다(`memory:3201`).
+- 남은 일: native 스키마 bootstrap, Hub SQL import·활성화, `native_storage_config`, `native_stage`, CPU native 실행과 정리. NI-01 미체크 유지.
+
 **2026-12-06 Iteration 46: NI-01 DB TLS 1~3단계 (83/111 유지).** native 비밀 10개를 운영자 `passwords.yml`에 등록했다. 다만 `native_offline`은 DB TLS 미설정 때문에 실행하지 않았다(MariaDB는 Kolla 밖 호스트 패키지, `use_preconfigured_databases: yes`). 소유자 결정: loadbalancer role 미실행(수동 수정된 HAProxy 외부 프런트엔드 보존), CA는 ProxySQL 디렉터리에 직접 배치, TLS는 Palimpsest 전용 hostgroup으로 한정.
 - 1단계: 세 Galera 노드에 TLS 선택 설정과 `[sst] encrypt=0`·`ssl-mode=DISABLED` 고정을 추가하고, 쓰기 노드를 마지막으로 순차 재시작했다. 노드마다 IST로 약 15초 만에 재합류했고, 매번 세 노드 동기화를 확인했다. 세 노드 모두 `have_ssl=YES`(`memory:3134`).
 - 2단계: ProxySQL에 TLS 쓰기 hostgroup 90을 추가하고 hostgroup 0은 평문으로 유지했다. ProxySQL 파일만 렌더링하고, VIP 보유 노드를 마지막으로 순차 재시작했다. hostgroup 90 TLS ONLINE, VIP 프런트엔드 TLS 검증 통과, 평문 접속 유지.
 - 장애: VIP 보유 노드 재시작으로 VIP가 controller3에 20:49:30~20:50:02Z 동안만 머물렀고, 이후 우선순위가 높은 controller2로 돌아갔다. 그 직후 controller3의 API 컨테이너 7개가 헬스체크에 실패해, 해당 컨테이너만 재시작해 복구했다. 원인(두 번의 VIP 이동 뒤 남은 오래된 DB 연결)은 가설이다. 원격 빌드 워커는 불확실한 claim으로 두 번 중단됐다가 재시작 정책으로 복구됐다. 0.3.36 컨트롤러 배포 중 중단 1건도 이번에 확인했다. Export worker 오류는 재시작 순간에만 있었다(`memory:3155`, `memory:3161`).
 - 3단계: `palimpsest_database_shard_id: 9`를 설정하고 관리 계정은 기존 값 `root_shard_0`으로 고정했다. Palimpsest ProxySQL 파일만 렌더링한 뒤, ProxySQL은 재시작하지 않고 관리 인터페이스로 두 사용자를 hostgroup 90에 반영했다. 새 세션은 TLS 백엔드를 쓰고, 기존 Hub 연결은 재연결할 때 옮겨간다. 쓰기 노드에서 `palimpsest_native` 스키마와 TLS 필수 로그인 3개, 잠긴 definer 3개를 USAGE 권한만으로 만들었다. 검증한 TLS 접속은 성공했고 평문 접속은 거부됐다. 이후 서비스 오류와 빌드 워커 중단은 없었다(`memory:3166`).
-- 남은 일: MariaDB에 `root_shard_0` 계정이 없어 role 관리자 점검이 아직 로그인할 수 없으므로 관리 계정을 정해야 한다. 이어서 `palimpsest_native_db_ca`·toolbox CA 경로 등록, native ProxySQL 사용자, 쓰기 차단 백업과 `native_offline`, 스키마 bootstrap, native 활성화와 CPU 실행. NI-01 미체크 유지.
+- 남은 일: Iteration 47에서 관리 계정과 `native_offline`까지 처리했다.
 
 **2026-12-05~06 Iteration 45: NI-01 운영 선행 자원과 실행 환경 준비 (83/111 유지).** 소유자 선택(2026-12-05): 공유 재사용 플래그를 0.3.37로 추가, 준비 워커 `cpu.4c_8g`, 컨트롤러별 RBD+LUKS 증거 저장소, 운영자 호스트를 preparer로 사용. 소유 프로젝트는 처음 SYSTEM으로 골랐으나 게시 공유가 `palimpsest-service` 프로젝트에 있어 `palimpsest-service` + `plm-verify-0334`(member만 추가)로 다시 결정했다.
 - Ceph 발급 계정 `client.palimpsest-native-issuer`: mon 권한은 `client.pal-<32hex>-<역할>` 형식 계정에 대한 `auth get/add/del`뿐이다. 검증 계정 생성·조회·삭제는 성공했고, admin·기존 worker 계정·`auth ls`·`auth caps`·`status`는 EACCES였다. 키링과 최소 설정은 운영자 호스트 root 0600에 보관했다(`memory:2705`).
