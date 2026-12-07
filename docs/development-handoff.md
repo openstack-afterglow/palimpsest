@@ -24,6 +24,42 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-07 NI-01 native SQL history import (custody importing; native still disabled)
+
+- Gate (owner rule: wait for PG recovery, ignore the BlueStore slow-op warning):
+  at 08:27Z all 641 PGs were `active+clean`, and only `BLUESTORE_SLOW_OP_ALERT`
+  remained (osd.7/13/15). dms-storage1 rebooted at 13:36Z on 12-06, so all three
+  storage nodes have been through maintenance. The window re-checked the PG gate
+  before stopping anything.
+- Pre-check (read-only): the ordinary database has 0 legacy
+  `palimpsest_native_instances` and 0 `palimpsest_native_resume_requests`. The
+  native marker was `offline` at revision 0 with no admin receipts.
+- Window (08:28:58-08:30:11Z, API down about 62 s):
+  - Same steps as the bootstrap: writers stopped, 4 idle pooled
+    `palimpsest_kolla` sessions on controller3 killed (0 left).
+  - Paired dump, sha256
+    `9de5e722ea2bcc9917a9ac950bdaf0704991207ec3abbf930676dff05a668e2d`.
+  - Barrier `3508ce05…`; `native_drain_probe` returned rc 0 with a 10 s probe.
+  - The same one-off 0.3.36 API container ran `palimpsest admin native import`
+    twice:
+    - Without `--import-id` (inventory): rc 0, `legacy-native-sql-history-v1`
+      with 0 instances, 0 resumes and 0 nonterminal, `history_sha256`
+      `sha256:7d6c5bfe2584fbed643cfda881f16b771960607199d22670f70e4262eb95d150`.
+    - The script proceeded only for that empty history, using
+      `--import-id b797dc40-0f19-4d99-b7d5-0032853c6fd3` and the digest: rc 0.
+- Result: marker `45b2a526-…` is `importing` at revision 1. One
+  `import-sql-history` receipt exists (actor `kolla_root`, digest
+  `sha256:7d5c23198b04d2cce310f53b891443a0de48765e9f890924086df4118a39a8c0`),
+  with 0 historical instances.
+- Post-check at 08:31Z: no unhealthy containers, no Hub 5xx or export errors
+  since the restart, Galera 3/3 with no flaps since 08:28Z, controller load
+  7.6-9.2, build worker idle with its cursor advancing and no restarts or
+  halts, public `/v1/ready` 200 (`memory:3339`).
+- Next, separately approved: enroll the preparation environment
+  (`native-cpu-02`) and activate, then `native_storage_config`, `native_stage`,
+  the CPU native run and exact cleanup. The worker leaf certificate expires on
+  2026-12-12.
+
 ## 2026-12-06 NI-01 native schema bootstrap (custody offline; native still disabled)
 
 - Image pin: the globals file now sets `palimpsest_image_tag: "0.3.36"`, so a
@@ -88,10 +124,8 @@ files_modified:
     503/5xx or export errors, build worker idle with its cursor advancing,
     admin token issuance OK. Ceph remains HEALTH_WARN (OSD slow ops, 2 PGs
     backfilling) and controller load stays high (`memory:3246`).
-- Next, separately approved and preferably after Ceph returns to HEALTH_OK and
-  storage work ends: Hub SQL import and activation, `native_storage_config`,
-  `native_stage`, then the CPU native run and exact cleanup. Named operator
-  logins can now be provisioned against `palimpsest_native_operator`.
+- Next: see the SQL history import section above. Named operator logins can
+  now be provisioned against `palimpsest_native_operator`.
 
 ## 2026-12-06 NI-01 native_offline completed on 0.3.39 (native still disabled)
 

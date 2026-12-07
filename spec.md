@@ -25,10 +25,15 @@
 
 ### 재개용 실행 기록
 
+**2026-12-07 Iteration 49: native SQL 이력 import (83/111 유지).** 소유자 기준(PG 복구 완료, BlueStore slow op 경고는 무시)에 따라 641개 PG가 모두 `active+clean`인 것을 확인한 뒤 진행했다. 일반 DB의 기존 native 이력은 instance·resume 모두 0건이었다.
+- 쓰기 차단(API 약 62초 중단) 아래에서 백업, barrier, `native_drain_probe`를 거쳤다. 이어서 0.3.36 API 이미지의 일회성 컨테이너로 inventory를 돌려 빈 이력(`sha256:7d6c5bfe…`)을 확인했고, receipt `b797dc40-0f19-4d99-b7d5-0032853c6fd3`로 import했다. marker는 `importing`(revision 1)이 됐고, `import-sql-history` receipt 1건이 기록됐다.
+- 사후 점검에서 Hub 오류, Galera 흔들림, 빌드 워커 중단은 없었고 컨트롤러 load도 정상 수준으로 내려왔다(`memory:3339`).
+- 남은 일: 준비 환경 `native-cpu-02` enroll과 활성화, `native_storage_config`, `native_stage`, CPU native 실행과 정리. 작업자 leaf 인증서는 2026-12-12에 만료된다. NI-01 미체크 유지.
+
 **2026-12-06 Iteration 48: native 스키마 bootstrap (83/111 유지).** globals에 `palimpsest_image_tag: "0.3.36"`을 고정했다. 운영자 client에는 `palimpsest_hub`가 없으므로, 실행 중인 API 이미지(0.3.36)의 일회성 root 컨테이너를 controller1에서 띄워 bootstrap을 실행했다. 비공개 입력 디렉터리와 drain probe 전용 디렉터리를 읽기 전용으로 마운트했다.
 - 쓰기 차단(API 약 79초 중단) 아래에서 ProxySQL이 잡고 있던 유휴 일반 계정 세션 11개를 정리했다. 이어서 백업, barrier, `native_drain_probe`(rc 0)를 거쳐 bootstrap을 실행해 rc 0을 받았다. installation `45b2a526-07e1-4e24-95ac-e8f2faf70aa6`, custody offline, 테이블 16개, 루틴 13+1개가 만들어졌고, `palimpsest_native_operator` 권한은 정확했다(`memory:3240`).
 - 장애: 재시작 직후 Galera 흔들림, controller3 API unhealthy, Hub 503, 빌드 워커 반복 재시작이 이어졌다. 같은 시간대에 다른 작업자의 Prometheus 재구성과 스토리지 노드 재부팅이 있었다. Hub 503이 CephFS MDS `clientreplay` 때문에 blob store 점검이 타임아웃난 결과라는 점만 증거로 확인됐다. Galera와 API 이상의 원인은 확정하지 못했고, 위 사건들과 시간상 겹친다는 상관관계만 있다(`memory:3252`). 소유자 선택 1에 따라 안정을 기다린 뒤 controller3의 unhealthy 컨테이너만 재시작해 복구했다(`memory:3246`).
-- 남은 일: Ceph가 HEALTH_OK로 돌아오고 스토리지 작업이 끝난 뒤 Hub SQL import·활성화, `native_storage_config`, `native_stage`, CPU native 실행과 정리. NI-01 미체크 유지.
+- 남은 일: Iteration 49에서 Hub SQL 이력 import까지 처리했다.
 
 **2026-12-06 Iteration 47: 0.3.39 릴리스와 `native_offline` 완료 (83/111 유지).** MariaDB에 `root_shard_0`을 최소 권한(`SELECT ON mysql.*`, `SHOW DATABASES`)으로 만들고, `palimpsest_native_db_ca`, native ProxySQL 사용자 활성화, toolbox CA 경로를 설정했다. CA는 kolla_toolbox 컨테이너 안에 넣었다.
 - 첫 실행(0.3.38)은 배포된 role의 assert에서 `vars:`가 모듈 인자로 들여쓰기된 결함 때문에 아무것도 바꾸지 못하고 실패했다(Hub 약 38초 중단, `memory:3176`). 같은 결함이 `native_api_material.yml`에도 있었다.
