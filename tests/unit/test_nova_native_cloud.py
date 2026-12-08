@@ -2662,6 +2662,80 @@ def test_published_local_native_image_uses_hub_projection_without_receipt_adopti
     assert run.get("source_project_id") == (PROJECT if project_scope else None)
 
 
+@pytest.mark.parametrize("mode", ["standalone", "sql", "sql-pinned-other", "sql-other-image"])
+def test_unpinned_preparation_accepts_manifest_grant_only_under_sql(setup, monkeypatch, mode):
+    from palimpsest_local.image_manifest import manifest_digest, native_image_projection, normalize_manifest
+
+    controller, env, conn, grant, path, _ = launch_fixture(setup, monkeypatch)
+    manifest = normalize_manifest(
+        {
+            "schema": "palimpsest.image-manifest.v1",
+            "mode": "oci-root",
+            "platform": "linux/amd64",
+            "os_family": "ubuntu",
+            "os_version": "22.04",
+            "source": {"kind": "local"},
+            "runtime": {"entrypoint": [], "cmd": [], "env": [], "working_dir": "/", "user": "0"},
+            "layers": [{"digest": "sha256:" + "2" * 64, "size_bytes": 100}],
+        }
+    )
+    # An unpinned SQL preparation must still refuse an image other than the grant's exact manifest.
+    grant["source_digest"] = SOURCE if mode == "sql-other-image" else manifest_digest(manifest)
+    grant["allow_path_scoped_ceph"] = True
+    storage = {
+        "kind": "manila-namespace-v1",
+        "export": "10.0.0.1:6789:/share/cas/public",
+        "fs_name": "cephfs",
+        "data_pool": "cephfs_data",
+        "namespace": "pal-test-public",
+    }
+    env._hub_published_image = {
+        "project_id": PROJECT,
+        "image_id": IMAGE,
+        "manifest_digest": manifest_digest(manifest),
+        "storage_binding": storage,
+    }
+    monkeypatch.setattr(env, "native_authorize_image", Mock(), raising=False)
+    monkeypatch.setattr(env, "native_ceph_access", Mock(), raising=False)
+    controller.state["preparation"]["source_digest"] = SOURCE if mode == "sql-pinned-other" else None
+    if mode == "standalone":
+        private_json(path, grant)
+        grant_path = path
+    else:
+        environment = "55555555-5555-4555-8555-555555555555"
+        sql_grant = {key: value for key, value in grant.items() if key != "prepare"} | {
+            "schema": native.SQL_GRANT_SCHEMA,
+            "environment": environment,
+            "user_id": "e" * 32,
+            "preparation_generation": "gen-1",
+            "cleanup_reserve_seconds": 60,
+            "allow_retained": False,
+            "actions": ["run", "cleanup"],
+        }
+        monkeypatch.setattr(env, "native_effect", Mock(), raising=False)
+        monkeypatch.setattr(env, "native_grant", lambda: sql_grant, raising=False)
+        monkeypatch.setattr(env, "native_environment_id", environment, raising=False)
+        controller.state["preparation"]["worker_tls_fingerprints"] = {"ca.pem": "1" * 64, "server.pem": "2" * 64}
+        controller = native.NativeCloud(env)
+        grant_path = None
+    # The first provider read after the source check proves the check passed without any effect.
+    conn.compute.get_flavor.side_effect = RuntimeError("passed the preparation source check")
+    run = dict(grant_path=grant_path, image=native_image_projection(manifest), phase="cpu", timeout=600)
+    if mode == "sql":
+        with pytest.raises(RuntimeError, match="passed the preparation source check"):
+            controller.run(**run, command=["/bin/true"])
+    elif mode == "sql-other-image":
+        from palimpsest_local.nova_ceph_boot import BootError
+
+        with pytest.raises((CloudEnvError, BootError)):
+            controller.run(**run, command=["/bin/true"])
+        conn.compute.get_flavor.assert_not_called()
+    else:
+        with pytest.raises(CloudEnvError, match="bound to another published manifest"):
+            controller.run(**run, command=["/bin/true"])
+    conn.network.create_port.assert_not_called()
+
+
 def test_published_native_result_honors_nonroot_numeric_identity():
     run = cpu_run()
     run["plan"]["image"]["source"] = {"kind": "published"}

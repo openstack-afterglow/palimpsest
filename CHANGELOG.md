@@ -4,6 +4,18 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.42] - 2026-12-08 (prepared)
+
+- Fix native SQL runs on preparations imported without an image pin. The
+  standalone check "prepared native profile is bound to another published
+  manifest" also refused a SQL preparation whose `source_digest` is null when
+  the grant named a manifest. That combination is the only one a manifest-bound
+  binding allows. In SQL mode the published manifest is already pinned by
+  admission (request, grant and binding must match), so a null preparation pin
+  is now accepted there. Pinned preparations and standalone runs still need an
+  exact match. The first production CPU canary was held before any provider
+  effect by this check. No schema or API change.
+
 ## [0.3.41] - 2026-12-08 (prepared)
 
 - Native SQL environments now have one SQL profile binding

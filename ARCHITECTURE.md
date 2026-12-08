@@ -3162,6 +3162,25 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-08 0.3.42 unpinned SQL preparation fix: the first production CPU canary
+(instance `fd050d11`, operation `e1f50bad`) was held about 3 s after admission.
+No effect row, resource row or run checkpoint existed. The preparation imported
+at enrollment has `source_digest: null`, which is legal at import for
+project-image preparations, and rotation copies it unchanged. The manifest-bound
+binding forces a `source_digest` grant. `NativeCloud.run` still applied the
+standalone rule "preparation source digest equals grant source digest" and so
+refused before any provider call. This cause is inferred from the code path and
+the absent effects and journal; the background executor logs no exception
+text. In SQL mode the published manifest is already pinned by admission
+(request manifest, grant `source_digest` and binding `manifest_digest`), so a
+null preparation pin no longer refuses there. A pinned preparation and every
+standalone run still require an exact match. A unit test covers four cases:
+standalone refusal, SQL acceptance up to the first provider read, SQL refusal
+for a preparation pinned to another manifest, and SQL refusal of an image other
+than the grant manifest. `tests/unit/test_nova_native_cloud.py` passed (247),
+and ruff is clean. Independent review (SecReviewUnpinnedPrep) returned READY;
+its comment-wording and missing-negative-case notes were applied.
+
 2026-12-08 0.3.41 native profile binding, protected-project principal and
 preparation rotation (OpenSpec `native-protected-profile-and-rotation`): the
 activated production environment's profile project is a Hub protected
@@ -4602,9 +4621,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d181044e6b1c909040bafac241bc67fb9a32564f886768c1f6ec589fdfab9fd5",
-  "reviewed_at": "2026-12-08T16:22:34Z",
-  "summary": "Release 0.3.41: native SQL profile binding (upgrade-binding), protected-project native principal, bind-manifest, preparation rotation (rotate-worker-tls, rotate-preparation), run-grant certificate validity; test lane classification for the new files; reviewed READY by SecReviewNI01Impl after fixes"
+  "source_sha256": "712673e5ff0eb00300bd6a444589ebb9a12d60acdce7c3d79b331012cef61c75",
+  "reviewed_at": "2026-12-08T18:02:14Z",
+  "summary": "Release 0.3.42: native SQL run accepts a manifest grant on an unpinned (null source_digest) SQL preparation; standalone and pinned unchanged; reviewed READY by SecReviewUnpinnedPrep"
 }
 ```
 <!-- architecture-review:end -->
