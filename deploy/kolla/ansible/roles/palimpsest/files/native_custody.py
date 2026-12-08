@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import ssl
 import stat
 import subprocess
@@ -243,8 +244,11 @@ def verify_mount_unit(path):
         "receipt spool is not managed by the expected systemd mount unit",
     )
     for prop in ("After", "Requires"):
-        dependencies = run(["systemctl", "show", "docker.service", "--property=" + prop, "--value"])
-        require(unit.encode() in dependencies.split(), "Docker must require the receipt mount before starting")
+        # systemd quotes names containing escapes such as \x2d, doubling the backslash.
+        dependencies = shlex.split(
+            run(["systemctl", "show", "docker.service", "--property=" + prop, "--value"]).decode()
+        )
+        require(unit in dependencies, "Docker must require the receipt mount before starting")
 
 
 def probe_write(fd):

@@ -746,6 +746,29 @@ def test_native_stage_refuses_rotation_with_open_work(monkeypatch):
         probe({"operation": "stage", "receipt": "", "sha256": "", "controllers": ["controller1"], "container": "api"})
 
 
+@pytest.mark.parametrize("required", [True, False])
+def test_native_spool_unit_check_reads_systemd_quoted_escaped_names(monkeypatch, required):
+    checker = _custody_checker()
+    probe = checker["verify_mount_unit"]
+    unit = "srv-palimpsest-native\\x2devidence.mount"
+    # Observed systemd output: names with escapes are quoted and their backslash doubled.
+    quoted = b'"srv-palimpsest-native\\\\x2devidence.mount"' if required else b"srv-palimpsest-hub.mount"
+
+    def run(command):
+        if command[0] == "systemd-escape":
+            return unit.encode() + b"\n"
+        if command[2] == unit:
+            return b"/srv/palimpsest/native-evidence\n"
+        return b"sysinit.target " + quoted + b" system.slice docker.socket\n"
+
+    monkeypatch.setitem(probe.__globals__, "run", run)
+    if required:
+        probe("/srv/palimpsest/native-evidence")
+    else:
+        with pytest.raises(checker["Refusal"], match="Docker must require"):
+            probe("/srv/palimpsest/native-evidence")
+
+
 @pytest.mark.parametrize("valid_until", [b"Jan 02 00:00:00 2026 GMT", b"Feb 20 00:00:00 2026 GMT"])
 def test_native_ca_rejects_near_expiry_and_overlong_lifetime(monkeypatch, valid_until):
     checker = _custody_checker()

@@ -3162,6 +3162,16 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-08 native spool unit-check fix: the first live `native_stage` refused
+all three controllers with "Docker must require the receipt mount before
+starting" although `native_storage_config` had installed the drop-in and
+`systemctl show docker.service` listed the mount. systemd quotes a unit name
+that contains an escape (`/srv/palimpsest/native-evidence` becomes
+`srv-palimpsest-native\x2devidence.mount`) and doubles its backslash, so a
+plain whitespace split never matched. `verify_mount_unit` now parses the list
+with `shlex.split`; the required `Requires` and `After` dependencies are
+unchanged. A contract test covers the quoted form and the absent dependency.
+
 2026-12-06 0.3.39 role assert fix: the first live `native_offline` failed with
 "Unsupported parameters for assert module: vars". Two role asserts
 (`native_database.yml`, `native_api_material.yml`) had `vars:` indented as
@@ -4537,9 +4547,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "38a9e351fbe975163bcf949ac18751863c15e5d3ee7e499575c096cee5a55c1c",
-  "reviewed_at": "2026-12-06T08:28:51Z",
-  "summary": "Release 0.3.39 Kolla role assert vars placement fix (independently reviewed; ruff format only after review)"
+  "source_sha256": "ad00c31a927f49329b0b0e5e17c1cf89dc38b3b537a7a30aa86222268cc00c54",
+  "reviewed_at": "2026-12-08T06:13:20Z",
+  "summary": "Release 0.3.40: native spool unit check parses systemd-quoted escaped unit names (shlex) in verify_mount_unit; contract test; version bump. Fix reviewed READY by ReviewSpoolUnitQuote."
 }
 ```
 <!-- architecture-review:end -->
