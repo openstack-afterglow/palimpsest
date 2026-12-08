@@ -4,6 +4,14 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.40] - 2026-12-08 (prepared)
+
+- Fix the Kolla role's native receipt-spool check: `systemctl show` quotes unit
+  names that contain escapes (any mount path with `-` becomes `\x2d`) and
+  doubles the backslash, so the Docker `Requires`/`After` check never matched
+  and `native_stage` always refused a correctly configured spool. The check now
+  parses the quoted list. No Hub schema or API change.
+
 ## [0.3.39] - 2026-12-06 (prepared)
 
 - Fix the Kolla role's `native_offline` and native API material checks: two
