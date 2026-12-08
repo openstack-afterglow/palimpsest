@@ -59,7 +59,8 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.38 (published 2026-12-05; operator client only):** Fixes `env up --share`, which read a nonexistent share attribute and rejected every real Manila share. No Hub schema or API change.
 - **0.3.39 (published 2026-12-06; operator Kolla role only):** Fixes two Kolla role asserts whose `vars:` were indented as module arguments, which current ansible-core rejects; this blocked `native_offline`. No Hub schema or API change.
 - **0.3.40 (published 2026-12-08; operator Kolla role only):** Fixes the Kolla role's native receipt-spool check, which could not read systemd's quoted unit names and so refused every `native_stage`. No Hub schema or API change.
-- **0.3.41 (release candidate; not deployed):** Native SQL profile binding, a native-only principal for exactly bound profiles in protected projects, `bind-manifest`, post-activation preparation rotation, and run-grant certificate-validity checks. An already active ledger needs `palimpsest admin native schema upgrade-binding` before native is enabled. Hub image rollout is separate.
+- **0.3.41 (published 2026-12-08; Hub images deployed):** Native SQL profile binding, a native-only principal for exactly bound profiles in protected projects, `bind-manifest`, post-activation preparation rotation, and run-grant certificate-validity checks. An already active ledger needs `palimpsest admin native schema upgrade-binding` before native is enabled.
+- **0.3.42 (release candidate; not deployed):** Native SQL runs accept a manifest-bound grant on a preparation that was imported without an image pin. The first production CPU canary was held before any provider effect because the run refused this combination. No schema or API change.
 
 
 ## Install from PyPI
@@ -67,24 +68,24 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 Requires Python 3.11 or newer. Prefer an isolated uv tool, or a pip virtual environment:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.41"
+uv tool install --python 3.11 "palimpsest-client==0.3.42"
 palimpsest --version
 
 # Alternative: pip, without modifying the system Python.
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.41"
+.venv/bin/python -m pip install "palimpsest-client==0.3.42"
 .venv/bin/palimpsest --version
 ```
 
 If uv's tool directory is not on `PATH`, run `uv tool update-shell` explicitly
 and open a new terminal. One-off use: `uvx --python 3.11 --from
-palimpsest-client==0.3.41 palimpsest --version`.
+palimpsest-client==0.3.42 palimpsest --version`.
 
 Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the
 root wheel alone does not update running Kolla containers.
 
-The commands above select version 0.3.41 after its formal publication. Check the
+The commands above select version 0.3.42 after its formal publication. Check the
 [release handoff](docs/development-handoff.md) for actual PyPI/image receipts and
 the deployment-server package/lock selection. Older release and production
 receipts remain historical and do not establish the currently running version.

@@ -2796,7 +2796,11 @@ class NativeCloud:
             raise CloudEnvError("prepared and worker source hashes must equal reviewed grant; run never upgrades")
         if prep.get("probe_source_sha256") != grant["probe_source_sha256"]:
             raise CloudEnvError("prepared CUDA probe differs from the reviewed grant")
-        if image is not None and prep.get("source_digest") != grant["source_digest"]:
+        # A SQL preparation imported without an image pin does not select the image: _grant validates the
+        # image against the grant source digest, and the Hub pins that digest (admission against a bound
+        # manifest, _approval_source against the profile). Pinned preparations and standalone runs must match.
+        unpinned_sql = self._sql and prep.get("source_digest") is None and "source_project_id" not in grant
+        if image is not None and not unpinned_sql and prep.get("source_digest") != grant["source_digest"]:
             raise CloudEnvError("prepared native profile is bound to another published manifest")
         if not self._sql:
             self._prior_runs(grant, check_absence=bool(grant.get("recovery")))
