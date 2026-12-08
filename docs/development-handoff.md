@@ -24,6 +24,76 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-08 NI-01 activation, native enable/disable, and two run blockers (native disabled)
+
+State after this section: custody marker `sql_active` revision 7. Environment
+`873d0554-4ae9-4309-b31f-c23e3108eeca` is `ready`, with grant `native-cpu-02-sql-01`
+selected. Kolla native SQL admission is **disabled**. No native instance or
+canary has run. Activation is irreversible. Each item below was separately
+approved.
+
+- **Pre-activation cleanup:**
+  - Manila access rule `4992dedc` for `client.palimpsest-hub` was deleted on
+    the publication share. `ceph auth get client.palimpsest-hub` now returns
+    ENOENT.
+  - `cephx-pal-b105db905310-worker.key` moved to
+    `/root/palimpsest-native-archive/native-cpu-02-cephx/` (sha256 `8d7e79b8…`).
+  - The pre-enroll tarball was shredded.
+- **Activation (11:30:24Z):**
+  - Receipt `3e4e6321-5a11-4e06-8078-7b50a8815478`, digest `sha256:96877d83…`.
+  - Qualification `sha256:f01a571e…`. The proof documents are in operator
+    `/root/palimpsest-native-qualification/*.json`.
+  - Proof strategy (owner):
+    - namespace layout uses static checks, with the first CPU canary as the
+      acceptance gate;
+    - paired backup is proven by a scratch restore;
+    - NFS gateway identities are classified as a trusted service.
+- **CephFS snapshots `plm-ni01-activate-20261208T112943Z`:** taken on
+  subvolumes `2744583b…` (publication) and `38e0cb13…` (Hub CAS). They are
+  retained until the canary is accepted. Deleting them needs approval.
+- **Kolla native enable, then disable:**
+  - New file `/etc/kolla/globals.d/zz-palimpsest-native.yml` now holds
+    `palimpsest_native_sql_enabled: false`.
+  - Offline native actions must still pass
+    `-e palimpsest_native_sql_enabled=false`.
+  - The enable reconfigure restarted all three Hub API containers almost at the
+    same time, even with `kolla_serial=1` (observed in the enable window; the
+    disable window's restart order was not recorded). Plan each native toggle
+    as a possible full Hub outage.
+  - Post-check after both windows was clean.
+- **Blocker 1, protected project:**
+  - The profile and environment project `9cdd693a` (palimpsest-service) is in
+    `PALIMPSEST_HUB_PACKAGE_FORBIDDEN_PROJECT_IDS`.
+  - Native routes rejected the profile identity with 403
+    `ADMIN_CREDENTIAL_FORBIDDEN` (live, `memory:3465`).
+  - Owner chose a code-side narrow exemption over removing the project from the
+    list.
+- **Blocker 2, grant and leaf incompatibility:**
+  - Create calls `_verify_worker_tls` and needs `max(now + 48 h,
+    cleanup_expires_unix)` to be before the leaf notAfter.
+  - The worker leaf `server.pem` expires **2026-12-12T16:37:18Z**.
+  - The selected grant's stored `cleanup_expires_unix` is 1797922800
+    (2026-12-22T07:00Z; the next section gives only `expires`), so it can never
+    pass this TLS check (`memory:3472`, `memory:3473`).
+  - The "Deadlines" line in the next section treated these as independent; the
+    grant was incompatible with the leaf from registration.
+  - Generation `p20261206` has no post-activation rotation path.
+- **Plan:** OpenSpec change `native-protected-profile-and-rotation`, PR #162
+  merged as `ec3d93a30ccf05abd57dde6a7b0a010ed1de6e2a` (security review READY).
+  It adds:
+  - a single SQL binding per environment;
+  - a native-only principal;
+  - offline `rotate-preparation` and `bind-manifest`;
+  - the run-grant rule `max(expires + 48 h, cleanup) < min(leaf, CA notAfter)`
+    with strict `<`, refusal when validity evidence is missing, and an
+    exemption for cleanup-only grants so recovery works after leaf expiry.
+- **Pending:**
+  - implementation, then the 0.3.41 release and the Hub image rollout from
+    0.3.36;
+  - preparation rotation and manifest binding;
+  - a new grant that fits the leaf, then native enable, the CPU canary, exact
+    cleanup and snapshot deletion.
+
 ## 2026-12-07..08 NI-01 enroll, SQL grant, 0.3.40, storage config and stage (native still disabled)
 
 State at 2026-12-08 08:03Z: marker `importing` revision 6, environment
