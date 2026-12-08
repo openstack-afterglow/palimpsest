@@ -120,6 +120,19 @@ def test_offline_material_is_separated_and_worker_key_can_be_staged(native_priva
     stage_worker_key(prep / "worker-ssh.key", destination, sealed_public=public)
     with pytest.raises(CloudEnvError, match="provider keypair"):
         stage_worker_key(prep / "worker-ssh.key", destination, sealed_public="ssh-ed25519 not-the-original")
+    new_prep = native_private_tmp_path / "prep-rotated"
+    new_prep.mkdir(mode=0o700)
+    rotated = offline / "rotated.yml"
+    generate("profile", "rotated", "journal2", rotated, preparer=new_prep, reuse_worker_ssh_key=destination)
+    rotated_data = json.loads(rotated.read_text())
+    assert (
+        rotated_data["palimpsest_native_worker_ssh_private_key"]["profile"]["rotated"].encode()
+        == destination.read_bytes()
+    )
+    assert (new_prep / "worker-ssh.key").read_bytes() == destination.read_bytes()
+    _, rotated_fingerprints = preparer_tls(new_prep)
+    assert all(rotated_fingerprints[name] != fingerprints[name] for name in fingerprints)
+
     (prep / "server.key").write_bytes(data["palimpsest_native_ca_key"]["profile"]["generation"].encode())
     with pytest.raises(CloudEnvError, match="do not match"):
         preparer_tls(prep)

@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **214 command paths**, **655 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **219 command paths**, **701 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1414,10 +1414,10 @@ Subcommands: `native`, `image-quota`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,rotate-journal-key,recovery-digests,authorize-held-cleanup,release-no-call-hold,reconcile-hold,grant} ...
+usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,bind-manifest,rotate-journal-key,recovery-digests,authorize-held-cleanup,release-no-call-hold,reconcile-hold,preparation-evidence,rotate-preparation,rotate-worker-tls,grant} ...
 ```
 
-Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `rotate-journal-key`, `recovery-digests`, `authorize-held-cleanup`, `release-no-call-hold`, `reconcile-hold`, `grant`.
+Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `bind-manifest`, `rotate-journal-key`, `recovery-digests`, `authorize-held-cleanup`, `release-no-call-hold`, `reconcile-hold`, `preparation-evidence`, `rotate-preparation`, `rotate-worker-tls`, `grant`.
 
 ### `palimpsest admin native material`
 
@@ -1426,7 +1426,7 @@ Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, 
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native material [-h] --profile PROFILE --generation GENERATION --journal-key-id JOURNAL_KEY_ID --output OUTPUT [--preparer-dir PREPARER_DIR]
+usage: palimpsest admin native material [-h] --profile PROFILE --generation GENERATION --journal-key-id JOURNAL_KEY_ID --output OUTPUT [--preparer-dir PREPARER_DIR] [--reuse-worker-ssh-key REUSE_WORKER_SSH_KEY]
 ```
 
 | Argument | Value | Parser default | Description |
@@ -1436,6 +1436,7 @@ usage: palimpsest admin native material [-h] --profile PROFILE --generation GENE
 | `--journal-key-id` | string | required | new native journal key ID |
 | `--output` | Path | required | new private Kolla passwords YAML fragment |
 | `--preparer-dir` | Path | `None` | separate private directory for worker-only material |
+| `--reuse-worker-ssh-key` | Path | `None` | existing private Ed25519 worker key to retain |
 
 ### `palimpsest admin native inventory`
 
@@ -1458,10 +1459,10 @@ usage: palimpsest admin native inventory [-h] directory
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native schema [-h] {bootstrap,install-copy-probe,observe-copy-drain} ...
+usage: palimpsest admin native schema [-h] {bootstrap,install-copy-probe,observe-copy-drain,upgrade-binding} ...
 ```
 
-Subcommands: `bootstrap`, `install-copy-probe`, `observe-copy-drain`.
+Subcommands: `bootstrap`, `install-copy-probe`, `observe-copy-drain`, `upgrade-binding`.
 
 ### `palimpsest admin native schema bootstrap`
 
@@ -1521,6 +1522,27 @@ usage: palimpsest admin native schema observe-copy-drain [-h] --inventory-file I
 | `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
 | `--barrier-file` | Path | required | private reviewed operator drain barrier |
 | `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+
+### `palimpsest admin native schema upgrade-binding`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema upgrade-binding [-h] --qualification-file QUALIFICATION_FILE --qualification-sha256 QUALIFICATION_SHA256 --connection-file CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--qualification-file` | Path | required | private exact activation qualification JSON |
+| `--qualification-sha256` | string | required | sha256: digest recorded by the activation receipt |
+| `--connection-file` | Path | required | private MariaDB DDL account settings |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
 
 ### `palimpsest admin native import`
 
@@ -1588,6 +1610,33 @@ usage: palimpsest admin native activate [-h] --connection-file CONNECTION_FILE -
 | `--qualification-file` | Path | required | private reviewed activation evidence JSON |
 | `--qualification-sha256` | string | required | reviewed sha256: digest of exact qualification bytes |
 | `--receipt-id` | string | required | immutable SQL activation receipt UUID |
+
+### `palimpsest admin native bind-manifest`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native bind-manifest [-h] --connection-file CONNECTION_FILE --inspector-connection-file INSPECTOR_CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --environment-id ENVIRONMENT_ID --image-id IMAGE_ID --receipt-id RECEIPT_ID --profile-file PROFILE_FILE --profile-sha256 PROFILE_SHA256 --old-profile-file OLD_PROFILE_FILE --old-profile-sha256 OLD_PROFILE_SHA256
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private named native operator settings |
+| `--inspector-connection-file` | Path | required | private drained-session inspector settings |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--environment-id` | string | required | exact native SQL environment UUID |
+| `--image-id` | string | required | exact published image UUID |
+| `--receipt-id` | string | required | immutable manifest binding receipt UUID |
+| `--profile-file` | Path | required | private reviewed new native profile JSON |
+| `--profile-sha256` | string | required | sha256: digest of exact new profile bytes |
+| `--old-profile-file` | Path | required | private current bound native profile JSON |
+| `--old-profile-sha256` | string | required | sha256: digest of exact current profile bytes |
 
 ### `palimpsest admin native rotate-journal-key`
 
@@ -1695,6 +1744,68 @@ usage: palimpsest admin native reconcile-hold [-h] --fence FENCE --receipt-id RE
 | `--plan-sha256` | string | required | sha256: digest of the exact reviewed plan bytes |
 | `--spool-directory` | Path | `None` | exact mounted receipt directory from the originating controller |
 | `--spool-mount-file` | Path | `None` | private reviewed mount binding for the originating spool |
+
+### `palimpsest admin native preparation-evidence`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native preparation-evidence [-h] --connection-file CONNECTION_FILE environment_id
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `environment_id` | string | required | exact native SQL environment UUID |
+| `--connection-file` | Path | required | private native admin settings |
+
+### `palimpsest admin native rotate-preparation`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native rotate-preparation [-h] --connection-file CONNECTION_FILE --inspector-connection-file INSPECTOR_CONNECTION_FILE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --receipt-id RECEIPT_ID --rotation-file ROTATION_FILE --rotation-sha256 ROTATION_SHA256 --new-profile-file NEW_PROFILE_FILE
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--connection-file` | Path | required | private named native operator settings |
+| `--inspector-connection-file` | Path | required | private writer inspector settings |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--receipt-id` | string | required | immutable preparation rotation receipt UUID |
+| `--rotation-file` | Path | required | private preparer rotation evidence |
+| `--rotation-sha256` | string | required | sha256: digest of exact reviewed rotation bytes |
+| `--new-profile-file` | Path | required | private reviewed native profile JSON object |
+
+### `palimpsest admin native rotate-worker-tls`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native rotate-worker-tls [-h] --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --preparation-file PREPARATION_FILE --preparation-sha256 PREPARATION_SHA256 --worker-ssh-key WORKER_SSH_KEY --worker-tls-dir WORKER_TLS_DIR --worker-cloud WORKER_CLOUD --generation GENERATION --credential-generation CREDENTIAL_GENERATION --output OUTPUT
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--preparation-file` | Path | required | reviewed private SQL preparation evidence |
+| `--preparation-sha256` | string | required | sha256: digest of exact preparation evidence bytes |
+| `--worker-ssh-key` | Path | required | exact enrolled private worker SSH key |
+| `--worker-tls-dir` | Path | required | private new worker CA, leaf and key |
+| `--worker-cloud` | string | required | clouds.yaml cloud for the enrolled OpenStack identity |
+| `--generation` | string | required | new preparation generation |
+| `--credential-generation` | string | required | new credential generation |
+| `--output` | Path | required | new private rotation evidence file |
 
 ### `palimpsest admin native grant`
 

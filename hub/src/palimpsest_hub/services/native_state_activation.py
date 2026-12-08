@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from palimpsest_hub.config import NativeSQLProfile
 from palimpsest_hub.services.native_state_connection import NATIVE_DATABASE, NativeStateError, require_mariadb
 from palimpsest_hub.services.native_state_evidence import digest
-from palimpsest_hub.services.native_state_grants import SQL_GRANT_SCHEMA
 from palimpsest_hub.services.native_state_import import (
     _DIGEST,
     _MAX_ROWS,
@@ -46,7 +45,7 @@ _PROOFS = {
 }
 
 
-def _qualification(path: Path, expected_digest: str, controllers: tuple[str, ...]) -> dict:
+def _qualification(path: Path, expected_digest: str, controllers: tuple[str, ...] | None) -> dict:
     raw = private_bytes(path, maximum=256 * 1024)
     _require(
         "sha256:" + hashlib.sha256(raw).hexdigest() == expected_digest,
@@ -56,7 +55,7 @@ def _qualification(path: Path, expected_digest: str, controllers: tuple[str, ...
     _require(
         set(value) == {"schema", "installation_id", "controllers", "proofs", "publication", "profiles"}
         and value["schema"] == _ACTIVATE_SCHEMA
-        and value["controllers"] == list(controllers)
+        and (controllers is None or value["controllers"] == list(controllers))
         and isinstance(value["proofs"], dict)
         and value["proofs"].keys() == _PROOFS
         and all(_match(_DIGEST, item) for item in value["proofs"].values())
@@ -203,11 +202,9 @@ async def activate_enrollment(
                     text(
                         "SELECT e.environment_id, e.project_id, e.user_id, e.share_id, e.export_path, e.legacy_path_digest, "
                         "e.preparation_generation, e.state, e.operation_id, p.credential_generation, p.preparation_digest, "
-                        "g.state AS grant_state, a.expires_us > CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS UNSIGNED) "
-                        "AS grant_current, JSON_VALUE(a.approval_json, '$.schema') AS grant_schema, "
-                        "JSON_VALUE(a.approval_json, '$.preparation_generation') AS grant_preparation, "
-                        "EXISTS (SELECT 1 FROM palimpsest_native_grant_events v "
-                        "WHERE v.environment_id=e.environment_id AND v.grant_id=e.grant_id AND v.action='selected') AS selected "
+                        "e.grant_id, "
+                        "g.state AS grant_state, a.cleanup_expires_us > "
+                        "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS UNSIGNED) AS grant_cleanup_open "
                         "FROM palimpsest_native_environments e "
                         "LEFT JOIN palimpsest_native_preparations p ON p.environment_id=e.environment_id "
                         "AND p.generation=e.preparation_generation "
@@ -259,15 +256,17 @@ async def activate_enrollment(
                 "activation profile, worker preparation, or standalone tombstone differs from completed handoff",
             )
             if active is None:
+                # Activation establishes custody, not run authority. Imported preparations carry no certificate
+                # validity, so a selected grant must first be suspended, revoked or past its cleanup window.
                 _require(
                     row["state"] == "disabled"
                     and row["operation_id"] is None
-                    and row["grant_state"] == "eligible"
-                    and row["grant_current"] == 1
-                    and row["grant_schema"] == SQL_GRANT_SCHEMA
-                    and row["selected"] == 1
-                    and row["grant_preparation"] == profile.preparation_generation,
-                    "activation requires a drained environment and selected current SQL grant",
+                    and (
+                        row["grant_id"] is None
+                        or row["grant_state"] in {"suspended", "revoked", "historical"}
+                        or (row["grant_state"] == "eligible" and row["grant_cleanup_open"] == 0)
+                    ),
+                    "activation requires a drained environment without an open selected SQL grant",
                 )
             paths[path_digest] = completed["legacy_scope_digest"]
         if active is not None:
@@ -287,6 +286,23 @@ async def activate_enrollment(
             if present is not None:
                 raise NativeStateError("activation found unexpected native SQL execution history")
         await _insert_receipt(connection, installation, receipt_id, "activate", evidence)
+        await connection.execute(
+            text(
+                "INSERT INTO palimpsest_native_bindings "
+                "(environment_id, profile_alias, profile_digest, manifest_digest, receipt_digest) "
+                "VALUES (:environment, :alias, :profile, :manifest, :receipt)"
+            ),
+            [
+                {
+                    "environment": environment,
+                    "alias": alias,
+                    "profile": evidence["profiles"][alias],
+                    "manifest": profile.manifest_digest,
+                    "receipt": result["receipt_digest"],
+                }
+                for environment, (profile, _, _, alias) in selected.items()
+            ],
+        )
         await connection.execute(text("UPDATE palimpsest_native_environments SET state='ready', revision=revision+1"))
         await connection.execute(
             text(

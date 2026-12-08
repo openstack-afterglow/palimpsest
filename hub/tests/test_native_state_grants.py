@@ -32,6 +32,12 @@ async def grants(native_mariadb):
     preparation = {"source_package_sha256": "a" * 64, "probe_source_sha256": "b" * 64}
     pins = digest(preparation)
     now = int(time.time())
+    tls = {
+        "ca_not_before_unix": now - 60,
+        "leaf_not_before_unix": now - 60,
+        "ca_not_after_unix": now + 500000,
+        "leaf_not_after_unix": now + 400000,
+    }
     approval = {
         **preparation,
         "schema": SQL_GRANT_SCHEMA,
@@ -85,7 +91,7 @@ async def grants(native_mariadb):
                 "(environment_id,generation,credential_generation,preparation_digest,evidence_json,created_us) "
                 "VALUES (:environment,'gen-1','cred-1',:pins,:evidence,17)"
             ),
-            {"environment": environment, "pins": pins, "evidence": json.dumps(preparation)},
+            {"environment": environment, "pins": pins, "evidence": json.dumps(preparation | {"tls_validity": tls})},
         )
         await conn.commit()
     operator = db.engine(db.native, "palimpsest_native_admin")
@@ -130,6 +136,12 @@ async def test_mariadb_linked_cleanup_grant_is_immutable_and_never_default(grant
         "cleanup_reserve_seconds": 0,
     }
     async with g.ddl.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE palimpsest_native_preparations SET evidence_json=JSON_SET(evidence_json,"
+                "'$.tls_validity.leaf_not_after_unix',UNIX_TIMESTAMP()-1)"
+            )
+        )
         await conn.execute(text("UPDATE palimpsest_native_environments SET state='held'"))
     await g.command("revoke", grant_id="original")
     receipt = await g.command("register", linked)
@@ -157,6 +169,97 @@ async def test_mariadb_linked_cleanup_grant_is_immutable_and_never_default(grant
         await conn.execute(text("UPDATE palimpsest_native_environments SET state='ready'"))
     with pytest.raises(NativeStateError):
         await g.command("select", grant_id="cleanup-a")
+
+
+@pytest.mark.parametrize(
+    ("limit", "message"),
+    [
+        ("leaf", "native grant outlives worker leaf certificate"),
+        ("ca", "native grant outlives worker CA certificate"),
+        ("floor", "native grant outlives worker leaf certificate"),
+        ("missing", "native preparation lacks certificate validity evidence"),
+    ],
+)
+async def test_run_grant_register_and_select_enforce_bound_certificate_validity(grants, limit, message):
+    g = grants
+    waiting = g.approval | {"grant_id": "waiting"}
+    await g.command("register", waiting)
+    async with g.ddl.begin() as conn:
+        if limit == "missing":
+            await conn.execute(
+                text(
+                    "UPDATE palimpsest_native_preparations SET evidence_json=JSON_REMOVE(evidence_json,'$.tls_validity')"
+                )
+            )
+        else:
+            certificate = "ca" if limit == "ca" else "leaf"
+            deadline = waiting["expires_unix"] + 172800 if limit == "floor" else waiting["cleanup_expires_unix"]
+            await conn.execute(
+                text("UPDATE palimpsest_native_preparations SET evidence_json=JSON_SET(evidence_json,:path,:deadline)"),
+                {"path": f"$.tls_validity.{certificate}_not_after_unix", "deadline": deadline},
+            )
+        before = (
+            await conn.execute(
+                text("SELECT grant_id,revision,usage_json FROM palimpsest_native_grant_usage ORDER BY grant_id")
+            )
+        ).all()
+    for action, document, grant_id in (
+        ("register", waiting | {"grant_id": "new"}, None),
+        ("register", waiting, None),
+        ("select", None, "waiting"),
+    ):
+        with pytest.raises(NativeStateError, match=message):
+            await g.command(action, document, grant_id=grant_id)
+    async with g.ddl.connect() as conn:
+        assert await conn.scalar(text("SELECT grant_id FROM palimpsest_native_environments")) == "original"
+        assert (
+            await conn.execute(
+                text("SELECT grant_id,revision,usage_json FROM palimpsest_native_grant_usage ORDER BY grant_id")
+            )
+        ).all() == before
+
+
+async def test_manifest_binding_refuses_project_source_register_and_select(grants):
+    g = grants
+    approval = g.approval | {
+        "grant_id": "project-grant",
+        "source_project_id": g.project,
+        "source_digest": None,
+        "max_gpu_seconds": 0,
+        "limits": g.approval["limits"] | {"gpu_servers": 0},
+    }
+    await g.command("register", approval)
+    async with g.ddl.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO palimpsest_native_bindings "
+                "(environment_id,profile_alias,profile_digest,manifest_digest,receipt_digest) "
+                "VALUES (:env,'fixture',:profile,:manifest,:receipt)"
+            ),
+            {
+                "env": g.environment,
+                "profile": digest("profile"),
+                "manifest": g.approval["source_digest"],
+                "receipt": digest("receipt"),
+            },
+        )
+        before = (
+            await conn.execute(
+                text("SELECT grant_id,revision,usage_json FROM palimpsest_native_grant_usage ORDER BY grant_id")
+            )
+        ).all()
+    message = "native manifest binding refuses source_project_id grants"
+    with pytest.raises(NativeStateError, match=message):
+        await g.command("register", approval | {"grant_id": "new-project-grant"})
+    with pytest.raises(NativeStateError, match=message):
+        await g.command("select", grant_id="project-grant")
+    async with g.ddl.connect() as conn:
+        assert await conn.scalar(text("SELECT grant_id FROM palimpsest_native_environments")) == "original"
+        assert (
+            await conn.execute(
+                text("SELECT grant_id,revision,usage_json FROM palimpsest_native_grant_usage ORDER BY grant_id")
+            )
+        ).all() == before
 
 
 async def test_mariadb_recovery_exact_bytes_and_monotonic_usage(grants):

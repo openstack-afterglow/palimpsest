@@ -4,6 +4,39 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.41] - 2026-12-08 (prepared)
+
+- Native SQL environments now have one SQL profile binding
+  (`palimpsest_native_bindings`). Activation seeds it, and only a preparation
+  rotation or a manifest binding can replace it. Native admission checks the
+  binding instead of the activation receipt's profile map. An active ledger
+  gets the binding with `palimpsest admin native schema upgrade-binding`, which
+  takes the exact activation qualification and reinstalls the affected routines.
+- Native routes and every native re-check use a native-only principal. It
+  drops only the protected-project check, and only for the exact enabled
+  profile identity bound in SQL to one manifest. Every other identity check
+  still runs, and ordinary routes still refuse protected projects. Actions are
+  limited to the native lifecycle and its launch-gate reads.
+- A manifest-bound binding refuses project-image (`source_project_id`) grants at
+  registration, selection and admission. The new offline
+  `palimpsest admin native bind-manifest` routine binds one exact readable
+  published image. It runs only on a drained environment with no selected run
+  grant, and it records a receipt.
+- Post-activation preparation rotation:
+  - `palimpsest admin native material --reuse-worker-ssh-key` keeps the
+    enrolled worker key.
+  - `palimpsest admin native preparation-evidence` exports the current pins.
+  - `palimpsest admin native rotate-worker-tls` installs a new CA and leaf on
+    the same worker. It uses only pinned host keys and verifies the served
+    chain.
+  - `palimpsest admin native rotate-preparation` commits the new preparation,
+    binding and receipt. Old rows are preserved.
+- Run grants must fit the certificates: `max(expires + 48 h, cleanup) < min(leaf,
+  CA notAfter)`, compared strictly. Preparations without validity evidence
+  refuse run grants. Cleanup-only grants are exempt. Refusals name the limiting
+  certificate. Activation no longer requires a selected run grant; admission
+  still does.
+
 ## [0.3.40] - 2026-12-08 (prepared)
 
 - Fix the Kolla role's native receipt-spool check: `systemctl show` quotes unit

@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from palimpsest_hub.api.hub import _legacy_writer
+from palimpsest_hub.api.native_instances import _native_writer
 from palimpsest_hub.api.published_images import image_writer
 from palimpsest_hub.auth import get_os_conn
 from palimpsest_hub.config import BuildWorkerSettings, Settings, configured_image_source_policy
@@ -44,6 +45,7 @@ async def test_invalid_execution_inputs_are_not_reflected_or_cached(path, payloa
 
     previous = dict(app.dependency_overrides)
     app.dependency_overrides[_legacy_writer] = actor
+    app.dependency_overrides[_native_writer] = actor
     app.dependency_overrides[image_writer] = actor
     app.dependency_overrides[get_os_conn] = connection
     try:

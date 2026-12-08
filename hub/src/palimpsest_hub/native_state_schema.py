@@ -42,6 +42,12 @@ _TABLES = {
         revision BIGINT UNSIGNED NOT NULL DEFAULT 0,
         UNIQUE (deployment_id, worker_id), UNIQUE (deployment_id, share_id)
     """,
+    "bindings": """
+        environment_id CHAR(36) PRIMARY KEY, profile_alias VARCHAR(64) NOT NULL, profile_digest CHAR(71) NOT NULL,
+        manifest_digest CHAR(71), image_id CHAR(36), receipt_digest CHAR(71) NOT NULL,
+        revision BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        FOREIGN KEY (environment_id) REFERENCES palimpsest_native_environments (environment_id)
+    """,
     "preparations": """
         environment_id CHAR(36) NOT NULL, generation VARCHAR(64) NOT NULL,
         credential_generation VARCHAR(64) NOT NULL, preparation_digest CHAR(71) NOT NULL,
@@ -282,6 +288,7 @@ async def grant_schema_projection(connection: AsyncConnection) -> None:
     for suffix, columns in {
         "environments": "environment_id, marker, deployment_id, project_id, user_id, worker_id, share_id, export_path, "
         "preparation_generation, grant_id, operation_id, state, fence",
+        "bindings": "environment_id, profile_alias, profile_digest, manifest_digest",
         "preparations": "environment_id, generation, credential_generation, preparation_digest, evidence_json",
         "grants": "environment_id, grant_id, digest, approval_json, expires_us, cleanup_expires_us",
         "grant_usage": "environment_id, grant_id, state, usage_json",

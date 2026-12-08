@@ -4014,7 +4014,14 @@ async def native_routes(instance_hub, monkeypatch):
 
     h = instance_hub
     h.settings.palimpsest_hub_native_sql_enabled = True
+    h.settings.palimpsest_hub_package_forbidden_project_ids = {"e" * 32}
     monkeypatch.setattr(native_api, "get_settings", lambda: h.settings)
+    ordinary_actor = h.app.dependency_overrides[hub._legacy_writer]
+
+    async def actor(request: Request):
+        return await ordinary_actor(request) | {"native_profile": True, "native_identity": None}
+
+    h.app.dependency_overrides[native_api._native_actor] = actor
     h.app.include_router(native_api.router, prefix="/v1")
     return h
 
@@ -4257,11 +4264,17 @@ async def native_mutation_hub(native_hub, monkeypatch):
         profile = n.h.settings.palimpsest_hub_native_profiles["approved"]
         await conn.execute(
             text(
-                "UPDATE palimpsest_native_admin_receipts "
-                "SET evidence_json=JSON_OBJECT('profiles',JSON_OBJECT('approved',:digest)) "
+                "INSERT INTO palimpsest_native_bindings "
+                "(environment_id,profile_alias,profile_digest,manifest_digest,receipt_digest) "
+                "SELECT :env,'approved',:digest,:manifest,receipt_digest FROM palimpsest_native_admin_receipts "
                 "WHERE installation_id=:installation AND action='activate'"
             ),
-            {"digest": digest(profile.model_dump(mode="json")), "installation": n.installation},
+            {
+                "env": environment,
+                "digest": digest(profile.model_dump(mode="json")),
+                "manifest": BASE,
+                "installation": n.installation,
+            },
         )
     n.h.settings.palimpsest_hub_native_controller_id = "fixture-controller"
     n.runtime = runtime
@@ -4686,7 +4699,7 @@ async def test_native_fresh_authority_failure_holds_without_provider_connection(
 
     monkeypatch.setattr(n.runtime, "_run", run)
     monkeypatch.setattr(n.runtime, "validate_token", refresh)
-    monkeypatch.setattr(n.runtime, "get_package_manager_info", forbidden)
+    monkeypatch.setattr(n.runtime, "get_native_principal", forbidden)
     monkeypatch.setattr(n.runtime, "get_os_conn", forbidden)
     response = await n.h.client.post(NATIVE_PATH, json=n.body)
     assert response.status_code == 202 and response.json()["status"] == "creating", response.text

@@ -130,7 +130,7 @@ def stage_worker_key(source: Path, destination: Path, *, sealed_public: str | No
         raise CloudEnvError("native worker key staging failed") from None
 
 
-def _validity(cert: bytes, *, now: datetime, maximum_days: int, minimum_seconds: int) -> None:
+def _validity(cert: bytes, *, now: datetime, maximum_days: int, minimum_seconds: int) -> tuple[int, int]:
     dates = _command("openssl", "x509", "-noout", "-startdate", "-enddate", input_data=cert).decode("ascii")
     try:
         start, end = [
@@ -139,20 +139,32 @@ def _validity(cert: bytes, *, now: datetime, maximum_days: int, minimum_seconds:
     except (ValueError, IndexError, OverflowError):
         raise CloudEnvError("native certificate validity is malformed") from None
     if not (start <= now < end and end - start <= timedelta(days=maximum_days)) or (
-        end - now < timedelta(seconds=minimum_seconds)
+        end - now <= timedelta(seconds=minimum_seconds)
     ):
         raise CloudEnvError("native certificate validity does not cover the permitted window")
+    return int(start.timestamp()), int(end.timestamp())
 
 
-def preparer_tls(directory: Path, *, minimum_seconds: int = 48 * 3600) -> tuple[dict[str, bytes], dict[str, str]]:
+def _preparer_tls(directory: Path, *, minimum_seconds: int) -> tuple[dict[str, bytes], dict[str, str], dict[str, int]]:
     """Read and validate the preparer-only chain, leaf and private worker leaf key."""
     with private_directory(directory) as held:
         material = {
             name: read_private_at(held, name, maximum=64 * 1024) for name in ("ca.pem", "server.pem", "server.key")
         }
     now = datetime.now(UTC)
-    _validity(material["ca.pem"], now=now, maximum_days=30, minimum_seconds=minimum_seconds)
-    _validity(material["server.pem"], now=now, maximum_days=7, minimum_seconds=minimum_seconds)
+    validity = {}
+    for name, label, days in (("ca.pem", "ca", 30), ("server.pem", "leaf", 7)):
+        if (
+            re.fullmatch(
+                rb"-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----\s*",
+                material[name],
+            )
+            is None
+        ):
+            raise CloudEnvError("native worker TLS needs exactly one PEM certificate per file")
+        start, end = _validity(material[name], now=now, maximum_days=days, minimum_seconds=minimum_seconds)
+        validity[f"{label}_not_before_unix"] = start
+        validity[f"{label}_not_after_unix"] = end
     # Verify the exact bytes that will be installed; no trust store or ambient CA fallback.
     with tempfile.TemporaryDirectory(prefix="plm-leaf-check-") as temp:
         ca, leaf = (Path(temp) / name for name in ("ca.pem", "server.pem"))
@@ -179,10 +191,23 @@ def preparer_tls(directory: Path, *, minimum_seconds: int = 48 * 3600) -> tuple[
         name: hashlib.sha256(_command("openssl", "x509", "-outform", "DER", input_data=material[name])).hexdigest()
         for name in ("ca.pem", "server.pem")
     }
+    return material, fingerprints, validity
+
+
+def preparer_tls(directory: Path, *, minimum_seconds: int = 48 * 3600) -> tuple[dict[str, bytes], dict[str, str]]:
+    material, fingerprints, _ = _preparer_tls(directory, minimum_seconds=minimum_seconds)
     return material, fingerprints
 
 
-def generate(profile: str, generation: str, key_id: str, output: Path, *, preparer: Path | None = None) -> None:
+def generate(
+    profile: str,
+    generation: str,
+    key_id: str,
+    output: Path,
+    *,
+    preparer: Path | None = None,
+    reuse_worker_ssh_key: Path | None = None,
+) -> None:
     """Write new keys into offline custody, optionally staging the separate preparer tuple."""
     if any(not IDENTIFIER.fullmatch(value) for value in (profile, generation, key_id)):
         raise CloudEnvError("native material profile, generation and key ID must be bounded identifiers")
@@ -197,7 +222,13 @@ def generate(profile: str, generation: str, key_id: str, output: Path, *, prepar
             ca_dir.mkdir(mode=0o700)
             leaf_dir.mkdir(mode=0o700)
             worker = stage / "worker.key"
-            _command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(worker))
+            if reuse_worker_ssh_key is None:
+                _command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(worker))
+            else:
+                material = private_bytes(reuse_worker_ssh_key)
+                worker_public_key(material)
+                worker.touch(mode=0o600)
+                worker.write_bytes(material)
             ca = create_ca(ca_dir)
             leaf = issue_server_certificate(leaf_dir, ca["cert_file"], ca["key_file"])
             keys = {
@@ -228,6 +259,60 @@ def generate(profile: str, generation: str, key_id: str, output: Path, *, prepar
         raise CloudEnvError("native material generation or private publication failed") from None
 
 
+def _unique_json(raw: bytes) -> object:
+    def pairs(items):
+        value = {}
+        for key, child in items:
+            if key in value:
+                raise ValueError
+            value[key] = child
+        return value
+
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+def require_offline_barrier(barrier_file: Path, probe_file: Path, reviewed_digest: str) -> tuple[str, ...]:
+    """Mirror the Hub maintenance proof for local commands that must not import the Hub."""
+    try:
+        raw = private_bytes(barrier_file, maximum=16384)
+        barrier_digest = hashlib.sha256(raw).hexdigest()
+        barrier = _unique_json(raw)
+        probe = _unique_json(private_bytes(probe_file, maximum=16384))
+        now = int(datetime.now(UTC).timestamp())
+        if (
+            reviewed_digest != barrier_digest
+            or not isinstance(barrier, dict)
+            or not isinstance(probe, dict)
+            or set(probe)
+            != {"schema", "barrier_sha256", "controllers", "observed_unix", "api_stopped", "native_disabled"}
+            or probe["schema"] != "palimpsest.native-drain-probe.v1"
+            or probe["barrier_sha256"] != barrier_digest
+            or probe["api_stopped"] is not True
+            or probe["native_disabled"] is not True
+            or barrier["legacy_writers_excluded"] is not True
+            or barrier["maintenance_barrier"] is not True
+            or type(barrier["expires_at"]) is not int
+            or type(probe["observed_unix"]) is not int
+            or not 0 <= now - probe["observed_unix"] <= 300
+            or now >= barrier["expires_at"]
+        ):
+            raise ValueError
+        controllers = barrier["controllers"]
+        if (
+            not isinstance(controllers, list)
+            or len(controllers) != 3
+            or any(not isinstance(item, str) or not item or len(item) > 128 for item in controllers)
+            or controllers != sorted(set(controllers))
+            or controllers != probe["controllers"]
+        ):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, CloudEnvError):
+        raise CloudEnvError(
+            "native offline operation requires current proof of all three stopped API controllers"
+        ) from None
+    return tuple(controllers)
+
+
 def add_parser(admin_commands) -> None:
     native = admin_commands.add_parser("native", help="offline operator native material and state operations")
     commands = native.add_subparsers(dest="native_admin_operation", required=True)
@@ -237,6 +322,7 @@ def add_parser(admin_commands) -> None:
     material.add_argument("--journal-key-id", required=True, help="new native journal key ID")
     material.add_argument("--output", type=Path, required=True, help="new private Kolla passwords YAML fragment")
     material.add_argument("--preparer-dir", type=Path, help="separate private directory for worker-only material")
+    material.add_argument("--reuse-worker-ssh-key", type=Path, help="existing private Ed25519 worker key to retain")
     inventory = commands.add_parser("inventory", help="read exact legacy recovery digests without writing state")
     inventory.add_argument("directory", type=Path, help="exact private standalone environment directory")
     schema = commands.add_parser("schema", help="explicit offline MariaDB schema maintenance")
@@ -250,7 +336,16 @@ def add_parser(admin_commands) -> None:
     observe = schema_commands.add_parser(
         "observe-copy-drain", help="read local stopped-writer state for the reviewed ordinary Hub copy inventory"
     )
-    for command in (bootstrap, probe):
+    upgrade = schema_commands.add_parser(
+        "upgrade-binding", help="add the SQL profile binding to an active ledger and reinstall bound routines"
+    )
+    upgrade.add_argument(
+        "--qualification-file", type=Path, required=True, help="private exact activation qualification JSON"
+    )
+    upgrade.add_argument(
+        "--qualification-sha256", required=True, help="sha256: digest recorded by the activation receipt"
+    )
+    for command in (bootstrap, probe, upgrade):
         command.add_argument("--connection-file", type=Path, required=True, help="private MariaDB DDL account settings")
         command.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
         command.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
@@ -311,6 +406,23 @@ def add_parser(admin_commands) -> None:
         "--qualification-sha256", required=True, help="reviewed sha256: digest of exact qualification bytes"
     )
     activate.add_argument("--receipt-id", required=True, help="immutable SQL activation receipt UUID")
+    bind = commands.add_parser("bind-manifest", help="bind one exact published image to a drained native profile")
+    bind.add_argument("--connection-file", type=Path, required=True, help="private named native operator settings")
+    bind.add_argument(
+        "--inspector-connection-file", type=Path, required=True, help="private drained-session inspector settings"
+    )
+    bind.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
+    bind.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    bind.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    bind.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    bind.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    bind.add_argument("--environment-id", required=True, help="exact native SQL environment UUID")
+    bind.add_argument("--image-id", required=True, help="exact published image UUID")
+    bind.add_argument("--receipt-id", required=True, help="immutable manifest binding receipt UUID")
+    bind.add_argument("--profile-file", type=Path, required=True, help="private reviewed new native profile JSON")
+    bind.add_argument("--profile-sha256", required=True, help="sha256: digest of exact new profile bytes")
+    bind.add_argument("--old-profile-file", type=Path, required=True, help="private current bound native profile JSON")
+    bind.add_argument("--old-profile-sha256", required=True, help="sha256: digest of exact current profile bytes")
     rotate = commands.add_parser("rotate-journal-key", help="initialize or rotate the native journal key under drain")
     rotate.add_argument("--connection-file", type=Path, required=True, help="private native admin account settings")
     rotate.add_argument(
@@ -373,6 +485,42 @@ def add_parser(admin_commands) -> None:
             release.add_argument(
                 "--spool-mount-file", type=Path, help="private reviewed mount binding for the originating spool"
             )
+    preparation = commands.add_parser("preparation-evidence", help="read the current SQL preparation pins")
+    preparation.add_argument("environment_id", help="exact native SQL environment UUID")
+    preparation.add_argument("--connection-file", type=Path, required=True, help="private native admin settings")
+    rotation = commands.add_parser("rotate-preparation", help="commit a reviewed offline worker TLS rotation")
+    rotation.add_argument("--connection-file", type=Path, required=True, help="private named native operator settings")
+    rotation.add_argument(
+        "--inspector-connection-file", type=Path, required=True, help="private writer inspector settings"
+    )
+    rotation.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
+    rotation.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    rotation.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    rotation.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    rotation.add_argument("--receipt-id", required=True, help="immutable preparation rotation receipt UUID")
+    rotation.add_argument("--rotation-file", type=Path, required=True, help="private preparer rotation evidence")
+    rotation.add_argument("--rotation-sha256", required=True, help="sha256: digest of exact reviewed rotation bytes")
+    rotation.add_argument(
+        "--new-profile-file", type=Path, required=True, help="private reviewed native profile JSON object"
+    )
+    worker = commands.add_parser(
+        "rotate-worker-tls", help="install verified worker TLS only with current proof of the offline barrier"
+    )
+    worker.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    worker.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    worker.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    worker.add_argument(
+        "--preparation-file", type=Path, required=True, help="reviewed private SQL preparation evidence"
+    )
+    worker.add_argument(
+        "--preparation-sha256", required=True, help="sha256: digest of exact preparation evidence bytes"
+    )
+    worker.add_argument("--worker-ssh-key", type=Path, required=True, help="exact enrolled private worker SSH key")
+    worker.add_argument("--worker-tls-dir", type=Path, required=True, help="private new worker CA, leaf and key")
+    worker.add_argument("--worker-cloud", required=True, help="clouds.yaml cloud for the enrolled OpenStack identity")
+    worker.add_argument("--generation", required=True, help="new preparation generation")
+    worker.add_argument("--credential-generation", required=True, help="new credential generation")
+    worker.add_argument("--output", type=Path, required=True, help="new private rotation evidence file")
     grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
     grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
     for action, help_text in (
@@ -395,7 +543,29 @@ def add_parser(admin_commands) -> None:
 
 def dispatch(args) -> int:
     if args.native_admin_operation == "material":
-        generate(args.profile, args.generation, args.journal_key_id, args.output, preparer=args.preparer_dir)
+        generate(
+            args.profile,
+            args.generation,
+            args.journal_key_id,
+            args.output,
+            preparer=args.preparer_dir,
+            reuse_worker_ssh_key=args.reuse_worker_ssh_key,
+        )
+        return 0
+    if args.native_admin_operation == "rotate-worker-tls":
+        from .nova_native_cloud import rotate_worker_tls
+
+        require_offline_barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+        rotate_worker_tls(
+            preparation_path=args.preparation_file,
+            expected_digest=args.preparation_sha256,
+            worker_ssh_key=args.worker_ssh_key,
+            worker_tls_dir=args.worker_tls_dir,
+            cloud=args.worker_cloud,
+            generation=args.generation,
+            credential_generation=args.credential_generation,
+            output=args.output,
+        )
         return 0
     import asyncio
 

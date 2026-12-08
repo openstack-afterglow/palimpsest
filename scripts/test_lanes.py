@@ -49,7 +49,7 @@ PORTABLE_FILES = {
         cloud_runtime cloud_runtime_arch cloudinit_guest experimental_oci_vm kvm_contract lima pci_preflight
         named_volumes retained_instances oci_volume_policy nova_build nova_metrics
         cloud_env cloud_layers cloud_layer_worker
-        nova_bootstrap_service nova_boot_carrier nova_ceph_boot nova_cuda_probe nova_native_cloud
+        nova_bootstrap_service nova_boot_carrier nova_ceph_boot nova_cuda_probe nova_native_cloud native_worker_rotation
         environment_benchmark benchmark_workflow benchmark_openstack benchmark_reporting
         benchmark_scenarios benchmark_scenario_cloud benchmark_scenario_peer benchmark_scenario_workloads
         benchmark_tensorflow_context
@@ -146,6 +146,7 @@ SPECIAL_FILES = {
             "instance_runner_resume",
             "instance_restart",
             "execution_boundaries",
+            "native_principal",
             "export_delegation",
             "migrate",
             "upload_limits",
@@ -179,6 +180,8 @@ SPECIAL_FILES = {
         "hub/tests/test_native_state_keys.py",
         "hub/tests/test_native_state_settlement.py",
         "hub/tests/test_native_state_handoff.py",
+        "hub/tests/test_native_state_binding.py",
+        "hub/tests/test_native_state_rotation.py",
     ),
 }
 SPECIAL_NOTES = {
