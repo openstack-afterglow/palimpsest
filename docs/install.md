@@ -2202,8 +2202,12 @@ do not replace mounted files under a running API or clear a HOLD to rotate.
 Archive obsolete material only after proving no current or retained binding.
 
 Use `palimpsest admin native rotate-journal-key` under the same all-controller
-maintenance barrier. Initialize epoch 1 before handoff; specify the exact
-installation, expected epoch, reviewed Kolla key ID and immutable receipt UUID.
+maintenance barrier. Initialize epoch 1 while custody is still `offline`, that
+is after schema bootstrap and **before** the SQL history import
+(`palimpsest admin native import`): the routine refuses the first key once the
+import has moved custody to `importing`.
+Specify the exact installation, expected epoch, reviewed Kolla key ID and
+immutable receipt UUID.
 Supply a named operator login and a separate read-only session-inspector input.
 An active, retained, settling, or unresolved held run blocks rotation. The
 receipt inventories old ciphertext bindings and cutoffs; it does not contain
