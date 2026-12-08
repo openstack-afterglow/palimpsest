@@ -107,7 +107,7 @@ admit: BEGIN
     DECLARE v_installation CHAR(36);
     DECLARE v_epoch BIGINT UNSIGNED;
     DECLARE v_state VARCHAR(16);
-    DECLARE v_activation LONGTEXT;
+    DECLARE v_bound_manifest CHAR(71);
     DECLARE v_previous CHAR(36);
     DECLARE v_existing CHAR(36);
     DECLARE v_actor CHAR(32);
@@ -146,7 +146,7 @@ admit: BEGIN
     IF ROW_COUNT()<>1 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native admission mutex is missing';
     END IF;
-    SELECT s.installation_id, s.journal_epoch, a.evidence_json INTO v_installation, v_epoch, v_activation
+    SELECT s.installation_id, s.journal_epoch INTO v_installation, v_epoch
         FROM palimpsest_native_state_schema s
         JOIN palimpsest_native_admin_receipts a ON a.installation_id=s.installation_id
             AND a.receipt_digest=s.activation_receipt AND a.action='activate'
@@ -175,12 +175,12 @@ admit: BEGIN
             LEAVE admit;
         END IF;
     END IF;
-    IF NOT (JSON_VALUE(v_activation, CONCAT('$.profiles."',p_profile,'"')) <=> p_profile_digest) THEN
-        LEAVE admit;
-    END IF;
-    SELECT e.state, e.operation_id, e.grant_id, e.fence INTO v_state, v_previous, v_selected, o_fence
+    SELECT e.state, e.operation_id, e.grant_id, e.fence, b.manifest_digest
+        INTO v_state, v_previous, v_selected, o_fence, v_bound_manifest
         FROM palimpsest_native_environments e JOIN palimpsest_native_preparations p
           ON p.environment_id=e.environment_id AND p.generation=e.preparation_generation
+        JOIN palimpsest_native_bindings b ON b.environment_id=e.environment_id
+          AND BINARY b.profile_alias=BINARY p_profile AND BINARY b.profile_digest=BINARY p_profile_digest
         WHERE e.environment_id=p_environment AND e.preparation_generation=p_generation
           AND e.project_id=p_project AND e.user_id=p_actor AND e.share_id=p_share AND BINARY e.export_path=BINARY p_export
           AND p.credential_generation=p_credential_generation AND p.preparation_digest=p_preparation_digest FOR UPDATE;
@@ -234,6 +234,8 @@ admit: BEGIN
            OR (p_keep=1 AND NOT (JSON_EXTRACT(v_approval, '$.allow_retained') <=> 'true'))
            OR NOT (JSON_EXTRACT(v_approval, '$.allow_path_scoped_ceph') <=> 'true')
            OR NOT (JSON_VALUE(v_approval, CONCAT('$.flavors.', p_phase)) REGEXP '{_UUID}')
+           OR (v_bound_manifest IS NOT NULL AND (BINARY p_manifest<>BINARY v_bound_manifest
+                OR JSON_CONTAINS_PATH(v_approval,'one','$.source_project_id')))
            OR NOT (JSON_VALUE(v_approval, '$.source_digest') <=> p_manifest OR
                 (JSON_VALUE(v_approval, '$.source_project_id') <=> p_project AND p_phase='cpu'))
            OR NOT COALESCE(OCTET_LENGTH(p_command) BETWEEN 1 AND 100000 AND JSON_VALID(p_command)
@@ -450,7 +452,7 @@ async def install_admission_routines(ddl: AsyncConnection, general_database: str
     permissions = {
         "admission_mutex": "SELECT (name, revision), UPDATE (revision)",
         "state_schema": "SELECT (journal_epoch), UPDATE (revision)",
-        "admin_receipts": "SELECT (evidence_json)",
+        "bindings": "SELECT (environment_id, profile_alias, profile_digest, manifest_digest)",
         "environments": "SELECT (share_id, export_path), UPDATE (fence, operation_id, state, revision)",
         "preparations": "SELECT (preparation_digest, credential_generation)",
         "instances": f"SELECT (request_digest, grant_id, profile_digest, preparation_generation, {_PROJECTION_COLUMNS}), INSERT",
@@ -473,14 +475,16 @@ async def install_admission_routines(ddl: AsyncConnection, general_database: str
         await ddl.execute(text(f"GRANT SELECT ({columns}) ON {general}.{table} TO {outer}"))
     for table, columns in _WRITE_COLUMNS.items():
         await ddl.execute(text(f"GRANT INSERT ({columns}) ON {general}.{table} TO {outer}"))
-    await ddl.execute(text(_INNER))
-    await ddl.execute(
-        text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.palimpsest_native_admit_inner TO {inner}, {outer}")
-    )
     fingerprint_sql = _schema_fingerprint(general_database)
     schema_fingerprint = await ddl.scalar(text(fingerprint_sql))
     if not isinstance(schema_fingerprint, str) or re.fullmatch(r"[a-f0-9]{64}", schema_fingerprint) is None:
         raise NativeStateError("ordinary admission schema contract is incomplete")
+    for suffix in ("admit", "admit_inner"):
+        await ddl.execute(text(f"DROP PROCEDURE IF EXISTS {NATIVE_DATABASE}.palimpsest_native_{suffix}"))
+    await ddl.execute(text(_INNER))
+    await ddl.execute(
+        text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.palimpsest_native_admit_inner TO {inner}, {outer}")
+    )
     await ddl.execute(text(_outer(general, fingerprint_sql, schema_fingerprint)))
     await ddl.execute(
         text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.palimpsest_native_admit TO {outer}, '{NATIVE_API}'@'%'")

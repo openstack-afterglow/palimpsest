@@ -31,13 +31,13 @@ from palimpsest_local.nova_native_cloud import NativeCloud, _native_plan, native
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from palimpsest_hub.auth import get_os_conn, get_package_manager_info, validate_token
+from palimpsest_hub.auth import get_os_conn, validate_token
 from palimpsest_hub.config import NativeSQLProfile
 from palimpsest_hub.migration_models import CompositionAudit, MigrationAudit
 from palimpsest_hub.services import native_state_reads as reads
 from palimpsest_hub.services import preflight
 from palimpsest_hub.services.hub_store import HubStoreError
-from palimpsest_hub.services.instances import fresh_instance_controller, fresh_writer
+from palimpsest_hub.services.instances import request_project, require_instance_control
 from palimpsest_hub.services.native_instances import (
     _admit_launch,
     _approval_source,
@@ -49,6 +49,7 @@ from palimpsest_hub.services.native_instances import (
     _select_published,
     _verify_published_storage,
 )
+from palimpsest_hub.services.native_principal import get_native_principal, require_native_write
 from palimpsest_hub.services.native_state_admission import admit
 from palimpsest_hub.services.native_state_cleanup import claim_cleanup, cleanup_permit
 from palimpsest_hub.services.native_state_connection import (
@@ -144,8 +145,10 @@ _RESOURCE_FIELDS = {
 _RESOURCE_STATES = {"creating": "planned", "deleting": "retiring", "confirmed": "confirmed"}
 _SNAPSHOT = text("""
 SELECT m.journal_epoch, e.marker, e.worker_id, p.preparation_digest, p.evidence_json, g.digest AS grant_digest,
-       g.approval_json, u.usage_json, e.project_id, e.user_id
+       g.approval_json, u.usage_json, b.manifest_digest
 FROM palimpsest_native_state_schema m JOIN palimpsest_native_environments e ON m.singleton=1
+JOIN palimpsest_native_bindings b ON b.environment_id=e.environment_id
+  AND BINARY b.profile_alias=BINARY :profile AND BINARY b.profile_digest=BINARY :profile_digest
 JOIN palimpsest_native_preparations p ON p.environment_id=e.environment_id AND p.generation=e.preparation_generation
 JOIN palimpsest_native_grants g ON g.environment_id=e.environment_id AND g.grant_id=COALESCE(:grant_id,e.grant_id)
 JOIN palimpsest_native_grant_usage u ON u.environment_id=g.environment_id AND u.grant_id=g.grant_id
@@ -255,8 +258,7 @@ async def _replay(connection, actor, action, identity, request):
 
 async def _plan(connection, settings, actor, action, identity, request):
     installation, authority_epoch = await require_sql_authority(connection, settings, secrets_root=NATIVE_SECRETS)
-    if actor["project_id"] != reads._scope(actor)["project"]:
-        raise HTTPException(403, "Native lifecycle requires the original project scope")
+    scope = reads._scope(actor)
     replay, row = await _replay(connection, actor, action, identity, request)
     if replay is not None:
         return replay, None
@@ -264,10 +266,7 @@ async def _plan(connection, settings, actor, action, identity, request):
     profile = settings.palimpsest_hub_native_profiles.get(name)
     if not isinstance(profile, NativeSQLProfile) or not profile.enabled:
         raise reads.unavailable()
-    if (profile.project_id, profile.user_id) != (
-        actor["project_id"],
-        actor["user_id"],
-    ) or profile.project_id != reads._scope(actor)["project"]:
+    if (profile.project_id, profile.user_id) != (scope["project"], scope["actor"]):
         raise HTTPException(403, "Native execution requires the exact original caller profile identity")
     profile_data = profile.model_dump(mode="json")
     profile_sha = digest(profile_data)
@@ -288,6 +287,7 @@ async def _plan(connection, settings, actor, action, identity, request):
         fingerprint=_digest(request or {"action": action, "id": identity}),
         actor=actor["user_id"],
         project=actor["project_id"],
+        native_identity=actor.get("native_identity"),
         controller=settings.palimpsest_hub_native_controller_id,
         environment=profile.environment_id,
         generation=profile.preparation_generation,
@@ -318,8 +318,12 @@ async def _plan(connection, settings, actor, action, identity, request):
             raise reads._conflict()
         plan["grant_id"] = choices[0].grant_id
     snapshot = (await connection.execute(_SNAPSHOT, plan)).one_or_none()
-    if snapshot is None:
+    if snapshot is None or snapshot.manifest_digest != profile.manifest_digest:
         raise reads._conflict()
+    if profile.project_id in settings.palimpsest_hub_package_forbidden_project_ids and (
+        snapshot.manifest_digest is None or plan["native_identity"] != (profile.project_id, profile.user_id)
+    ):
+        raise HTTPException(403, "Native execution requires the exact manifest-bound profile identity")
     if snapshot.journal_epoch != authority_epoch:
         raise NativeStateError("native SQL authority changed during planning")
     if "cleanup_permit" in plan and snapshot.grant_digest != plan["cleanup_permit"]["grant_digest"]:
@@ -402,12 +406,19 @@ async def _plan(connection, settings, actor, action, identity, request):
     return None, plan
 
 
+async def _fresh_actor(original, plan):
+    fresh = await run_blocking(validate_token, original["token"], plan["project"])
+    if (fresh["project_id"], fresh["user_id"]) != (plan["project"], plan["actor"]):
+        raise HTTPException(403, "Native original caller authorization changed")
+    current = await get_native_principal(plan["settings"], fresh)
+    if current["native_identity"] != plan["native_identity"]:
+        raise HTTPException(403, "Native profile authorization changed")
+    return current
+
+
 @asynccontextmanager
 async def _caller(original, plan):
-    fresh = await run_blocking(validate_token, original["token"], plan["project"])
-    if (fresh["user_id"], fresh["project_id"]) != (plan["actor"], plan["project"]):
-        raise HTTPException(403, "Native original caller authorization changed")
-    actor = await get_package_manager_info(token_info=fresh)
+    actor = await _fresh_actor(original, plan)
     async with asynccontextmanager(get_os_conn)(token_info=actor) as conn:
         _scope(actor, conn, plan["profile_data"])
         # This connection is not shared with ordinary routes. A mutation must not be replayed by the transport.
@@ -423,11 +434,13 @@ async def _caller(original, plan):
 
 
 async def _authorize(actor, conn, plan, prepared=None):
+    current = await _fresh_actor(actor, plan)
+    request_project(current, conn)
+    _scope(current, conn, plan["profile_data"])
     if plan["action"] == "delete":
-        return await fresh_instance_controller(
-            actor, conn, SimpleNamespace(project_id=plan["project"], created_by=plan["actor"])
-        )
-    current = await fresh_writer(actor, conn)
+        require_instance_control(current, SimpleNamespace(project_id=plan["project"], created_by=plan["actor"]))
+        return current
+    require_native_write(current)
     if prepared is not None:
         from palimpsest_hub.services.published_images import resolve_image
 
@@ -799,7 +812,7 @@ class _SQLCloudEnv(_NativeNamespace, CloudEnv):
                 cert.fingerprint(hashes.SHA256()).hex() != self.plan["preparation"]["worker_tls_fingerprints"]["ca.pem"]
                 or not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
                 or cert.public_key().public_bytes(*encoding) != key.public_key().public_bytes(*encoding)
-                or not cert.not_valid_before_utc <= now < minimum <= cert.not_valid_after_utc
+                or not cert.not_valid_before_utc <= now < minimum < cert.not_valid_after_utc
                 or cert.not_valid_after_utc - cert.not_valid_before_utc > timedelta(days=30)
             ):
                 raise ValueError

@@ -391,6 +391,7 @@ async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_c
                             "user_id": user,
                             "share_id": share,
                             "export": export,
+                            "manifest_digest": source,
                             "publication_root": publication["root"],
                             "ceph_fs_name": publication["fs_name"],
                             "ceph_data_pool": publication["data_pool"],
@@ -422,8 +423,6 @@ async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_c
                     expected_digest="sha256:" + hashlib.sha256(qualification.read_bytes()).hexdigest(),
                 )
 
-        with pytest.raises(NativeStateError, match="selected current SQL grant"):
-            await activate()
         admin = native_mariadb.engine(native_mariadb.native, NATIVE_ADMIN)
         expiry = int(time.time()) + 600
         fresh = {
@@ -449,8 +448,8 @@ async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_c
             "allow_path_scoped_ceph": True,
         }
         try:
-            await grant_command(admin, "register", environment_id, "sql-grant", str(uuid4()), fresh)
-            await grant_command(admin, "select", environment_id, "sql-grant", str(uuid4()))
+            with pytest.raises(NativeStateError, match="lacks certificate validity evidence"):
+                await grant_command(admin, "register", environment_id, "sql-grant", str(uuid4()), fresh)
         finally:
             await admin.dispose()
         async with engine.begin() as conn:
@@ -465,10 +464,48 @@ async def test_mariadb_enrollment_replays_reservation_tombstone_retirement_and_c
                 text(f"UPDATE {general}.palimpsest_native_instances SET environment_digest=:scope"),
                 {"scope": legacy_scope},
             )
+            expiry_us = (int(time.time()) + 600) * 1000000
+            await conn.execute(
+                text(
+                    "INSERT INTO palimpsest_native_grants "
+                    "(environment_id,grant_id,digest,approval_json,expires_us,cleanup_expires_us) "
+                    "VALUES (:environment,'open-grant',:digest,'{}',:expires,:cleanup)"
+                ),
+                {"environment": environment_id, "digest": source, "expires": expiry_us, "cleanup": expiry_us + 1},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO palimpsest_native_grant_usage (environment_id,grant_id,state,usage_json) "
+                    "VALUES (:environment,'open-grant','eligible','{}')"
+                ),
+                {"environment": environment_id},
+            )
+            await conn.execute(text("UPDATE palimpsest_native_environments SET grant_id='open-grant'"))
+        with pytest.raises(NativeStateError, match="open selected SQL grant"):
+            await activate()
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE palimpsest_native_grant_usage SET state='suspended'"))
         activation = await activate()
         assert await activate() == activation
         async with engine.connect() as conn:
             assert await active_installation(conn) == installation_id
             assert await conn.scalar(text("SELECT state FROM palimpsest_native_environments")) == "ready"
+            assert await conn.scalar(text("SELECT grant_id FROM palimpsest_native_environments")) == "open-grant"
+            assert (
+                await conn.execute(
+                    text(
+                        "SELECT environment_id, profile_alias, profile_digest, manifest_digest, image_id, receipt_digest, revision "
+                        "FROM palimpsest_native_bindings"
+                    )
+                )
+            ).one() == (
+                environment_id,
+                "candidate",
+                activation["profiles"]["candidate"],
+                source,
+                None,
+                activation["receipt_digest"],
+                0,
+            )
     finally:
         await engine.dispose()

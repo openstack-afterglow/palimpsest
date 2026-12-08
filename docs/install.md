@@ -2214,6 +2214,85 @@ receipt inventories old ciphertext bindings and cutoffs; it does not contain
 key bytes. Keep eligible retired keys through the paired restore window. Stage
 the committed new active key ID on every controller before starting the API.
 
+### Profile binding, manifest binding and preparation rotation (0.3.41)
+
+Each environment has one SQL profile binding. Native admission and the native
+principal both read it. On a ledger activated before 0.3.41, add the binding
+once, under the all-controller barrier, with
+`palimpsest admin native schema upgrade-binding`. Pass the exact activation
+qualification file and the `qualification_digest` recorded in the activation
+receipt. The command seeds one row per environment from the activation profile
+digests, reinstalls the admission, grant, manifest-binding and rotation
+routines, and refuses a divergent replay.
+
+A profile whose project is in `palimpsest_hub_package_forbidden_project_ids`
+(for example the Hub service project that owns the publication share) can run
+native work only for the exact enabled profile identity, and only after
+`palimpsest admin native bind-manifest` has bound it to one image. That image
+must be readable by the binding identity. The command needs:
+
+- a drained environment;
+- no selected eligible run grant;
+- a named operator login;
+- the reviewed current and new profile JSON. The two profiles may differ only
+  in `manifest_digest`.
+
+The receipt records the image row's visibility, project, owner and
+storage-binding digest. Manifest-bound bindings refuse project-image
+(`source_project_id`) grants.
+
+Run grants must satisfy `max(expires_unix + 48 h, cleanup_expires_unix) <
+min(leaf notAfter, CA notAfter)`, compared strictly, using the validity that
+rotation records for the bound generation. Preparations imported before 0.3.41
+have no validity evidence, so they must be rotated before any new run grant.
+Cleanup-only grants (`actions == ["cleanup"]` with `cleanup_of_grant_id`) are
+exempt, so expired-leaf recovery works in this order:
+
+1. `reconcile-hold` with a terminal outcome.
+2. If needed, `authorize-held-cleanup` with a cleanup-only grant.
+3. Rotation.
+
+Rotate a preparation generation (new CA, worker leaf and credential generation
+for the same worker VM, port, address and host keys) while drained, in this
+order:
+
+1. Suspend or revoke the selected grant, and close its linked cleanup grants
+   (or let them expire). Keep native admission disabled.
+2. Run `palimpsest admin native preparation-evidence ENV --connection-file
+   <admin>` and save the output privately (0600 under 0700 ancestry). Review
+   its pins and `drained: true`.
+3. Run `palimpsest admin native material --generation <new>
+   --reuse-worker-ssh-key <enrolled worker key> --preparer-dir <dir> ...`. It
+   creates a new CA (at most 30 days) and leaf (at most 7 days) and keeps the
+   pinned worker SSH key.
+4. Under the barrier, on the preparer host, run
+   `palimpsest admin native rotate-worker-tls`. It:
+   - rechecks the enrolled OpenStack worker identity;
+   - connects only with the pinned host keys;
+   - installs `ca.pem`, `server.pem` and `server.key` with the original
+     ownership and modes;
+   - restarts the worker service;
+   - verifies the served chain fingerprints and validity;
+   - writes private rotation evidence.
+5. Under the barrier, run `palimpsest admin native rotate-preparation` with a
+   named operator login, the reviewed rotation evidence digest and the new
+   profile JSON. The new profile may change only `preparation_generation` and
+   `credentials_generation`. The routine:
+   - refuses open operations and effects;
+   - refuses held, retained, creating, resuming and deleting rows;
+   - refuses unproven error or deleted rows and open grants;
+   - inserts the new preparation with `tls_validity`, updates the environment
+     generation and the binding, and writes a receipt. Old rows stay for
+     audit.
+6. On every stopped controller, move the old
+   `profiles/<alias>/<old credentials_generation>` directory out of the API
+   bind into private custody. `native_stage` rejects unexpected generations.
+   Then stage the new generation vars and profile.
+7. Register and select a run grant that fits the new validity.
+8. Enable native.
+
+GPU work needs a new successful CPU canary in the new generation.
+
 ### Controller-scoped persistent receipt spool
 
 The API alone receives `/var/lib/palimpsest/native-evidence:rw` from

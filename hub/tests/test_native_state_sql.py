@@ -205,7 +205,7 @@ async def test_native_routes_cannot_fall_back_to_legacy_without_active_sql(tmp_p
     monkeypatch.setattr(native_state_reads, "NATIVE_SECRETS", tmp_path.resolve())
     app = FastAPI()
     app.include_router(routes.router)
-    for dependency in (routes._instance_controller, routes._legacy_inventory, routes._legacy_writer):
+    for dependency in (routes._native_controller, routes._native_inventory, routes._native_writer):
         app.dependency_overrides[dependency] = lambda: {"project_id": "a" * 32, "user_id": "b" * 32}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1012,7 +1012,21 @@ async def test_mariadb_native_schema_and_migrator_privileges(monkeypatch, native
                     "(environment_id, generation, credential_generation, preparation_digest, evidence_json, created_us) "
                     "VALUES (:id, 'generation-a', 'material-a', :digest, :evidence, 1)"
                 ),
-                {"id": environment_id, "digest": digest(preparation), "evidence": json.dumps(preparation)},
+                {
+                    "id": environment_id,
+                    "digest": digest(preparation),
+                    "evidence": json.dumps(
+                        preparation
+                        | {
+                            "tls_validity": {
+                                "ca_not_before_unix": int(time.time()) - 60,
+                                "ca_not_after_unix": int(time.time()) + 30 * 86400,
+                                "leaf_not_before_unix": int(time.time()) - 60,
+                                "leaf_not_after_unix": int(time.time()) + 7 * 86400,
+                            }
+                        }
+                    ),
+                },
             )
         operator = engine(native, "palimpsest_native_admin")
         expiry = int(time.time()) + 600

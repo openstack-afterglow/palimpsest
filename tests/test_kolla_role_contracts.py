@@ -845,8 +845,16 @@ def test_native_operator_role_validates_mariadb_show_grants(tmp_path):
         role = "`palimpsest_native_operator`"
         allowed = [f"GRANT USAGE ON *.* TO {role}"] + [
             f"GRANT EXECUTE ON PROCEDURE `palimpsest_native`.`palimpsest_native_{name}` TO {role}"
-            for name in ("reconcile_hold", "rotate_journal_key", "authorize_cleanup")
+            for name in (
+                "reconcile_hold",
+                "rotate_journal_key",
+                "authorize_cleanup",
+                "preparation_evidence",
+                "rotate_preparation",
+                "bind_manifest",
+            )
         ]
+        assert sorted(allowed) == sorted(assertion["vars"]["expected_operator_grants"])
         drifted = [*allowed, f"GRANT `fixture_extra_role` TO {role}"]
     cases = [
         (allowed, True),

@@ -17,6 +17,7 @@ from palimpsest_hub.native_state_schema import bootstrap_schema, grant_schema_pr
 from palimpsest_hub.ordinary_copy_drain import observe_copy_drain, require_copy_drain
 from palimpsest_hub.services.native_state_activation import activate_enrollment
 from palimpsest_hub.services.native_state_admission import install_admission_routines
+from palimpsest_hub.services.native_state_binding import bind_manifest, install_bind_manifest_routine, upgrade_binding
 from palimpsest_hub.services.native_state_cleanup import authorize_cleanup, install_cleanup_routines
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
@@ -29,7 +30,7 @@ from palimpsest_hub.services.native_state_connection import (
 )
 from palimpsest_hub.services.native_state_effects import TerminalOutcome, install_transition_routine
 from palimpsest_hub.services.native_state_evidence import MountBinding, NativeEvidenceError, ReceiptSpool
-from palimpsest_hub.services.native_state_grants import grant_command, install_grant_routine
+from palimpsest_hub.services.native_state_grants import NativeGrantBindingError, grant_command, install_grant_routine
 from palimpsest_hub.services.native_state_hold import (
     OPERATOR_USER,
     install_hold_release,
@@ -46,6 +47,11 @@ from palimpsest_hub.services.native_state_import import (
 from palimpsest_hub.services.native_state_journal import install_journal_routine
 from palimpsest_hub.services.native_state_keys import install_key_routine, rotate_journal_key
 from palimpsest_hub.services.native_state_recovery import recovery_digests
+from palimpsest_hub.services.native_state_rotation import (
+    install_rotation_routines,
+    preparation_evidence,
+    rotate_preparation,
+)
 
 
 def _hold_plan(path: Path, expected_digest: str) -> tuple[TerminalOutcome | None, list[dict], list[dict]]:
@@ -129,6 +135,16 @@ async def _check_connected_writers(connection, ordinary_user: str) -> None:
         raise NativeStateError("ordinary or native API database sessions remain connected; keep the barrier closed")
 
 
+def _reviewed_json(path: Path, expected_digest: str) -> dict:
+    raw = private_bytes(path, maximum=65536)
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise NativeStateError("native reviewed document does not match its reviewed digest")
+    value = json.loads(raw, object_pairs_hook=_pairs)
+    if not isinstance(value, dict):
+        raise NativeStateError("native reviewed document must be one JSON object")
+    return value
+
+
 async def run(args) -> dict:
     try:
         if args.native_admin_operation == "inventory":
@@ -158,6 +174,16 @@ async def run(args) -> dict:
                     )
                     scope = "destination-only" if isolated else "source-and-destination"
                     return {"database": args.ordinary_database, "probe": NATIVE_PROBE_PROTOCOL, "scope": scope}
+                if args.native_schema_operation == "upgrade-binding":
+                    result = await upgrade_binding(
+                        ddl,
+                        args.ordinary_database,
+                        qualification_path=args.qualification_file,
+                        expected_digest=args.qualification_sha256,
+                    )
+                    await install_bind_manifest_routine(ddl, args.ordinary_database)
+                    await install_rotation_routines(ddl)
+                    return result
                 identity = await bootstrap_schema(ddl, general_database=args.ordinary_database)
                 await grant_schema_projection(ddl)
                 await install_copy_probe(ddl, args.ordinary_database)
@@ -168,6 +194,8 @@ async def run(args) -> dict:
                 await install_key_routine(ddl)
                 await install_cleanup_routines(ddl)
                 await install_admission_routines(ddl, args.ordinary_database)
+                await install_bind_manifest_routine(ddl, args.ordinary_database)
+                await install_rotation_routines(ddl)
             return {"installation_id": identity, "custody_mode": "offline"}
         if args.native_admin_operation == "import":
             if bool(args.import_id) != bool(args.history_sha256):
@@ -221,6 +249,41 @@ async def run(args) -> dict:
                     receipt_id=args.receipt_id,
                 )
                 return {"receipt_digest": receipt}
+            finally:
+                await engine.dispose()
+        if args.native_admin_operation == "preparation-evidence":
+            engine = native_engine(args.connection_file, account=NATIVE_ADMIN)
+            try:
+                return await preparation_evidence(engine, args.environment_id)
+            finally:
+                await engine.dispose()
+        if args.native_admin_operation in {"rotate-preparation", "bind-manifest"}:
+            _barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+            async with connection_scope(args.inspector_connection_file, account=None) as conn:
+                await _check_connected_writers(conn, args.ordinary_user)
+            engine = native_engine(args.connection_file, account=None)
+            try:
+                if engine.url.database != NATIVE_DATABASE or OPERATOR_USER.fullmatch(engine.url.username or "") is None:
+                    raise NativeStateError("native preparation and manifest binding require a named operator login")
+                async with engine.connect() as conn:
+                    if args.native_admin_operation == "bind-manifest":
+                        return await bind_manifest(
+                            conn,
+                            args.ordinary_database,
+                            environment_id=args.environment_id,
+                            image_id=args.image_id,
+                            receipt_id=args.receipt_id,
+                            profile_document=_reviewed_json(args.profile_file, args.profile_sha256),
+                            old_profile_document=_reviewed_json(args.old_profile_file, args.old_profile_sha256),
+                        )
+                    async with conn.begin():
+                        return await rotate_preparation(
+                            conn,
+                            rotation_path=args.rotation_file,
+                            expected_digest=args.rotation_sha256,
+                            receipt_id=args.receipt_id,
+                            new_profile_path=args.new_profile_file,
+                        )
             finally:
                 await engine.dispose()
         if args.native_admin_operation == "recovery-digests":
@@ -295,6 +358,9 @@ async def run(args) -> dict:
         finally:
             await engine.dispose()
         return {"receipt_digest": receipt}
+    except NativeGrantBindingError as exc:
+        # Only allowlisted SQL refusal texts (limiting certificate, binding scope) reach the operator.
+        raise CloudEnvError(str(exc)) from None
     except (CloudEnvError, NativeEvidenceError, NativeStateError, OSError, SQLAlchemyError, ValueError, RecursionError):
         raise CloudEnvError(
             "native offline operation refused or unconfirmed; leave native disabled and reconcile evidence"

@@ -10,7 +10,6 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from palimpsest_hub.auth import package_target_project_id
 from palimpsest_hub.services.native_instances import _result_projection
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_API,
@@ -135,7 +134,7 @@ async def list_instances(settings, actor: dict, limit: int) -> list[dict]:
     async with authority(settings) as connection:
         rows = await connection.execute(
             text(_ROWS + " ORDER BY created_at DESC, id DESC LIMIT :limit"),
-            {"project": package_target_project_id(actor), "actor": actor["user_id"], "limit": limit},
+            _scope(actor) | {"limit": limit},
         )
         selected = rows.all()
     return [await project_for_actor(row, actor) for row in selected]
@@ -148,7 +147,9 @@ async def get(settings, actor: dict, identity: str) -> dict:
 
 
 def _scope(actor: dict) -> dict:
-    return {"project": package_target_project_id(actor), "actor": actor["user_id"]}
+    if actor.get("target_project_id") is not None or actor.get("is_package_system_admin"):
+        raise HTTPException(403, "Native lifecycle requires the original project scope")
+    return {"project": actor["project_id"], "actor": actor["user_id"]}
 
 
 async def _owned(connection, actor: dict, identity: str, *, runtime: bool = False):

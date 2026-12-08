@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from palimpsest_hub.services.native_state_connection import (
@@ -70,6 +71,52 @@ _LINK_SCOPE = "\n           OR ".join(
 )
 _ZERO_LIMITS = " OR ".join(f"JSON_VALUE(p_approval, '$.limits.{name}') <> 0" for name in _LIMITS)
 
+
+_NO_BINDING = "native environment binding is missing"
+_PROJECT_GRANT = "native manifest binding refuses source_project_id grants"
+_NO_VALIDITY = "native preparation lacks certificate validity evidence"
+_LEAF_LIMIT = "native grant outlives worker leaf certificate"
+_CA_LIMIT = "native grant outlives worker CA certificate"
+_BINDING_REFUSALS = {_NO_BINDING, _PROJECT_GRANT, _NO_VALIDITY, _LEAF_LIMIT, _CA_LIMIT}
+
+_CHECK_BINDING_WINDOW = f"""
+    IF v_custody='sql_active' AND v_binding IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_NO_BINDING}';
+    END IF;
+    IF v_manifest IS NOT NULL AND JSON_CONTAINS_PATH(v_document,'one','$.source_project_id') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_PROJECT_GRANT}';
+    END IF;
+    IF NOT COALESCE(JSON_EQUALS(JSON_EXTRACT(v_document,'$.actions'),JSON_ARRAY('cleanup'))
+       AND JSON_VALUE(v_document,'$.cleanup_of_grant_id') IS NOT NULL,FALSE) THEN
+        SET v_tls=NULL;
+        SELECT JSON_EXTRACT(evidence_json,'$.tls_validity') INTO v_tls FROM palimpsest_native_preparations
+            WHERE environment_id=p_environment AND generation=JSON_VALUE(v_document,'$.preparation_generation');
+        IF NOT (JSON_TYPE(JSON_EXTRACT(v_tls,'$.leaf_not_after_unix')) <=> 'INTEGER')
+           OR NOT (JSON_TYPE(JSON_EXTRACT(v_tls,'$.ca_not_after_unix')) <=> 'INTEGER')
+           OR NOT (JSON_TYPE(JSON_EXTRACT(v_tls,'$.leaf_not_before_unix')) <=> 'INTEGER')
+           OR NOT (JSON_TYPE(JSON_EXTRACT(v_tls,'$.ca_not_before_unix')) <=> 'INTEGER') THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_NO_VALIDITY}';
+        END IF;
+        SET v_leaf=JSON_VALUE(v_tls,'$.leaf_not_after_unix'), v_ca=JSON_VALUE(v_tls,'$.ca_not_after_unix');
+        SET v_floor_unix=GREATEST(CAST(JSON_VALUE(v_document,'$.expires_unix') AS DECIMAL(30,0)) + 172800,
+                                  CAST(JSON_VALUE(v_document,'$.cleanup_expires_unix') AS DECIMAL(30,0)));
+        IF v_floor_unix IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant window is invalid';
+        ELSEIF v_floor_unix >= LEAST(v_leaf,v_ca) THEN
+            IF v_leaf<=v_ca THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_LEAF_LIMIT}';
+            ELSE
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_CA_LIMIT}';
+            END IF;
+        END IF;
+    END IF;
+"""
+
+
+class NativeGrantBindingError(NativeStateError):
+    """An explicit grant binding or certificate refusal safe to show to the operator."""
+
+
 # The authenticated login, not a caller-supplied actor parameter, owns the receipt.
 _GRANT_ROUTINE = f"""
 CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_manage_grant(
@@ -78,6 +125,13 @@ CREATE DEFINER='{NATIVE_INNER_DEFINER}'@'%' PROCEDURE palimpsest_native_manage_g
 ) SQL SECURITY DEFINER MODIFIES SQL DATA
 operation: BEGIN
     DECLARE v_installation CHAR(36);
+    DECLARE v_custody VARCHAR(16);
+    DECLARE v_binding CHAR(36);
+    DECLARE v_manifest CHAR(71);
+    DECLARE v_tls LONGTEXT;
+    DECLARE v_leaf DECIMAL(30,0);
+    DECLARE v_ca DECIMAL(30,0);
+    DECLARE v_floor_unix DECIMAL(30,0);
     DECLARE v_project CHAR(32);
     DECLARE v_user CHAR(32);
     DECLARE v_generation VARCHAR(64);
@@ -104,7 +158,7 @@ operation: BEGIN
        OR p_receipt IS NULL OR p_receipt NOT REGEXP BINARY '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'invalid native grant command';
     END IF;
-    SELECT installation_id INTO v_installation FROM palimpsest_native_state_schema
+    SELECT installation_id, custody_mode INTO v_installation, v_custody FROM palimpsest_native_state_schema
         WHERE singleton = 1 AND schema_version = {NATIVE_SCHEMA_VERSION} AND writer_protocol = {NATIVE_SCHEMA_VERSION}
         FOR UPDATE;
     IF v_installation IS NULL THEN
@@ -116,6 +170,8 @@ operation: BEGIN
     IF v_project IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native environment unavailable';
     END IF;
+    SELECT environment_id, manifest_digest INTO v_binding, v_manifest FROM palimpsest_native_bindings
+        WHERE environment_id=p_environment;
     SELECT digest INTO v_previous FROM palimpsest_native_grants
         WHERE environment_id = p_environment AND grant_id = p_grant;
     IF p_action = 'register' THEN
@@ -127,6 +183,8 @@ operation: BEGIN
             IF BINARY v_previous <> p_digest THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant ID is bound to another immutable approval';
             END IF;
+            SET v_document=p_approval;
+            {_CHECK_BINDING_WINDOW}
             IF NOT EXISTS (SELECT 1 FROM palimpsest_native_grant_events
                 WHERE environment_id=p_environment AND grant_id=p_grant AND action='registered') THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant registration receipt missing';
@@ -230,6 +288,8 @@ operation: BEGIN
            OR (v_link IS NOT NULL AND v_expiry > v_now) THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant window is invalid';
         END IF;
+        SET v_document=p_approval;
+        {_CHECK_BINDING_WINDOW}
         INSERT INTO palimpsest_native_grants (environment_id, grant_id, digest, approval_json, expires_us, cleanup_expires_us)
             VALUES (p_environment, p_grant, p_digest, p_approval, v_expiry, v_cleanup);
         INSERT INTO palimpsest_native_grant_usage (environment_id, grant_id, state, usage_json)
@@ -256,6 +316,7 @@ operation: BEGIN
             IF v_document IS NULL THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'native grant approval is stale or cleanup-only';
             END IF;
+            {_CHECK_BINDING_WINDOW}
             CALL {RECOVERY_SNAPSHOT}(p_environment,v_generation,v_proof);
             SET v_has_recovery=JSON_CONTAINS_PATH(v_document,'one','$.recovery');
             IF v_proof IS NULL OR NOT COALESCE(
@@ -294,14 +355,15 @@ END
 """
 
 
-async def install_grant_routine(ddl: AsyncConnection) -> None:
+async def install_grant_routine(ddl: AsyncConnection, *, install_recovery: bool = True) -> None:
     await require_mariadb(ddl)
     if await ddl.scalar(text("SELECT DATABASE()")) != NATIVE_DATABASE:
         raise NativeStateError("grant routines require the dedicated native database")
     target = f"'{NATIVE_INNER_DEFINER}'@'%'"
     permissions = {
-        "state_schema": "SELECT (singleton, installation_id, schema_version, writer_protocol, revision), UPDATE (revision)",
+        "state_schema": "SELECT (singleton, installation_id, schema_version, writer_protocol, revision, custody_mode), UPDATE (revision)",
         "environments": "SELECT (environment_id, project_id, user_id, preparation_generation, state, operation_id, grant_id, revision), UPDATE (grant_id, revision)",
+        "bindings": "SELECT (environment_id, manifest_digest)",
         "instances": "SELECT (environment_id, status, historical)",
         "preparations": "SELECT (environment_id, generation, evidence_json)",
         "grants": "SELECT (environment_id, grant_id, digest, approval_json, expires_us), INSERT",
@@ -312,9 +374,11 @@ async def install_grant_routine(ddl: AsyncConnection) -> None:
     }
     for suffix, privilege in permissions.items():
         await ddl.execute(text(f"GRANT {privilege} ON {NATIVE_DATABASE}.palimpsest_native_{suffix} TO {target}"))
-    await install_recovery_routines(ddl, target)
-    await ddl.execute(text(_GRANT_ROUTINE))
+    if install_recovery:
+        await install_recovery_routines(ddl, target)
     routine = f"{NATIVE_DATABASE}.palimpsest_native_manage_grant"
+    await ddl.execute(text(f"DROP PROCEDURE IF EXISTS {routine}"))
+    await ddl.execute(text(_GRANT_ROUTINE))
     for principal in (target, f"'{NATIVE_ADMIN}'@'%'"):
         await ddl.execute(text(f"GRANT EXECUTE ON PROCEDURE {routine} TO {principal}"))
 
@@ -323,17 +387,23 @@ async def grant_command(
     engine: AsyncEngine, action: str, environment_id: str, grant_id: str, receipt_id: str, approval: dict | None = None
 ) -> str:
     async def execute(connection: AsyncConnection) -> str:
-        result = await connection.execute(
-            text("CALL palimpsest_native_manage_grant(:action, :env, :grant, :approval, :digest, :receipt)"),
-            {
-                "action": action,
-                "env": environment_id,
-                "grant": grant_id,
-                "approval": None if approval is None else canonical_json(approval).decode(),
-                "digest": None if approval is None else digest(approval),
-                "receipt": receipt_id,
-            },
-        )
+        try:
+            result = await connection.execute(
+                text("CALL palimpsest_native_manage_grant(:action, :env, :grant, :approval, :digest, :receipt)"),
+                {
+                    "action": action,
+                    "env": environment_id,
+                    "grant": grant_id,
+                    "approval": None if approval is None else canonical_json(approval).decode(),
+                    "digest": None if approval is None else digest(approval),
+                    "receipt": receipt_id,
+                },
+            )
+        except DBAPIError as exc:
+            error = exc.orig.args
+            if len(error) == 2 and error[0] == 1644 and error[1] in _BINDING_REFUSALS:
+                raise NativeGrantBindingError(error[1]) from None
+            raise
         return result.scalar_one()
 
     return await acknowledged_transaction(engine, execute)

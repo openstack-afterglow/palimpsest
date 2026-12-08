@@ -36,7 +36,7 @@ from palimpsest_hub.services.native_state_admission import admit
 from palimpsest_hub.services.native_state_cleanup import authorize_cleanup
 from palimpsest_hub.services.native_state_connection import NativeStateError, UnknownNativeCommit
 from palimpsest_hub.services.native_state_effects import ExecutorFence, transition
-from palimpsest_hub.services.native_state_evidence import ReceiptSpool, digest
+from palimpsest_hub.services.native_state_evidence import ReceiptSpool, canonical_json, digest
 
 
 async def _plan(fixture, body):
@@ -217,6 +217,37 @@ async def test_split_definer_binding_change_rolls_back_both_schemas_and_api_cann
         with pytest.raises(OperationalError) as error:
             await conn.execute(text("CALL palimpsest_native_admit_inner()"))
         assert error.value.orig.args[0] == 1370
+
+
+async def test_sql_create_uses_current_binding_digest_and_manifest(native_mutation_hub):
+    n = native_mutation_hub
+    plan = await _plan(n, n.body)
+    profile = digest("new-profile")
+    async with n.admin.begin() as conn:
+        await conn.execute(
+            text("UPDATE palimpsest_native_bindings SET profile_digest=:profile,manifest_digest=:manifest"),
+            {"profile": profile, "manifest": digest("another-manifest")},
+        )
+    assert (await admit(n.api, plan)).verdict == "conflict"
+    updated = plan | {"profile_digest": profile}
+    assert (await admit(n.api, updated)).verdict == "conflict"
+    async with n.admin.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_bindings SET manifest_digest=:manifest"), plan)
+        raw = await conn.scalar(text("SELECT approval_json FROM palimpsest_native_grants WHERE grant_id='fixture'"))
+        approval = json.loads(raw)
+        project_approval = approval | {"source_digest": None, "source_project_id": plan["project"]}
+        await conn.execute(
+            text("UPDATE palimpsest_native_grants SET approval_json=:approval,digest=:digest WHERE grant_id='fixture'"),
+            {"approval": canonical_json(project_approval).decode(), "digest": digest(project_approval)},
+        )
+    assert (await admit(n.api, updated | {"grant_digest": digest(project_approval)})).verdict == "conflict"
+    async with n.admin.begin() as conn:
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_grant_debits")) == 0
+        await conn.execute(
+            text("UPDATE palimpsest_native_grants SET approval_json=:approval,digest=:digest WHERE grant_id='fixture'"),
+            {"approval": raw, "digest": plan["grant_digest"]},
+        )
+    assert (await admit(n.api, updated)).verdict == "accepted"
 
 
 async def test_publication_audits_commit_with_the_only_native_intent(native_mutation_hub):

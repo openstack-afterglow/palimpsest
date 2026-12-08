@@ -377,7 +377,9 @@ def get_token_info(token_info: dict[str, Any] = Depends(require_token)) -> dict[
     return token_info
 
 
-def validate_package_owner(user_id: str, project_id: str, *, allow_empty: bool = False) -> dict[str, Any]:
+def validate_package_owner(
+    user_id: str, project_id: str, *, allow_empty: bool = False, native_identity: tuple[str, str] | None = None
+) -> dict[str, Any]:
     """Recheck current owner authority; neither a token nor cached membership is minted."""
     settings = get_settings()
     if (
@@ -389,9 +391,8 @@ def validate_package_owner(user_id: str, project_id: str, *, allow_empty: bool =
         user_id, project_id = validate_keystone_id(user_id), validate_keystone_id(project_id)
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(status_code=403, detail="A verified project member is required") from None
-    if (
-        user_id in settings.palimpsest_hub_package_forbidden_user_ids
-        or project_id in settings.palimpsest_hub_package_forbidden_project_ids
+    if user_id in settings.palimpsest_hub_package_forbidden_user_ids or (
+        project_id in settings.palimpsest_hub_package_forbidden_project_ids and native_identity != (project_id, user_id)
     ):
         raise HTTPException(
             status_code=403,
@@ -483,9 +484,7 @@ def validate_package_owner(user_id: str, project_id: str, *, allow_empty: bool =
         raise HTTPException(status_code=503, detail="Keystone membership validation is unavailable") from None
 
 
-async def get_package_member_info(
-    token_info: dict[str, Any] = Depends(require_token), *, allow_empty: bool = False
-) -> dict[str, Any]:
+def _require_package_member_token(token_info: dict[str, Any]) -> None:
     roles = {str(role).casefold() for role in token_info.get("roles", [])}
     if (
         roles & {"service"}
@@ -503,9 +502,21 @@ async def get_package_member_info(
                 "message": "Administrative or service tokens cannot authorize package access",
             },
         )
+
+
+async def get_package_member_info(
+    token_info: dict[str, Any] = Depends(require_token), *, allow_empty: bool = False
+) -> dict[str, Any]:
+    _require_package_member_token(token_info)
     owner = await asyncio.to_thread(
         validate_package_owner, token_info["user_id"], token_info["project_id"], allow_empty=allow_empty
     )
+    return _package_member_actions(token_info, owner, allow_empty=allow_empty)
+
+
+def _package_member_actions(
+    token_info: dict[str, Any], owner: dict[str, Any], *, allow_empty: bool = False
+) -> dict[str, Any]:
     try:
         token_roles = _effective_role_names(token_info["role_ids"], owner["role_directory"])
     except (KeyError, TypeError, ValueError):

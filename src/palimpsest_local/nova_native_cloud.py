@@ -22,6 +22,7 @@ import ssl
 import stat
 import subprocess
 import tarfile
+import tempfile
 import time
 import uuid
 from datetime import UTC
@@ -34,6 +35,9 @@ SQL_GRANT_SCHEMA = "palimpsest.nova-native-sql-grant.v1"
 RUN_SCHEMA = "palimpsest.nova-native-run.v1"
 GPU_COMMAND = ["/run/palimpsest-probe/cuda-probe"]
 KINDS = ("ports", "images", "volumes", "access_rules")
+PREPARATION_EVIDENCE_SCHEMA = "palimpsest.native-preparation-evidence.v1"
+TLS_ROTATION_SCHEMA = "palimpsest.native-worker-tls-rotation.v1"
+_TLS_FILES = ("ca.pem", "server.pem", "server.key")
 
 
 def _canonical(value: dict) -> bytes:
@@ -61,6 +65,15 @@ def validate_probe_glibc(symbol_versions: bytes) -> str:
     return ".".join(str(part) for part in (highest if highest[2] else highest[:2]))
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise CloudEnvError("duplicate native private JSON key")
+        result[key] = value
+    return result
+
+
 def _read_private_json(path: Path, *, maximum: int | None) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -74,15 +87,7 @@ def _read_private_json(path: Path, *, maximum: int | None) -> dict:
         ):
             raise CloudEnvError("native grant/config/state must be an owned private regular file")
 
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise CloudEnvError("duplicate native private JSON key")
-                result[key] = value
-            return result
-
-        result = json.load(stream, object_pairs_hook=unique)
+        result = json.load(stream, object_pairs_hook=_unique_object)
         after, current = os.fstat(stream.fileno()), path.stat(follow_symlinks=False)
 
         def identity(info):
@@ -582,6 +587,314 @@ def _preserve_and_replace_source(package_path: str, root_path: str, data: bytes,
     except BaseException:
         persist("held")
         raise
+
+
+def _rotate_worker_tls_files(remote: str, unit: str) -> None:
+    """Run as root over pinned SSH. A failed replacement leaves the unit stopped."""
+    import fcntl
+    import hashlib
+    import json
+    import os
+    import socket
+    import ssl
+    import stat
+    import subprocess
+    import sys
+    import time
+    import uuid
+
+    files = ("ca.pem", "server.pem", "server.key")
+    data = json.loads(sys.stdin.buffer.read(256 * 1024))
+    directory = os.open(remote, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def checked_file(name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (info.st_uid, info.st_gid, info.st_nlink, info.st_mode) != (0, 0, 1, stat.S_IFREG | 0o600):
+                raise RuntimeError("unsafe bootstrap file")
+            value = stream.read(65537)
+            if not 0 < len(value) <= 65536:
+                raise RuntimeError("bootstrap file size differs")
+            return value
+
+    def fingerprint(pem):
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
+
+    def systemctl(*args):
+        return subprocess.run(("systemctl", *args), check=True, capture_output=True, timeout=40).stdout
+
+    def show(field):
+        return systemctl("show", "--value", f"--property={field}", unit).decode().strip()
+
+    try:
+        info = os.fstat(directory)
+        if (info.st_uid, info.st_gid, info.st_mode) != (0, 0, stat.S_IFDIR | 0o700):
+            raise RuntimeError("unsafe bootstrap directory")
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        config = json.loads(checked_file("service.json"))
+        if config != {
+            "schema": "palimpsest.nova-bootstrap-service.v1",
+            "bind": "127.0.0.1",
+            "port": 9443,
+            "cert_file": remote + "/server.pem",
+            "key_file": remote + "/server.key",
+            "client_ca_file": remote + "/ca.pem",
+            "enrollments_dir": remote + "/enrollments",
+            "results_dir": remote + "/results",
+        } or (
+            show("FragmentPath") != "/etc/systemd/system/" + unit
+            or show("DropInPaths")
+            or "argv[]=/usr/bin/python3 -I -m palimpsest_local.nova_bootstrap_service "
+            f"serve --config {remote}/service.json ;"
+            not in show("ExecStart")
+        ):
+            raise RuntimeError("bootstrap service binding differs")
+        current = {name: fingerprint(checked_file(name)) for name in files[:2]}
+        checked_file("server.key")
+        if current not in (data["previous"], data["fingerprints"]):
+            raise RuntimeError("bootstrap TLS predecessor pins differ")
+        systemctl("stop", unit)
+        if show("ActiveState") != "inactive" or show("MainPID") != "0":
+            raise RuntimeError("bootstrap service stop not confirmed")
+        try:
+            for name in files:
+                pending = ".tls-" + uuid.uuid4().hex
+                fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(data["material"][name].encode("ascii"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(pending, name, src_dir_fd=directory, dst_dir_fd=directory)
+                finally:
+                    try:
+                        os.unlink(pending, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
+            os.fsync(directory)
+            for name, label in (("ca.pem", "ca"), ("server.pem", "leaf")):
+                cert = checked_file(name)
+                dates = ssl._ssl._test_decode_cert(remote + "/" + name)
+                start = ssl.cert_time_to_seconds(dates["notBefore"])
+                end = ssl.cert_time_to_seconds(dates["notAfter"])
+                now = time.time()
+                if (
+                    fingerprint(cert) != data["fingerprints"][name]
+                    or start != data["validity"][f"{label}_not_before_unix"]
+                    or end != data["validity"][f"{label}_not_after_unix"]
+                    or not start <= now < now + 172800 < end
+                ):
+                    raise RuntimeError("installed bootstrap TLS differs")
+            if checked_file("server.key") != data["material"]["server.key"].encode("ascii"):
+                raise RuntimeError("installed bootstrap key differs")
+            systemctl("start", unit)
+            context = ssl.create_default_context(cadata=data["material"]["ca.pem"])
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    connection = socket.create_connection(("127.0.0.1", 9443), timeout=2)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            with connection, context.wrap_socket(connection, server_hostname="palimpsest-bootstrap") as tls:
+                if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() != data["fingerprints"]["server.pem"]:
+                    raise RuntimeError("served bootstrap leaf differs")
+                # TLS 1.3 authenticates the server before the server rejects a missing client cert.
+                try:
+                    tls.recv(1)
+                except ssl.SSLError as error:
+                    if error.reason != "TLSV13_ALERT_CERTIFICATE_REQUIRED":
+                        raise
+                else:
+                    raise RuntimeError("bootstrap endpoint did not enforce client authentication")
+            systemctl("is-active", "--quiet", unit)
+        except BaseException:
+            systemctl("stop", unit)
+            raise
+    finally:
+        os.close(directory)
+
+
+def _rotation_provider_check(connection, preparation: dict) -> None:
+    pins = preparation["preparation"]
+    worker = connection.compute.get_server(preparation["worker_id"])
+    port = connection.network.get_port(pins["worker_port_id"])
+    floating = connection.network.get_ip(pins["worker_floating_ip_id"])
+    keypair = connection.compute.get_keypair(pins["worker_keypair"]["id"])
+    project = preparation["project_id"]
+    if (
+        connection.current_project_id != project
+        or connection.current_user_id != preparation["user_id"]
+        or worker.id != preparation["worker_id"]
+        or worker.project_id != project
+        or worker.status != "ACTIVE"
+        or (worker.metadata or {}).get("palimpsest_env_id") != preparation["marker"]
+        or (worker.metadata or {}).get("palimpsest_cloud_env") != pins["cloud_environment"]
+        or (worker.metadata or {}).get("palimpsest_role") != "worker"
+        or worker.key_name != pins["worker_keypair"]["id"]
+        or port.id != pins["worker_port_id"]
+        or port.device_id != worker.id
+        or port.project_id != project
+        or port.network_id != pins["network_id"]
+        or [item["ip_address"] for item in port.fixed_ips] != [pins["worker_fixed_address"]]
+        or floating.id != pins["worker_floating_ip_id"]
+        or floating.project_id != project
+        or floating.port_id != port.id
+        or floating.fixed_ip_address != pins["worker_fixed_address"]
+        or floating.floating_ip_address != pins["worker_address"]
+        or keypair.name != pins["worker_keypair"]["id"]
+        or " ".join(keypair.public_key.split()[:2]) != pins["worker_keypair"]["public_key"]
+    ):
+        raise CloudEnvError("worker provider readback differs from the enrolled identity; HOLD")
+
+
+def rotate_worker_tls(
+    *,
+    preparation_path: Path,
+    expected_digest: str,
+    worker_ssh_key: Path,
+    worker_tls_dir: Path,
+    cloud: str,
+    generation: str,
+    credential_generation: str,
+    output: Path,
+) -> dict:
+    """Install on the enrolled worker without reading or writing standalone custody."""
+    from .cloud_cli import _connect
+    from .cloud_env import SSH_USER
+    from .native_material import (
+        IDENTIFIER,
+        _preparer_tls,
+        private_bytes,
+        private_directory,
+        worker_public_key,
+        write_private_at,
+    )
+
+    try:
+        raw = private_bytes(preparation_path, maximum=128 * 1024)
+        if expected_digest != "sha256:" + hashlib.sha256(raw).hexdigest():
+            raise CloudEnvError("worker preparation evidence differs from the reviewed digest")
+        previous = json.loads(raw, object_pairs_hook=_unique_object)
+        pins = previous["preparation"]
+        marker, package = previous["marker"], pins["package_sha256"]
+        remote, unit = pins["remote"], pins["service_unit"]
+        base = f"{WORKER_SCRATCH}/native-{marker}"
+        address = str(ipaddress.IPv4Address(pins["worker_address"]))
+        fixed = str(ipaddress.IPv4Address(pins["worker_fixed_address"]))
+        host_keys = pins["worker_host_keys"]
+        old = pins["worker_tls_fingerprints"]
+        if (
+            previous["schema"] != PREPARATION_EVIDENCE_SCHEMA
+            or previous["state"] not in {"ready", "disabled"}
+            or previous["drained"] is not True
+            or not re.fullmatch(r"[0-9a-f]{32}", marker)
+            or not re.fullmatch(r"[0-9a-f]{64}", package)
+            or (remote, unit)
+            not in (
+                (base, f"palimpsest-native-{marker}.service"),
+                (f"{base}/generation-{package}", f"palimpsest-native-{marker}-{package[:16]}.service"),
+            )
+            or not isinstance(host_keys, list)
+            or not 1 <= len(host_keys) <= 8
+            or not all(
+                re.fullmatch(
+                    re.escape(address)
+                    + r" (?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/=]{16,8192}",
+                    line,
+                )
+                for line in host_keys
+            )
+            or old.keys() != set(_TLS_FILES[:2])
+            or not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in old.values())
+            or not all(IDENTIFIER.fullmatch(value) for value in (generation, credential_generation))
+            or generation.lower() == previous["generation"].lower()
+            or credential_generation.lower() == previous["credential_generation"].lower()
+        ):
+            raise CloudEnvError("invalid or undrained SQL preparation binding; HOLD")
+        key = private_bytes(worker_ssh_key)
+        if worker_public_key(key).decode("ascii").strip() != pins["worker_keypair"]["public_key"]:
+            raise CloudEnvError("worker SSH key differs from the enrolled key; HOLD")
+        material, fingerprints, validity = _preparer_tls(worker_tls_dir, minimum_seconds=172800)
+        if any(fingerprints[name] == old[name] for name in old):
+            raise CloudEnvError("worker rotation needs a new CA and leaf")
+        with (
+            private_directory(output.parent) as destination,
+            tempfile.TemporaryDirectory(prefix="plm-tls-rotate-") as temp,
+        ):
+            if os.path.lexists(output):
+                raise CloudEnvError("worker rotation evidence destination already exists")
+            with _connect(cloud) as connection:
+                _rotation_provider_check(connection, previous)
+            ssh_key, known_hosts = Path(temp) / "worker.key", Path(temp) / "known_hosts"
+            ssh_key.touch(mode=0o600)
+            ssh_key.write_bytes(key)
+            known_hosts.write_text("\n".join(host_keys) + "\n", encoding="ascii")
+            script = (
+                inspect.getsource(_rotate_worker_tls_files) + "\n_rotate_worker_tls_files(*__import__('sys').argv[1:])"
+            )
+            subprocess.run(
+                [
+                    "ssh",
+                    "-F",
+                    "/dev/null",
+                    "-i",
+                    str(ssh_key),
+                    "-o",
+                    f"UserKnownHostsFile={known_hosts}",
+                    "-o",
+                    "GlobalKnownHostsFile=/dev/null",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
+                    "IdentityAgent=none",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    f"{SSH_USER}@{address}",
+                    shlex.join(["sudo", "-n", "python3", "-I", "-c", script, remote, unit]),
+                ],
+                input=_canonical(
+                    {
+                        "material": {name: content.decode("ascii") for name, content in material.items()},
+                        "previous": old,
+                        "fingerprints": fingerprints,
+                        "validity": validity,
+                    }
+                ),
+                capture_output=True,
+                timeout=180,
+                check=True,
+            )
+            evidence = {
+                "schema": TLS_ROTATION_SCHEMA,
+                "environment_id": previous["environment_id"],
+                "worker_id": previous["worker_id"],
+                "worker_fixed_address": fixed,
+                "worker_port_id": pins["worker_port_id"],
+                "previous_generation": previous["generation"],
+                "previous_preparation_digest": previous["preparation_digest"],
+                "generation": generation,
+                "credential_generation": credential_generation,
+                "worker_tls_fingerprints": fingerprints,
+                "tls_validity": validity,
+                "installed_unix": int(time.time()),
+            }
+            write_private_at(destination, output.name, _canonical(evidence) + b"\n")
+            return evidence
+    except CloudEnvError:
+        raise
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
+        raise CloudEnvError(
+            "worker TLS rotation failed or outcome is unknown; keep the offline barrier closed"
+        ) from None
 
 
 class _HashingStream(io.RawIOBase):

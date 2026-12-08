@@ -3162,6 +3162,61 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-08 0.3.41 native profile binding, protected-project principal and
+preparation rotation (OpenSpec `native-protected-profile-and-rotation`): the
+activated production environment's profile project is a Hub protected
+project, and its 7-day worker leaf had no rotation path. Both blocked every
+native run.
+
+- **SQL binding:** `palimpsest_native_bindings` (alias, profile digest,
+  nullable manifest digest and image, setting receipt) is the only profile
+  authority. Admission joins it instead of the activation receipt map.
+  - Activation seeds it.
+  - Active ledgers get it from `schema upgrade-binding`, which verifies the
+    exact activation qualification and every profile digest, then reinstalls
+    the admission, grant, bind-manifest and rotation routines (DROP + CREATE).
+  - There is no writer-protocol bump: the routines live in the database, and
+    older Hub images call the same signatures.
+- **Native principal** (`services/native_principal.py`):
+  - It drops only the protected-project predicate in `validate_package_owner`,
+    and only for one exact enabled profile identity that the SQL binding ties
+    to a manifest.
+  - Token, membership, domain, system/service role and protected-user checks
+    are unchanged.
+  - Actions are intersected with the native lifecycle and launch-gate set.
+  - Native routes, `_caller`, `_authorize` and the background `_run` use it.
+    Ordinary routes and `instances._fresh_subject` keep refusing protected
+    projects.
+- **Manifest-bound bindings:** they refuse `source_project_id` grants at
+  register, select and admission. `bind-manifest` is a definer routine for
+  named operators. It applies the `image_readable` predicate to the Hub row
+  and refuses unless the environment is drained, with the same conditions as
+  rotation and no open selected or linked grant. Its receipt records the row
+  facts.
+- **Rotation:**
+  - `rotate-worker-tls` installs a new CA and leaf on the same worker through
+    pinned host keys and verifies the served chain.
+  - `rotate-preparation` (definer routine, named operator) enforces the
+    Decision 2 drain and grant-closure conditions. It inserts the new
+    preparation with `tls_validity` and `rotated_from`, using the import
+    digest formula. It updates the generation and binding atomically with a
+    receipt and keeps the old rows.
+- **Run grants:** they require `max(expires + 48 h, cleanup) < min(leaf, CA
+  notAfter)`, compared strictly, from recorded validity. Missing evidence
+  refuses. Cleanup-only grants are exempt. Activation no longer requires a
+  selected run grant, and activation and upgrade refuse an open selected
+  grant. `_checked_signer` uses a strict CA comparison.
+- **Verification:**
+  - hub-native-sql lane and affected Hub files on MariaDB 10.11: 1020 passed,
+    5 skipped;
+  - root native unit, `cloud_env` and Kolla role contract files: 532 passed;
+  - `ruff check` and `ruff format --check` clean; CLI reference current.
+  - Independent security review (SecReviewNI01Impl) found no authority
+    bypass. Its MEDIUM findings (bind-manifest drain parity, Kolla operator
+    allowlist) and the LOW open-selected-grant and worker-barrier findings were
+    fixed, and its re-review returned READY.
+  - No live provider, Kolla or production check has run.
+
 2026-12-08 native spool unit-check fix: the first live `native_stage` refused
 all three controllers with "Docker must require the receipt mount before
 starting" although `native_storage_config` had installed the drop-in and
@@ -4547,9 +4602,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "ad00c31a927f49329b0b0e5e17c1cf89dc38b3b537a7a30aa86222268cc00c54",
-  "reviewed_at": "2026-12-08T06:13:20Z",
-  "summary": "Release 0.3.40: native spool unit check parses systemd-quoted escaped unit names (shlex) in verify_mount_unit; contract test; version bump. Fix reviewed READY by ReviewSpoolUnitQuote."
+  "source_sha256": "a61b4ee45a67379dcd71f4ad2b8e6915a2fde678fd6548b5975d35f367aabbe3",
+  "reviewed_at": "2026-12-08T16:13:25Z",
+  "summary": "Release 0.3.41: native SQL profile binding (upgrade-binding), protected-project native principal, bind-manifest, preparation rotation (rotate-worker-tls, rotate-preparation), run-grant certificate validity; reviewed READY by SecReviewNI01Impl after fixes"
 }
 ```
 <!-- architecture-review:end -->
