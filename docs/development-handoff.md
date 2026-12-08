@@ -90,17 +90,24 @@ Each step below was owner-approved (steps 1-6).
   `palimpsest_database_bootstrap_password` into an agent transcript. Rotate it.
 - **Canary #1** (instance `fd050d11`, operation `e1f50bad`, `memory:3629`):
   - It was held 3 s after admission with no effects.
-  - Cause: the run applied the standalone rule that the preparation
-    `source_digest` must equal the grant's. The preparation pin is null.
-  - Fixed in 0.3.42. The run was released with `release-no-call-hold`
-    (receipt `722ce133…`).
+  - Probable cause (inferred, corrected after review): the package check in
+    `NativeCloud._grant` (`nova_native_cloud.py:1384-1386`). It runs inside
+    `run()` before the preparation `source_digest` check. The 0.3.41 image
+    package `895b7b69…` differs from the grant's `a3211d5b…`. The earlier
+    attribution to the `source_digest` check was wrong.
+  - That check would also have refused this run, so 0.3.42 relaxes it for
+    unpinned SQL preparations. The 0.3.42 change has **not been exercised
+    live**.
+  - The run was released with `release-no-call-hold` (receipt `722ce133…`).
 - **Recovery proof:** the released run now appears in the SQL recovery
   snapshot, so every later run grant must carry the exact `recovery` object.
   That is why grant `native-cpu-02-sql-03` was registered and selected.
 - **Canary #2** (instance `72139a69`, operation `327bb8b9`, `memory:3637`):
-  - It was held 4 s after admission with no effects, after the run had read
-    the flavor.
-  - Inferred cause: `NativeCloud._check_time` requires `package_archive()`
+  - It was held 4 s after admission with no effects. The flavor GET seen in
+    nova-api matches Hub `_prepare` preflight. It does not prove the run got
+    past `_grant`.
+  - Inferred cause (same root cause as canary #1): `NativeCloud._grant` (and
+    later `_check_time`) requires `package_archive()`
     (sha256 of the whole `palimpsest_local` package) in the executing Hub
     image to equal the worker's prepared `source_package_sha256` `a3211d5b…`.
     Measured image values: 0.3.42 `50b7fad3…`, 0.3.41 `895b7b69…`, 0.3.36

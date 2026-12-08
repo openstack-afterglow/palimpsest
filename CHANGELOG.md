@@ -13,8 +13,10 @@ All notable changes to Palimpsest Local are documented here.
   binding allows. In SQL mode the published manifest is already pinned by
   admission (request, grant and binding must match), so a null preparation pin
   is now accepted there. Pinned preparations and standalone runs still need an
-  exact match. The first production CPU canary was held before any provider
-  effect by this check. No schema or API change.
+  exact match. No schema or API change. Correction: the first production CPU
+  canary was most likely held by the earlier package check in `_grant` (worker
+  package digest differs from the Hub image), not by this check. This change
+  has not yet been exercised live.
 
 ## [0.3.41] - 2026-12-08 (prepared)
 
