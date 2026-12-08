@@ -58,7 +58,7 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.37 (published 2026-12-05; superseded):** `palimpsest cloud env up --share` binds an existing project CephFS share by exact ID for native preparation. The share is never mounted, modified or deleted. No Hub schema or API change.
 - **0.3.38 (published 2026-12-05; operator client only):** Fixes `env up --share`, which read a nonexistent share attribute and rejected every real Manila share. No Hub schema or API change.
 - **0.3.39 (published 2026-12-06; operator Kolla role only):** Fixes two Kolla role asserts whose `vars:` were indented as module arguments, which current ansible-core rejects; this blocked `native_offline`. No Hub schema or API change.
-- **0.3.40 (release candidate; not deployed):** Fixes the Kolla role's native receipt-spool check, which could not read systemd's quoted unit names and so refused every `native_stage`. No Hub schema or API change.
+- **0.3.40 (published 2026-12-08; operator Kolla role only):** Fixes the Kolla role's native receipt-spool check, which could not read systemd's quoted unit names and so refused every `native_stage`. No Hub schema or API change.
 
 
 ## Install from PyPI

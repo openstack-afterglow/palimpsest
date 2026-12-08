@@ -24,6 +24,82 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-07..08 NI-01 enroll, SQL grant, 0.3.40, storage config and stage (native still disabled)
+
+State at 2026-12-08 08:03Z: marker `importing` revision 6, environment
+`873d0554-4ae9-4309-b31f-c23e3108eeca` `disabled` with selected grant
+`native-cpu-02-sql-01`, open work 0/0/0/0 (operations, effects, non-historical
+instances, environment operations). Native SQL admission stays disabled.
+Activation has not been attempted. Each item below was separately approved.
+
+- Key-init blocker and revert (12-07 11:01-11:02Z, API down ~18 s):
+  `rotate-journal-key` installs the first key only while custody is `offline`,
+  but the history import had already moved it to `importing`
+  (`memory:3348`). Owner chose to revert: one checked transaction deleted
+  import receipt `b797dc40` and reset the marker to `offline`/revision 0.
+  Pre-revert dump sha256 `c4e382eb…`. The install guide said "before
+  handoff"; it now says before the SQL history import (fixed in this PR).
+- Named operator `palimpsest_native_op_pieroot`: REQUIRE SSL, only
+  `palimpsest_native_operator` as default role, password in
+  `palimpsest_native_db_operator_users` (backup in root custody).
+- Window B (12-07 11:05:03-11:07:07Z): `native_offline` rc 0 (operator route
+  loaded into ProxySQL runtime via admin LOAD/SAVE), `native_drain_probe` rc 0,
+  journal key epoch 1 `j20261206` (receipt
+  `46593325-4f85-45cb-afae-27b8e1fc7038`), empty history re-imported (receipt
+  `5da32918-9f76-4f87-b6be-08e73f832a4d`).
+- Enroll (12-07 11:11:49-11:12:28Z, API down ~39 s): rc 0, environment
+  `873d0554-…`, import `d5968238-5e72-4f67-bfbc-c53c96a3300f`, complete-handoff
+  `3fbb2165-f513-5699-b84f-c27adf58d40a`, preparation `p20261206`, credentials
+  `g20261206`. `native-cpu-02/state.json` is the SQL-handoff tombstone; grant
+  and three worker-key copies moved to `/root/palimpsest-native-archive/native-cpu-02`
+  and originals removed. A pre-enroll root tarball holding the same key/grant
+  copies was destroyed on 12-08 after hash comparison (`memory:3402`).
+  Remaining credential files (kept until NI-01 ends): controller1
+  `/root/palimpsest-native-schema/{connection,op-connection,admin-connection}.json`
+  and operator `/root/palimpsest-native-enroll/connection.json`.
+- Incident 12-07 (`memory:3376`): another operator restarted HAProxy on all
+  controllers 11:04-11:05Z; the VIP visited controller1 for 31 s and its
+  long-lived OpenStack services hung. Restarted serially; cause unproven.
+- SQL grant (12-08 05:51Z, no downtime): `native-cpu-02-sql-01`, CPU only,
+  flavor `cpu.2c_4g`, boot 50 GiB, max 3600 s per run (cleanup reserve 600 s),
+  cumulative limit 3, no retain, expires **2026-12-22T06:00Z**. Register receipt
+  `c2189d7c-7e65-45c5-a359-ace69224cb59`, select receipt
+  `8be5cff7-c80f-40ac-8d97-59cbe951a9a3`, stored digest `sha256:362ae0a3…`
+  equals the reviewed document (`memory:3403`). One-off admin containers must
+  run with `--user 0:0` to read root 0600 inputs.
+- `native_storage_config` (12-08 06:04Z): after moving `luks.key` to its own
+  `/etc/palimpsest-native-evidence-luks/` (crypttab updated), rc 0. Docker on
+  every controller now `Requires`/`After` `srv-palimpsest-native\x2devidence.mount`
+  (owner accepted the boot/stop coupling). The role does not run
+  `daemon-reload`; it was run manually.
+- `native_stage` first refused all controllers: `verify_mount_unit` could not
+  read systemd's quoted escaped unit names (`memory:3413`). Fixed in
+  **0.3.40**: PR #160, merge `0637d6120ac41a4eb4f8ee70e334dbece45418ff`, tag
+  `0.3.40`, Release run 48003387851 and Hub images run 48003387870 success,
+  PyPI wheel sha256 `de94323ce4c9188ae1df998b7741c515e7aac13366a1682060ee851fac5a0601`.
+  Installed in the operator `/etc/kolla` uv project; Hub images stay pinned
+  to 0.3.36.
+- `native_stage` on 0.3.40 (07:07:23-07:08:03Z, API down ~40 s): rc 0 on all
+  three. `/etc/palimpsest-native-secrets` holds nine 1000:1000 0600 files
+  (SQL connection and CA, journal key, evidence mount identity, five
+  `cpu-native/g20261206` profile files). An earlier attempt at 07:05:53 failed
+  before any task because another operator had replaced a `globals.d` file;
+  build the `-e` list at run time. The successful run reused barrier
+  `62c2c92d…` and paired dump `eb7e70a9…` taken before that attempt; open work
+  was re-queried as 0 before the run and again at 08:03Z, but activation needs
+  a fresh barrier and paired dump (`memory:3433`).
+- Incident 12-08 07:06:47Z (`memory:3430`): writer controller3 was partitioned
+  from Galera for ~10 s and rejoined via IST. Export workers logged one DB error
+  each; controller3 cinder-backup and manila-scheduler hung and were restarted.
+  Cause unproven (about 50 s after the Hub restart that ended the failed 07:05:53
+  attempt). Post-check 07:13Z clean.
+- Build worker (`memory:3418`): the claim halted during the windows is
+  settled; journal `idle` with cursor advancing. 18 halts at 04:53-04:59Z on
+  12-08 (claim `TimeoutError`) predate this work; cause not established.
+- Pending, each needing approval: the seven activation proofs with a fresh
+  barrier, activation, CPU native run and exact cleanup. Deadlines: worker leaf
+  certificate 2026-12-12, SQL grant 2026-12-22.
+
 ## 2026-12-07 NI-01 native SQL history import (custody importing; native still disabled)
 
 - Gate (owner rule: wait for PG recovery, ignore the BlueStore slow-op warning):
