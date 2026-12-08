@@ -277,6 +277,8 @@ def test_hub_native_sql_qualification_uses_exact_files_and_instance_nodes():
         "hub/tests/test_native_state_keys.py",
         "hub/tests/test_native_state_settlement.py",
         "hub/tests/test_native_state_handoff.py",
+        "hub/tests/test_native_state_binding.py",
+        "hub/tests/test_native_state_rotation.py",
     }
     instances = "hub/tests/test_instances.py"
     tree = ast.parse((lanes.ROOT / instances).read_text(encoding="utf-8"))

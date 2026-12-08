@@ -4602,9 +4602,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "a61b4ee45a67379dcd71f4ad2b8e6915a2fde678fd6548b5975d35f367aabbe3",
-  "reviewed_at": "2026-12-08T16:13:25Z",
-  "summary": "Release 0.3.41: native SQL profile binding (upgrade-binding), protected-project native principal, bind-manifest, preparation rotation (rotate-worker-tls, rotate-preparation), run-grant certificate validity; reviewed READY by SecReviewNI01Impl after fixes"
+  "source_sha256": "d181044e6b1c909040bafac241bc67fb9a32564f886768c1f6ec589fdfab9fd5",
+  "reviewed_at": "2026-12-08T16:22:34Z",
+  "summary": "Release 0.3.41: native SQL profile binding (upgrade-binding), protected-project native principal, bind-manifest, preparation rotation (rotate-worker-tls, rotate-preparation), run-grant certificate validity; test lane classification for the new files; reviewed READY by SecReviewNI01Impl after fixes"
 }
 ```
 <!-- architecture-review:end -->
