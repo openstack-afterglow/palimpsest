@@ -57,8 +57,9 @@ approved.
   - Offline native actions must still pass
     `-e palimpsest_native_sql_enabled=false`.
   - The enable reconfigure restarted all three Hub API containers almost at the
-    same time, even with `kolla_serial=1`. Expect a full Hub outage for each
-    native toggle.
+    same time, even with `kolla_serial=1` (observed in the enable window; the
+    disable window's restart order was not recorded). Plan each native toggle
+    as a possible full Hub outage.
   - Post-check after both windows was clean.
 - **Blocker 1, protected project:**
   - The profile and environment project `9cdd693a` (palimpsest-service) is in
@@ -71,8 +72,9 @@ approved.
   - Create calls `_verify_worker_tls` and needs `max(now + 48 h,
     cleanup_expires_unix)` to be before the leaf notAfter.
   - The worker leaf `server.pem` expires **2026-12-12T16:37:18Z**.
-  - The selected grant's cleanup deadline is 2026-12-22T07:00Z, so it can
-    never pass this TLS check (`memory:3472`, `memory:3473`).
+  - The selected grant's stored `cleanup_expires_unix` is 1797922800
+    (2026-12-22T07:00Z; the next section gives only `expires`), so it can never
+    pass this TLS check (`memory:3472`, `memory:3473`).
   - The "Deadlines" line in the next section treated these as independent; the
     grant was incompatible with the leaf from registration.
   - Generation `p20261206` has no post-activation rotation path.
@@ -82,7 +84,9 @@ approved.
   - a single SQL binding per environment;
   - a native-only principal;
   - offline `rotate-preparation` and `bind-manifest`;
-  - the run-grant rule `max(expires + 48 h, cleanup) < min(leaf, CA notAfter)`.
+  - the run-grant rule `max(expires + 48 h, cleanup) < min(leaf, CA notAfter)`
+    with strict `<`, refusal when validity evidence is missing, and an
+    exemption for cleanup-only grants so recovery works after leaf expiry.
 - **Pending:**
   - implementation, then the 0.3.41 release and the Hub image rollout from
     0.3.36;
