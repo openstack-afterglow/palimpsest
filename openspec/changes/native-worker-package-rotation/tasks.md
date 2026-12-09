@@ -15,4 +15,4 @@
 - [x] 3.1 Unit tests for the operator command, refusal paths, the worker swap and restart order, and CLI dispatch.
 - [x] 3.2 MariaDB tests for package rotation, replay, refusals, drain, a later TLS rotation and the routine upgrade.
 - [x] 3.3 Install guide, CLI reference, ARCHITECTURE and changelog.
-- [ ] 3.4 Release, then a separately approved Hub rollout and production package rotation. The live CPU canary remains separate evidence.
+- [x] 3.4 Release 0.3.43, then the Hub rollout and production package rotation (2026-12-09). The live CPU canary `feaf1946…` succeeded with exact cleanup.
