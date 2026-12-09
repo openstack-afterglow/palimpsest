@@ -24,6 +24,54 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 NI-01 complete: 0.3.43 worker package rotation, successful CPU canary with exact cleanup
+
+State at 2026-12-09 07:10Z:
+
+- **Hub:** API and export workers run 0.3.43 (amd64 api `0549ecc6…`,
+  worker `e025eb10…`; build-worker pin unchanged) with native SQL enabled.
+  The operator `/etc/kolla` uv project is pinned to 0.3.43, and its lock
+  hashes equal PyPI.
+- **Package identity:** `package_archive()` is `4733d311…` in the 0.3.43 API
+  image, in the operator installation and on the worker.
+- **SQL:** environment `873d0554…` is `ready` at generation
+  `p20261209-pkg043`, credential generation `g20261209`. The selected grant is
+  `native-cpu-02-sql-04` (expires 2026-12-13T16:00Z, cleanup 17:00Z, no
+  recovery object because the rotation made old runs historical). sql-03 is
+  suspended.
+- **Release:** PR #167 merged as `41c6b47e`, tag `0.3.43`.
+- **Window (2026-12-09):**
+  - The first `native_drain_probe` refused: "stopped API still carries enabled
+    native configuration". Before an offline window, disable native in
+    `zz-palimpsest-native.yml` and reconfigure.
+  - Barrier `rotation-20261209T064412Z.json`.
+  - `schema upgrade-rotation`.
+  - `preparation-evidence` (`sha256:e9a66351…`, drained).
+  - `rotate-worker-package`, run from the operator 0.3.43 venv with a
+    temporary scoped `clouds.yaml` in `/dev/shm` that was removed afterwards
+    (evidence `sha256:61b79a62…`).
+  - `rotate-preparation` (receipt `sha256:4684d91a…`; only
+    `preparation_generation` changed in the profile).
+  - The vars generation was updated with no `native_stage`, because the
+    credential tree did not change. Native was re-enabled and reconfigured.
+- **CPU canary** `feaf1946-db12-4db8-9163-caf20c355261`, run
+  `native-68ef51461afa41b7b0fc906a4525a71e`:
+  - The command exited 0, and the status is `deleted` with no server.
+  - All 18 effects completed, and all six resource kinds are `absent` in SQL.
+  - Nova server, port, volume, image and keypair lookups and the Manila
+    access rule list, run with the scoped identity, confirmed absence.
+- **Cleanup:** CephFS snapshots `plm-ni01-activate-20261208T112943Z` on
+  subvolumes `2744583b…` and `38e0cb13…` were deleted after
+  `has_pending_clones: no`.
+- **Follow-ups:**
+  - Every Hub image that changes `palimpsest_local` needs a worker package
+    rotation before new run grants.
+  - The worker leaf expires 2026-12-15T17:35Z; TLS rotation is needed before
+    then.
+  - Rotate `palimpsest_database_bootstrap_password`, which was exposed in a
+    transcript.
+- **Evidence:** `memory:3670`, `memory:3679`.
+
 ## 2026-12-08..09 NI-01 0.3.41/0.3.42 rollout, rotation, manifest binding, two held canaries (native enabled, blocked on worker package)
 
 State at 2026-12-08 19:35Z (canary causes corrected on 2026-12-09):

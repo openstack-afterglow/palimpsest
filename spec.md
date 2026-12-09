@@ -25,6 +25,14 @@
 
 ### 재개용 실행 기록
 
+**2026-12-08~09 Iteration 50: NI-01 운영 CPU native 실행과 정확한 정리 완료 (84/111).** 소유자가 1~6단계(구현·릴리스·Hub 롤아웃·준비 세대 교체와 manifest 바인딩·grant·활성화와 CPU canary·정리·문서)를 승인했다.
+- 0.3.41(SQL 프로필 바인딩, 보호 프로젝트용 native 전용 권한, `bind-manifest`, 준비 세대 교체, grant 유효기간 검사)과 0.3.42를 릴리스하고 배포했다. worker TLS를 교체하고(`p20261209`/`g20261209`) manifest 바인딩을 마친 뒤 native를 켰다.
+- CPU canary 두 건(`fd050d11`, `72139a69`)은 provider 효과 없이 HOLD 됐고, `release-no-call-hold`로 정리했다. 두 건 모두 worker 패키지 세대(`a3211d5b…`)가 배포된 Hub 이미지 패키지와 달라 `_grant` 패키지 검사에서 멈췄을 가능성이 높다(추정).
+- 0.3.43(OpenSpec `native-worker-package-rotation`: `rotate-worker-package`, `rotate-package` SQL 루틴, `schema upgrade-rotation`)을 독립 보안 리뷰 READY 후 릴리스하고 세 컨트롤러에 롤아웃했다. 점검 시간 안에서 worker 패키지를 `4733d311…`로 교체하고 새 세대 `p20261209-pkg043`(자격증명 `g20261209` 유지)을 기록했다(receipt `sha256:4684d91a…`).
+- 운영 Hub에서 CPU canary `feaf1946-db12-4db8-9163-caf20c355261`(run `native-68ef5146…`, grant `native-cpu-02-sql-04`)이 명령 종료 코드 0으로 끝났다. 효과 18개가 모두 확인·정리됐고, SQL 자원 6종이 `absent`이며 환경은 `ready`로 돌아왔다. Nova·Neutron·Cinder·Glance·keypair·Manila access rule이 모두 없음을 범위가 제한된 계정으로 따로 확인했다.
+- 활성화 전 보존용 CephFS 스냅샷 `plm-ni01-activate-20261208T112943Z` 두 개를 삭제했다. 근거: `memory:3623`, `memory:3637`, `memory:3643`, `memory:3670`, `memory:3679`.
+- NI-01 체크. 남은 운영 주의: Hub 이미지가 `palimpsest_local`을 바꿀 때마다 worker 패키지 교체가 필요하다. worker leaf는 2026-12-15T17:35Z에 만료되므로 그 전에 TLS 교체가 필요하다.
+
 **2026-12-07 Iteration 49: native SQL 이력 import (83/111 유지).** 소유자 기준(PG 복구 완료, BlueStore slow op 경고는 무시)에 따라 641개 PG가 모두 `active+clean`인 것을 확인한 뒤 진행했다. 일반 DB의 기존 native 이력은 instance·resume 모두 0건이었다.
 - 쓰기 차단(API 약 62초 중단) 아래에서 백업, barrier, `native_drain_probe`를 거쳤다. 이어서 0.3.36 API 이미지의 일회성 컨테이너로 inventory를 돌려 빈 이력(`sha256:7d6c5bfe…`)을 확인했고, receipt `b797dc40-0f19-4d99-b7d5-0032853c6fd3`로 import했다. marker는 `importing`(revision 1)이 됐고, `import-sql-history` receipt 1건이 기록됐다.
 - 사후 점검에서 Hub 오류, Galera 흔들림, 빌드 워커 중단은 없었고 컨트롤러 load도 정상 수준으로 내려왔다(`memory:3339`).
@@ -1034,7 +1042,7 @@ M4-03 판단: 아래 2026-11-15 "판단" 문단의 (a)는 해소됐다 — PyPI 
 
 의존성: 0.3.34 배포 Hub. M5.x 순서 밖의 별도 항목이며 M5.x GATE 의존 관계를 바꾸지 않는다. native 실행이 필요한 M51-03·M55-03의 실제 VM 증거는 이 항목의 활성화가 선행된다.
 
-- [ ] NI-01 (2026-12-03 추가, 소유자 결정; 규칙 17에 따른 새 ID) 운영자 네이티브 Hub의 변경 가능한 상태를 공유 사설 파일시스템 없이 세 API 복제본이 공통 MariaDB(별도 `palimpsest_native` DB)에서 관리한다. Kolla `passwords.yml`로 정적 비밀을 사설 읽기 전용 파일로 배포하고 단일 호스트 준비 절차를 유지한다. 승인 한도의 이중 차감·재실행 방지, 장애·HOLD 대사, 추가 전용 스키마 이전과 다운그레이드 차단을 검증하고, 운영 Hub에서 CPU native 실행 1건 이상과 정확한 자원 정리를 실제로 확인한다. 설계: OpenSpec 변경 `native-kolla-secrets-sql-state`(branch `design/native-kolla-state`, `7ed3c64`).
+- [x] NI-01 (2026-12-03 추가, 소유자 결정; 규칙 17에 따른 새 ID) 운영자 네이티브 Hub의 변경 가능한 상태를 공유 사설 파일시스템 없이 세 API 복제본이 공통 MariaDB(별도 `palimpsest_native` DB)에서 관리한다. Kolla `passwords.yml`로 정적 비밀을 사설 읽기 전용 파일로 배포하고 단일 호스트 준비 절차를 유지한다. 승인 한도의 이중 차감·재실행 방지, 장애·HOLD 대사, 추가 전용 스키마 이전과 다운그레이드 차단을 검증하고, 운영 Hub에서 CPU native 실행 1건 이상과 정확한 자원 정리를 실제로 확인한다. 설계: OpenSpec 변경 `native-kolla-secrets-sql-state`(branch `design/native-kolla-state`, `7ed3c64`). 완료 2026-12-09: 운영 CPU canary `feaf1946…` 종료 코드 0, 효과 18개와 자원 6종 정리, provider 부재 독립 확인(Iteration 50).
 
 ### GATE. 각 단계의 공통 종료 조건
 

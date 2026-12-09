@@ -4,7 +4,7 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-## [0.3.43] - 2026-12-09 (prepared)
+## [0.3.43] - 2026-12-09 (published)
 
 - Add offline worker package rotation for activated native SQL environments
   (OpenSpec `native-worker-package-rotation`). Native runs require the Hub
