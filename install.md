@@ -7,12 +7,12 @@ or older require the [0.3.35 transition procedure](docs/install.md#0335-transiti
 Publication and deployment are separate. After formal publication, install exact bytes in isolation:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.45"
+uv tool install --python 3.11 "palimpsest-client==0.3.46"
 palimpsest --version
 
 # Or use pip, without changing system Python:
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.45"
+.venv/bin/python -m pip install "palimpsest-client==0.3.46"
 .venv/bin/palimpsest --version
 ```
 

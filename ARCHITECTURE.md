@@ -3169,12 +3169,16 @@ for credential files; `limactl create` inherited it and wrote `kernel.cmdline`
 0600, while boot-copy admission requires 0644. The run was left failed with a
 launch-incomplete HOLD before any start attempt. `_bounded`/`_bounded_actor`
 gain a `umask` argument passed to `subprocess.Popen`; only `_lima` sets
-`_LIMA_UMASK = 0o022`, so every `limactl` call (create, start, stop, delete,
-list) sees the conventional umask regardless of the caller. `ssh`, `ssh-keygen`
+`_LIMA_UMASK = 0o022`, so every `limactl` call (version, validate, create,
+start, stop, delete, list) and the host agent and VZ driver it spawns see the
+conventional umask regardless of the caller; this also keeps the default
+network sockets at the 0755 that stop/start recovery pins. `ssh`, `ssh-keygen`
 and `qemu-img` actors keep inheriting the caller's umask. Admission modes are
-unchanged. `tests/unit/test_vz_native_lima_umask.py` runs a real child under a
-077 caller and checks 022 for Lima and 077 for another actor. Hub source
-unchanged except the version.
+unchanged; LIMA_HOME and instance directories stay exactly 0700.
+`tests/unit/test_vz_native_lima_umask.py` runs a real child under a 077 caller
+and checks 022 for Lima and 077 for another actor. Independent review
+(SecReviewToolDrift) found no weakened check. Hub source unchanged except the
+version.
 
 2026-12-09 0.3.45 held native VZ removal after a macOS update (client only):
 the M3 cleanup preflight on the Apple-silicon test host found `/usr/bin/ssh` and
@@ -4726,8 +4730,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 {
   "schema_version": 1,
   "source_sha256": "d19a105b766798fe93f13137b34f1bbf97405cdee019ce1bc5dd2f545d36b7e7",
-  "reviewed_at": "2026-12-09T15:45:00Z",
-  "summary": "0.3.46 native VZ limactl under umask 022"
+  "reviewed_at": "2026-12-09T15:50:13Z",
+  "summary": "0.3.46 review docs"
 }
 ```
 <!-- architecture-review:end -->
