@@ -24,6 +24,40 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 worker TLS rotation p20261209t3/g20261209t3 and grant sql-06
+
+State at 2026-12-09 11:25Z (owner-approved; the owner chose to rotate now even
+though the leaf gains only about 3.5 h):
+
+- **SQL:** environment `873d0554…` is `ready` at `p20261209t3`/`g20261209t3`.
+  The package pin `4733d311…` is unchanged.
+- **Grant:** the selected grant is `native-cpu-02-sql-06`.
+  - It expires 2026-12-14T09:00Z, with cleanup until 10:00Z and no recovery
+    object.
+  - `max(expires + 48 h, cleanup)` is 2026-12-16T09:00Z, about 2 h before the
+    leaf expiry.
+  - Usage is 1 of 3 after the verification canary. sql-05 is suspended.
+- **TLS:** CA notAfter 2027-01-08T10:58:06Z, worker leaf notAfter
+  **2026-12-16T10:58:07Z**. The preparer copy is in root-only
+  `/root/plm-rot-preparer-t3`.
+- **Order:** the same as the t2 rotation.
+  - Barrier `rotation-20261209T110249Z.json`.
+  - Evidence `sha256:b063d7fc…`, receipt `sha256:c42d80f8…`.
+  - `native_stage` returned rc 0 on all three controllers, and only
+    `g20261209t3` is staged.
+  - Native was enabled again with a reconfigure on all controllers between
+    11:05Z and 11:09Z.
+- **Verification canary:** `e49cfd23-0aae-4b4b-b322-22aa32c55ddc`.
+  - The command exited 0 and the status is `deleted`.
+  - All 18 effects completed and all six resource kinds are `absent`.
+  - Lookups with the scoped identity found nothing left.
+- **Next:**
+  - Rotate TLS again before 2026-12-16T10:58Z.
+  - The leaf lasts at most 7 days, so a grant beyond about 12-14T09:00Z needs
+    that later rotation first. Rotating around 12-13 or 12-14 allows grants
+    until about 12-18 or 12-19.
+- **Evidence:** `memory:3974`.
+
 ## 2026-12-09 0.3.44 Kolla-managed DB accounts; `palimpsest_bootstrap` password rotated
 
 State at 2026-12-09 10:15Z (owner-approved):
