@@ -3167,7 +3167,7 @@ by the package check in `NativeCloud._grant` (`package_archive()` against the
 grant `source_package_sha256`, `nova_native_cloud.py:1384-1386`), which runs
 inside `run()` before the preparation `source_digest` check. The image package
 (0.3.41 `895b7b69…`) differs from the prepared worker package (`a3211d5b…`).
-Canary #2 under 0.3.42 failed the same way. Its flavor GET in nova-api comes
+Canary #2 under 0.3.42 most likely failed the same way (inferred). Its flavor GET in nova-api comes
 from Hub preflight and does not show the run passed `_grant`. The 0.3.42
 relaxation is still needed for manifest-bound bindings on unpinned
 preparations, but it has not been exercised live. Both holds share one root

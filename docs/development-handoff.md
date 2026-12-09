@@ -26,7 +26,7 @@ files_modified:
 
 ## 2026-12-08..09 NI-01 0.3.41/0.3.42 rollout, rotation, manifest binding, two held canaries (native enabled, blocked on worker package)
 
-State at 2026-12-08 19:35Z:
+State at 2026-12-08 19:35Z (canary causes corrected on 2026-12-09):
 
 - **Hub:** API and export workers run 0.3.42 (amd64 api `edf3e86c…`, worker
   `86020b13…`) with native SQL enabled. Only the bound profile identity can
@@ -95,7 +95,7 @@ Each step below was owner-approved (steps 1-6).
     `run()` before the preparation `source_digest` check. The 0.3.41 image
     package `895b7b69…` differs from the grant's `a3211d5b…`. The earlier
     attribution to the `source_digest` check was wrong.
-  - That check would also have refused this run, so 0.3.42 relaxes it for
+  - Inferred: the `source_digest` check would also have refused this run, so 0.3.42 relaxes it for
     unpinned SQL preparations. The 0.3.42 change has **not been exercised
     live**.
   - The run was released with `release-no-call-hold` (receipt `722ce133…`).

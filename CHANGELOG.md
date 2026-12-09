@@ -4,7 +4,7 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-## [0.3.42] - 2026-12-08 (prepared)
+## [0.3.42] - 2026-12-08 (published)
 
 - Fix native SQL runs on preparations imported without an image pin. The
   standalone check "prepared native profile is bound to another published
@@ -18,7 +18,7 @@ All notable changes to Palimpsest Local are documented here.
   package digest differs from the Hub image), not by this check. This change
   has not yet been exercised live.
 
-## [0.3.41] - 2026-12-08 (prepared)
+## [0.3.41] - 2026-12-08 (published)
 
 - Native SQL environments now have one SQL profile binding
   (`palimpsest_native_bindings`). Activation seeds it, and only a preparation
