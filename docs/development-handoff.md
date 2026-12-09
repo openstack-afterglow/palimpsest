@@ -32,11 +32,13 @@ State at 2026-12-09 16:30Z (owner-approved forms recorded in the proof root
 - **Releases:** 0.3.45 (PR #173, `5f74f80e`) lets destruction-only `rm` of a
   held native VZ run accept mtime/ctime drift of a root-owned pinned tool
   (macOS update rewrote `/usr/bin/ssh`). 0.3.46 (PR #174, `9a702dee`) runs
-  `limactl` under umask 022. Both client only, both reviewed (SecReviewToolDrift
-  READY) with CI green, tagged after verifying MERGED, merge SHA and
-  `origin/dev`. 0.3.45 is on PyPI; check the 0.3.46 Release workflow before
-  relying on the wheel. Production Hub images stay 0.3.43 (read-only
-  `docker ps` on all three controllers: api `0549ecc6`, worker `e025eb10`).
+  `limactl` under umask 022. Both client only; both reviewed by
+  SecReviewToolDrift (READY for PR #173 at `6434782`, PR #174 at `e1cc0847`)
+  with CI green, tagged after verifying MERGED, merge SHA and `origin/dev`.
+  PyPI shows 0.3.45 (proof `pypi-check.txt`, 16:32Z); the 0.3.46 Release
+  workflow was still running then. Production Hub images stay 0.3.43
+  (read-only `docker ps` on all three controllers, proof
+  `controller-image-check.txt`: api `0549ecc6`, worker `e025eb10`).
 - **mac-mini `l2`:** held run `m3v-author-a1` and the failed M3-08 consumer
   `m308-0345-consumer-a2` were each removed by one certified product `rm`
   (`cleanup-result.json`, `cleanup-m308c/cleanup-result.json`, both
