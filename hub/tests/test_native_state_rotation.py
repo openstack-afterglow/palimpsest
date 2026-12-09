@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from palimpsest_local.nova_native_cloud import TLS_ROTATION_SCHEMA
+from palimpsest_local.nova_native_cloud import PACKAGE_ROTATION_SCHEMA, TLS_ROTATION_SCHEMA
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -21,6 +21,7 @@ from palimpsest_hub.services.native_state_rotation import (
     install_rotation_routines,
     preparation_evidence,
     rotate_preparation,
+    upgrade_rotation_routines,
 )
 
 _ALICE = "palimpsest_native_op_alice"
@@ -60,6 +61,8 @@ async def rotation(native_mariadb, native_private_tmp_path):
         "worker_port_id": port,
         "worker_tls_fingerprints": {"ca.pem": "a" * 64, "server.pem": "b" * 64},
         "retained_preparation_fact": "unchanged",
+        "package_sha256": "1" * 64,
+        "source_package_sha256": "1" * 64,
     }
     preparation = digest({"environment": environment, "preparation": previous, "credential_generation": "c1"})
     profile = NativeSQLProfile(
@@ -208,7 +211,7 @@ async def _instance(conn, values, status):
     )
 
 
-async def _operation(conn, values, phase="settled", *, absence=False):
+async def _operation(conn, values, phase="settled", *, absence=False, status="error"):
     terminal = (
         canonical_json(
             {
@@ -217,7 +220,7 @@ async def _operation(conn, values, phase="settled", *, absence=False):
                 "instance": values["instance"],
                 "operation": values["operation"],
                 "run": values["run"],
-                "status": "error",
+                "status": status,
                 "server_id": None,
             }
         ).decode()

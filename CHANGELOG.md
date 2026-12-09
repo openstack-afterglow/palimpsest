@@ -4,6 +4,20 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.43] - 2026-12-09 (prepared)
+
+- Add offline worker package rotation for activated native SQL environments
+  (OpenSpec `native-worker-package-rotation`). Native runs require the Hub
+  image `palimpsest_local` archive hash to equal the bound preparation's
+  package pin, so a Hub image upgrade made the bound preparation unusable.
+  `palimpsest admin native rotate-worker-package` installs the reviewed package
+  on the drained worker over pinned SSH, restarts and verifies its bootstrap
+  service, and writes evidence. `rotate-preparation` then commits a new
+  generation that changes only the package pins, keeps the credential
+  generation and TLS pins, and records a `rotate-package` receipt.
+  `schema upgrade-rotation` installs the new routine on an active ledger. No
+  table or API change.
+
 ## [0.3.42] - 2026-12-08 (published)
 
 - Fix native SQL runs on preparations imported without an image pin. The

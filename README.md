@@ -61,6 +61,7 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.40 (published 2026-12-08; operator Kolla role only):** Fixes the Kolla role's native receipt-spool check, which could not read systemd's quoted unit names and so refused every `native_stage`. No Hub schema or API change.
 - **0.3.41 (published 2026-12-08; Hub images deployed):** Native SQL profile binding, a native-only principal for exactly bound profiles in protected projects, `bind-manifest`, post-activation preparation rotation, and run-grant certificate-validity checks. An already active ledger needs `palimpsest admin native schema upgrade-binding` before native is enabled.
 - **0.3.42 (published 2026-12-08; Hub images deployed):** Native SQL runs accept a manifest-bound grant on a preparation that was imported without an image pin. Not yet exercised live: both production CPU canaries were most likely held earlier by the worker package digest check (inferred; the worker package differs from the Hub image package). No schema or API change.
+- **0.3.43 (prepared; publication and deployment pending):** Offline worker package rotation (`rotate-worker-package`, a `rotate-package` SQL routine and `schema upgrade-rotation`) so an activated native environment can follow a Hub image upgrade. No table or API change.
 
 
 ## Install from PyPI

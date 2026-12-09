@@ -115,7 +115,7 @@ def rotation_inputs(tmp_path, monkeypatch):
         assert stat.S_IMODE(ssh_key.stat().st_mode) == 0o600
         assert known_hosts.read_text().splitlines() == facts["worker_host_keys"]
         command = shlex.split(argv[-1])
-        assert command[:5] == ["sudo", "-n", "python3", "-I", "-c"]
+        assert command[:7] == ["sudo", "-n", "/usr/bin/python3", "-I", "-S", "-B", "-c"]
         assert command[-2:] == [facts["remote"], facts["service_unit"]]
         assert not output.exists()
         assert kwargs == {"capture_output": True, "timeout": 180, "check": True}
@@ -426,3 +426,276 @@ def test_worker_rotation_requires_current_hub_barrier_proof(private_proof_dir):
             native_material.require_offline_barrier(bad_barrier, bad_probe, bad_digest)
     with pytest.raises(CloudEnvError, match="three stopped API controllers"):
         native_material.require_offline_barrier(barrier, probe, "0" * 64)
+
+
+@pytest.fixture
+def package_inputs(rotation_inputs, monkeypatch):
+    fixture = rotation_inputs
+    marker = fixture.previous["marker"]
+    old_package, new_package = "c" * 64, "e" * 64
+    runtime = hashlib.sha256(Path(native.__file__).with_name("nova_ceph_boot.py").read_bytes()).hexdigest()
+    fixture.previous["preparation"] |= {
+        "remote": f"{WORKER_SCRATCH}/native-{marker}",
+        "service_unit": f"palimpsest-native-{marker}.service",
+        "source_package_sha256": old_package,
+        "runtime_sha256": runtime,
+    }
+    raw = native._canonical(fixture.previous)
+    fixture.args["preparation_path"].write_bytes(raw)
+    args = {
+        key: fixture.args[key] for key in ("preparation_path", "worker_ssh_key", "cloud", "generation", "output")
+    } | {"expected_digest": "sha256:" + hashlib.sha256(raw).hexdigest(), "package_sha256": new_package}
+    monkeypatch.setattr(native, "package_archive", lambda: (b"reviewed archive", new_package))
+    calls = []
+    response = {"status": "activated", "installed_sha256": new_package, "import_origin": "/site/__init__.py"}
+
+    def ssh(argv, *, input, **kwargs):
+        calls.append((shlex.split(argv[-1]), input))
+        assert "StrictHostKeyChecking=yes" in argv and "GlobalKnownHostsFile=/dev/null" in argv
+        assert not fixture.output.exists()
+        assert kwargs == {"capture_output": True, "timeout": 180, "check": True}
+        return Obj(stdout=json.dumps(response).encode())
+
+    monkeypatch.setattr(native.subprocess, "run", ssh)
+    return Obj(
+        args=args,
+        calls=calls,
+        response=response,
+        previous=fixture.previous,
+        output=fixture.output,
+        old=old_package,
+        new=new_package,
+    )
+
+
+def test_package_rotation_installs_reviewed_package_and_keeps_tls(package_inputs):
+    fixture = package_inputs
+    evidence = native.rotate_worker_package(**fixture.args)
+    assert json.loads(fixture.output.read_bytes()) == evidence
+    pins = fixture.previous["preparation"]
+    assert evidence == {
+        "schema": native.PACKAGE_ROTATION_SCHEMA,
+        "environment_id": "environment",
+        "worker_id": "worker",
+        "worker_fixed_address": "192.0.2.4",
+        "worker_port_id": "port",
+        "previous_generation": "p1",
+        "previous_preparation_digest": "sha256:" + "0" * 64,
+        "generation": "p2",
+        "credential_generation": "c1",
+        "previous_package_sha256": fixture.old,
+        "package_sha256": fixture.new,
+        "worker_tls_fingerprints": pins["worker_tls_fingerprints"],
+        "installed_unix": evidence["installed_unix"],
+    }
+    [(command, payload)] = fixture.calls
+    assert command[:7] == ["sudo", "-n", "/usr/bin/python3", "-I", "-S", "-B", "-c"]
+    assert command[-5:] == [
+        pins["remote"],
+        pins["service_unit"],
+        fixture.old,
+        fixture.new,
+        native._canonical(pins["worker_tls_fingerprints"]).decode(),
+    ]
+    assert payload == b"reviewed archive"
+
+
+@pytest.mark.parametrize(
+    "refusal", ["local-package", "unchanged", "runtime", "generation-layout", "package-pins", "unconfirmed"]
+)
+def test_package_rotation_refuses_unreviewed_or_unconfirmed_installs(package_inputs, monkeypatch, refusal):
+    fixture = package_inputs
+    pins = fixture.previous["preparation"]
+    if refusal == "local-package":
+        monkeypatch.setattr(native, "package_archive", lambda: (b"other", "f" * 64))
+    elif refusal == "unchanged":
+        fixture.args["package_sha256"] = fixture.old
+        monkeypatch.setattr(native, "package_archive", lambda: (b"old", fixture.old))
+    elif refusal == "unconfirmed":
+        fixture.response["installed_sha256"] = "f" * 64
+    else:
+        if refusal == "runtime":
+            pins["runtime_sha256"] = "0" * 64
+        elif refusal == "package-pins":
+            pins["source_package_sha256"] = "f" * 64
+        else:
+            pins["remote"] += f"/generation-{fixture.old}"
+            pins["service_unit"] = f"palimpsest-native-{fixture.previous['marker']}-{fixture.old[:16]}.service"
+        raw = native._canonical(fixture.previous)
+        fixture.args["preparation_path"].write_bytes(raw)
+        fixture.args["expected_digest"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    with pytest.raises(CloudEnvError):
+        native.rotate_worker_package(**fixture.args)
+    assert len(fixture.calls) == (1 if refusal == "unconfirmed" else 0)
+    assert not fixture.output.exists()
+
+
+@pytest.mark.parametrize("failure", [None, "predecessor", "after-intent", "served-leaf"])
+def test_worker_package_swap_restarts_only_after_verified_activation(tmp_path, monkeypatch, failure):
+    import site
+    import ssl
+    import sys
+
+    remote, unit = str(tmp_path / "remote"), "fixture.service"
+    (tmp_path / "remote").mkdir()
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    config = {
+        "schema": "palimpsest.nova-bootstrap-service.v1",
+        "bind": "127.0.0.1",
+        "port": 9443,
+        "cert_file": remote + "/server.pem",
+        "key_file": remote + "/server.key",
+        "client_ca_file": remote + "/ca.pem",
+        "enrollments_dir": remote + "/enrollments",
+        "results_dir": remote + "/results",
+    }
+    for name, value in {"ca.pem": "CA", "server.pem": "leaf", "service.json": json.dumps(config)}.items():
+        path = tmp_path / "remote" / name
+        path.write_text(value)
+        path.chmod(0o600)
+    (tmp_path / "remote").chmod(0o700)
+    fstat = os.fstat
+    monkeypatch.setattr(
+        os, "fstat", lambda fd: Obj(st_mode=fstat(fd).st_mode, st_uid=0, st_gid=0, st_nlink=fstat(fd).st_nlink)
+    )
+    monkeypatch.setattr(ssl, "PEM_cert_to_DER_cert", str.encode)
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(site_dir)])
+    monkeypatch.setattr(sys, "stdin", Obj(buffer=io.BytesIO(b"archive")))
+    pins = {"ca.pem": hashlib.sha256(b"CA").hexdigest(), "server.pem": hashlib.sha256(b"leaf").hexdigest()}
+    journal = tmp_path / "remote" / ("source-install-" + "e" * 64 + ".json")
+    package_path = str(site_dir / "palimpsest_local")
+    swaps = []
+
+    def swap(package, root, data, old, new):
+        assert (package, root, data, old, new) == (package_path, remote, b"archive", "c" * 64, "e" * 64)
+        if failure == "predecessor":
+            raise RuntimeError("installed predecessor source differs from its recorded canonical hash; HOLD")
+        journal.write_text("{}")
+        if failure == "after-intent":
+            raise RuntimeError("new stage or installed predecessor drifted; HOLD")
+        (site_dir / (".palimpsest_local.after-" + new + ".stage") / "predecessor").mkdir(parents=True)
+        swaps.append(package)
+        return {"installed_sha256": new}
+
+    monkeypatch.setattr(native, "_preserve_and_replace_source", swap)
+    probes = []
+
+    def probe(ca, leaf):
+        probes.append((ca, leaf))
+        if failure == "served-leaf":
+            raise RuntimeError("served bootstrap leaf differs")
+
+    monkeypatch.setattr(native, "_probe_bootstrap_tls", probe)
+    commands = []
+    state = {"active": "active"}
+
+    def run(argv, **kwargs):
+        if argv[0] == "/usr/bin/python3":
+            assert swaps and argv[-1] == package_path + "/__init__.py"
+            commands.append("origin")
+            return Obj(returncode=0)
+        assert argv[0] == "systemctl" and argv[-1] == unit
+        if argv[1] == "show":
+            field = argv[3].split("=", 1)[1]
+            return Obj(
+                stdout={
+                    "FragmentPath": f"/etc/systemd/system/{unit}",
+                    "DropInPaths": "",
+                    "ActiveState": state["active"],
+                    "MainPID": "0",
+                    "ExecStart": "{ argv[]=/usr/bin/python3 -I -m "
+                    f"palimpsest_local.nova_bootstrap_service serve --config {remote}/service.json ; }}",
+                }[field].encode()
+            )
+        commands.append(argv[1])
+        if argv[1] == "stop":
+            state["active"] = "inactive"
+        return Obj(stdout=b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if failure is None:
+        native._rotate_worker_package_files(remote, unit, "c" * 64, "e" * 64, json.dumps(pins))
+        assert commands == ["origin", "stop", "start", "is-active"]
+        assert probes == [("CA", pins["server.pem"])]
+    else:
+        with pytest.raises(RuntimeError):
+            native._rotate_worker_package_files(remote, unit, "c" * 64, "e" * 64, json.dumps(pins))
+        # An unrenamed predecessor keeps serving; a started swap leaves the unit stopped for review.
+        assert commands == (["origin", "stop", "start", "stop"] if failure == "served-leaf" else [])
+
+
+def test_shipped_worker_scripts_define_every_module_helper_they_call():
+    import types
+
+    def names(code):
+        found = set(code.co_names)
+        for constant in code.co_consts:
+            if isinstance(constant, types.CodeType):
+                found |= names(constant)
+        return found
+
+    helpers = {
+        name for name, value in vars(native).items() if name.startswith("_") and isinstance(value, types.FunctionType)
+    }
+    for entry, extra in (
+        (native._rotate_worker_tls_files, (native._check_bootstrap_binding, native._probe_bootstrap_tls)),
+        (
+            native._rotate_worker_package_files,
+            (native._check_bootstrap_binding, native._probe_bootstrap_tls, native._preserve_and_replace_source),
+        ),
+    ):
+        script = native._worker_script(entry, *extra)
+        definitions = script.rsplit("\n", 1)[0]
+        namespace = {}
+        exec(compile(definitions, "<worker>", "exec"), namespace)
+        called = set().union(*(names(namespace[function.__name__].__code__) for function in (entry, *extra)))
+        assert called & helpers <= namespace.keys()
+        assert script.endswith(f"\n{entry.__name__}(*__import__('sys').argv[1:])")
+
+
+def test_package_rotation_and_routine_upgrade_cli_dispatch(monkeypatch, tmp_path):
+    parser = argparse.ArgumentParser()
+    native_material.add_parser(parser.add_subparsers(required=True))
+    called, barrier_calls = [], []
+    monkeypatch.setattr(native, "rotate_worker_package", lambda **kwargs: called.append(kwargs))
+    monkeypatch.setattr(native_material, "require_offline_barrier", lambda *args: barrier_calls.append(args))
+    args = parser.parse_args(
+        [
+            "native",
+            "rotate-worker-package",
+            "--barrier-file",
+            "barrier",
+            "--barrier-sha256",
+            "b" * 64,
+            "--probe-file",
+            "probe",
+            "--preparation-file",
+            "p",
+            "--preparation-sha256",
+            "pin",
+            "--worker-ssh-key",
+            "key",
+            "--worker-cloud",
+            "c",
+            "--generation",
+            "p3",
+            "--package-sha256",
+            "e" * 64,
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert native_material.dispatch(args) == 0
+    assert barrier_calls == [(Path("barrier"), Path("probe"), "b" * 64)]
+    assert called == [
+        {
+            "preparation_path": Path("p"),
+            "expected_digest": "pin",
+            "worker_ssh_key": Path("key"),
+            "cloud": "c",
+            "generation": "p3",
+            "package_sha256": "e" * 64,
+            "output": tmp_path / "out",
+        }
+    ]

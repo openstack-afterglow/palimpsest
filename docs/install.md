@@ -2293,6 +2293,64 @@ order:
 
 GPU work needs a new successful CPU canary in the new generation.
 
+### Worker package rotation (0.3.43)
+
+Every native run requires the `palimpsest_local` package archive hash
+(`package_archive()`) of the Hub image that executes it to equal the bound
+preparation's `source_package_sha256`. Grants carry the same value, and the run
+checks it in `_grant` and again before every effect. A Hub image upgrade
+therefore makes the bound preparation unusable until the worker runs the same
+package. Rotate the worker package after every Hub image rollout that changes
+`palimpsest_local`, before registering run grants for the new image.
+
+A package rotation keeps the worker VM, TLS material, credential generation
+and runtime script. It changes only `package_sha256` and
+`source_package_sha256` in a new preparation generation. It needs the
+environment-root worker layout (`<scratch>/native-<marker>`); a runtime script
+change needs a fresh enrollment instead.
+
+1. On a ledger installed before 0.3.43, under the barrier, run
+   `palimpsest admin native schema upgrade-rotation`. It reinstalls the
+   preparation-evidence and both rotation routines and refuses a ledger that is
+   not active and bound.
+2. Suspend or revoke the selected grant and close its linked cleanup grants.
+3. Save and review `preparation-evidence` as for TLS rotation (`drained:
+   true`).
+4. Measure the reviewed package hash inside the new Hub image, for example
+   `python3 -I -c 'from palimpsest_local.cloud_env import package_archive;
+   print(package_archive()[1])'`.
+5. Under the barrier, run `palimpsest admin native rotate-worker-package` from
+   an installation of exactly that release, with `--package-sha256` set to the
+   measured value. The command refuses a local package that differs from the
+   reviewed value or from the prepared runtime script. It then:
+   - rechecks the enrolled OpenStack worker identity;
+   - connects only with the pinned host keys and enrolled key;
+   - checks the service binding, the running service and the recorded TLS pins;
+   - replaces the worker package with the predecessor-checked, journaled swap
+     that keeps a verified prior copy under the environment directory;
+   - confirms that the isolated interpreter imports the new package;
+   - restarts the service and verifies that it serves the recorded leaf and
+     still demands a client certificate;
+   - writes private rotation evidence.
+
+   A failure before the predecessor is renamed away leaves the service running
+   unchanged. A failure after the rename leaves it stopped. Either way the
+   journal `source-install-<new>.json` stays under the environment directory
+   with `held_after` naming the step reached, and it blocks a retry. Review it,
+   restore `source-before-<old>.prior/package` if the swap began, remove the
+   journal and the `.palimpsest_local.after-<new>.stage` directory, start the
+   unit, and only then retry. If the SSH call timed out after activation, no
+   evidence was written; treat the worker as changed and use the same review.
+6. Under the barrier, run `palimpsest admin native rotate-preparation` with the
+   package rotation evidence and a new profile that changes only
+   `preparation_generation`. The routine applies the TLS rotation drain rules,
+   requires the same credential generation and TLS pins, and writes a
+   `rotate-package` receipt.
+7. Update `preparation_generation` in the staged profile vars; the credential
+   generation directory stays in place.
+8. Fetch `recovery-digests`, register and select a run grant whose
+   `source_package_sha256` is the new package, then enable native.
+
 ### Controller-scoped persistent receipt spool
 
 The API alone receives `/var/lib/palimpsest/native-evidence:rw` from

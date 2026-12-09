@@ -51,6 +51,7 @@ from palimpsest_hub.services.native_state_rotation import (
     install_rotation_routines,
     preparation_evidence,
     rotate_preparation,
+    upgrade_rotation_routines,
 )
 
 
@@ -184,6 +185,8 @@ async def run(args) -> dict:
                     await install_bind_manifest_routine(ddl, args.ordinary_database)
                     await install_rotation_routines(ddl)
                     return result
+                if args.native_schema_operation == "upgrade-rotation":
+                    return await upgrade_rotation_routines(ddl)
                 identity = await bootstrap_schema(ddl, general_database=args.ordinary_database)
                 await grant_schema_projection(ddl)
                 await install_copy_probe(ddl, args.ordinary_database)

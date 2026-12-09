@@ -345,7 +345,10 @@ def add_parser(admin_commands) -> None:
     upgrade.add_argument(
         "--qualification-sha256", required=True, help="sha256: digest recorded by the activation receipt"
     )
-    for command in (bootstrap, probe, upgrade):
+    rotation_upgrade = schema_commands.add_parser(
+        "upgrade-rotation", help="reinstall the preparation and package rotation routines on an active bound ledger"
+    )
+    for command in (bootstrap, probe, upgrade, rotation_upgrade):
         command.add_argument("--connection-file", type=Path, required=True, help="private MariaDB DDL account settings")
         command.add_argument("--ordinary-database", required=True, help="exact ordinary Hub database")
         command.add_argument("--ordinary-user", required=True, help="exact ordinary Hub runtime database login")
@@ -521,6 +524,26 @@ def add_parser(admin_commands) -> None:
     worker.add_argument("--generation", required=True, help="new preparation generation")
     worker.add_argument("--credential-generation", required=True, help="new credential generation")
     worker.add_argument("--output", type=Path, required=True, help="new private rotation evidence file")
+    package = commands.add_parser(
+        "rotate-worker-package",
+        help="install this palimpsest_local package on the drained worker with current proof of the offline barrier",
+    )
+    package.add_argument("--barrier-file", type=Path, required=True, help="private reviewed operator drain barrier")
+    package.add_argument("--barrier-sha256", required=True, help="reviewed lowercase SHA-256 of drain barrier bytes")
+    package.add_argument("--probe-file", type=Path, required=True, help="private current all-controller drain receipt")
+    package.add_argument(
+        "--preparation-file", type=Path, required=True, help="reviewed private SQL preparation evidence"
+    )
+    package.add_argument(
+        "--preparation-sha256", required=True, help="sha256: digest of exact preparation evidence bytes"
+    )
+    package.add_argument("--worker-ssh-key", type=Path, required=True, help="exact enrolled private worker SSH key")
+    package.add_argument("--worker-cloud", required=True, help="clouds.yaml cloud for the enrolled OpenStack identity")
+    package.add_argument("--generation", required=True, help="new preparation generation")
+    package.add_argument(
+        "--package-sha256", required=True, help="reviewed lowercase SHA-256 of the Hub image palimpsest_local archive"
+    )
+    package.add_argument("--output", type=Path, required=True, help="new private rotation evidence file")
     grant = commands.add_parser("grant", help="manage immutable native SQL approvals")
     grant_commands = grant.add_subparsers(dest="native_grant_operation", required=True)
     for action, help_text in (
@@ -564,6 +587,20 @@ def dispatch(args) -> int:
             cloud=args.worker_cloud,
             generation=args.generation,
             credential_generation=args.credential_generation,
+            output=args.output,
+        )
+        return 0
+    if args.native_admin_operation == "rotate-worker-package":
+        from .nova_native_cloud import rotate_worker_package
+
+        require_offline_barrier(args.barrier_file, args.probe_file, args.barrier_sha256)
+        rotate_worker_package(
+            preparation_path=args.preparation_file,
+            expected_digest=args.preparation_sha256,
+            worker_ssh_key=args.worker_ssh_key,
+            cloud=args.worker_cloud,
+            generation=args.generation,
+            package_sha256=args.package_sha256,
             output=args.output,
         )
         return 0
