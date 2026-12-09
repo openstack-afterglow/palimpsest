@@ -14,7 +14,6 @@ from palimpsest_local.runtime_types import (
     RuntimeBackend,
     RuntimeKind,
     RuntimeOperation,
-    RuntimePreflightError,
 )
 
 TOOLS = ("limactl", "qemu_img", "ssh", "ssh_keygen")
@@ -145,5 +144,5 @@ def test_public_preflight_relaxes_only_held_run_removal(tmp_path, monkeypatch, o
         report = runtime_dispatch.preflight_existing_record(record, operation, roots=object(), host=host, now_ns=1)
         assert report.successful
     else:
-        with pytest.raises((RuntimePreflightError, native.VZNativeHold)):
+        with pytest.raises(native.VZNativeHold, match="tool identity changed"):
             runtime_dispatch.preflight_existing_record(record, operation, roots=object(), host=host, now_ns=1)

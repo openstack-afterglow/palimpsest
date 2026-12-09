@@ -4711,8 +4711,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "1ef915a434e3dffc35a08b5e67c4ac3480c3a8fb7130814c4ad5c1d574393642",
-  "reviewed_at": "2026-12-09T13:48:36Z",
+  "source_sha256": "d591b3b4fa9b3a3a334d3f86e2419c0e1a37d1b6239919597db3f0c248f012ea",
+  "reviewed_at": "2026-12-09T13:51:43Z",
   "summary": "0.3.45 held native VZ rm preflight and root-owned tool drift"
 }
 ```
