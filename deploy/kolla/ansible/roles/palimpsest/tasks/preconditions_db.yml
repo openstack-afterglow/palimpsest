@@ -30,6 +30,8 @@
       login_password: "{{ palimpsest_database_admin_password }}"
       name: "{{ palimpsest_database_user }}"
       password: "{{ palimpsest_database_password }}"
+      # Only db_accounts rotates; deploy keeps an existing password so ProxySQL never goes stale.
+      update_password: "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' else 'on_create' }}"
       host: "%"
       priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_runtime_privileges }}"
       state: present
@@ -50,6 +52,7 @@
       login_password: "{{ palimpsest_database_admin_password }}"
       name: "{{ palimpsest_database_bootstrap_user }}"
       password: "{{ palimpsest_database_bootstrap_password }}"
+      update_password: "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' else 'on_create' }}"
       host: "%"
       priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_bootstrap_privileges }}"
       state: present

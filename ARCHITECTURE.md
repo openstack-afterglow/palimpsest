@@ -3173,8 +3173,14 @@ loadbalancer, and updates `mysql_users` through the ProxySQL admin interface
 (`LOAD MYSQL USERS TO RUNTIME`, `SAVE MYSQL USERS TO DISK`). A read-only
 `mysql_query` against production ProxySQL admin through `kolla_toolbox`
 (become, gathered facts) succeeded beforehand. No Hub source changed, so the
-Hub images and worker package stay on 0.3.43. The contract tests cover the
-switch and the action order.
+Hub images and worker package stay on 0.3.43. Independent review
+(SecReviewDbAccounts) found the frontends could get a new password after a
+failed MariaDB step. The MariaDB block is now `any_errors_fatal` and sets an
+applied fact that gates the frontend tasks. The guard requires the first
+Palimpsest host, a row check refuses frontends missing either login, and
+`deploy` uses `update_password: on_create`, so only `db_accounts` rotates. The
+contract tests cover these rules; `tests/test_kolla_role_contracts.py` passed
+(80).
 
 2026-12-09 0.3.43 worker package rotation (OpenSpec
 `native-worker-package-rotation`): both production CPU canaries most likely
@@ -4682,9 +4688,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "b834dd590c07a5c0315010f4e13afcf9d60104038933356463f610f9641e5ed1",
-  "reviewed_at": "2026-12-09T08:32:13Z",
-  "summary": "0.3.44 Kolla-managed general DB accounts and db_accounts role action"
+  "source_sha256": "1137c90b8027bdcbb7ddead8ce279b194be9e9744fc7e9940d0a698a00083315",
+  "reviewed_at": "2026-12-09T08:38:22Z",
+  "summary": "0.3.44 db_accounts review hardening"
 }
 ```
 <!-- architecture-review:end -->

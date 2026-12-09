@@ -2,26 +2,75 @@
 # Set the general MariaDB account passwords and exact grants from passwords.yml, then publish the same
 # credentials to every ProxySQL frontend without restarting it. Running Hub services keep their sessions;
 # only the bootstrap container and new runtime connections read these values.
-- name: DB accounts | Require Kolla-managed general accounts and every ProxySQL frontend in the play
+- name: DB accounts | Require Kolla-managed general accounts, the account host and every ProxySQL frontend
   ansible.builtin.assert:
     that:
       - palimpsest_database_manage_accounts | bool
       - groups.get('palimpsest', []) | length > 0
+      - groups['palimpsest'] | first in ansible_play_batch
       - not (enable_proxysql | bool) or groups.get('loadbalancer', []) | difference(ansible_play_batch) | length == 0
     fail_msg: >-
       Set palimpsest_database_manage_accounts: true, give the admin login CREATE USER and the general
-      privileges WITH GRANT OPTION, and include every loadbalancer in the play
+      privileges WITH GRANT OPTION, and include the first palimpsest host and every loadbalancer in the play
   run_once: true
+  any_errors_fatal: true
 
-- name: DB accounts | Set general account passwords and exact grants
-  ansible.builtin.include_tasks: preconditions_db.yml
+- name: DB accounts | Set general account passwords and exact grants before any frontend changes
+  any_errors_fatal: true
   when: inventory_hostname == (groups['palimpsest'] | first)
+  block:
+    - name: DB accounts | Require the account host to run the API account tasks
+      ansible.builtin.assert:
+        that:
+          - '"palimpsest-hub-api" in palimpsest_local_services'
+        fail_msg: "The first palimpsest host must run the Hub API so the account tasks are not skipped"
+
+    - name: DB accounts | Apply the MariaDB account state
+      ansible.builtin.include_tasks: preconditions_db.yml
+
+    - name: DB accounts | Record that MariaDB holds the passwords from passwords.yml
+      ansible.builtin.set_fact:
+        palimpsest_db_accounts_mariadb_applied: true
 
 - name: DB accounts | Render ProxySQL identities on every frontend without restarting it
   ansible.builtin.include_tasks: native_proxysql.yml
   when:
     - enable_proxysql | bool
     - inventory_hostname in groups.get('loadbalancer', [])
+    - hostvars[groups['palimpsest'] | first].palimpsest_db_accounts_mariadb_applied | default(false) | bool
+
+- name: DB accounts | Read the running ProxySQL rows of both general logins
+  become: true
+  kolla_toolbox:
+    container_engine: "{{ kolla_container_engine }}"
+    module_name: mysql_query
+    module_args:
+      login_host: "{{ api_interface_address }}"
+      login_port: "{{ proxysql_admin_port }}"
+      login_user: "{{ proxysql_admin_user | default('kolla-admin') }}"
+      login_password: "{{ proxysql_admin_password }}"
+      query: >-
+        SELECT username, COUNT(*) AS row_count FROM mysql_users
+        WHERE username IN (%(runtime_user)s, %(bootstrap_user)s) GROUP BY username
+      named_args:
+        runtime_user: "{{ palimpsest_database_user }}"
+        bootstrap_user: "{{ palimpsest_database_bootstrap_user }}"
+  register: db_accounts_proxy_rows
+  changed_when: false
+  no_log: true
+  when: &db_accounts_frontend
+    - enable_proxysql | bool
+    - inventory_hostname in groups.get('loadbalancer', [])
+    - hostvars[groups['palimpsest'] | first].palimpsest_db_accounts_mariadb_applied | default(false) | bool
+
+- name: DB accounts | Refuse a frontend that does not already route both logins
+  ansible.builtin.assert:
+    that:
+      - db_accounts_proxy_rows.query_result[0] | map(attribute='username') | sort
+        == [palimpsest_database_bootstrap_user, palimpsest_database_user] | sort
+    fail_msg: "ProxySQL lacks a general Palimpsest login row; reload its configuration before rotating"
+  any_errors_fatal: true
+  when: *db_accounts_frontend
 
 - name: DB accounts | Load the general credentials into the running ProxySQL
   become: true
@@ -44,6 +93,4 @@
         bootstrap_user: "{{ palimpsest_database_bootstrap_user }}"
         bootstrap_password: "{{ palimpsest_database_bootstrap_password }}"
   no_log: true
-  when:
-    - enable_proxysql | bool
-    - inventory_hostname in groups.get('loadbalancer', [])
+  when: *db_accounts_frontend

@@ -2307,16 +2307,31 @@ two logins while the database itself stays preconfigured.
    with `database_password`, so this adds no new secret.
 2. Set the new password in `passwords.yml`
    (`palimpsest_database_bootstrap_password` or `palimpsest_database_password`).
-3. Run the role with `kolla_action=db_accounts` on all controllers and
-   loadbalancers. It:
+3. Run the role through an operator play over `hosts: palimpsest` (the same
+   play used for the native offline actions, from the Kolla Ansible directory
+   with globals, `passwords.yml` and `globals.d` loaded) with
+   `-e kolla_action=db_accounts`. Include the first palimpsest host and every
+   loadbalancer; do not use the aggregate `site.yml`. The action:
    - sets both passwords and their exact grants (other grants of these two
-     logins are revoked);
-   - renders the Palimpsest ProxySQL users file on every frontend;
+     logins are revoked). Any MariaDB failure stops the whole play before a
+     frontend changes;
+   - renders the Palimpsest ProxySQL users and rules files on every frontend
+     (native service users and shard extras are re-rendered too; named-operator
+     files stay guarded);
+   - refuses a frontend whose running ProxySQL lacks either login row;
    - loads the users into the running ProxySQL and saves them, with no
      ProxySQL or Hub restart.
+
+   Ordinary `deploy` creates missing logins but never changes an existing
+   password (`update_password: on_create`), so only `db_accounts` rotates.
+   If the play stops after MariaDB changed, fix the cause and rerun
+   `db_accounts`; it is idempotent.
 4. Verify that a login with the new password works through the VIP and the old
-   one fails. Only the bootstrap container uses `palimpsest_bootstrap`. A
-   changed `palimpsest_database_password` also needs a Hub reconfigure.
+   one fails. Only the bootstrap container uses `palimpsest_bootstrap`, so its
+   rotation has no service impact. Rotating `palimpsest_database_password` is
+   different: from the ProxySQL load until the Hub reconfigure finishes, every
+   new Hub database connection fails and only pooled sessions survive. Run the
+   reconfigure immediately after it.
 
 ### Worker package rotation (0.3.43)
 
