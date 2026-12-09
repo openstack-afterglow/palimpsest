@@ -1,18 +1,18 @@
 # Install Palimpsest
 
 Palimpsest requires Python 3.11 or newer. This source prepares
-[`palimpsest-client 0.3.44`](https://pypi.org/project/palimpsest-client/0.3.44/)
-(published 2026-12-09; operator Kolla role only, Hub images stay on 0.3.43). Hub upgrades from 0.3.34
+[`palimpsest-client 0.3.45`](https://pypi.org/project/palimpsest-client/0.3.45/)
+(release 2026-12-09; client-only native VZ cleanup fix, Hub images stay on 0.3.43). Hub upgrades from 0.3.34
 or older require the [0.3.35 transition procedure](docs/install.md#0335-transition-note--not-rollout-authorization).
 Publication and deployment are separate. After formal publication, install exact bytes in isolation:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.44"
+uv tool install --python 3.11 "palimpsest-client==0.3.45"
 palimpsest --version
 
 # Or use pip, without changing system Python:
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.44"
+.venv/bin/python -m pip install "palimpsest-client==0.3.45"
 .venv/bin/palimpsest --version
 ```
 

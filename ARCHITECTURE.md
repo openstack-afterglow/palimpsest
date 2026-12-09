@@ -3162,6 +3162,29 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-09 0.3.45 held native VZ removal after a macOS update (client only):
+the M3 cleanup preflight on the Apple-silicon test host found `/usr/bin/ssh` and
+`ssh-keygen` with the same inode, size and SHA-256 as the run pinned on
+2026-11-17, but new mtime/ctime from a macOS update. `VZHostConfig.verify`
+compared the full eight-field `lstat` stamp, so `_bound_host_config` refused
+every command on that run, including the destruction-only `rm` that is the only
+way to release its HOLD. `VZHostConfig` gains `tool_time_drift`;
+`_bound_host_config` and `_config_for` pass it through. `_held_removal` (not yet
+removed, HOLD present) selects it in two places only: `host_config_for_run`
+when the `rm` dispatch preflight passes `removal=True`, and `rm_oci_run`. Then
+the tool must be root-owned and the first six stamp fields (device, inode,
+owner, mode, link count, size) and the pinned digest must still match; only
+mtime/ctime may move. `_verify_host_authority` still compares the recorded
+authority exactly; ordinary `rm`, start/stop/exec/reconcile and user-owned
+tools keep the full pin; no new run records a relaxed pin. The first draft
+relaxed only `rm_oci_run`; independent review (SecReviewToolDrift) found the
+dispatch preflight re-bound strictly first, so public `rm` still refused, and
+asked for the root-owner limit because ctime was the only detector of ACL,
+group or flag changes. `tests/unit/test_vz_native_tool_drift.py` drives
+`preflight_existing_record` for held/ordinary/removed `rm` and held
+start/stop/reconcile, and covers refused content, replacement, mode and
+user-owned changes. Hub source unchanged except the version.
+
 2026-12-09 0.3.44 Kolla-managed general DB accounts (operator role only): the
 production MariaDB is preconfigured (`use_preconfigured_databases: yes`), so the
 role could not rotate `palimpsest_bootstrap` or `palimpsest_kolla`. A separate
@@ -4688,9 +4711,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "bbdad5aeb8f7151b1b1d143086a12a12cd3e017c27d6b8a9a947854846d12c05",
-  "reviewed_at": "2026-12-09T08:42:28Z",
-  "summary": "0.3.44 db_accounts guard message"
+  "source_sha256": "d591b3b4fa9b3a3a334d3f86e2419c0e1a37d1b6239919597db3f0c248f012ea",
+  "reviewed_at": "2026-12-09T13:51:43Z",
+  "summary": "0.3.45 held native VZ rm preflight and root-owned tool drift"
 }
 ```
 <!-- architecture-review:end -->

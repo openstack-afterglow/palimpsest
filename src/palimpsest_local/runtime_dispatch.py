@@ -680,6 +680,7 @@ def preflight_existing_record(
             record.name,
             expected_record=record,
             _observation_budget=_observation_budget,
+            removal=operation is RuntimeOperation.RM,
         )
     report = platforms.evaluate_capability_profile(
         profile,

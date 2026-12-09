@@ -4,6 +4,20 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.45] - 2026-12-09
+
+- Fix removal of held native Lima VZ runs after a macOS update. A run pins the
+  exact `lstat` identity of `limactl`, `qemu-img`, `ssh` and `ssh-keygen`. An
+  OS update can rewrite `/usr/bin/ssh` in place with the same bytes, inode and
+  size but new mtime/ctime, and every later command on that run then failed with
+  "native VZ tool identity changed". Removing a held run (failed start,
+  stopped deletion, carrier-ctime deletion, pre-start cleanup) now accepts a
+  change of only mtime/ctime of a root-owned tool, both in the `rm` dispatch
+  preflight and in the destruction itself. Path, device, inode, owner, mode,
+  link count, size and the pinned SHA-256 must still match. Other operations,
+  ordinary `rm` and user-owned tools keep the exact pin. Client only; Hub images
+  stay on 0.3.43.
+
 ## [0.3.44] - 2026-12-09 (published)
 
 - Kolla can manage the general Palimpsest MariaDB accounts (`palimpsest_kolla`,
