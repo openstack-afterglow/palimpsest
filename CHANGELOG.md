@@ -4,7 +4,18 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-## [0.3.45] - 2026-12-09
+## [0.3.46] - 2026-12-10
+
+- Fix native Lima VZ launches from a process with a restrictive umask. Lima
+  writes boot inputs such as `kernel.cmdline` with the caller's umask, while
+  launch admission requires their authored modes (0644). Under umask 077 the
+  file was 0600 and `plm run` refused with "native VZ provider boot input
+  differs from its authored asset or mode", leaving a launch-incomplete HOLD.
+  `limactl` now always runs under umask 022; `ssh`, `ssh-keygen` and
+  `qemu-img` actors keep the caller's umask. Client only; Hub images stay on
+  0.3.43.
+
+## [0.3.45] - 2026-12-09 (published)
 
 - Fix removal of held native Lima VZ runs after a macOS update. A run pins the
   exact `lstat` identity of `limactl`, `qemu-img`, `ssh` and `ssh-keygen`. An
