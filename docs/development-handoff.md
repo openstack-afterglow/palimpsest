@@ -24,6 +24,104 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-08..09 NI-01 0.3.41/0.3.42 rollout, rotation, manifest binding, two held canaries (native enabled, blocked on worker package)
+
+State at 2026-12-08 19:35Z (canary causes corrected on 2026-12-09):
+
+- **Hub:** API and export workers run 0.3.42 (amd64 api `edf3e86c…`, worker
+  `86020b13…`) with native SQL enabled. Only the bound profile identity can
+  create.
+- **Native SQL:**
+  - Environment `873d0554` is `ready` at fence 2, generation
+    `p20261209`/`g20261209`.
+  - The binding is manifest-bound to image `26b00df7`
+    (`sha256:8e6c1992…`).
+  - The selected grant is `native-cpu-02-sql-03`, with a recovery proof;
+    `native-cpu-02-sql-02` remains eligible but unselected.
+- **Runs:** both canary runs ended as `deleted`/`native_no_dispatch`. No
+  provider resource was ever created.
+- **NI-01** stays open (`spec.md` 83/111).
+
+Each step below was owner-approved (steps 1-6).
+
+- **0.3.41** (PR #164, merge `1cf180a5`, tag `0.3.41`):
+  - Release run 48111768364 and images run 48111768339 succeeded.
+  - Wheel sha256 `a76bb5cb…`.
+  - Contents: SQL binding with `schema upgrade-binding`, the native-only
+    principal, `bind-manifest`, `rotate-worker-tls`, `rotate-preparation`,
+    and the run-grant validity rule (`memory:3596`, `memory:3615`).
+- **0.3.42** (PR #165, merge `b1c36fd6`, tag `0.3.42`):
+  - Release run 48135094213 and images run 48135094428 succeeded.
+  - Wheel sha256 `d0e7fbe2…`.
+  - Fix: SQL runs accept a manifest grant on a preparation imported without
+    an image pin.
+- **Hub rollouts:**
+  - 0.3.36→0.3.41 at 17:28-17:33Z; 0.3.41→0.3.42 at 19:13-19:19Z.
+  - Pins were changed in `zz-palimpsest-db-tls.yml` (tag) and
+    `zz-palimpsest-release-035.yml` (api/worker digests; the build-worker pin
+    is unchanged). Backups are in `/root/palimpsest-native-custody`.
+  - Rolling restarts: `kolla-ansible reconfigure -i /etc/kolla/multinode
+    --tags palimpsest --limit dms-controllerN --skip-tags haproxy`, one host
+    at a time, waiting for a healthy API before the next. `kolla_serial` does
+    not serialize this. Post-checks were clean.
+  - The operator `/etc/kolla` client is 0.3.42.
+- **Rotation window** (17:37-17:45Z, Hub API down about 8 min, `memory:3623`):
+  - Barrier `rotation-20261208T173714Z.json` (`5da451df…`), paired dump
+    `9f5cae32…`. The drain probe was rerun before every operation, because it
+    must be at most 300 s old.
+  - `schema upgrade-binding` ran first.
+  - `rotate-worker-tls` ran on the operator with a temporary `/dev/shm`
+    clouds.yaml scoped to `9cdd693a`, removed afterwards. New CA notAfter
+    2027-01-07T17:35Z; new leaf notAfter **2026-12-15T17:35:13Z**.
+  - `rotate-preparation` receipt `4c409694…`.
+  - `bind-manifest` receipt `9c7d96d1` (`7a49c956…`).
+  - The old staged `g20261206` was moved to
+    `/root/palimpsest-native-archive/staged-*` on each controller.
+  - `passwords.yml` gained the `g20261209` entries; backup in custody.
+  - `native_stage` and grant `native-cpu-02-sql-02` (register `a674018d…`)
+    followed, then native was enabled.
+  - Operational notes:
+    - `material --preparer-dir` needs an existing 0700 directory, and the
+      output and preparer paths must be disjoint.
+    - Admin operations ran in a one-off root 0.3.41 API container on c1 with
+      the schema, `/root/plm-rot-c1`, drain and barrier directories mounted
+      read-only.
+- **Security note:** a remote `cat` of `zz-palimpsest-release-035.yml` echoed
+  `palimpsest_database_bootstrap_password` into an agent transcript. Rotate it.
+- **Canary #1** (instance `fd050d11`, operation `e1f50bad`, `memory:3629`):
+  - It was held 3 s after admission with no effects.
+  - Probable cause (inferred, corrected after review): the package check in
+    `NativeCloud._grant` (`nova_native_cloud.py:1384-1386`). It runs inside
+    `run()` before the preparation `source_digest` check. The 0.3.41 image
+    package `895b7b69…` differs from the grant's `a3211d5b…`. The earlier
+    attribution to the `source_digest` check was wrong.
+  - Inferred: the `source_digest` check would also have refused this run, so 0.3.42 relaxes it for
+    unpinned SQL preparations. The 0.3.42 change has **not been exercised
+    live**.
+  - The run was released with `release-no-call-hold` (receipt `722ce133…`).
+- **Recovery proof:** the released run now appears in the SQL recovery
+  snapshot, so every later run grant must carry the exact `recovery` object.
+  That is why grant `native-cpu-02-sql-03` was registered and selected.
+- **Canary #2** (instance `72139a69`, operation `327bb8b9`, `memory:3637`):
+  - It was held 4 s after admission with no effects. The flavor GET seen in
+    nova-api matches Hub `_prepare` preflight. It does not prove the run got
+    past `_grant`.
+  - Inferred cause (same root cause as canary #1): `NativeCloud._grant` (and
+    later `_check_time`) requires `package_archive()`
+    (sha256 of the whole `palimpsest_local` package) in the executing Hub
+    image to equal the worker's prepared `source_package_sha256` `a3211d5b…`.
+    Measured image values: 0.3.42 `50b7fad3…`, 0.3.41 `895b7b69…`, 0.3.36
+    `56a4375c…`. None matches, so this preparation could not run under any
+    deployed image (`memory:3638`).
+  - Released as no-dispatch (receipt `ace56552…`).
+- **Pending, needs an owner decision:** a SQL path that re-prepares the worker
+  package generation for the exact Hub image package. Today there is no
+  supported path.
+- **Deadlines:** leaf 2026-12-15T17:35Z; grant `sql-03` expires
+  2026-12-13T16:00Z.
+- **Still retained:** CephFS snapshots `plm-ni01-activate-20261208T112943Z`.
+  Delete them only after a canary is accepted.
+
 ## 2026-12-08 NI-01 activation, native enable/disable, and two run blockers (native disabled)
 
 State after this section: custody marker `sql_active` revision 7. Environment

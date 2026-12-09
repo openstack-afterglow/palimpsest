@@ -60,7 +60,7 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.39 (published 2026-12-06; operator Kolla role only):** Fixes two Kolla role asserts whose `vars:` were indented as module arguments, which current ansible-core rejects; this blocked `native_offline`. No Hub schema or API change.
 - **0.3.40 (published 2026-12-08; operator Kolla role only):** Fixes the Kolla role's native receipt-spool check, which could not read systemd's quoted unit names and so refused every `native_stage`. No Hub schema or API change.
 - **0.3.41 (published 2026-12-08; Hub images deployed):** Native SQL profile binding, a native-only principal for exactly bound profiles in protected projects, `bind-manifest`, post-activation preparation rotation, and run-grant certificate-validity checks. An already active ledger needs `palimpsest admin native schema upgrade-binding` before native is enabled.
-- **0.3.42 (release candidate; not deployed):** Native SQL runs accept a manifest-bound grant on a preparation that was imported without an image pin. The first production CPU canary was held before any provider effect because the run refused this combination. No schema or API change.
+- **0.3.42 (published 2026-12-08; Hub images deployed):** Native SQL runs accept a manifest-bound grant on a preparation that was imported without an image pin. Not yet exercised live: both production CPU canaries were most likely held earlier by the worker package digest check (inferred; the worker package differs from the Hub image package). No schema or API change.
 
 
 ## Install from PyPI

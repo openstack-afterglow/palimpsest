@@ -3162,6 +3162,17 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-09 correction to the 0.3.42 entry below: canary #1 was most likely held
+by the package check in `NativeCloud._grant` (`package_archive()` against the
+grant `source_package_sha256`, `nova_native_cloud.py:1384-1386`), which runs
+inside `run()` before the preparation `source_digest` check. The image package
+(0.3.41 `895b7b69…`) differs from the prepared worker package (`a3211d5b…`).
+Canary #2 under 0.3.42 most likely failed the same way (inferred). Its flavor GET in nova-api comes
+from Hub preflight and does not show the run passed `_grant`. The 0.3.42
+relaxation is still needed for manifest-bound bindings on unpinned
+preparations, but it has not been exercised live. Both holds share one root
+cause: no SQL path re-prepares the worker package generation for the Hub image.
+
 2026-12-08 0.3.42 unpinned SQL preparation fix: the first production CPU canary
 (instance `fd050d11`, operation `e1f50bad`) was held about 3 s after admission.
 No effect row, resource row or run checkpoint existed. The preparation imported
