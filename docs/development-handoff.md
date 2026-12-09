@@ -24,6 +24,19 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 M4-04 console case D′ on deployed Hub 0.3.43 (88/111)
+
+- Owner approved `playbook=new_git_build`, `run=approve`. Git build job
+  `de52fe7c-7504-460e-b95c-439a55c68e87` (commit `82b6c029`, internal) completed;
+  the console (omp headless WebKit) showed its base, layer order, `linux/amd64`,
+  provenance and audience, then Create VM, Start server, `ready` (exit 0) and a
+  typed-name Delete. Nova server and Cinder volume 404, baseline 3/18 unchanged,
+  one request of each kind in the three controllers' logs, no 5xx; the token
+  was revoked.
+- Independent ruling `m404-dprime-20261209/ADJUDICATION-M4-04.md`: CHECK WITH
+  LIMITS. The internal image `m404-git-dprime` stays on the Hub.
+- Next unchecked item: M4-10.
+
 ## 2026-12-09 M3-10 GATE re-applied: M3 complete with limits (87/111)
 
 - Independent final ruling `m3-0345-20261209/acceptances/ADJUDICATION-M3-10-final.md`
