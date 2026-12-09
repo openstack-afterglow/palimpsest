@@ -498,10 +498,11 @@ def test_db_accounts_action_sets_mariadb_then_running_proxysql_credentials():
     assert read["no_log"] is True and runtime["no_log"] is True
     accounts = [task for task in yaml.safe_load(database_preconditions_text) if "mysql_user" in str(task)]
     assert all(task["no_log"] is True for task in accounts)
-    # Only db_accounts rotates an existing password; deploy never leaves ProxySQL stale.
+    # Behind ProxySQL only db_accounts rotates an existing password, so the running frontend never goes stale.
     assert all(
         task["kolla_toolbox"]["module_args"]["update_password"]
-        == "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' else 'on_create' }}"
+        == "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' or not (enable_proxysql | bool) "
+        "else 'on_create' }}"
         for task in accounts
     )
     assert "db_accounts" in (ROLE_DIR / "tasks" / "main.yml").read_text(encoding="utf-8")

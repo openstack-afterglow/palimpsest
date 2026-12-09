@@ -4688,9 +4688,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "1137c90b8027bdcbb7ddead8ce279b194be9e9744fc7e9940d0a698a00083315",
-  "reviewed_at": "2026-12-09T08:38:22Z",
-  "summary": "0.3.44 db_accounts review hardening"
+  "source_sha256": "99432f1716be57ba6b4331c8a934cda3291d23cbdfc26bfbe24b83c512fb8875",
+  "reviewed_at": "2026-12-09T08:40:55Z",
+  "summary": "0.3.44 db_accounts second review fixes"
 }
 ```
 <!-- architecture-review:end -->

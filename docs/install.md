@@ -2307,11 +2307,11 @@ two logins while the database itself stays preconfigured.
    with `database_password`, so this adds no new secret.
 2. Set the new password in `passwords.yml`
    (`palimpsest_database_bootstrap_password` or `palimpsest_database_password`).
-3. Run the role through an operator play over `hosts: palimpsest` (the same
-   play used for the native offline actions, from the Kolla Ansible directory
-   with globals, `passwords.yml` and `globals.d` loaded) with
-   `-e kolla_action=db_accounts`. Include the first palimpsest host and every
-   loadbalancer; do not use the aggregate `site.yml`. The action:
+3. Run the role through an operator play over `hosts: palimpsest:loadbalancer`
+   (from the Kolla Ansible directory with globals, `passwords.yml` and
+   `globals.d` loaded) with `-e kolla_action=db_accounts`. Include the first
+   palimpsest host and every loadbalancer; do not use the aggregate
+   `site.yml`. Both passwords must match `^[A-Za-z0-9._~+=-]+$`. The action:
    - sets both passwords and their exact grants (other grants of these two
      logins are revoked). Any MariaDB failure stops the whole play before a
      frontend changes;
@@ -2322,8 +2322,9 @@ two logins while the database itself stays preconfigured.
    - loads the users into the running ProxySQL and saves them, with no
      ProxySQL or Hub restart.
 
-   Ordinary `deploy` creates missing logins but never changes an existing
-   password (`update_password: on_create`), so only `db_accounts` rotates.
+   Behind ProxySQL, ordinary `deploy` creates missing logins but never changes
+   an existing password (`update_password: on_create`), so only `db_accounts`
+   rotates. Without ProxySQL, `deploy` still rotates as before.
    If the play stops after MariaDB changed, fix the cause and rerun
    `db_accounts`; it is idempotent.
 4. Verify that a login with the new password works through the VIP and the old

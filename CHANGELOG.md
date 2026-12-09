@@ -16,6 +16,9 @@ All notable changes to Palimpsest Local are documented here.
   DISK`, without a ProxySQL or Hub restart. The admin login needs `CREATE USER`
   and the general privileges `WITH GRANT OPTION` on the Palimpsest database.
   Operator Kolla role only; no Hub schema, API or image change is needed.
+  Upgrade note: with ProxySQL enabled, `deploy` no longer changes an existing
+  general-account password (`update_password: on_create`); run
+  `kolla_action=db_accounts` before reconfiguring Hub with a changed password.
 
 ## [0.3.43] - 2026-12-09 (published)
 

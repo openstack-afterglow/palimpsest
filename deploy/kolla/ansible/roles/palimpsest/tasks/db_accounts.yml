@@ -9,6 +9,9 @@
       - groups.get('palimpsest', []) | length > 0
       - groups['palimpsest'] | first in ansible_play_batch
       - not (enable_proxysql | bool) or groups.get('loadbalancer', []) | difference(ansible_play_batch) | length == 0
+      # ProxySQL admin runs on SQLite, which does not undo MySQL backslash escaping.
+      - palimpsest_database_password is match('^[A-Za-z0-9._~+=-]+$')
+      - palimpsest_database_bootstrap_password is match('^[A-Za-z0-9._~+=-]+$')
     fail_msg: >-
       Set palimpsest_database_manage_accounts: true, give the admin login CREATE USER and the general
       privileges WITH GRANT OPTION, and include the first palimpsest host and every loadbalancer in the play
