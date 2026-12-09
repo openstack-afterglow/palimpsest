@@ -24,6 +24,20 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 M3-10 GATE re-applied: M3 complete with limits (87/111)
+
+- Independent final ruling `m3-0345-20261209/acceptances/ADJUDICATION-M3-10-final.md`
+  (CHECK WITH LIMITS); M2-17 re-applied through 0.3.46 and kept
+  (`ADJUDICATION-M2-17-recheck.md`).
+- Owner decision e: `prune_voided` (mac-mini roots `st`, `st-m308`, `st-m308b`,
+  `st-m302-package-0329-20261116`, `st-m308v2-20261116`, `src6`, `src7`
+  deleted with before/after listings; all their runs were `removed` with no
+  HOLD) and `accept_retention` (four internal Hub images stay). Retention table
+  `mac-mini-retention-table-20261209.md`.
+- OpenSpec `vz-native-root` now describes the 0.3.45 held-run tool-time rule,
+  the 0.3.46 Lima umask and the 2026-12-09 live cleanups.
+- Next unchecked item: M4-04.
+
 ## 2026-12-09 M3-09 and M3-08 re-verified on the Apple-silicon test host (0.3.45/0.3.46)
 
 State at 2026-12-09 16:30Z (owner-approved forms recorded in the proof root
