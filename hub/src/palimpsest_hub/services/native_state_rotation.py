@@ -394,6 +394,7 @@ async def install_rotation_routines(ddl: AsyncConnection) -> None:
         await ddl.execute(text(body))
         await ddl.execute(text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.{name} TO {_DEFINER}, {principals}"))
 
+
 async def upgrade_rotation_routines(ddl: AsyncConnection) -> dict:
     """Reinstall rotation routines on an active bound ledger; no table or row changes."""
     await require_mariadb(ddl)

@@ -4668,9 +4668,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "712673e5ff0eb00300bd6a444589ebb9a12d60acdce7c3d79b331012cef61c75",
-  "reviewed_at": "2026-12-08T18:02:14Z",
-  "summary": "Release 0.3.42: native SQL run accepts a manifest grant on an unpinned (null source_digest) SQL preparation; standalone and pinned unchanged; reviewed READY by SecReviewUnpinnedPrep"
+  "source_sha256": "6631f79d3c99a7357a9981fcc3d76ed30e21e877f02437bc2107f5e6de8bb4f8",
+  "reviewed_at": "2026-12-09T05:31:23Z",
+  "summary": "0.3.43 offline worker package rotation (rotate-worker-package, rotate-package routine, schema upgrade-rotation)"
 }
 ```
 <!-- architecture-review:end -->

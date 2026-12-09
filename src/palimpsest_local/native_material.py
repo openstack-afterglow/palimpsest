@@ -491,7 +491,9 @@ def add_parser(admin_commands) -> None:
     preparation = commands.add_parser("preparation-evidence", help="read the current SQL preparation pins")
     preparation.add_argument("environment_id", help="exact native SQL environment UUID")
     preparation.add_argument("--connection-file", type=Path, required=True, help="private native admin settings")
-    rotation = commands.add_parser("rotate-preparation", help="commit a reviewed offline worker TLS rotation")
+    rotation = commands.add_parser(
+        "rotate-preparation", help="commit a reviewed offline worker TLS or package rotation"
+    )
     rotation.add_argument("--connection-file", type=Path, required=True, help="private named native operator settings")
     rotation.add_argument(
         "--inspector-connection-file", type=Path, required=True, help="private writer inspector settings"
