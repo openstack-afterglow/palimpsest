@@ -370,7 +370,10 @@ class VZHostConfig:
         for name, path in self.tools.items():
             _, digest, stamp = _file(path, executable=True, capture=False)
             pinned = self.tool_stamps[name]
-            identical = tuple(stamp) == pinned or (self.tool_time_drift and tuple(stamp)[:6] == pinned[:6])
+            # Time-only drift is accepted only for root-owned (OS-managed) tools of a held-run removal.
+            identical = tuple(stamp) == pinned or (
+                self.tool_time_drift and pinned[2] == 0 and tuple(stamp)[:6] == pinned[:6]
+            )
             if digest != self.value[name]["sha256"] or not identical:
                 raise VZNativeHold("native VZ tool identity changed")
         expiry = self.value["expires_unix"]
@@ -448,7 +451,12 @@ def _bound_host_config(native, *, tool_time_drift=False):
         raise StateError("native VZ original host authority is unavailable; adoption is forbidden") from error
 
 
-def host_config_for_run(roots, name, *, expected_record=None, _observation_budget=None):
+def _held_removal(state):
+    """A not-yet-removed run with a HOLD can only be destroyed; see VZHostConfig.tool_time_drift."""
+    return state.get("status") != "removed" and bool(state.get("vz_native", {}).get("hold"))
+
+
+def host_config_for_run(roots, name, *, expected_record=None, _observation_budget=None, removal=False):
     """Read exact retained host authority without environment/provider operations."""
     with locked_existing_run(
         roots,
@@ -459,7 +467,10 @@ def host_config_for_run(roots, name, *, expected_record=None, _observation_budge
         key = authority.record.dispatch_key
         if key.runtime_kind.value != "oci-root" or key.backend.value != "lima-vz":
             raise StateError("run does not own native VZ OCI host authority")
-        return _bound_host_config(authority.mutable_state().get("vz_native", {}))
+        current = authority.mutable_state()
+        return _bound_host_config(
+            current.get("vz_native", {}), tool_time_drift=removal is True and _held_removal(current)
+        )
 
 
 def _require_native_custody_owner():
@@ -3981,7 +3992,8 @@ def rm_oci_run(roots, name, *, expected_record=None):
             raise VZNativeHold("native VZ stopped deletion was already attempted; blind replay forbidden")
         cleanup_only = bool(data.get("vz_native", {}).get("hold")) and not failed_start and not stopped_delete
         # Only held-run destruction tolerates in-place OS tool timestamp drift; content and identity stay pinned.
-        config = _config_for(authority, tool_time_drift=failed_start or stopped_delete or cleanup_only)
+        # `previous` is not "removed" here, so the HOLD alone selects held destruction.
+        config = _config_for(authority, tool_time_drift=_held_removal(data))
         if failed_start:
             _require_failed_start_operation(RuntimeOperation.RM)
             if not _failed_start_settled(data["vz_native"].get("failed_start_cleanup")):

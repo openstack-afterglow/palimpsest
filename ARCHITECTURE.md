@@ -3169,16 +3169,21 @@ the M3 cleanup preflight on the Apple-silicon test host found `/usr/bin/ssh` and
 compared the full eight-field `lstat` stamp, so `_bound_host_config` refused
 every command on that run, including the destruction-only `rm` that is the only
 way to release its HOLD. `VZHostConfig` gains `tool_time_drift`;
-`_bound_host_config` and `_config_for` pass it through, and only `rm_oci_run`
-sets it, only for held destruction (failed start, stopped or carrier-ctime
-deletion, pre-start cleanup). Then the first six stamp fields (device, inode,
+`_bound_host_config` and `_config_for` pass it through. `_held_removal` (not yet
+removed, HOLD present) selects it in two places only: `host_config_for_run`
+when the `rm` dispatch preflight passes `removal=True`, and `rm_oci_run`. Then
+the tool must be root-owned and the first six stamp fields (device, inode,
 owner, mode, link count, size) and the pinned digest must still match; only
 mtime/ctime may move. `_verify_host_authority` still compares the recorded
-authority exactly, ordinary `rm` and every other operation keep the full pin,
-and no new run records a relaxed pin. `tests/unit/test_vz_native_tool_drift.py`
-covers strict refusal, accepted time drift, and refused content, replacement
-and mode changes; the rm fixtures in `test_darwin_process.py` check that the
-held paths request the relaxation. Hub source unchanged except the version.
+authority exactly; ordinary `rm`, start/stop/exec/reconcile and user-owned
+tools keep the full pin; no new run records a relaxed pin. The first draft
+relaxed only `rm_oci_run`; independent review (SecReviewToolDrift) found the
+dispatch preflight re-bound strictly first, so public `rm` still refused, and
+asked for the root-owner limit because ctime was the only detector of ACL,
+group or flag changes. `tests/unit/test_vz_native_tool_drift.py` drives
+`preflight_existing_record` for held/ordinary/removed `rm` and held
+start/stop/reconcile, and covers refused content, replacement, mode and
+user-owned changes. Hub source unchanged except the version.
 
 2026-12-09 0.3.44 Kolla-managed general DB accounts (operator role only): the
 production MariaDB is preconfigured (`use_preconfigured_databases: yes`), so the
@@ -4706,9 +4711,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "5b00e4f645d4bd0fb89483a32b057269cea2df1e2da77174a32c2f3765aeca44",
-  "reviewed_at": "2026-12-09T13:36:52Z",
-  "summary": "0.3.45 held native VZ rm tolerates OS tool timestamp drift"
+  "source_sha256": "1ef915a434e3dffc35a08b5e67c4ac3480c3a8fb7130814c4ad5c1d574393642",
+  "reviewed_at": "2026-12-09T13:48:36Z",
+  "summary": "0.3.45 held native VZ rm preflight and root-owned tool drift"
 }
 ```
 <!-- architecture-review:end -->

@@ -3674,7 +3674,7 @@ def test_native_exec_guest_timer_starts_after_slow_host_preflight_load_and_statu
     monkeypatch.setattr(native.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(native, "_require_native_custody_owner", lambda: None)
     monkeypatch.setattr(native, "_config_for", lambda _authority: config)
-    monkeypatch.setattr(native, "_bound_host_config", lambda _native: config)
+    monkeypatch.setattr(native, "_bound_host_config", lambda _native, **_kwargs: config)
     monkeypatch.setattr(native, "_load", slow_load)
     monkeypatch.setattr(native, "_ssh_argv", ssh_argv)
     monkeypatch.setattr(native, "_bounded", status_actor)
