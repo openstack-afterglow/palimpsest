@@ -24,6 +24,38 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 M3-09 and M3-08 re-verified on the Apple-silicon test host (0.3.45/0.3.46)
+
+State at 2026-12-09 16:30Z (owner-approved forms recorded in the proof root
+`~/.local/share/palimpsest-proofs/spec-goal-20261103/m3-0345-20261209/OWNER-DECISIONS-20261209*.md`):
+
+- **Releases:** 0.3.45 (PR #173, `5f74f80e`) lets destruction-only `rm` of a
+  held native VZ run accept mtime/ctime drift of a root-owned pinned tool
+  (macOS update rewrote `/usr/bin/ssh`). 0.3.46 (PR #174, `9a702dee`) runs
+  `limactl` under umask 022. Both client only, both reviewed (SecReviewToolDrift
+  READY) with CI green, tagged after verifying MERGED, merge SHA and
+  `origin/dev`. 0.3.45 is on PyPI; check the 0.3.46 Release workflow before
+  relying on the wheel. Production Hub images stay 0.3.43 (read-only
+  `docker ps` on all three controllers: api `0549ecc6`, worker `e025eb10`).
+- **mac-mini `l2`:** held run `m3v-author-a1` and the failed M3-08 consumer
+  `m308-0345-consumer-a2` were each removed by one certified product `rm`
+  (`cleanup-result.json`, `cleanup-m308c/cleanup-result.json`, both
+  independently adjudicated). Final state: only worker `m216-w02`, Stopped; no
+  disks; custody `lock` only.
+- **M3-09** attempt 2 (cap 10) passed all four phases; **M3-08** published
+  `8d57a9c6-1c0b-4c18-a918-67bacd992b53` (internal, existing name
+  `m3-commit-demo2`, 5→5 names), a temporary SYSTEM member pulled it and was
+  deleted, and a fresh 0.3.46 VM from the pulled layout matched all 13 author
+  hashes. Two earlier M3-08 launches stopped before publication (stale
+  owner-role and name-quota assumptions); their tokens were revoked. Rulings:
+  `acceptances/ADJUDICATION-M309-a2.md`, `ADJUDICATION-M308.md`.
+- **Next:** M3-10 GATE re-application (independent ruling). The owner will
+  request the 12-13 worker TLS rotation and grant `sql-07` separately; grant
+  `sql-06` expires 2026-12-14T09:00Z, leaf 2026-12-16T10:58Z.
+- **Lessons:** a harness umask 077 leaks into Lima unless the product sets its
+  own; fixed baselines from older live runs (project roles, quota flags, worker
+  SSH port) must be re-observed read-only before a one-shot launch.
+
 ## 2026-12-09 worker TLS rotation p20261209t3/g20261209t3 and grant sql-06
 
 State at 2026-12-09 11:25Z (owner-approved; the owner chose to rotate now even
