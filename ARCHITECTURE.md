@@ -3162,6 +3162,20 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-10 0.3.46 Lima umask (client only): the third M3-08 launch on the
+Apple-silicon test host refused its fresh run with "native VZ provider boot input
+differs from its authored asset or mode". The launching harness sets umask 077
+for credential files; `limactl create` inherited it and wrote `kernel.cmdline`
+0600, while boot-copy admission requires 0644. The run was left failed with a
+launch-incomplete HOLD before any start attempt. `_bounded`/`_bounded_actor`
+gain a `umask` argument passed to `subprocess.Popen`; only `_lima` sets
+`_LIMA_UMASK = 0o022`, so every `limactl` call (create, start, stop, delete,
+list) sees the conventional umask regardless of the caller. `ssh`, `ssh-keygen`
+and `qemu-img` actors keep inheriting the caller's umask. Admission modes are
+unchanged. `tests/unit/test_vz_native_lima_umask.py` runs a real child under a
+077 caller and checks 022 for Lima and 077 for another actor. Hub source
+unchanged except the version.
+
 2026-12-09 0.3.45 held native VZ removal after a macOS update (client only):
 the M3 cleanup preflight on the Apple-silicon test host found `/usr/bin/ssh` and
 `ssh-keygen` with the same inode, size and SHA-256 as the run pinned on
@@ -4711,9 +4725,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d591b3b4fa9b3a3a334d3f86e2419c0e1a37d1b6239919597db3f0c248f012ea",
-  "reviewed_at": "2026-12-09T13:51:43Z",
-  "summary": "0.3.45 held native VZ rm preflight and root-owned tool drift"
+  "source_sha256": "d19a105b766798fe93f13137b34f1bbf97405cdee019ce1bc5dd2f545d36b7e7",
+  "reviewed_at": "2026-12-09T15:45:00Z",
+  "summary": "0.3.46 native VZ limactl under umask 022"
 }
 ```
 <!-- architecture-review:end -->

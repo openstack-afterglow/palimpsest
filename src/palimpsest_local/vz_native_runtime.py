@@ -728,7 +728,7 @@ def _actor_termination_scope():
         yield
 
 
-def _bounded(config, argv, *, custody, operation, timeout=60, input_bytes=None, allow_expired=False):
+def _bounded(config, argv, *, custody, operation, timeout=60, input_bytes=None, allow_expired=False, umask=-1):
     _require_native_custody_owner()
     with _actor_termination_scope():
         return _bounded_actor(
@@ -739,10 +739,11 @@ def _bounded(config, argv, *, custody, operation, timeout=60, input_bytes=None, 
             timeout=timeout,
             input_bytes=input_bytes,
             allow_expired=allow_expired,
+            umask=umask,
         )
 
 
-def _bounded_actor(config, argv, *, custody, operation, timeout=60, input_bytes=None, allow_expired=False):
+def _bounded_actor(config, argv, *, custody, operation, timeout=60, input_bytes=None, allow_expired=False, umask=-1):
     config.verify(allow_expired=allow_expired)
     expiry = None if allow_expired else config.value["expires_unix"]
     deadline = time.monotonic() + timeout
@@ -776,6 +777,7 @@ def _bounded_actor(config, argv, *, custody, operation, timeout=60, input_bytes=
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
+                umask=umask,
             )
             # Publish the exact PID before deferred TERM/HUP can unwind ownership.
             _new_file(
@@ -872,6 +874,12 @@ def _bounded_actor(config, argv, *, custody, operation, timeout=60, input_bytes=
         raise
 
 
+# Lima writes boot inputs such as kernel.cmdline with the caller's umask, while admission
+# requires their authored modes (for example 0644). Run Lima under the conventional 022 so a
+# restrictive caller umask cannot turn a valid launch into a launch-incomplete HOLD.
+_LIMA_UMASK = 0o022
+
+
 def _lima(config, args, custody, *, timeout=60, allow_expired=False):
     code, stdout, _stderr = _bounded(
         config,
@@ -880,6 +888,7 @@ def _lima(config, args, custody, *, timeout=60, allow_expired=False):
         operation="lima:" + args[0],
         timeout=timeout,
         allow_expired=allow_expired,
+        umask=_LIMA_UMASK,
     )
     if code:
         raise VZNativeHold("native VZ Lima operation failed; exact resources retained, no retry")
