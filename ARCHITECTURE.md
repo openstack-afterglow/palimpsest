@@ -3162,6 +3162,24 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-09 0.3.45 held native VZ removal after a macOS update (client only):
+the M3 cleanup preflight on the Apple-silicon test host found `/usr/bin/ssh` and
+`ssh-keygen` with the same inode, size and SHA-256 as the run pinned on
+2026-11-17, but new mtime/ctime from a macOS update. `VZHostConfig.verify`
+compared the full eight-field `lstat` stamp, so `_bound_host_config` refused
+every command on that run, including the destruction-only `rm` that is the only
+way to release its HOLD. `VZHostConfig` gains `tool_time_drift`;
+`_bound_host_config` and `_config_for` pass it through, and only `rm_oci_run`
+sets it, only for held destruction (failed start, stopped or carrier-ctime
+deletion, pre-start cleanup). Then the first six stamp fields (device, inode,
+owner, mode, link count, size) and the pinned digest must still match; only
+mtime/ctime may move. `_verify_host_authority` still compares the recorded
+authority exactly, ordinary `rm` and every other operation keep the full pin,
+and no new run records a relaxed pin. `tests/unit/test_vz_native_tool_drift.py`
+covers strict refusal, accepted time drift, and refused content, replacement
+and mode changes; the rm fixtures in `test_darwin_process.py` check that the
+held paths request the relaxation. Hub source unchanged except the version.
+
 2026-12-09 0.3.44 Kolla-managed general DB accounts (operator role only): the
 production MariaDB is preconfigured (`use_preconfigured_databases: yes`), so the
 role could not rotate `palimpsest_bootstrap` or `palimpsest_kolla`. A separate
@@ -4688,9 +4706,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "bbdad5aeb8f7151b1b1d143086a12a12cd3e017c27d6b8a9a947854846d12c05",
-  "reviewed_at": "2026-12-09T08:42:28Z",
-  "summary": "0.3.44 db_accounts guard message"
+  "source_sha256": "5b00e4f645d4bd0fb89483a32b057269cea2df1e2da77174a32c2f3765aeca44",
+  "reviewed_at": "2026-12-09T13:36:52Z",
+  "summary": "0.3.45 held native VZ rm tolerates OS tool timestamp drift"
 }
 ```
 <!-- architecture-review:end -->

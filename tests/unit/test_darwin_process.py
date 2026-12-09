@@ -1035,7 +1035,10 @@ def test_normal_settlement_then_one_shot_rm_releases_only_after_provider_absence
 
     monkeypatch.setattr(vz_native_runtime, "locked_existing_run", locked)
     monkeypatch.setattr(vz_native_runtime, "_custody", custody)
-    monkeypatch.setattr(vz_native_runtime, "_config_for", lambda _authority: case.config)
+    config_requests = []
+    monkeypatch.setattr(
+        vz_native_runtime, "_config_for", lambda _authority, **kwargs: config_requests.append(kwargs) or case.config
+    )
     monkeypatch.setattr(vz_native_runtime, "_data", lambda _authority: case.data)
     monkeypatch.setattr(
         vz_native_runtime, "_load_checked", lambda *_args, **_kwargs: (case.data, store, None, None, None, None)
@@ -1060,6 +1063,7 @@ def test_normal_settlement_then_one_shot_rm_releases_only_after_provider_absence
             vz_native_runtime._failed_start_stop(case.authority, None, case.config, None, case.data)
     assert case.actions == [("delete", "--tty=false", "case")]
     assert released == (["resource", "lease", "resource"] if provider_disappears else [])
+    assert config_requests == [{"tool_time_drift": True}]
 
 
 @pytest.mark.parametrize("change", ["digest", "stamp", "named-network", "namespace"])
@@ -1327,8 +1331,13 @@ def ordinary_stop_case(tmp_path, monkeypatch, request):
         case.commands.append((args, kwargs))
         raise AssertionError("settlement must not operate on the provider or signal a process")
 
-    monkeypatch.setattr(vz_native_runtime, "_config_for", lambda _authority: case.config)
-    monkeypatch.setattr(vz_native_runtime, "_bound_host_config", lambda _native: case.config)
+    case.config_requests = []
+    monkeypatch.setattr(
+        vz_native_runtime,
+        "_config_for",
+        lambda _authority, **kwargs: case.config_requests.append(kwargs) or case.config,
+    )
+    monkeypatch.setattr(vz_native_runtime, "_bound_host_config", lambda _native, **_kwargs: case.config)
     monkeypatch.setattr(vz_native_runtime, "_verify_host_authority", lambda *_args: None)
     monkeypatch.setattr(vz_native_runtime, "_load_checked", pins)
     monkeypatch.setattr(vz_native_runtime, "_owned_instance", instance)
@@ -1993,6 +2002,7 @@ def test_unclean_stopped_hold_allows_only_explicit_owned_delete(stopped_delete_c
     assert not case.marker.exists()
     assert case.released == ["export", "lease", "root"]
     assert case.commands == [("delete", "--tty=false", case.directory.name)]
+    assert case.config_requests[-1] == {"tool_time_drift": True}
     # Provider-owned deletion removed both endpoints; the product never unlinks them.
     assert {p.name for p in (case.home / "provider-deleted").iterdir()} == {
         "keep",

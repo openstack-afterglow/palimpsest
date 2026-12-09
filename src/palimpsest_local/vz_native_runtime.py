@@ -287,6 +287,9 @@ class VZHostConfig:
     tools: dict
     tool_stamps: dict
     home_identity: tuple
+    # Destruction-only removal of a held run may accept an OS update that rewrote a pinned tool in place:
+    # same path, device, inode, owner, mode, link count, size and content digest; only mtime/ctime moved.
+    tool_time_drift: bool = False
 
     @classmethod
     def from_environment(cls):
@@ -366,7 +369,9 @@ class VZHostConfig:
                 raise VZNativeHold("native VZ forbids implicit Lima defaults, overrides and external bases")
         for name, path in self.tools.items():
             _, digest, stamp = _file(path, executable=True, capture=False)
-            if digest != self.value[name]["sha256"] or tuple(stamp) != self.tool_stamps[name]:
+            pinned = self.tool_stamps[name]
+            identical = tuple(stamp) == pinned or (self.tool_time_drift and tuple(stamp)[:6] == pinned[:6])
+            if digest != self.value[name]["sha256"] or not identical:
                 raise VZNativeHold("native VZ tool identity changed")
         expiry = self.value["expires_unix"]
         if not allow_expired and expiry is not None and time.time() >= expiry:
@@ -400,7 +405,7 @@ def _verify_host_authority(config, native):
         raise VZNativeHold("native VZ historical host configuration, home or tool binding changed")
 
 
-def _bound_host_config(native):
+def _bound_host_config(native, *, tool_time_drift=False):
     """Reopen original captured tool paths/identities, never resolve/re-pin anew."""
     try:
         pinned = native["host_authority"]
@@ -434,6 +439,7 @@ def _bound_host_config(native):
             {name: _path(value) for name, value in pinned["tools"].items()},
             {name: tuple(value) for name, value in pinned["tool_stamps"].items()},
             tuple(pinned["home_identity"]),
+            tool_time_drift,
         )
         _verify_host_authority(config, native)
         config.verify(allow_expired=True)
@@ -3261,9 +3267,9 @@ def _account_disks(config, native, custody, *, require_primary=False):
     )
 
 
-def _config_for(authority):
+def _config_for(authority, *, tool_time_drift=False):
     native = authority.mutable_state().get("vz_native", {})
-    return _bound_host_config(native)
+    return _bound_host_config(native, tool_time_drift=tool_time_drift)
 
 
 def _lifecycle_result(authority, operation, previous, status):
@@ -3962,7 +3968,6 @@ def rm_oci_run(roots, name, *, expected_record=None):
             if authority.mutable_state().get("vz_native", {}).get("hold") or os.path.lexists(marker):
                 raise VZNativeHold("native VZ removed run retains HOLD; final cleanup settlement is unknown")
             return _lifecycle_result(authority, RuntimeOperation.RM, previous, "removed")
-        config = _config_for(authority)
         data = _data(authority)
         failed_start = (
             data.get("vz_native", {}).get("hold") == "launch-incomplete" and "start_attempt" in data["vz_native"]
@@ -3975,6 +3980,8 @@ def rm_oci_run(roots, name, *, expected_record=None):
         if stopped_delete and "stopped_delete" in data["vz_native"]:
             raise VZNativeHold("native VZ stopped deletion was already attempted; blind replay forbidden")
         cleanup_only = bool(data.get("vz_native", {}).get("hold")) and not failed_start and not stopped_delete
+        # Only held-run destruction tolerates in-place OS tool timestamp drift; content and identity stay pinned.
+        config = _config_for(authority, tool_time_drift=failed_start or stopped_delete or cleanup_only)
         if failed_start:
             _require_failed_start_operation(RuntimeOperation.RM)
             if not _failed_start_settled(data["vz_native"].get("failed_start_cleanup")):
