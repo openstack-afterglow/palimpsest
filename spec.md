@@ -25,7 +25,7 @@
 
 ### 재개용 실행 기록
 
-**2026-12-09 Iteration 53: M4-04 콘솔 사례 D′ (87/111 → 88/111).** 소유자 승인(`playbook=new_git_build`, `run=approve`)으로 client 0.3.46에서 Git 빌드 job `de52fe7c…`(commit `82b6c029`, internal)를 제출해 complete를 받고, 배포 Hub 0.3.43 콘솔(omp headless WebKit)에서 그 playbook의 facts를 확인한 뒤 Create VM → Start server → `ready`(exit 0) → 이름 입력 Delete를 실행했다. Hub `deleted`, Nova 서버·Cinder 볼륨 404, 기준선 3/18 유지, 세 controller 로그에 요청 각 1회·5xx 0. 독립 판정 `m404-dprime-20261209/ADJUDICATION-M4-04.md`: CHECK WITH LIMITS. Hub에는 internal 이미지 `m404-git-dprime`이 남는다(삭제 API 없음).
+**2026-12-09 Iteration 53: M4-04 콘솔 사례 D′ (87/111 → 88/111).** 소유자 승인(`playbook=new_git_build`, `run=approve`)으로 0.3.46 클라이언트 소스(PR #174 브랜치 머리 `e1cc0847`, 버전 출력 0.3.46, `client-version.txt`)에서 Git 빌드 job `de52fe7c…`(commit `82b6c029`, internal)를 제출해 complete를 받고, 배포 Hub 0.3.43 콘솔(omp headless WebKit)에서 그 playbook의 facts를 확인한 뒤 Create VM → Start server → `ready`(exit 0) → 이름 입력 Delete를 실행했다. Hub `deleted`, Nova 서버·Cinder 볼륨 404, 기준선 3/18 유지, 세 controller 로그에 요청 각 1회·5xx 0. 독립 판정 `m404-dprime-20261209/ADJUDICATION-M4-04.md`: CHECK WITH LIMITS. Hub에는 internal 이미지 `m404-git-dprime`이 남는다(삭제 API 없음).
 
 **2026-12-09 Iteration 52: M3-10 GATE 재적용, M3 완료 (86/111 → 87/111).** 독립 GATE 판정(`m3-0345-20261209/acceptances/ADJUDICATION-M3-10.md`)이 2026-11-16의 막는 것 네 가지가 닫혔음을 확인하고 남은 세 가지(M2-17 재적용, GATE-04 보존, OpenSpec)를 지적했다. M2-17은 독립 재적용으로 유지(`ADJUDICATION-M2-17-recheck.md`), 소유자가 Q1 `prune_voided`·Q2 `accept_retention`을 골라 mac-mini 무효 루트 5개와 소스 사본 2개를 전후 목록과 함께 지웠고(`prune-voided-roots.txt`), 보존 표(`mac-mini-retention-table-20261209.md`)와 소유자 결정 기록(`OWNER-DECISIONS-20261209-e.md`)을 남겼다. OpenSpec `vz-native-root`에 0.3.45·0.3.46 동작과 12-09 라이브 정리를 반영했다. 최종 판정 `ADJUDICATION-M3-10-final.md`: CHECK WITH LIMITS.
 
