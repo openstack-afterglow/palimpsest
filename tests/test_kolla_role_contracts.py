@@ -465,13 +465,30 @@ def test_database_admin_and_proxy_user_follow_kolla_shard_contract():
     tasks = yaml.safe_load(database_preconditions_text)
     database_tasks = [task for task in tasks if task["name"].startswith("DB |")]
     assert len(database_tasks) == 3
-    assert all("not use_preconfigured_databases | bool" in task["when"] for task in database_tasks)
+    assert "not use_preconfigured_databases | bool" in database_tasks[0]["when"]
+    # Accounts follow their own switch so a preconfigured database can still have Kolla-managed logins.
+    assert defaults_yaml["palimpsest_database_manage_accounts"] == "{{ not (use_preconfigured_databases | bool) }}"
+    assert all("palimpsest_database_manage_accounts | bool" in task["when"] for task in database_tasks[1:])
     assert all(
         task["kolla_toolbox"]["module_args"]["login_user"] == "{{ palimpsest_database_admin_user }}"
         for task in database_tasks
     )
 
     assert "project_name: palimpsest" in loadbalancer_text
+
+
+def test_db_accounts_action_sets_mariadb_then_running_proxysql_credentials():
+    tasks = _native_task("db_accounts")
+    guard, mariadb, render, runtime = tasks
+    assert "palimpsest_database_manage_accounts | bool" in guard["ansible.builtin.assert"]["that"]
+    assert any("difference(ansible_play_batch)" in check for check in guard["ansible.builtin.assert"]["that"])
+    assert mariadb["ansible.builtin.include_tasks"] == "preconditions_db.yml"
+    assert render["ansible.builtin.include_tasks"] == "native_proxysql.yml"
+    queries = runtime["kolla_toolbox"]["module_args"]["query"]
+    assert queries[-2:] == ["LOAD MYSQL USERS TO RUNTIME", "SAVE MYSQL USERS TO DISK"]
+    assert all("%(" in query for query in queries[:2])
+    assert runtime["no_log"] is True
+    assert "db_accounts" in (ROLE_DIR / "tasks" / "main.yml").read_text(encoding="utf-8")
 
 
 def _native_task(name):

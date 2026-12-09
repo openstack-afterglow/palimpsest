@@ -1,7 +1,7 @@
 ---
 # Palimpsest kolla role defaults
 
-palimpsest_image_tag: "0.3.43"
+palimpsest_image_tag: "0.3.44"
 palimpsest_image_namespace: "ghcr.io/openstack-afterglow"
 palimpsest_api_image: "{{ palimpsest_image_namespace }}/palimpsest-hub-api"
 palimpsest_worker_image: "{{ palimpsest_image_namespace }}/palimpsest-hub-worker"
@@ -145,6 +145,9 @@ palimpsest_database_user: "palimpsest_kolla"
 palimpsest_database_bootstrap_user: palimpsest_bootstrap
 palimpsest_database_runtime_privileges: "SELECT,INSERT,UPDATE,DELETE"
 palimpsest_database_bootstrap_privileges: "SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX,REFERENCES"
+# Kolla-managed general accounts work even when the MariaDB database itself is preconfigured.
+# The admin login then needs CREATE USER and the general privileges WITH GRANT OPTION.
+palimpsest_database_manage_accounts: "{{ not (use_preconfigured_databases | bool) }}"
 palimpsest_database_address: "{{ database_address }}"
 palimpsest_database_port: "{{ database_port }}"
 palimpsest_database_shard_id: "{{ mariadb_default_database_shard_id | int }}"

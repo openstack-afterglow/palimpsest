@@ -1,0 +1,49 @@
+---
+# Set the general MariaDB account passwords and exact grants from passwords.yml, then publish the same
+# credentials to every ProxySQL frontend without restarting it. Running Hub services keep their sessions;
+# only the bootstrap container and new runtime connections read these values.
+- name: DB accounts | Require Kolla-managed general accounts and every ProxySQL frontend in the play
+  ansible.builtin.assert:
+    that:
+      - palimpsest_database_manage_accounts | bool
+      - groups.get('palimpsest', []) | length > 0
+      - not (enable_proxysql | bool) or groups.get('loadbalancer', []) | difference(ansible_play_batch) | length == 0
+    fail_msg: >-
+      Set palimpsest_database_manage_accounts: true, give the admin login CREATE USER and the general
+      privileges WITH GRANT OPTION, and include every loadbalancer in the play
+  run_once: true
+
+- name: DB accounts | Set general account passwords and exact grants
+  ansible.builtin.include_tasks: preconditions_db.yml
+  when: inventory_hostname == (groups['palimpsest'] | first)
+
+- name: DB accounts | Render ProxySQL identities on every frontend without restarting it
+  ansible.builtin.include_tasks: native_proxysql.yml
+  when:
+    - enable_proxysql | bool
+    - inventory_hostname in groups.get('loadbalancer', [])
+
+- name: DB accounts | Load the general credentials into the running ProxySQL
+  become: true
+  kolla_toolbox:
+    container_engine: "{{ kolla_container_engine }}"
+    module_name: mysql_query
+    module_args:
+      login_host: "{{ api_interface_address }}"
+      login_port: "{{ proxysql_admin_port }}"
+      login_user: "{{ proxysql_admin_user | default('kolla-admin') }}"
+      login_password: "{{ proxysql_admin_password }}"
+      query:
+        - UPDATE mysql_users SET password=%(runtime_password)s WHERE username=%(runtime_user)s
+        - UPDATE mysql_users SET password=%(bootstrap_password)s WHERE username=%(bootstrap_user)s
+        - LOAD MYSQL USERS TO RUNTIME
+        - SAVE MYSQL USERS TO DISK
+      named_args:
+        runtime_user: "{{ palimpsest_database_user }}"
+        runtime_password: "{{ palimpsest_database_password }}"
+        bootstrap_user: "{{ palimpsest_database_bootstrap_user }}"
+        bootstrap_password: "{{ palimpsest_database_bootstrap_password }}"
+  no_log: true
+  when:
+    - enable_proxysql | bool
+    - inventory_hostname in groups.get('loadbalancer', [])

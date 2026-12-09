@@ -2293,6 +2293,31 @@ order:
 
 GPU work needs a new successful CPU canary in the new generation.
 
+### Kolla-managed general database accounts (0.3.44)
+
+With `use_preconfigured_databases: yes` the role does not create the database,
+and before 0.3.44 it did not touch `palimpsest_kolla` or `palimpsest_bootstrap`
+either. Set `palimpsest_database_manage_accounts: true` to let Kolla own those
+two logins while the database itself stays preconfigured.
+
+1. Give the role's admin login (`palimpsest_database_admin_user`, the shard
+   root when ProxySQL is enabled) `CREATE USER ON *.*` and
+   `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON
+   <palimpsest_database_name>.* WITH GRANT OPTION`. The login authenticates
+   with `database_password`, so this adds no new secret.
+2. Set the new password in `passwords.yml`
+   (`palimpsest_database_bootstrap_password` or `palimpsest_database_password`).
+3. Run the role with `kolla_action=db_accounts` on all controllers and
+   loadbalancers. It:
+   - sets both passwords and their exact grants (other grants of these two
+     logins are revoked);
+   - renders the Palimpsest ProxySQL users file on every frontend;
+   - loads the users into the running ProxySQL and saves them, with no
+     ProxySQL or Hub restart.
+4. Verify that a login with the new password works through the VIP and the old
+   one fails. Only the bootstrap container uses `palimpsest_bootstrap`. A
+   changed `palimpsest_database_password` also needs a Hub reconfigure.
+
 ### Worker package rotation (0.3.43)
 
 Every native run requires the `palimpsest_local` package archive hash
