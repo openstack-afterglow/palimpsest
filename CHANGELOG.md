@@ -4,7 +4,7 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-## [0.3.44] - 2026-12-09 (prepared)
+## [0.3.44] - 2026-12-09 (published)
 
 - Kolla can manage the general Palimpsest MariaDB accounts (`palimpsest_kolla`,
   `palimpsest_bootstrap`) even when the database is preconfigured. Set

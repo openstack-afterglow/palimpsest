@@ -24,6 +24,44 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 0.3.44 Kolla-managed DB accounts; `palimpsest_bootstrap` password rotated
+
+State at 2026-12-09 10:15Z (owner-approved):
+
+- **Release:** PR #170 was merged as `77bf2e4b` and tagged `0.3.44` after the
+  independent review (SecReviewDbAccounts) returned READY. PyPI wheel
+  `348a90bb…`.
+  - The operator `/etc/kolla` uv project is pinned to 0.3.44, and its lock
+    hashes equal PyPI.
+  - Hub images stay on 0.3.43.
+  - Incident: a premature `0.3.44` tag on the unmerged branch commit was
+    pushed and removed within minutes. Its release runs were cancelled, and
+    PyPI, the GitHub releases and GHCR were confirmed to have nothing
+    (`memory:3774`).
+- **Prerequisites in production:**
+  - `root_shard_0@%` now has `CREATE USER ON *.*` and the general privileges on
+    `palimpsest_kolla.*` `WITH GRANT OPTION`. It authenticates with
+    `database_password`, the same secret as `kolla_root`.
+  - New `globals.d/zz-palimpsest-db-accounts.yml` sets
+    `palimpsest_database_manage_accounts: true`.
+  - Operator play `plm-db-accounts.yml` (`hosts: palimpsest:loadbalancer`,
+    `become: true`).
+- **Rotation:**
+  - A new 40-character alphanumeric `palimpsest_database_bootstrap_password`
+    was written to `passwords.yml`. The plaintext key was removed from
+    `globals.d/zz-palimpsest-release-035.yml`. Backups are in root-only
+    `/root/palimpsest-native-custody/*.before-bootstrap-rotation-20261209T100942Z`.
+  - `kolla_action=db_accounts` ran rc 0. The first attempt failed on Docker
+    permission because the play lacked `become`; `any_errors_fatal` stopped
+    every host before anything changed.
+- **Verification:**
+  - Through the VIP, the new bootstrap password works and the old one is
+    refused (ProxySQL 1045). `palimpsest_kolla` is unchanged and works.
+  - The grants are exact.
+  - Hub containers were not restarted and are healthy, with 0 access-denied
+    errors in the API logs and native route probe 200.
+- **Evidence:** `memory:3898`.
+
 ## 2026-12-09 worker TLS rotation p20261209t2/g20261209t2, verified by a CPU canary
 
 State at 2026-12-09 07:55Z (owner-approved):
