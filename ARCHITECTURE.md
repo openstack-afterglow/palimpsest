@@ -3162,6 +3162,42 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-09 0.3.43 worker package rotation (OpenSpec
+`native-worker-package-rotation`): both production CPU canaries most likely
+stopped at the `_grant` package check, because the bound preparation pins the
+enrollment-time worker package and no deployed image matches it.
+
+- **Worker:** `rotate-worker-package` (operator, offline barrier) requires the
+  local `package_archive()` to equal the reviewed digest, an unchanged runtime
+  script and the environment-root layout. It rechecks the provider identity and
+  ships one self-contained root script over pinned SSH. That script checks the
+  unit binding, the running service and the TLS pins, then runs the existing
+  journaled `_preserve_and_replace_source` swap and checks the isolated import
+  origin. It restarts the unit and probes the served leaf with client-auth
+  enforcement. The unit is stopped only if the predecessor was already renamed
+  away. TLS rotation now shares `_check_bootstrap_binding`,
+  `_probe_bootstrap_tls`, `_run_on_pinned_worker` and `_worker_script`, and
+  both scripts run as `/usr/bin/python3 -I -S -B`.
+- **SQL:** both rotation routines come from one template (identity, replay,
+  drain, profile and digest logic). `palimpsest_native_rotate_package` keeps
+  the credential generation (binary comparison) and TLS pins and allows only
+  `package_sha256`, `source_package_sha256` and `rotated_from` to change.
+  `rotate-preparation` dispatches by evidence schema. `schema
+  upgrade-rotation` reinstalls the routines on an active ledger with an
+  activation receipt and binding rows.
+- **Production drain check (read-only, 2026-12-09):** the exact `_drain_checks`
+  predicates against the live ledger fail only on "selected grant is still
+  open" (sql-03). Both released canaries are deleted rows with settled
+  terminal settlements and no server.
+- **Verification (after review fixes):** `tests/unit/test_native_worker_rotation.py`,
+  `tests/unit/test_nova_native_cloud.py` and `tests/test_kolla_role_contracts.py`
+  350 passed; `hub/tests/test_native_state_*` on MariaDB 10.11 88 passed. Ruff,
+  the CLI reference and lane membership are clean. Independent review
+  (SecReviewPkgRotation) returned READY after its MEDIUM finding (stop before
+  the rename) and its LOW findings (`-S -B`, digest length and newline, binary
+  credential comparison, stronger upgrade check) were fixed and its test gaps
+  were added. No live worker, Kolla or production write has run.
+
 2026-12-09 correction to the 0.3.42 entry below: canary #1 was most likely held
 by the package check in `NativeCloud._grant` (`package_archive()` against the
 grant `source_package_sha256`, `nova_native_cloud.py:1384-1386`), which runs
@@ -4632,9 +4668,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "712673e5ff0eb00300bd6a444589ebb9a12d60acdce7c3d79b331012cef61c75",
-  "reviewed_at": "2026-12-08T18:02:14Z",
-  "summary": "Release 0.3.42: native SQL run accepts a manifest grant on an unpinned (null source_digest) SQL preparation; standalone and pinned unchanged; reviewed READY by SecReviewUnpinnedPrep"
+  "source_sha256": "6631f79d3c99a7357a9981fcc3d76ed30e21e877f02437bc2107f5e6de8bb4f8",
+  "reviewed_at": "2026-12-09T05:31:23Z",
+  "summary": "0.3.43 offline worker package rotation (rotate-worker-package, rotate-package routine, schema upgrade-rotation)"
 }
 ```
 <!-- architecture-review:end -->

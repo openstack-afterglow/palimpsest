@@ -9,7 +9,11 @@ from pathlib import Path
 
 from palimpsest_local.cloud_env import CloudEnvError
 from palimpsest_local.native_material import private_bytes
-from palimpsest_local.nova_native_cloud import PREPARATION_EVIDENCE_SCHEMA, TLS_ROTATION_SCHEMA
+from palimpsest_local.nova_native_cloud import (
+    PACKAGE_ROTATION_SCHEMA,
+    PREPARATION_EVIDENCE_SCHEMA,
+    TLS_ROTATION_SCHEMA,
+)
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -18,6 +22,7 @@ from palimpsest_hub.config import NativeSQLProfile
 from palimpsest_hub.services.native_state_connection import (
     NATIVE_ADMIN,
     NATIVE_DATABASE,
+    NATIVE_SCHEMA_VERSION,
     NativeStateError,
     require_mariadb,
 )
@@ -29,6 +34,7 @@ from palimpsest_hub.services.native_state_import import _pairs
 
 _READ = "palimpsest_native_preparation_evidence"
 _ROTATE = "palimpsest_native_rotate_preparation"
+_ROTATE_PACKAGE = "palimpsest_native_rotate_package"
 _DEFINER = f"'{NATIVE_INNER_DEFINER}'@'%'"
 _GENERATION = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 _ENVIRONMENT_FIELDS = (
@@ -42,7 +48,7 @@ _ENVIRONMENT_FIELDS = (
     "legacy_path_digest",
 )
 _TLS_TIMES = ("ca_not_before_unix", "ca_not_after_unix", "leaf_not_before_unix", "leaf_not_after_unix")
-_ROTATION_FIELDS = {
+_IDENTITY_FIELDS = {
     "schema",
     "environment_id",
     "worker_id",
@@ -53,9 +59,10 @@ _ROTATION_FIELDS = {
     "generation",
     "credential_generation",
     "worker_tls_fingerprints",
-    "tls_validity",
     "installed_unix",
 }
+_ROTATION_FIELDS = _IDENTITY_FIELDS | {"tls_validity"}
+_PACKAGE_ROTATION_FIELDS = _IDENTITY_FIELDS | {"previous_package_sha256", "package_sha256"}
 
 
 def _drain_checks(environment: str, generation: str, grant: str) -> tuple[tuple[str, str], ...]:
@@ -160,8 +167,70 @@ END
 
 _SQL_ENVIRONMENT = ",".join(f"'{field}',e.{field}" for field in _ENVIRONMENT_FIELDS)
 _TIME_TYPES = " OR ".join(f"NOT (JSON_TYPE(JSON_EXTRACT(v_tls,'$.{key}')) <=> 'INTEGER')" for key in _TLS_TIMES)
-_ROTATE_ROUTINE = f"""
-CREATE DEFINER={_DEFINER} PROCEDURE {_ROTATE}(
+_TLS_CHECKS = f"""
+    IF v_credentials=v_old_credentials OR EXISTS (SELECT 1 FROM palimpsest_native_preparations
+         WHERE environment_id=v_environment AND (generation=v_generation OR credential_generation=v_credentials)) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation generation already exists';
+    END IF;
+    SET v_pins=JSON_EXTRACT(p_rotation,'$.worker_tls_fingerprints'),v_tls=JSON_EXTRACT(p_rotation,'$.tls_validity');
+    IF NOT COALESCE(JSON_TYPE(v_pins)='OBJECT' AND JSON_LENGTH(v_pins)=2
+         AND JSON_VALUE(v_pins,'$."ca.pem"') REGEXP BINARY '^[0-9a-f]{{64}}$'
+         AND JSON_VALUE(v_pins,'$."server.pem"') REGEXP BINARY '^[0-9a-f]{{64}}$'
+         AND BINARY JSON_VALUE(v_pins,'$."ca.pem"')<>JSON_VALUE(v_pins,'$."server.pem"')
+         AND BINARY JSON_VALUE(v_pins,'$."ca.pem"')<>JSON_VALUE(v_old_evidence,'$.worker_tls_fingerprints."ca.pem"')
+         AND BINARY JSON_VALUE(v_pins,'$."server.pem"')<>JSON_VALUE(v_old_evidence,'$.worker_tls_fingerprints."server.pem"')
+         AND JSON_TYPE(v_tls)='OBJECT' AND JSON_LENGTH(v_tls)=4
+         AND JSON_TYPE(JSON_EXTRACT(p_rotation,'$.installed_unix'))='INTEGER', FALSE) OR {_TIME_TYPES} THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation needs new TLS pins and exact certificate validity';
+    END IF;
+    SET v_installed=JSON_VALUE(p_rotation,'$.installed_unix'),v_ca_start=JSON_VALUE(v_tls,'$.ca_not_before_unix'),
+        v_ca_end=JSON_VALUE(v_tls,'$.ca_not_after_unix'),v_leaf_start=JSON_VALUE(v_tls,'$.leaf_not_before_unix'),
+        v_leaf_end=JSON_VALUE(v_tls,'$.leaf_not_after_unix');
+    IF NOT COALESCE(v_ca_start BETWEEN 1 AND v_installed AND v_leaf_start BETWEEN 1 AND v_installed
+         AND v_installed<=v_now DIV 1000000 AND v_ca_end-v_ca_start BETWEEN 1 AND 2592000
+         AND v_leaf_end-v_leaf_start BETWEEN 1 AND 604800
+         AND v_now DIV 1000000+172800<LEAST(v_ca_end,v_leaf_end), FALSE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation TLS validity differs from the permitted window';
+    END IF;
+    IF NOT COALESCE(OCTET_LENGTH(p_evidence)<=131072 AND JSON_EQUALS(p_evidence,JSON_SET(v_old_evidence,
+        '$.worker_tls_fingerprints',JSON_QUERY(v_pins,'$'),'$.tls_validity',JSON_QUERY(v_tls,'$'),
+        '$.rotated_from',v_old_digest)), FALSE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation would change immutable preparation evidence';
+    END IF;"""
+
+# A package rotation replaces only the worker palimpsest_local pins; TLS material and its generation stay.
+_PACKAGE_CHECKS = """
+    IF NOT (BINARY v_credentials <=> BINARY v_old_credentials) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native package rotation keeps the credential generation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM palimpsest_native_preparations
+         WHERE environment_id=v_environment AND generation=v_generation) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation generation already exists';
+    END IF;
+    SET v_pins=JSON_EXTRACT(p_rotation,'$.worker_tls_fingerprints'),
+        v_package=JSON_VALUE(p_rotation,'$.package_sha256');
+    IF NOT COALESCE(JSON_TYPE(JSON_EXTRACT(p_rotation,'$.installed_unix'))='INTEGER', FALSE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native package rotation needs its installation time';
+    END IF;
+    SET v_installed=JSON_VALUE(p_rotation,'$.installed_unix');
+    IF NOT COALESCE(JSON_EQUALS(v_pins,JSON_EXTRACT(v_old_evidence,'$.worker_tls_fingerprints'))
+         AND JSON_TYPE(JSON_EXTRACT(p_rotation,'$.package_sha256'))='STRING'
+         AND v_package REGEXP BINARY '^[0-9a-f]{64}$' AND CHAR_LENGTH(v_package)=64
+         AND BINARY JSON_VALUE(p_rotation,'$.previous_package_sha256')=JSON_VALUE(v_old_evidence,'$.package_sha256')
+         AND BINARY JSON_VALUE(v_old_evidence,'$.source_package_sha256')=JSON_VALUE(v_old_evidence,'$.package_sha256')
+         AND BINARY v_package<>JSON_VALUE(v_old_evidence,'$.package_sha256')
+         AND v_installed BETWEEN 1 AND v_now DIV 1000000, FALSE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native package rotation needs the recorded TLS pins and a new package';
+    END IF;
+    IF NOT COALESCE(OCTET_LENGTH(p_evidence)<=131072 AND JSON_EQUALS(p_evidence,JSON_SET(v_old_evidence,
+        '$.package_sha256',v_package,'$.source_package_sha256',v_package,'$.rotated_from',v_old_digest)), FALSE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation would change immutable preparation evidence';
+    END IF;"""
+
+
+def _rotate_routine(name: str, schema: str, field_count: int, action: str, checks: str) -> str:
+    return f"""
+CREATE DEFINER={_DEFINER} PROCEDURE {name}(
     IN p_receipt CHAR(36), IN p_rotation LONGTEXT CHARACTER SET utf8mb4,
     IN p_profile LONGTEXT CHARACTER SET utf8mb4, IN p_old_profile LONGTEXT CHARACTER SET utf8mb4,
     IN p_environment LONGTEXT CHARACTER SET utf8mb4, IN p_evidence LONGTEXT CHARACTER SET utf8mb4
@@ -195,11 +264,12 @@ operation: BEGIN
     DECLARE v_ca_end BIGINT;
     DECLARE v_leaf_start BIGINT;
     DECLARE v_leaf_end BIGINT;
+    DECLARE v_package VARCHAR(255);
     IF v_actor NOT REGEXP BINARY '^{OPERATOR_USER.pattern}$'
        OR (@@autocommit AND NOT @@in_transaction)
        OR NOT COALESCE(p_receipt REGEXP BINARY '{UUID_PATTERN}', FALSE)
        OR NOT COALESCE(JSON_TYPE(p_rotation)='OBJECT' AND OCTET_LENGTH(p_rotation)<=65536
-           AND JSON_LENGTH(p_rotation)={len(_ROTATION_FIELDS)} AND JSON_VALUE(p_rotation,'$.schema')='{TLS_ROTATION_SCHEMA}'
+           AND JSON_LENGTH(p_rotation)={field_count} AND JSON_VALUE(p_rotation,'$.schema')='{schema}'
            AND JSON_TYPE(p_profile)='OBJECT' AND OCTET_LENGTH(p_profile)<=65536, FALSE) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='invalid native preparation rotation command or operator';
     END IF;
@@ -222,7 +292,7 @@ operation: BEGIN
     IF EXISTS (SELECT 1 FROM palimpsest_native_admin_receipts WHERE receipt_id=p_receipt FOR UPDATE) THEN
         SELECT receipt_digest INTO v_receipt FROM palimpsest_native_admin_receipts
             WHERE receipt_id=p_receipt AND installation_id=v_installation AND environment_id=v_environment
-            AND BINARY actor=BINARY v_actor AND action='rotate-preparation'
+            AND BINARY actor=BINARY v_actor AND action='{action}'
             AND BINARY JSON_VALUE(evidence_json,'$.rotation_digest')=v_rotation
             AND BINARY JSON_VALUE(evidence_json,'$.profile_digest')=v_new_profile FOR UPDATE;
         IF v_receipt IS NULL THEN
@@ -241,10 +311,6 @@ operation: BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation requires the current drained environment';
     END IF;
     {_WRITE_DRAIN}
-    IF v_credentials=v_old_credentials OR EXISTS (SELECT 1 FROM palimpsest_native_preparations
-         WHERE environment_id=v_environment AND (generation=v_generation OR credential_generation=v_credentials)) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation generation already exists';
-    END IF;
     IF NOT COALESCE(JSON_EQUALS(p_environment,v_environment_json)
         AND BINARY JSON_VALUE(p_rotation,'$.previous_preparation_digest')=v_old_digest
         AND BINARY JSON_VALUE(p_rotation,'$.worker_id')=JSON_VALUE(v_environment_json,'$.worker_id')
@@ -265,31 +331,7 @@ operation: BEGIN
         AND (BINARY JSON_VALUE(p_profile,'$.manifest_digest') <=> v_manifest), FALSE) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation profile differs outside its two generation fields';
     END IF;
-    SET v_pins=JSON_EXTRACT(p_rotation,'$.worker_tls_fingerprints'),v_tls=JSON_EXTRACT(p_rotation,'$.tls_validity');
-    IF NOT COALESCE(JSON_TYPE(v_pins)='OBJECT' AND JSON_LENGTH(v_pins)=2
-         AND JSON_VALUE(v_pins,'$."ca.pem"') REGEXP BINARY '^[0-9a-f]{{64}}$'
-         AND JSON_VALUE(v_pins,'$."server.pem"') REGEXP BINARY '^[0-9a-f]{{64}}$'
-         AND BINARY JSON_VALUE(v_pins,'$."ca.pem"')<>JSON_VALUE(v_pins,'$."server.pem"')
-         AND BINARY JSON_VALUE(v_pins,'$."ca.pem"')<>JSON_VALUE(v_old_evidence,'$.worker_tls_fingerprints."ca.pem"')
-         AND BINARY JSON_VALUE(v_pins,'$."server.pem"')<>JSON_VALUE(v_old_evidence,'$.worker_tls_fingerprints."server.pem"')
-         AND JSON_TYPE(v_tls)='OBJECT' AND JSON_LENGTH(v_tls)=4
-         AND JSON_TYPE(JSON_EXTRACT(p_rotation,'$.installed_unix'))='INTEGER', FALSE) OR {_TIME_TYPES} THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation needs new TLS pins and exact certificate validity';
-    END IF;
-    SET v_installed=JSON_VALUE(p_rotation,'$.installed_unix'),v_ca_start=JSON_VALUE(v_tls,'$.ca_not_before_unix'),
-        v_ca_end=JSON_VALUE(v_tls,'$.ca_not_after_unix'),v_leaf_start=JSON_VALUE(v_tls,'$.leaf_not_before_unix'),
-        v_leaf_end=JSON_VALUE(v_tls,'$.leaf_not_after_unix');
-    IF NOT COALESCE(v_ca_start BETWEEN 1 AND v_installed AND v_leaf_start BETWEEN 1 AND v_installed
-         AND v_installed<=v_now DIV 1000000 AND v_ca_end-v_ca_start BETWEEN 1 AND 2592000
-         AND v_leaf_end-v_leaf_start BETWEEN 1 AND 604800
-         AND v_now DIV 1000000+172800<LEAST(v_ca_end,v_leaf_end), FALSE) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation TLS validity differs from the permitted window';
-    END IF;
-    IF NOT COALESCE(OCTET_LENGTH(p_evidence)<=131072 AND JSON_EQUALS(p_evidence,JSON_SET(v_old_evidence,
-        '$.worker_tls_fingerprints',JSON_QUERY(v_pins,'$'),'$.tls_validity',JSON_QUERY(v_tls,'$'),
-        '$.rotated_from',v_old_digest)), FALSE) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='native rotation would change immutable preparation evidence';
-    END IF;
+    {checks}
     -- Inputs preserve the canonical encoding used by enrollment. Compare their values before hashing.
     SET v_preparation=CONCAT('sha256:',SHA2(CONCAT('{{"credential_generation":',JSON_QUOTE(v_credentials),
         ',"environment":',p_environment,',"preparation":',p_evidence,'}}'),256));
@@ -302,7 +344,7 @@ operation: BEGIN
         VALUES (v_environment,v_generation,v_credentials,v_preparation,v_old_digest,p_evidence,v_now);
     INSERT INTO palimpsest_native_admin_receipts
         (receipt_id,installation_id,environment_id,actor,action,receipt_digest,evidence_json,created_us)
-        VALUES (p_receipt,v_installation,v_environment,v_actor,'rotate-preparation',v_receipt,v_receipt_evidence,v_now);
+        VALUES (p_receipt,v_installation,v_environment,v_actor,'{action}',v_receipt,v_receipt_evidence,v_now);
     UPDATE palimpsest_native_instances SET historical=TRUE
         WHERE environment_id=v_environment AND preparation_generation=v_previous AND NOT historical;
     UPDATE palimpsest_native_environments SET preparation_generation=v_generation,grant_id=NULL,revision=revision+1
@@ -312,6 +354,14 @@ operation: BEGIN
     SELECT v_receipt AS receipt_digest;
 END
 """
+
+
+_ROTATE_ROUTINE = _rotate_routine(
+    _ROTATE, TLS_ROTATION_SCHEMA, len(_ROTATION_FIELDS), "rotate-preparation", _TLS_CHECKS
+)
+_ROTATE_PACKAGE_ROUTINE = _rotate_routine(
+    _ROTATE_PACKAGE, PACKAGE_ROTATION_SCHEMA, len(_PACKAGE_ROTATION_FIELDS), "rotate-package", _PACKAGE_CHECKS
+)
 
 
 async def install_rotation_routines(ddl: AsyncConnection) -> None:
@@ -338,10 +388,29 @@ async def install_rotation_routines(ddl: AsyncConnection) -> None:
     for name, body, principals in (
         (_READ, _EVIDENCE_ROUTINE, f"'{NATIVE_ADMIN}'@'%', {OPERATOR_ROLE}"),
         (_ROTATE, _ROTATE_ROUTINE, OPERATOR_ROLE),
+        (_ROTATE_PACKAGE, _ROTATE_PACKAGE_ROUTINE, OPERATOR_ROLE),
     ):
         await ddl.execute(text(f"DROP PROCEDURE IF EXISTS {name}"))
         await ddl.execute(text(body))
         await ddl.execute(text(f"GRANT EXECUTE ON PROCEDURE {NATIVE_DATABASE}.{name} TO {_DEFINER}, {principals}"))
+
+
+async def upgrade_rotation_routines(ddl: AsyncConnection) -> dict:
+    """Reinstall rotation routines on an active bound ledger; no table or row changes."""
+    await require_mariadb(ddl)
+    if not await ddl.scalar(
+        text(
+            "SELECT 1 FROM palimpsest_native_state_schema s JOIN palimpsest_native_admin_receipts r "
+            "ON r.installation_id=s.installation_id AND r.receipt_digest=s.activation_receipt AND r.action='activate' "
+            "WHERE s.singleton=1 AND s.custody_mode='sql_active' "
+            "AND s.schema_version=:version AND s.writer_protocol=:version AND EXISTS (SELECT 1 FROM "
+            "information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='palimpsest_native_bindings')"
+        ),
+        {"version": NATIVE_SCHEMA_VERSION},
+    ) or not await ddl.scalar(text("SELECT 1 FROM palimpsest_native_bindings LIMIT 1")):
+        raise NativeStateError("rotation routine upgrade requires an active native SQL ledger with its binding")
+    await install_rotation_routines(ddl)
+    return {"routines": [_READ, _ROTATE, _ROTATE_PACKAGE]}
 
 
 async def _snapshot(connection: AsyncConnection, environment_id: str, generation: str | None = None) -> dict:
@@ -408,14 +477,22 @@ async def rotate_preparation(
             raise NativeStateError("native rotation evidence differs from the reviewed digest")
         rotation = json.loads(raw, object_pairs_hook=_pairs)
         profile = NativeSQLProfile.model_validate(json.loads(private_bytes(new_profile_path), object_pairs_hook=_pairs))
+        package = rotation.get("schema") == PACKAGE_ROTATION_SCHEMA
         if (
-            rotation.keys() != _ROTATION_FIELDS
-            or rotation["schema"] != TLS_ROTATION_SCHEMA
+            rotation.keys() != (_PACKAGE_ROTATION_FIELDS if package else _ROTATION_FIELDS)
+            or (not package and rotation["schema"] != TLS_ROTATION_SCHEMA)
             or not re.fullmatch(UUID_PATTERN, receipt_id)
             or not re.fullmatch(UUID_PATTERN, rotation["environment_id"])
             or not re.fullmatch(_GENERATION, rotation["previous_generation"])
             or profile.preparation_generation != rotation["generation"]
             or profile.credentials_generation != rotation["credential_generation"]
+            or (
+                package
+                and not all(
+                    isinstance(rotation[key], str) and re.fullmatch(r"[0-9a-f]{64}", rotation[key])
+                    for key in ("package_sha256", "previous_package_sha256")
+                )
+            )
         ):
             raise ValueError
     except (OSError, ValueError, AttributeError, TypeError, RecursionError, CloudEnvError):
@@ -430,14 +507,19 @@ async def rotate_preparation(
         environment = {key: snapshot[key] for key in _ENVIRONMENT_FIELDS} | {
             "preparation_generation": profile.preparation_generation,
         }
-        evidence = snapshot["preparation"] | {
-            "worker_tls_fingerprints": rotation["worker_tls_fingerprints"],
-            "tls_validity": rotation["tls_validity"],
-            "rotated_from": snapshot["preparation_digest"],
-        }
+        changes = (
+            {"package_sha256": rotation["package_sha256"], "source_package_sha256": rotation["package_sha256"]}
+            if package
+            else {
+                "worker_tls_fingerprints": rotation["worker_tls_fingerprints"],
+                "tls_validity": rotation["tls_validity"],
+            }
+        )
+        evidence = snapshot["preparation"] | changes | {"rotated_from": snapshot["preparation_digest"]}
+        routine = _ROTATE_PACKAGE if package else _ROTATE
         receipt = (
             await connection.execute(
-                text(f"CALL {_ROTATE}(:receipt, :rotation, :profile, :old_profile, :environment, :evidence)"),
+                text(f"CALL {routine}(:receipt, :rotation, :profile, :old_profile, :environment, :evidence)"),
                 {
                     "receipt": receipt_id,
                     "rotation": raw.decode("utf-8"),

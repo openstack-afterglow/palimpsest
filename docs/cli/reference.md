@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **219 command paths**, **701 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **221 command paths**, **717 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -1414,10 +1414,10 @@ Subcommands: `native`, `image-quota`.
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,bind-manifest,rotate-journal-key,recovery-digests,authorize-held-cleanup,release-no-call-hold,reconcile-hold,preparation-evidence,rotate-preparation,rotate-worker-tls,grant} ...
+usage: palimpsest admin native [-h] {material,inventory,schema,import,enroll,activate,bind-manifest,rotate-journal-key,recovery-digests,authorize-held-cleanup,release-no-call-hold,reconcile-hold,preparation-evidence,rotate-preparation,rotate-worker-tls,rotate-worker-package,grant} ...
 ```
 
-Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `bind-manifest`, `rotate-journal-key`, `recovery-digests`, `authorize-held-cleanup`, `release-no-call-hold`, `reconcile-hold`, `preparation-evidence`, `rotate-preparation`, `rotate-worker-tls`, `grant`.
+Subcommands: `material`, `inventory`, `schema`, `import`, `enroll`, `activate`, `bind-manifest`, `rotate-journal-key`, `recovery-digests`, `authorize-held-cleanup`, `release-no-call-hold`, `reconcile-hold`, `preparation-evidence`, `rotate-preparation`, `rotate-worker-tls`, `rotate-worker-package`, `grant`.
 
 ### `palimpsest admin native material`
 
@@ -1459,10 +1459,10 @@ usage: palimpsest admin native inventory [-h] directory
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest admin native schema [-h] {bootstrap,install-copy-probe,observe-copy-drain,upgrade-binding} ...
+usage: palimpsest admin native schema [-h] {bootstrap,install-copy-probe,observe-copy-drain,upgrade-binding,upgrade-rotation} ...
 ```
 
-Subcommands: `bootstrap`, `install-copy-probe`, `observe-copy-drain`, `upgrade-binding`.
+Subcommands: `bootstrap`, `install-copy-probe`, `observe-copy-drain`, `upgrade-binding`, `upgrade-rotation`.
 
 ### `palimpsest admin native schema bootstrap`
 
@@ -1537,6 +1537,25 @@ usage: palimpsest admin native schema upgrade-binding [-h] --qualification-file 
 | --- | --- | --- | --- |
 | `--qualification-file` | Path | required | private exact activation qualification JSON |
 | `--qualification-sha256` | string | required | sha256: digest recorded by the activation receipt |
+| `--connection-file` | Path | required | private MariaDB DDL account settings |
+| `--ordinary-database` | string | required | exact ordinary Hub database |
+| `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+
+### `palimpsest admin native schema upgrade-rotation`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native schema upgrade-rotation [-h] --connection-file CONNECTION_FILE --ordinary-database ORDINARY_DATABASE --ordinary-user ORDINARY_USER --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
 | `--connection-file` | Path | required | private MariaDB DDL account settings |
 | `--ordinary-database` | string | required | exact ordinary Hub database |
 | `--ordinary-user` | string | required | exact ordinary Hub runtime database login |
@@ -1805,6 +1824,29 @@ usage: palimpsest admin native rotate-worker-tls [-h] --barrier-file BARRIER_FIL
 | `--worker-cloud` | string | required | clouds.yaml cloud for the enrolled OpenStack identity |
 | `--generation` | string | required | new preparation generation |
 | `--credential-generation` | string | required | new credential generation |
+| `--output` | Path | required | new private rotation evidence file |
+
+### `palimpsest admin native rotate-worker-package`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest admin native rotate-worker-package [-h] --barrier-file BARRIER_FILE --barrier-sha256 BARRIER_SHA256 --probe-file PROBE_FILE --preparation-file PREPARATION_FILE --preparation-sha256 PREPARATION_SHA256 --worker-ssh-key WORKER_SSH_KEY --worker-cloud WORKER_CLOUD --generation GENERATION --package-sha256 PACKAGE_SHA256 --output OUTPUT
+```
+
+| Argument | Value | Parser default | Description |
+| --- | --- | --- | --- |
+| `--barrier-file` | Path | required | private reviewed operator drain barrier |
+| `--barrier-sha256` | string | required | reviewed lowercase SHA-256 of drain barrier bytes |
+| `--probe-file` | Path | required | private current all-controller drain receipt |
+| `--preparation-file` | Path | required | reviewed private SQL preparation evidence |
+| `--preparation-sha256` | string | required | sha256: digest of exact preparation evidence bytes |
+| `--worker-ssh-key` | Path | required | exact enrolled private worker SSH key |
+| `--worker-cloud` | string | required | clouds.yaml cloud for the enrolled OpenStack identity |
+| `--generation` | string | required | new preparation generation |
+| `--package-sha256` | string | required | reviewed lowercase SHA-256 of the Hub image palimpsest_local archive |
 | `--output` | Path | required | new private rotation evidence file |
 
 ### `palimpsest admin native grant`

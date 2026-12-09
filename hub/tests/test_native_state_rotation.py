@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from palimpsest_local.nova_native_cloud import TLS_ROTATION_SCHEMA
+from palimpsest_local.nova_native_cloud import PACKAGE_ROTATION_SCHEMA, TLS_ROTATION_SCHEMA
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -21,6 +21,7 @@ from palimpsest_hub.services.native_state_rotation import (
     install_rotation_routines,
     preparation_evidence,
     rotate_preparation,
+    upgrade_rotation_routines,
 )
 
 _ALICE = "palimpsest_native_op_alice"
@@ -60,6 +61,8 @@ async def rotation(native_mariadb, native_private_tmp_path):
         "worker_port_id": port,
         "worker_tls_fingerprints": {"ca.pem": "a" * 64, "server.pem": "b" * 64},
         "retained_preparation_fact": "unchanged",
+        "package_sha256": "1" * 64,
+        "source_package_sha256": "1" * 64,
     }
     preparation = digest({"environment": environment, "preparation": previous, "credential_generation": "c1"})
     profile = NativeSQLProfile(
@@ -208,7 +211,7 @@ async def _instance(conn, values, status):
     )
 
 
-async def _operation(conn, values, phase="settled", *, absence=False):
+async def _operation(conn, values, phase="settled", *, absence=False, status="error"):
     terminal = (
         canonical_json(
             {
@@ -217,7 +220,7 @@ async def _operation(conn, values, phase="settled", *, absence=False):
                 "instance": values["instance"],
                 "operation": values["operation"],
                 "run": values["run"],
-                "status": "error",
+                "status": status,
                 "server_id": None,
             }
         ).decode()
@@ -468,3 +471,122 @@ async def test_rotation_rollback_and_retry_with_expired_grants(rotation):
     assert (await preparation_evidence(reader, fixture.env))["generation"] == "p1"
     assert await _rotate(fixture, receipt=receipt_id) == receipt
     assert (await preparation_evidence(reader, fixture.env))["generation"] == "p2"
+
+
+def _package_evidence(fixture, **changes):
+    return (
+        {
+            key: fixture.evidence[key]
+            for key in (
+                "environment_id",
+                "worker_id",
+                "worker_port_id",
+                "worker_fixed_address",
+                "previous_preparation_digest",
+                "previous_generation",
+                "generation",
+                "installed_unix",
+            )
+        }
+        | {
+            "schema": PACKAGE_ROTATION_SCHEMA,
+            "credential_generation": "c1",
+            "previous_package_sha256": "1" * 64,
+            "package_sha256": "2" * 64,
+            "worker_tls_fingerprints": fixture.previous["worker_tls_fingerprints"],
+        }
+        | changes
+    )
+
+
+async def test_package_rotation_replaces_only_package_pins_and_replays(rotation):
+    fixture = rotation
+    reader = fixture.db.engine(fixture.db.native, NATIVE_ADMIN)
+    profile = fixture.profile | {"credentials_generation": "c1"}
+    # A released held canary leaves a deleted current-generation row with an exact terminal settlement.
+    async with fixture.ddl.begin() as conn:
+        await _instance(conn, fixture.data, "deleted")
+        await _operation(conn, fixture.data, absence=True, status="deleted")
+    assert (await preparation_evidence(reader, fixture.env))["drained"]
+    evidence = _package_evidence(fixture)
+    receipt_id = _uuid()
+    receipt = await _rotate(fixture, receipt=receipt_id, evidence=evidence, profile=profile)
+    assert await _rotate(fixture, receipt=receipt_id, evidence=evidence, profile=profile) == receipt
+    with pytest.raises(NativeStateError, match="receipt conflict"):
+        await _rotate(fixture, receipt=receipt_id, evidence=evidence | {"installed_unix": 1}, profile=profile)
+    expected = fixture.previous | {
+        "package_sha256": "2" * 64,
+        "source_package_sha256": "2" * 64,
+        "rotated_from": fixture.data["preparation"],
+    }
+    result = await preparation_evidence(reader, fixture.env)
+    assert (result["generation"], result["credential_generation"], result["preparation"]) == ("p2", "c1", expected)
+    assert result["preparation_digest"] == digest(
+        {
+            "environment": fixture.environment | {"preparation_generation": "p2"},
+            "preparation": expected,
+            "credential_generation": "c1",
+        }
+    )
+    async with fixture.ddl.connect() as conn:
+        assert (
+            await conn.execute(text("SELECT profile_digest,receipt_digest,revision FROM palimpsest_native_bindings"))
+        ).one() == (digest(profile), receipt["receipt_digest"], 1)
+        assert (
+            await conn.execute(text("SELECT action,COUNT(*) FROM palimpsest_native_admin_receipts GROUP BY action"))
+        ).all() == [("activate", 1), ("rotate-package", 1)]
+    # A later credential rotation still needs a new credential generation and new TLS pins.
+    tls = fixture.evidence | {
+        "previous_generation": "p2",
+        "generation": "p3",
+        "previous_preparation_digest": result["preparation_digest"],
+    }
+    assert await _rotate(fixture, evidence=tls, profile=fixture.profile | {"preparation_generation": "p3"})
+
+
+async def test_package_rotation_refuses_credential_tls_package_and_drain_changes(rotation):
+    fixture = rotation
+    profile = fixture.profile | {"credentials_generation": "c1"}
+    for changes, message in (
+        ({"worker_tls_fingerprints": fixture.evidence["worker_tls_fingerprints"]}, "recorded TLS pins"),
+        ({"package_sha256": "1" * 64}, "recorded TLS pins and a new package"),
+        ({"previous_package_sha256": "3" * 64}, "recorded TLS pins and a new package"),
+        ({"installed_unix": fixture.data["now"]}, "recorded TLS pins and a new package"),
+        ({"worker_port_id": _uuid()}, "worker or preparation identity differs"),
+    ):
+        with pytest.raises(NativeGrantBindingError, match=message):
+            await _rotate(fixture, evidence=_package_evidence(fixture, **changes), profile=profile)
+    with pytest.raises(NativeGrantBindingError, match="keeps the credential generation"):
+        await _rotate(fixture, evidence=_package_evidence(fixture, credential_generation="c2"), profile=fixture.profile)
+    for changes in (
+        {"package_sha256": "2" * 63},
+        {"package_sha256": "2" * 64 + "\n"},
+        {"package_sha256": "C" * 64},
+        {"package_sha256": 2},
+    ):
+        with pytest.raises(NativeStateError, match="invalid private native rotation"):
+            await _rotate(fixture, evidence=_package_evidence(fixture, **changes), profile=profile)
+    with pytest.raises(NativeStateError, match="invalid private native rotation"):
+        await _rotate(fixture, evidence=_package_evidence(fixture, tls_validity={}), profile=profile)
+    async with fixture.ddl.begin() as conn:
+        await conn.execute(text("UPDATE palimpsest_native_environments SET grant_id='original'"))
+    with pytest.raises(NativeGrantBindingError, match="selected grant is still open"):
+        await _rotate(fixture, evidence=_package_evidence(fixture), profile=profile)
+    async with fixture.ddl.connect() as conn:
+        assert await conn.scalar(text("SELECT COUNT(*) FROM palimpsest_native_preparations")) == 1
+        assert await conn.scalar(text("SELECT revision FROM palimpsest_native_bindings")) == 0
+
+
+async def test_rotation_routine_upgrade_requires_active_bound_ledger(rotation):
+    fixture = rotation
+    async with fixture.ddl.connect() as conn:
+        await conn.execute(text("DROP PROCEDURE palimpsest_native_rotate_package"))
+        assert (await upgrade_rotation_routines(conn))["routines"][-1] == "palimpsest_native_rotate_package"
+        await conn.execute(text("UPDATE palimpsest_native_state_schema SET custody_mode='offline'"))
+        await conn.commit()
+        with pytest.raises(NativeStateError, match="active native SQL ledger"):
+            await upgrade_rotation_routines(conn)
+        await conn.execute(text("UPDATE palimpsest_native_state_schema SET custody_mode='sql_active'"))
+        await conn.commit()
+    profile = fixture.profile | {"credentials_generation": "c1"}
+    assert await _rotate(fixture, evidence=_package_evidence(fixture), profile=profile)
