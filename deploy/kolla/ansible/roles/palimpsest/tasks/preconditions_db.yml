@@ -30,12 +30,14 @@
       login_password: "{{ palimpsest_database_admin_password }}"
       name: "{{ palimpsest_database_user }}"
       password: "{{ palimpsest_database_password }}"
+      # Behind ProxySQL only db_accounts rotates, so the running frontend never keeps a stale password.
+      update_password: "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' or not (enable_proxysql | bool) else 'on_create' }}"
       host: "%"
       priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_runtime_privileges }}"
       state: present
   no_log: true
   when:
-    - not use_preconfigured_databases | bool
+    - palimpsest_database_manage_accounts | bool
     - inventory_hostname == (groups.get('palimpsest', []) | first)
     - (kolla_action | default('deploy') == 'native_offline') or ("palimpsest-hub-api" in palimpsest_local_services)
 
@@ -50,12 +52,13 @@
       login_password: "{{ palimpsest_database_admin_password }}"
       name: "{{ palimpsest_database_bootstrap_user }}"
       password: "{{ palimpsest_database_bootstrap_password }}"
+      update_password: "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' or not (enable_proxysql | bool) else 'on_create' }}"
       host: "%"
       priv: "{{ palimpsest_database_name }}.*:{{ palimpsest_database_bootstrap_privileges }}"
       state: present
   no_log: true
   when:
-    - not use_preconfigured_databases | bool
+    - palimpsest_database_manage_accounts | bool
     - inventory_hostname == (groups.get('palimpsest', []) | first)
     - (kolla_action | default('deploy') == 'native_offline') or ("palimpsest-hub-api" in palimpsest_local_services)
 

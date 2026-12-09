@@ -4,6 +4,22 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.44] - 2026-12-09 (prepared)
+
+- Kolla can manage the general Palimpsest MariaDB accounts (`palimpsest_kolla`,
+  `palimpsest_bootstrap`) even when the database is preconfigured. Set
+  `palimpsest_database_manage_accounts: true` (default: the inverse of
+  `use_preconfigured_databases`). The new offline-free role action
+  `kolla_action=db_accounts` sets both passwords and exact grants from
+  `passwords.yml`, renders the Palimpsest ProxySQL users, and loads them into
+  the running ProxySQL with `LOAD MYSQL USERS TO RUNTIME` and `SAVE ... TO
+  DISK`, without a ProxySQL or Hub restart. The admin login needs `CREATE USER`
+  and the general privileges `WITH GRANT OPTION` on the Palimpsest database.
+  Operator Kolla role only; no Hub schema, API or image change is needed.
+  Upgrade note: with ProxySQL enabled, `deploy` no longer changes an existing
+  general-account password (`update_password: on_create`); run
+  `kolla_action=db_accounts` before reconfiguring Hub with a changed password.
+
 ## [0.3.43] - 2026-12-09 (published)
 
 - Add offline worker package rotation for activated native SQL environments

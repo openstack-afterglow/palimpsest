@@ -465,13 +465,47 @@ def test_database_admin_and_proxy_user_follow_kolla_shard_contract():
     tasks = yaml.safe_load(database_preconditions_text)
     database_tasks = [task for task in tasks if task["name"].startswith("DB |")]
     assert len(database_tasks) == 3
-    assert all("not use_preconfigured_databases | bool" in task["when"] for task in database_tasks)
+    assert "not use_preconfigured_databases | bool" in database_tasks[0]["when"]
+    # Accounts follow their own switch so a preconfigured database can still have Kolla-managed logins.
+    assert defaults_yaml["palimpsest_database_manage_accounts"] == "{{ not (use_preconfigured_databases | bool) }}"
+    assert all("palimpsest_database_manage_accounts | bool" in task["when"] for task in database_tasks[1:])
     assert all(
         task["kolla_toolbox"]["module_args"]["login_user"] == "{{ palimpsest_database_admin_user }}"
         for task in database_tasks
     )
 
     assert "project_name: palimpsest" in loadbalancer_text
+
+
+def test_db_accounts_action_sets_mariadb_then_running_proxysql_credentials():
+    guard, mariadb, render, read, rows, runtime = _native_task("db_accounts")
+    checks = guard["ansible.builtin.assert"]["that"]
+    assert "palimpsest_database_manage_accounts | bool" in checks
+    assert "groups['palimpsest'] | first in ansible_play_batch" in checks
+    assert any("difference(ansible_play_batch)" in check for check in checks)
+    assert guard["any_errors_fatal"] is True
+    # MariaDB changes first and any failure there stops every frontend change.
+    assert mariadb["any_errors_fatal"] is True
+    assert [task.get("ansible.builtin.include_tasks") for task in mariadb["block"]][1] == "preconditions_db.yml"
+    applied = "hostvars[groups['palimpsest'] | first].palimpsest_db_accounts_mariadb_applied | default(false) | bool"
+    for task in (render, read, rows, runtime):
+        assert applied in task["when"]
+    assert render["ansible.builtin.include_tasks"] == "native_proxysql.yml"
+    assert rows["any_errors_fatal"] is True and "db_accounts_proxy_rows" in rows["ansible.builtin.assert"]["that"][0]
+    queries = runtime["kolla_toolbox"]["module_args"]["query"]
+    assert queries[-2:] == ["LOAD MYSQL USERS TO RUNTIME", "SAVE MYSQL USERS TO DISK"]
+    assert all("%(" in query for query in queries[:2])
+    assert read["no_log"] is True and runtime["no_log"] is True
+    accounts = [task for task in yaml.safe_load(database_preconditions_text) if "mysql_user" in str(task)]
+    assert all(task["no_log"] is True for task in accounts)
+    # Behind ProxySQL only db_accounts rotates an existing password, so the running frontend never goes stale.
+    assert all(
+        task["kolla_toolbox"]["module_args"]["update_password"]
+        == "{{ 'always' if kolla_action | default('deploy') == 'db_accounts' or not (enable_proxysql | bool) "
+        "else 'on_create' }}"
+        for task in accounts
+    )
+    assert "db_accounts" in (ROLE_DIR / "tasks" / "main.yml").read_text(encoding="utf-8")
 
 
 def _native_task(name):

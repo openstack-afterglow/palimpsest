@@ -3162,6 +3162,26 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-09 0.3.44 Kolla-managed general DB accounts (operator role only): the
+production MariaDB is preconfigured (`use_preconfigured_databases: yes`), so the
+role could not rotate `palimpsest_bootstrap` or `palimpsest_kolla`. A separate
+switch, `palimpsest_database_manage_accounts`, now gates the two `mysql_user`
+tasks in `preconditions_db.yml`; database creation still follows
+`use_preconfigured_databases`. The new `db_accounts` action runs those tasks on
+the first Palimpsest host, re-renders `native_proxysql.yml` on every
+loadbalancer, and updates `mysql_users` through the ProxySQL admin interface
+(`LOAD MYSQL USERS TO RUNTIME`, `SAVE MYSQL USERS TO DISK`). A read-only
+`mysql_query` against production ProxySQL admin through `kolla_toolbox`
+(become, gathered facts) succeeded beforehand. No Hub source changed, so the
+Hub images and worker package stay on 0.3.43. Independent review
+(SecReviewDbAccounts) found the frontends could get a new password after a
+failed MariaDB step. The MariaDB block is now `any_errors_fatal` and sets an
+applied fact that gates the frontend tasks. The guard requires the first
+Palimpsest host, a row check refuses frontends missing either login, and
+`deploy` uses `update_password: on_create`, so only `db_accounts` rotates. The
+contract tests cover these rules; `tests/test_kolla_role_contracts.py` passed
+(80).
+
 2026-12-09 0.3.43 worker package rotation (OpenSpec
 `native-worker-package-rotation`): both production CPU canaries most likely
 stopped at the `_grant` package check, because the bound preparation pins the
@@ -4668,9 +4688,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "6631f79d3c99a7357a9981fcc3d76ed30e21e877f02437bc2107f5e6de8bb4f8",
-  "reviewed_at": "2026-12-09T05:31:23Z",
-  "summary": "0.3.43 offline worker package rotation (rotate-worker-package, rotate-package routine, schema upgrade-rotation)"
+  "source_sha256": "bbdad5aeb8f7151b1b1d143086a12a12cd3e017c27d6b8a9a947854846d12c05",
+  "reviewed_at": "2026-12-09T08:42:28Z",
+  "summary": "0.3.44 db_accounts guard message"
 }
 ```
 <!-- architecture-review:end -->
