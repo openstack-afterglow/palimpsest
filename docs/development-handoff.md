@@ -24,6 +24,41 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-09 worker TLS rotation p20261209t2/g20261209t2, verified by a CPU canary
+
+State at 2026-12-09 07:55Z (owner-approved):
+
+- **SQL:** environment `873d0554…` is `ready` at generation `p20261209t2`,
+  credential generation `g20261209t2`. The package pin `4733d311…` is
+  unchanged. The selected grant is `native-cpu-02-sql-05` (expires
+  2026-12-13T16:00Z, cleanup 17:00Z, no recovery object). sql-04 is
+  suspended.
+- **TLS:** CA notAfter 2027-01-08T07:28:53Z, worker leaf notAfter
+  **2026-12-16T07:28:53Z**. The SSH key was reused. The preparer copy is in
+  root-only `/root/plm-rot-preparer-t2` and the custody fragment is
+  `passwords-native-g20261209t2.json`.
+- **Order:**
+  1. Suspend the grant.
+  2. Run `material --reuse-worker-ssh-key`.
+  3. Disable native and reconfigure, because the drain probe refuses enabled
+     containers.
+  4. Open the window (barrier `rotation-20261209T073407Z.json`).
+  5. `preparation-evidence` (drained).
+  6. `rotate-worker-tls` (evidence `sha256:90a896f5…`).
+  7. `rotate-preparation` (receipt `sha256:ec68b2de…`).
+  8. Move the staged `g20261209` off the bind on c1-c3, add the
+     `g20261209t2` secrets to `passwords.yml`, and switch the vars.
+  9. `native_stage` (rc 0 on all three controllers).
+  10. Enable native and reconfigure.
+  11. Register and select the grant.
+- **Verification canary:** `741fd726-b96e-42b6-8aed-59177aabd74b`, run
+  `native-4e83c25b…`. The command exited 0 and the status is `deleted`.
+  All 18 effects completed and all six resource kinds are `absent`. Lookups
+  with the scoped identity found no server, port, volume, image, keypair or
+  Manila rule.
+- **Next TLS rotation:** due before 2026-12-16T07:28Z. Use the same order.
+- **Evidence:** `memory:3734`.
+
 ## 2026-12-09 NI-01 complete: 0.3.43 worker package rotation, successful CPU canary with exact cleanup
 
 State at 2026-12-09 07:10Z:
