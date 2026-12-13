@@ -28,6 +28,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from palimpsest_hub import native_models  # noqa: F401 - image deletion checks native references
 from palimpsest_hub.api import builds, hub, image_jobs, published_images
 from palimpsest_hub.api import git_links as git_api
 from palimpsest_hub.api import instances as instances_api
@@ -3393,3 +3394,145 @@ async def test_linked_context_expires_while_shared_unlinked_devcontainer_is_acti
         await session.commit()
     await run_git_context_expiry(factory=images.factory, store=images.store, now=instant + CONTEXT_RETENTION)
     assert not images.store.exists(context_digest)
+
+
+async def published_job(h, payload=b"hsqs-delete-layer", **values):
+    await enqueue(h, **values)
+    job, headers = await claim(h)
+    assert (await stage(h, job, headers, payload)).status_code == 200
+    assert (await h.client.post(path(job) + "/complete", json=descriptor(payload), headers=headers)).status_code == 200
+    return job
+
+
+async def image_rows(h, job_id):
+    from palimpsest_hub.image_models import PalimpsestHubImageMembership, PalimpsestHubPublishedImage
+
+    async with h.factory() as session:
+        return SimpleNamespace(
+            job=await session.get(PalimpsestHubImageJob, job_id),
+            image=await session.get(PalimpsestHubPublishedImage, job_id),
+            origin=await session.get(ImageOrigin, job_id),
+            memberships=(
+                await session.scalars(
+                    select(PalimpsestHubImageMembership).where(PalimpsestHubImageMembership.image_id == job_id)
+                )
+            ).all(),
+            retained=(
+                await session.scalars(select(RuntimeBlobReference).where(RuntimeBlobReference.resource_id == job_id))
+            ).all(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_owner_deletes_finished_job_and_its_image_but_keeps_shared_bytes(images):
+    h = images
+    payload = b"hsqs-delete-layer"
+    kept = await published_job(h, payload)
+    dropped = await published_job(h, payload)
+    before = await image_rows(h, dropped["id"])
+    assert before.image is not None and before.origin is not None and before.memberships and before.retained
+
+    assert (await h.client.delete("/v1/image-jobs/" + dropped["id"], headers=HUMAN)).status_code == 204
+
+    after = await image_rows(h, dropped["id"])
+    assert (after.job, after.image, after.origin, after.memberships, after.retained) == (None, None, None, [], [])
+    assert (await h.client.get("/v1/image-jobs/" + dropped["id"], headers=HUMAN)).status_code == 404
+    assert [row["id"] for row in (await h.client.get("/v1/image-jobs", headers=HUMAN)).json()] == [kept["id"]]
+    assert (await h.client.delete("/v1/image-jobs/" + dropped["id"], headers=HUMAN)).status_code == 404
+    # The other image that shares the payload keeps its metadata, layer row and bytes.
+    survivor = await image_rows(h, kept["id"])
+    assert survivor.image is not None and survivor.memberships and survivor.retained
+    async with h.factory() as session:
+        assert await session.scalar(select(PalimpsestHubLayer).where(PalimpsestHubLayer.blob_digest == digest(payload)))
+        assert await blob_referenced(session, digest(payload))
+    assert h.store.exists(digest(payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{**HUMAN, "X-User": "other"}, {**HUMAN, "X-Project": "beta"}])
+async def test_only_the_owner_in_the_job_project_can_delete(images, headers):
+    job = await published_job(images)
+    assert (await images.client.delete("/v1/image-jobs/" + job["id"], headers=headers)).status_code == 404
+    assert (await image_rows(images, job["id"])).image is not None
+
+
+@pytest.mark.asyncio
+async def test_running_job_is_not_deleted(images):
+    queued = (await enqueue(images)).json()
+    assert (await images.client.delete("/v1/image-jobs/" + queued["id"], headers=HUMAN)).status_code == 409
+    running, _ = await claim(images)
+    assert (await images.client.delete("/v1/image-jobs/" + running["id"], headers=HUMAN)).status_code == 409
+    assert (await image_rows(images, running["id"])).job.status == "building"
+
+
+@pytest.mark.asyncio
+async def test_failed_job_without_an_image_is_deleted(images):
+    await enqueue(images)
+    job, headers = await claim(images)
+    assert (await images.client.post(path(job) + "/fail", json={"error_code": "build_failed"}, headers=headers)).json()[
+        "status"
+    ] == "error"
+    assert (await images.client.delete("/v1/image-jobs/" + job["id"], headers=HUMAN)).status_code == 204
+    assert (await image_rows(images, job["id"])).job is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["image_job_id", "published_image_id"])
+async def test_job_used_by_a_live_instance_is_kept_until_the_instance_is_deleted(images, field):
+    job = await published_job(images)
+    instance_id = str(uuid4())
+    async with images.factory() as session:
+        session.add(
+            PalimpsestHubInstance(
+                id=instance_id,
+                project_id="alpha",
+                created_by="caller",
+                request_id=str(uuid4()),
+                request_digest=digest(b"instance-request"),
+                name="uses-image",
+                spec_json={field: job["id"], "layer_digests": job.get("output_digests", [])},
+                status="ready",
+                capability_expires_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    assert (await images.client.delete("/v1/image-jobs/" + job["id"], headers=HUMAN)).status_code == 409
+    assert (await image_rows(images, job["id"])).image is not None
+    async with images.factory() as session:
+        (await session.get(PalimpsestHubInstance, instance_id)).status = "deleted"
+        await session.commit()
+    assert (await images.client.delete("/v1/image-jobs/" + job["id"], headers=HUMAN)).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_image_that_another_image_extends_or_a_managed_image_is_not_deleted(images):
+    base = await published_job(images)
+    child = await published_job(images, b"hsqs-delete-child")
+    async with images.factory() as session:
+        origin = await session.get(ImageOrigin, child["id"])
+        origin.kind, origin.base_id, origin.base_digest = "extension", base["id"], digest(b"base-manifest")
+        await session.commit()
+    assert (await images.client.delete("/v1/image-jobs/" + base["id"], headers=HUMAN)).status_code == 409
+    assert (await images.client.delete("/v1/image-jobs/" + child["id"], headers=HUMAN)).status_code == 409
+    assert (await image_rows(images, base["id"])).image is not None
+    assert (await image_rows(images, child["id"])).image is not None
+
+
+@pytest.mark.asyncio
+async def test_unbound_publication_or_revoked_writer_keeps_the_job(images, monkeypatch):
+    job = await published_job(images)
+    from palimpsest_hub.image_models import PalimpsestHubPublishedImage
+
+    async with images.factory() as session:
+        (await session.get(PalimpsestHubPublishedImage, job["id"])).request_id = str(uuid4())
+        await session.commit()
+    assert (await images.client.delete("/v1/image-jobs/" + job["id"], headers=HUMAN)).status_code == 409
+    assert (await image_rows(images, job["id"])).image is not None
+
+    async def revoked(_):
+        raise HTTPException(status_code=403, detail="writer revoked")
+
+    other = await published_job(images, b"hsqs-revoked-writer")
+    monkeypatch.setattr(service, "fresh_writer", revoked)
+    assert (await images.client.delete("/v1/image-jobs/" + other["id"], headers=HUMAN)).status_code == 403
+    assert (await image_rows(images, other["id"])).image is not None

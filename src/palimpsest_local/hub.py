@@ -720,6 +720,10 @@ class HubClient:
     def get_image_job(self, job_id: str) -> dict[str, Any]:
         return self._json_request("GET", "/image-jobs/" + urllib.parse.quote(job_id, safe=""))
 
+    def delete_image_job(self, job_id: str) -> None:
+        """Delete the caller's finished image job and its published image; payload bytes stay."""
+        self._json_request("DELETE", "/image-jobs/" + urllib.parse.quote(job_id, safe=""))
+
     def create_instance(
         self,
         request: dict[str, Any],

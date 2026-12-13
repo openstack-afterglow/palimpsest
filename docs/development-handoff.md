@@ -24,6 +24,21 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-14 0.3.47 image-job deletion (source; release and rollout pending at writing)
+
+- Owner asked (Afterglow session) for a supported way to delete two duplicate
+  internal `alpine:3.20` import jobs created in project SYSTEM during the
+  Afterglow Build & Run check (`9d228dfa…`, `6139923c…`; keep `49cd5834…`).
+  The Hub had no delete route, so 0.3.47 adds `DELETE /v1/image-jobs/{job_id}`
+  and `HubClient.delete_image_job` (see ARCHITECTURE Maintenance 2026-12-14).
+- Before final ownership and locking changes, the Hub suite passed 3504
+  tests with 101 skips. This is not live verification.
+- Deployment note: Hub 0.3.47 also ships the 0.3.45/0.3.46 `palimpsest_local`
+  changes, so the active native environment's worker package differs from the
+  new image. New native run grants need `rotate-worker-package` first; that
+  rotation (and the pending 2026-12-13 worker TLS rotation) stays separately
+  authorized and is not part of this change.
+
 ## 2026-12-09 M4-04 console case D′ on deployed Hub 0.3.43 (88/111)
 
 - Owner approved `playbook=new_git_build`, `run=approve`. Git build job

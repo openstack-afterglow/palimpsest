@@ -52,6 +52,7 @@ Devcontainer imports use `source_mode: "devcontainer"` with optional `devcontain
 | POST | `/v1/dockerfile-builds` | Admit a Dockerfile with optional existing context digest; 202 |
 | GET | `/v1/image-jobs` | Own jobs in the asserted project, newest first; `limit` 1–100 |
 | GET | `/v1/image-jobs/{job_id}` | Own durable admission, progress and publication receipt |
+| DELETE | `/v1/image-jobs/{job_id}` | Remove the caller's finished (`complete`/`error`) job and the image it published; 204. 404 for another user/project, 409 while running, while a non-deleted instance or devcontainer launch uses it, or when the image is managed or referenced (extension base, native run, migration/composition record). Payload bytes, layer rows and shared logical nodes stay |
 | GET | `/v1/published-images` | Authorized image catalog; `limit` 1–200, `offset` ≥0 |
 | GET | `/v1/published-images/{image_id}` | Image identity, public manifest projection and ordered layers |
 | GET | `/v1/published-images/{image_id}/blobs/{digest}` | Authorized immutable payload download |
