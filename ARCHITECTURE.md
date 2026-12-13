@@ -3162,6 +3162,35 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-14 0.3.47 image-job deletion (Hub and client): Build & Run users had no
+way to remove a duplicate or unwanted import/build result; the Hub had no delete
+route for image jobs or published images. `services/image_jobs.delete_job`, behind
+`DELETE /v1/image-jobs/{job_id}` (`_legacy_writer`, 30/minute), runs under the
+global image mutex (`locked_jobs`) after locking the output and context blobs,
+and, in the same transaction, row-locks the
+`build-api:instance-project:<project>` mutex row that instance admission holds,
+so a concurrent launch either commits before the reference check or no longer
+finds the job. It requires the exact owner (target project and `created_by`,
+404 otherwise), revalidates write access and requires a terminal status.
+Managed Git retention, missing origin or mismatched publication ownership and
+request binding block deletion. It refuses (409) a job named
+by a non-deleted instance's `spec_json.image_job_id`/`published_image_id` or by
+any devcontainer `VolumeLaunch`, an image whose origin kind is not
+`ordinary`/`legacy`, and an image referenced by another origin's `base_id`, a
+native instance, or a migration/composition record or audit. It then deletes
+memberships, source-closure rows, the origin, the `published-image` and
+`image-job` retention rows, the image and the job. Payload files in the
+publication namespace, `PalimpsestHubLayer` rows and logical layer nodes are
+kept (shared by other images/projects); storage reclaim stays an operator
+concern. Quota counts remaining publications and distinct names. No schema
+change. Tests in `hub/tests/test_image_jobs.py` cover owner deletion with a
+second image sharing the payload, foreign user/project 404, queued/building
+409, error jobs without an image, live-instance references through either spec
+field until the instance is deleted, and extension base/child refusal. The Hub
+image also picks up the unreleased-on-Hub 0.3.45/0.3.46 `palimpsest_local`
+changes, so the native worker package differs from the new image until
+`rotate-worker-package` runs.
+
 2026-12-10 0.3.46 Lima umask (client only): the third M3-08 launch on the
 Apple-silicon test host refused its fresh run with "native VZ provider boot input
 differs from its authored asset or mode". The launching harness sets umask 077
@@ -4729,9 +4758,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d19a105b766798fe93f13137b34f1bbf97405cdee019ce1bc5dd2f545d36b7e7",
-  "reviewed_at": "2026-12-09T15:50:13Z",
-  "summary": "0.3.46 review docs"
+  "source_sha256": "d9109a04a4d0bc94467f1e16d18aa840cc73e287290dd9838591fafad1401b53",
+  "reviewed_at": "2026-12-13T15:18:19Z",
+  "summary": "0.3.47: owner-scoped DELETE /v1/image-jobs/{job_id} metadata-only deletion with reference refusals"
 }
 ```
 <!-- architecture-review:end -->

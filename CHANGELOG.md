@@ -4,6 +4,22 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.47] - 2026-12-14
+
+- Add `DELETE /v1/image-jobs/{job_id}` (204) and `HubClient.delete_image_job`.
+  The job's owner can remove a finished (`complete` or `error`) image job and the
+  image it published. Only metadata goes: the job, the published image row, its
+  memberships, source-closure rows and origin, and the job's and image's blob
+  retention rows. Payload bytes, physical layer rows and shared logical layer
+  nodes stay, because other images, instances or projects may hold the same
+  bytes. Another user or project gets 404. Running jobs, jobs used by a
+  non-deleted instance or a devcontainer volume launch, managed images
+  (migration, extension, composition, devcontainer) and images referenced as an
+  extension base, a native run or a migration/composition record get 409. No
+  table change. Hub images move to 0.3.47 and also carry the 0.3.45/0.3.46
+  `palimpsest_local` changes, so an activated native environment needs
+  `rotate-worker-package` before new run grants.
+
 ## [0.3.46] - 2026-12-10
 
 - Fix native Lima VZ launches from a process with a restrictive umask. Lima

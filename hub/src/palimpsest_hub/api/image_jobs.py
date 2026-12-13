@@ -306,6 +306,14 @@ async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_le
     return service.serialize_job(row, include_linked_git=link.repository_id == git["repository_id"], owner_detail=True)
 
 
+@router.delete("/image-jobs/{job_id}", status_code=204, operation_id="delete_image_job")
+@limiter.limit("30/minute")
+async def delete_job(request: Request, job_id: UUID, token_info: dict = Depends(_legacy_writer)) -> Response:
+    """Delete the caller's finished image job and the image it published; bytes stay."""
+    await service.delete_job(str(job_id), token_info)
+    return Response(status_code=204)
+
+
 @router.post(
     "/image-worker/claim", status_code=202, dependencies=[Depends(require_build_worker)], operation_id="claim_image_job"
 )
