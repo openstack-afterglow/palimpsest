@@ -26,11 +26,11 @@ files_modified:
 
 ## 2026-12-14 Native TLS rotation tooling installed; first automated window and canary
 
-- Owner chose: weekly unattended **prepare** only; the offline **window** is
+- Owner chose: unattended **prepare** only (the owner picked Monday 18:00Z; now daily, see the correction below); the offline **window** is
   started by an operator; on failure the Hub comes back with native disabled.
 - `deploy/kolla/operator/native_tls_rotation.py` (not packaged, so the worker
   package hash is unchanged), systemd `palimpsest-native-tls-prepare.timer`
-  (Mondays 18:00 UTC) and the `plm-native-action.yml` play. Installed on the
+  (daily 18:00 UTC since the correction below) and the `plm-native-action.yml` play. Installed on the
   deployment host as `/usr/local/libexec/palimpsest/native_tls_rotation.py`;
   timer enabled.
 - `prepare` (09:41Z, then once through systemd as `pieroot`): active
@@ -54,8 +54,18 @@ files_modified:
   `native-7a54c294…`, 10:03–10:12Z): `deleted`, exit 0, all checks true;
   operation settled `deleted`, 10 effects confirmed and 8 absent, all six
   resource kinds absent.
-- Next: the timer mints a new generation on Monday 18:00Z; run the printed
-  `window` command before the leaf expires 2026-12-21T09:41Z. Stage the scoped
+- Correction (same day): the first install ran `prepare` weekly (Mondays). A
+  leaf's seven days start at mint time, so a weekly mint expires just as its
+  replacement is minted and the weekly alert fired too late; the active
+  `g20261214` leaf (2026-12-21T09:41Z) would have expired before the next
+  Monday run. The timer is now daily (18:00 UTC); it mints only when the active
+  leaf has at most 120 h left and alerts below 96 h of leaf or 24 h of grant.
+  The first daily run recognised `g20261214` as active (no unused generation)
+  and reported the next mint after 2026-12-16T09:41Z.
+- Next: the 2026-12-16 18:00Z run mints the next generation; the 2026-12-17
+  18:00Z run alerts if no window ran. Run the printed `window` command before
+  grant `native-cpu-02-sql-09` expires 2026-12-19T08:00Z (native runs stop
+  then, before the leaf expires 2026-12-21T09:41Z). Stage the scoped
   `clouds.yaml` in `/dev/shm/plm-clouds/` first and remove it afterwards.
 
 ## 2026-12-14 Worker TLS rotated to p20261214t4/g20261214t4; grant sql-08

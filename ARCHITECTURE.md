@@ -3165,8 +3165,9 @@ uv run python scripts/test_lanes.py run gate2
 2026-12-14 native worker TLS rotation tooling (operator, not packaged): the
 worker leaf lives at most seven days and each rotation needs an offline window,
 so `deploy/kolla/operator/native_tls_rotation.py` turns the ad hoc operator
-scripts into one reviewed tool. `prepare` (weekly timer) only reads
-`preparation-evidence` and mints the next credential generation on the
+scripts into one reviewed tool. `prepare` (daily timer) only reads
+`preparation-evidence` and the selected grant and, once the active leaf has at
+most 120 hours left, mints the next credential generation on the
 deployment host; `window` (operator-started) orders grant suspension, native
 disable, build-worker stop, barrier and paired dump, drain probe,
 `rotate-worker-tls`, `rotate-preparation`, staging, re-enable and grant
@@ -4772,9 +4773,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "c3dce2dad4e86f18b7e84863cd24de37ea8739437d3fcc8424440277741c88ca",
-  "reviewed_at": "2026-12-14T10:13:21Z",
-  "summary": "Operator native worker TLS rotation tool (prepare timer, operator window) outside the package"
+  "source_sha256": "7e3efc227da90e369915cb1d480ea1862b2464ac27195301e1289d80639c0dc5",
+  "reviewed_at": "2026-12-14T10:35:32Z",
+  "summary": "Native TLS prepare: daily timer, mint only when needed, alert before grant expiry"
 }
 ```
 <!-- architecture-review:end -->
