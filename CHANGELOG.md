@@ -4,14 +4,16 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-- Add `deploy/kolla/operator/native_tls_rotation.py` with a daily
-  `palimpsest-native-tls-prepare` systemd timer. `prepare` reports the active
-  worker leaf, CA and grant validity, mints the next credential generation on
-  the deployment host only when the active leaf has at most 120 hours left, and
-  fails the unit when less than 96 hours (or 24 hours of grant) remain; `window`
-  runs the whole offline TLS rotation for an operator, including the next run
-  grant, and brings the Hub back with native disabled if a step fails. Also
-  ship the `plm-native-action.yml` operator play. Not part of the package.
+- Add `deploy/kolla/operator/native_tls_rotation.py` with the
+  `palimpsest-native-tls-auto` systemd timer (hourly 18:00–21:00 UTC). `auto`
+  reports the active worker leaf, CA and grant validity and, once the selected
+  grant has at most 48 hours left, mints a fresh credential generation and runs
+  the whole offline TLS rotation (`window`), including the next run grant. It
+  defers while another `kolla-ansible` runs or a native run is active, brings
+  the Hub back with native disabled if a step fails, and then stops retrying
+  until a person clears the failure. Alerts (exit 2) under 96 hours of leaf or
+  24 hours of grant. Also ship the `plm-native-action.yml` operator play. Not
+  part of the package.
 
 ## [0.3.47] - 2026-12-14
 

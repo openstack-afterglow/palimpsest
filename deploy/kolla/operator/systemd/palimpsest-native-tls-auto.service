@@ -1,0 +1,10 @@
+[Unit]
+Description=Palimpsest native worker TLS: report, and rotate before the selected grant expires
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pieroot
+ExecStart=/etc/kolla/.venv/bin/python /usr/local/libexec/palimpsest/native_tls_rotation.py auto
+TimeoutStartSec=2h

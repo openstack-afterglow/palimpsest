@@ -2392,34 +2392,34 @@ change needs a fresh enrollment instead.
 8. Fetch `recovery-digests`, register and select a run grant whose
    `source_package_sha256` is the new package, then enable native.
 
-### Scheduled preparation and the rotation window
+### Automatic worker TLS rotation
 
-The worker leaf lasts at most seven days, so a TLS rotation is due every week.
+The worker leaf lasts at most seven days, and the Hub ends each run grant about
+49 hours before the leaf (`max(expires + 48 h, cleanup) < leaf notAfter`), so
+a rotation is due every three to four days.
 [`deploy/kolla/operator/native_tls_rotation.py`](../deploy/kolla/operator/native_tls_rotation.py)
 (standard library only, run as the Kolla deployment user with passwordless
-`sudo`) splits the work:
+`sudo`) does it unattended:
 
-- `prepare` runs unattended from `palimpsest-native-tls-prepare.timer`
-  (daily, 18:00 UTC). It reads `preparation-evidence` through a one-off API
-  container on controller1 and the selected grant, and reports the active leaf,
-  CA and grant validity. A leaf's seven days start when it is minted, not when
-  the window installs it, so it mints the next credential generation
-  (`palimpsest admin native material --reuse-worker-ssh-key`, chain and SSH key
-  checked) only once the active leaf has at most 120 hours left. A prepared
-  generation that became active counts as used. An unused one is kept while
-  its own leaf has at least 120 hours left and is deleted otherwise. It
-  changes nothing on the controllers, the database or the worker.
-  `/var/lib/palimpsest-native-tls/status.json` holds the result, the next mint
-  time and the exact `window` command. The unit fails (exit 2) when the active
-  leaf or CA has less than 96 hours left or the selected grant (which ends about
-  49 hours before the leaf) less than 24 hours. With daily runs, material is
-  ready 96–120 hours before the leaf expires and the alert fires at least a day
-  before the grant stops native runs.
+- `auto` runs from `palimpsest-native-tls-auto.timer` every hour from 18:00
+  to 21:00 UTC. Each run reads `preparation-evidence` (through a one-off API
+  container on controller1) and the selected grant and writes
+  `/var/lib/palimpsest-native-tls/status.json`. Once the grant has at most
+  48 hours left it mints a fresh credential generation (`palimpsest admin
+  native material --reuse-worker-ssh-key`, chain and SSH key checked; a
+  leaf's seven days start at mint time) and runs `window`. With four runs a
+  night the first rotation attempt comes at least 27 hours before the grant
+  ends, leaving another night for retries. A run defers, changing nothing,
+  while another `kolla-ansible` runs, a native run holds the environment, or
+  the window preflight refuses. If a window fails it writes
+  `/var/lib/palimpsest-native-tls/window-failed`; every later run then exits 2
+  without retrying until a person reviews the log and removes that file. A
+  run also exits 2 when the active leaf or CA has less than 96 hours left or
+  the selected grant less than 24 hours.
 - `window --credential-generation G --preparation-generation P` is the offline
-  rotation, started by an operator. It refuses to start while another
+  rotation, from `auto` or an operator. It refuses to start while another
   `kolla-ansible` runs, the environment is not `ready`, or the prepared
-  material, reviewed profile, selected grant file or scoped `clouds.yaml`
-  (`/dev/shm/plm-clouds/clouds.yaml`, removed afterwards by the operator) is
+  material, reviewed profile, selected grant file or scoped `clouds.yaml` is
   missing. It then performs the procedure above in order: suspend the selected
   grant; disable native and reconfigure the controllers; stop the build worker
   (stopping the API first makes it halt on an uncertain claim); stop the API,
@@ -2430,24 +2430,34 @@ The worker leaf lasts at most seven days, so a TLS rotation is due every week.
   `passwords.yml` and switch the vars; `native_stage`; enable native;
   reconfigure the controllers and the build worker; and register and select
   the next grant (the selected grant's limits, the new preparation generation
-  and the latest expiry that keeps `max(expires + 48 h, cleanup) < leaf
-  notAfter`). It refuses to register a grant while recovery digests list open
-  runs. If a step fails it re-applies native disabled, reconfigures and starts
-  the API, worker and build worker, and exits 1; review the log in
-  `/var/log/palimpsest-native-tls/` before retrying. `--dry-run` runs only the
-  preflight.
+  and the latest expiry that satisfies the leaf rule). It refuses to register a
+  grant while recovery digests list open runs. If a step fails it re-applies
+  native disabled, reconfigures and starts the API, worker and build worker,
+  and exits 1. The Hub API is down for about three minutes. `--dry-run` runs
+  only the preflight.
+- `prepare` is the manual report-and-mint command; it mints only once the
+  active leaf has at most 120 hours left.
+
+All three take one lock, so they never overlap. Logs are in
+`/var/log/palimpsest-native-tls/`.
+
+`rotate-worker-tls` checks the worker's OpenStack identity with a scoped cloud
+named `plm-native-worker` in `/root/plm-rot/clouds/clouds.yaml` (root, 0600).
+Use an application credential of the worker project's identity, not a user
+password; it needs that project's `member` role. Renew it before it expires.
 
 Install on the deployment host:
 
 ```bash
 sudo install -D -m 0755 deploy/kolla/operator/native_tls_rotation.py /usr/local/libexec/palimpsest/native_tls_rotation.py
-sudo install -m 0644 deploy/kolla/operator/systemd/palimpsest-native-tls-prepare.* /etc/systemd/system/
+sudo install -m 0644 deploy/kolla/operator/systemd/palimpsest-native-tls-auto.* /etc/systemd/system/
 sudo install -m 0644 deploy/kolla/operator/plm-native-action.yml /etc/kolla/.venv/share/kolla-ansible/ansible/
-sudo systemctl daemon-reload && sudo systemctl enable --now palimpsest-native-tls-prepare.timer
+sudo install -d -m 0700 /root/plm-rot/clouds   # then place clouds.yaml there, mode 0600
+sudo systemctl daemon-reload && sudo systemctl enable --now palimpsest-native-tls-auto.timer
 ```
 
-Paths default to the DMS Lab layout; pass `--config FILE` (JSON with the
-`Config` field names) for another deployment.
+Paths and thresholds default to the DMS Lab layout; pass `--config FILE` (JSON
+with the `Config` field names) for another deployment.
 
 ### Controller-scoped persistent receipt spool
 
