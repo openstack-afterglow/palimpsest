@@ -53,7 +53,18 @@ files_modified:
   inside the leaf validity rule) registered (`sha256:f990ada1…`) and selected
   (`sha256:0d9766a6…`). Environment `ready` at `p20261214t4`.
 - `/v1/ready` 200. No API 5xx/non-INFO lines and no build-worker warnings
-  after the window. No native canary ran.
+  after the window.
+- **CPU canary (owner-requested, 08:29–08:39Z):** instance
+  `7482a104-0ef1-4459-9238-ea39ed6d8e55`, run
+  `native-394e1ae55c2346d5a85673631f2a15b3`, image `26b00df7…` (manifest
+  `8e6c1992…`), `cat /opt/git-build/message.txt`, `keep=false`. The status
+  went from `creating` to `deleted` with command exit 0 and no error code;
+  carrier, metadata, plan-policy and upper-private checks were true and the
+  layers verified. SQL: operation `35e1e4b2…` settled `deleted` at fence 6
+  (controller3), 10 effects confirmed and 8 absent, all six resource kinds
+  `absent`. Scoped Nova/Neutron/Cinder/Glance/keypair lookups and the
+  Manila access rules confirm absence. No API 5xx. This verifies worker
+  package `6c7750dd…` and TLS `g20261214t4` end to end.
 - Next: the worker leaf expires 2026-12-21T00:43Z; rotate before about
   2026-12-19.
 
