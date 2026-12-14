@@ -24,6 +24,34 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-14 Unattended worker TLS rotation (`auto`) installed and verified
+
+- Owner asked for the window to run on its own before the grant expires and
+  chose: an application credential instead of a stored user password; rotate
+  when the selected grant has at most 48 hours left, hourly 18–21 UTC; defer on
+  concurrent `kolla-ansible` or an active native run; never retry a failed
+  window until a person reviews it.
+- Application credential `b0967238e8134b428541b9e40b7e2c4c`
+  (`palimpsest-native-tls-rotation`, user `plm-verify`, project `9cdd693a…`,
+  roles member/reader, restricted, expires 2027-12-14T11:21Z) in
+  `/root/plm-rot/clouds/clouds.yaml` (root 0600, cloud `plm-native-worker`).
+  Checked: it reads the worker server and port.
+- `palimpsest-native-tls-auto.timer` replaces the prepare timer (removed from
+  the host). First systemd run: `wait`, window after 2026-12-17T08:00Z.
+- **Owner-approved verification** (`auto --window-hours 200`, 11:25–11:31Z,
+  rc 0, app credential): minted `g20261214b`, rotated
+  `p20261214`→`p20261214b` (barrier `78510f8c…`, `rotate-worker-tls`
+  `3745d509…`, `rotate-preparation` `b60c4704…`), grant `native-cpu-02-sql-10`
+  (expires 2026-12-19T10:00Z) registered (`939e6b11…`) and selected
+  (`36deeb00…`). Leaf 2026-12-21T11:25:23Z. Hub ready, no API 5xx, restarts
+  0, controllers hold only `g20261214b`. The next systemd run reported `wait`
+  with the window after 2026-12-17T10:00Z.
+- CPU canary `0a4c736d-96fa-4380-aeae-0969820a1f38` (11:32–11:42Z): `deleted`,
+  exit 0, all checks true, all six resource kinds absent.
+- Next: the timer rotates on the 2026-12-17 18:00Z run (grant has 40 h left).
+  If `/var/lib/palimpsest-native-tls/window-failed` exists, read the named log,
+  fix, remove the file. Renew the application credential before 2027-12-14.
+
 ## 2026-12-14 Native TLS rotation tooling installed; first automated window and canary
 
 - Owner chose: unattended **prepare** only (the owner picked Monday 18:00Z; now daily, see the correction below); the offline **window** is

@@ -226,3 +226,31 @@ def test_openssl_end_dates_parse_with_padded_days(tool):
     assert tool.openssl_date("Dec 21 09:41:18 2026 GMT") == int(
         dt.datetime(2026, 12, 21, 9, 41, 18, tzinfo=dt.UTC).timestamp()
     )
+
+
+@pytest.mark.parametrize(
+    ("grant_left", "failed", "kolla", "ready", "expected"),
+    [
+        (100, False, False, True, "wait"),
+        (48, False, False, True, "rotate"),
+        (30, False, True, True, "defer"),  # another kolla-ansible run
+        (30, False, False, False, "defer"),  # a native run holds the environment
+        (30, True, False, True, "failed"),  # never retry an unattended failure on its own
+        (100, True, False, True, "failed"),
+    ],
+)
+def test_auto_rotates_only_inside_the_grant_window_and_never_after_a_failure(
+    tool, grant_left, failed, kolla, ready, expected
+):
+    assert tool.plan_auto(grant_left * HOUR, 48, failed, kolla, ready) == expected
+
+
+def test_nightly_runs_rotate_before_the_grant_expires(tool):
+    """Hourly 18-21 UTC runs reach the 48 h window at least a night before the grant ends, for any grant hour."""
+    for grant_hour in range(24):
+        grant_expires = 10 * 24 * HOUR + grant_hour * HOUR
+        runs = [day * 24 * HOUR + hour * HOUR for day in range(11) for hour in (18, 19, 20, 21)]
+        rotations = [t for t in runs if tool.plan_auto(grant_expires - t, 48, False, False, True) == "rotate"]
+        assert rotations, grant_hour
+        first = rotations[0]
+        assert grant_expires - first > 24 * HOUR  # a whole further night of retries remains

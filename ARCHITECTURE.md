@@ -3165,10 +3165,13 @@ uv run python scripts/test_lanes.py run gate2
 2026-12-14 native worker TLS rotation tooling (operator, not packaged): the
 worker leaf lives at most seven days and each rotation needs an offline window,
 so `deploy/kolla/operator/native_tls_rotation.py` turns the ad hoc operator
-scripts into one reviewed tool. `prepare` (daily timer) only reads
-`preparation-evidence` and the selected grant and, once the active leaf has at
-most 120 hours left, mints the next credential generation on the
-deployment host; `window` (operator-started) orders grant suspension, native
+scripts into one reviewed tool. `auto` (hourly 18:00–21:00 UTC timer) reads
+`preparation-evidence` and the selected grant and, once the grant has at most
+48 hours left (the Hub ends grants about 49 hours before the leaf), mints a
+fresh credential generation on the deployment host and runs `window`; it defers
+on concurrent `kolla-ansible` or an active native run and never retries a
+failed window until a person clears `window-failed`. The scoped worker cloud is
+an application credential in a root-only file. `window` orders grant suspension, native
 disable, build-worker stop, barrier and paired dump, drain probe,
 `rotate-worker-tls`, `rotate-preparation`, staging, re-enable and grant
 re-registration, and on failure restarts the Hub with native disabled. Pure
@@ -4773,9 +4776,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7e3efc227da90e369915cb1d480ea1862b2464ac27195301e1289d80639c0dc5",
-  "reviewed_at": "2026-12-14T10:35:32Z",
-  "summary": "Native TLS prepare: daily timer, mint only when needed, alert before grant expiry"
+  "source_sha256": "ce62d7ea7acabdff9d5b3feb1194d79d9a0cffb0023355344c2b986efecb0ed1",
+  "reviewed_at": "2026-12-14T11:33:32Z",
+  "summary": "Native TLS auto: unattended window before grant expiry, application credential, failure latch"
 }
 ```
 <!-- architecture-review:end -->

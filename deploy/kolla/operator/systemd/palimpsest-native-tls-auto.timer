@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly Palimpsest native worker TLS check and rotation (18:00-21:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* 18..21:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
