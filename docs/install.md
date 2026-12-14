@@ -2400,15 +2400,21 @@ The worker leaf lasts at most seven days, so a TLS rotation is due every week.
 `sudo`) splits the work:
 
 - `prepare` runs unattended from `palimpsest-native-tls-prepare.timer`
-  (Mondays 18:00 UTC). It reads `preparation-evidence` through a one-off API
-  container on controller1, reports the active leaf and CA validity, and mints
-  the next credential generation with `palimpsest admin native material
-  --reuse-worker-ssh-key` (chain and SSH key checked). A prepared generation
-  stays reusable for six days; an older unused one is deleted before a new one
-  is minted. It changes nothing on the controllers, the database or the worker.
-  `/var/lib/palimpsest-native-tls/status.json` holds the result and the exact
-  `window` command. The unit fails (exit 2) when the active leaf or CA has less
-  than 72 hours left.
+  (daily, 18:00 UTC). It reads `preparation-evidence` through a one-off API
+  container on controller1 and the selected grant, and reports the active leaf,
+  CA and grant validity. A leaf's seven days start when it is minted, not when
+  the window installs it, so it mints the next credential generation
+  (`palimpsest admin native material --reuse-worker-ssh-key`, chain and SSH key
+  checked) only once the active leaf has at most 120 hours left. A prepared
+  generation that became active counts as used. An unused one is kept while
+  its own leaf has at least 120 hours left and is deleted otherwise. It
+  changes nothing on the controllers, the database or the worker.
+  `/var/lib/palimpsest-native-tls/status.json` holds the result, the next mint
+  time and the exact `window` command. The unit fails (exit 2) when the active
+  leaf or CA has less than 96 hours left or the selected grant (which ends about
+  49 hours before the leaf) less than 24 hours. With daily runs, material is
+  ready 96–120 hours before the leaf expires and the alert fires at least a day
+  before the grant stops native runs.
 - `window --credential-generation G --preparation-generation P` is the offline
   rotation, started by an operator. It refuses to start while another
   `kolla-ansible` runs, the environment is not `ready`, or the prepared

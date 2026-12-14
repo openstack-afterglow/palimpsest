@@ -1,8 +1,8 @@
 [Unit]
-Description=Weekly preparation of the Palimpsest native worker TLS rotation
+Description=Daily preparation of the Palimpsest native worker TLS rotation
 
 [Timer]
-OnCalendar=Mon *-*-* 18:00:00 UTC
+OnCalendar=*-*-* 18:00:00 UTC
 Persistent=true
 
 [Install]

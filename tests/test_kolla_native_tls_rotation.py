@@ -169,3 +169,60 @@ def test_config_file_rejects_unknown_keys(tool, tmp_path):
     path.write_text(json.dumps({"controler": ["a"]}))
     with pytest.raises(SystemExit, match="unknown config keys"):
         tool.Config.load(str(path))
+
+
+NOW = 1_800_000_000
+
+
+def _prepared(cred, leaf_hours):
+    return {
+        "credential_generation": cred,
+        "preparation_generation": "p" + cred[1:],
+        "leaf_not_after_unix": NOW + leaf_hours * HOUR,
+    }
+
+
+@pytest.mark.parametrize(
+    ("active_left", "prepared", "expected"),
+    [
+        # The prepared generation became active in the last window: it is used, not prepared.
+        (90, _prepared("g1", 90), ("mint", None)),
+        (150, _prepared("g1", 150), ("wait", None)),
+        (90, None, ("mint", None)),
+        (150, None, ("wait", None)),
+        (90, _prepared("g2", 160), ("reuse", None)),
+        # An unused generation that aged out is discarded; a new one only once it is needed.
+        (90, _prepared("g2", 100), ("mint", "g2")),
+        (150, _prepared("g2", 100), ("wait", "g2")),
+    ],
+)
+def test_prepare_mints_only_when_the_next_window_needs_material(tool, active_left, prepared, expected):
+    assert tool.plan_prepare("g1", active_left * HOUR, prepared, NOW, 96, 120) == expected
+
+
+def test_daily_runs_leave_room_to_run_the_window_before_the_alert(tool):
+    """Walk daily runs from a fresh 7-day leaf: material exists before the 72-hour alert fires."""
+    for offset in range(0, 24, 5):  # the timer runs at any hour relative to the leaf
+        leaf = NOW + 168 * HOUR + offset * HOUR
+        prepared, minted_at, alerted_at = None, None, None
+        for day in range(8):
+            now = NOW + day * 24 * HOUR
+            action, _ = tool.plan_prepare("g1", leaf - now, prepared, now, 120, 120)
+            if action == "mint" and minted_at is None:
+                prepared, minted_at = _prepared("g2", 168 + day * 24), now
+            if leaf - now < 96 * HOUR:
+                alerted_at = now
+                break
+        grant_expires = leaf - 49 * HOUR
+        assert minted_at is not None and minted_at <= alerted_at
+        assert grant_expires - alerted_at >= 23 * HOUR
+        assert prepared["leaf_not_after_unix"] - leaf >= 48 * HOUR  # the new leaf outlasts the old one
+
+
+def test_openssl_end_dates_parse_with_padded_days(tool):
+    assert tool.openssl_date("Jan  8 10:58:06 2027 GMT") == int(
+        dt.datetime(2027, 1, 8, 10, 58, 6, tzinfo=dt.UTC).timestamp()
+    )
+    assert tool.openssl_date("Dec 21 09:41:18 2026 GMT") == int(
+        dt.datetime(2026, 12, 21, 9, 41, 18, tzinfo=dt.UTC).timestamp()
+    )

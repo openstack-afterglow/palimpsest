@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Prepare and run the native worker TLS rotation for a Kolla deployment.
 
-``prepare`` is safe to run unattended (a weekly systemd timer). It reads the
-active preparation, reports the worker leaf/CA validity, mints the next
-credential generation (new CA and worker leaf, same worker SSH key) on the
-deployment host, discards an older prepared generation that was never used,
-and writes a status file with the exact ``window`` command. It never touches
-the controllers, the database or the worker. It exits non-zero when the active
-worker leaf has less than ``--alert-hours`` left, so the timer unit shows as
-failed before native runs stop working.
+``prepare`` is safe to run unattended (a daily systemd timer). It reads the
+active preparation and selected grant and reports their validity. A leaf's
+seven days start when it is minted, so the next credential generation (new CA
+and worker leaf, same worker SSH key) is minted on the deployment host only
+once the active leaf has at most ``--mint-hours`` (120) left and no unused
+prepared generation with at least ``--min-prepared-hours`` (120) of its own
+remains; an older unused generation is discarded. The status file holds the
+exact ``window`` command. It never touches the controllers, the database or
+the worker, and exits 2 when the active leaf or CA has less than
+``--alert-hours`` (96) left or the selected grant (which ends about 49 hours
+before the leaf) has less than 24 hours left, so with daily runs the unit
+fails at least a day before native runs stop.
 
 ``window`` is the offline rotation. An operator runs it: it stops the Hub API
 on every controller for a few minutes and needs a drained environment. Steps:
@@ -452,6 +456,30 @@ def fragment_path(cfg: Config, credential_generation: str) -> str:
 # ---------------------------------------------------------------- prepare
 
 
+def plan_prepare(
+    active_cred: str, active_leaf_left: int, prepared: dict | None, now: int, mint_hours: int, min_prepared_hours: int
+) -> tuple[str, str | None]:
+    """Decide what the daily ``prepare`` run does: ("reuse" | "mint" | "wait", generation to discard).
+
+    A leaf starts its (at most seven day) validity when it is minted, not when the
+    window installs it, so material is minted only when it is needed: when the
+    active leaf has at most ``mint_hours`` left. A prepared generation that became
+    active is used, not prepared; an unused one is kept while its own leaf still
+    has ``min_prepared_hours`` left, otherwise it is discarded.
+    """
+    unused = prepared is not None and prepared["credential_generation"] != active_cred
+    if unused and prepared["leaf_not_after_unix"] - now >= min_prepared_hours * HOUR:
+        return "reuse", None
+    discard = prepared["credential_generation"] if unused else None
+    return ("mint" if active_leaf_left <= mint_hours * HOUR else "wait"), discard
+
+
+def openssl_date(text: str) -> int:
+    """Epoch of an `openssl x509 -enddate` value such as 'Dec  21 09:41:18 2026 GMT'."""
+    value = " ".join(text.split())
+    return int(dt.datetime.strptime(value, "%b %d %H:%M:%S %Y GMT").replace(tzinfo=dt.UTC).timestamp())
+
+
 def prepare(runner: Runner, args: argparse.Namespace) -> int:
     cfg = runner.cfg
     now = int(time.time())
@@ -460,23 +488,39 @@ def prepare(runner: Runner, args: argparse.Namespace) -> int:
     evidence = runner.admin_json(
         "preparation-evidence", cfg.environment_id, "--connection-file", "/native/admin-connection.json"
     )
-    report = {"checked_at": iso(now), "active": evaluate(evidence, now, args.alert_hours)}
+    active = evaluate(evidence, now, args.alert_hours)
+    leaf_not_after = evidence["preparation"]["tls_validity"]["leaf_not_after_unix"]
+    [[grant_id, grant_expires]] = runner.sql(
+        "select g.grant_id, g.expires_us div 1000000 from palimpsest_native_environments e join palimpsest_native_grants g"
+        f" on g.environment_id=e.environment_id and g.grant_id=e.grant_id where e.environment_id='{cfg.environment_id}'"
+    )
+    active.update(grant_id=grant_id, grant_expires=iso(int(grant_expires)))
+    active["alert"] = active["alert"] or int(grant_expires) - now < 24 * HOUR
+    report = {"checked_at": iso(now), "active": active}
     active_cred = evidence["credential_generation"]
 
     prepared = previous.get("prepared")
-    fresh = (
-        prepared
-        and prepared["credential_generation"] != active_cred
-        and now - prepared["minted_unix"] < args.reuse_days * 86400
+    if prepared and "leaf_not_after_unix" not in prepared:  # status written before 2026-12-14
+        prepared = {**prepared, "leaf_not_after_unix": openssl_date(prepared["leaf_not_after"])}
+    if prepared and prepared["credential_generation"] != active_cred:
+        if not _exists(runner, Path(fragment_path(cfg, prepared["credential_generation"]))):
+            prepared = None
+    action, discard = plan_prepare(
+        active_cred, leaf_not_after - now, prepared, now, args.mint_hours, args.min_prepared_hours
     )
-    if fresh and _exists(runner, Path(fragment_path(cfg, prepared["credential_generation"]))):
+    if discard:
+        runner.note(f"discarding unused prepared generation {discard}")
+        runner.sudo("rm", "-rf", "--", preparer_dir(cfg, discard), fragment_path(cfg, discard))
+    if action == "reuse":
         report["prepared"] = prepared
-        runner.note(f"prepared generation {prepared['credential_generation']} is still fresh")
+        runner.note(f"prepared generation {prepared['credential_generation']} is ready")
+    elif action == "wait":
+        mint_at = leaf_not_after - args.mint_hours * HOUR
+        report["next_mint_after"] = iso(mint_at)
+        runner.note(
+            f"active leaf has {active['leaf_hours_left']} h left; next generation is minted after {iso(mint_at)}"
+        )
     else:
-        if prepared and prepared["credential_generation"] != active_cred:
-            stale = prepared["credential_generation"]
-            runner.note(f"discarding unused prepared generation {stale}")
-            runner.sudo("rm", "-rf", "--", preparer_dir(cfg, stale), fragment_path(cfg, stale))
         cred, prep = next_generation(dt.datetime.fromtimestamp(now, dt.UTC).date(), existing_generations(runner))
         directory = preparer_dir(cfg, cred)
         runner.sudo("install", "-d", "-m", "0700", directory)
@@ -502,23 +546,27 @@ def prepare(runner: Runner, args: argparse.Namespace) -> int:
         runner.sudo("openssl", "verify", "-CAfile", f"{directory}/ca.pem", f"{directory}/server.pem")
         runner.sudo("cmp", f"{directory}/worker-ssh.key", cfg.worker_ssh_key)
         ends = {
-            name: runner.sudo("openssl", "x509", "-in", f"{directory}/{name}.pem", "-noout", "-enddate")
-            .strip()
-            .split("=", 1)[1]
+            name: openssl_date(
+                runner.sudo("openssl", "x509", "-in", f"{directory}/{name}.pem", "-noout", "-enddate")
+                .strip()
+                .split("=", 1)[1]
+            )
             for name in ("ca", "server")
         }
         report["prepared"] = {
             "credential_generation": cred,
             "preparation_generation": prep,
             "minted_unix": now,
-            "ca_not_after": ends["ca"],
-            "leaf_not_after": ends["server"],
+            "ca_not_after": iso(ends["ca"]),
+            "leaf_not_after": iso(ends["server"]),
+            "leaf_not_after_unix": ends["server"],
         }
-    p = report["prepared"]
-    report["window_command"] = (
-        f"{cfg.kolla_venv}/bin/python {Path(__file__).resolve()} window "
-        f"--credential-generation {p['credential_generation']} --preparation-generation {p['preparation_generation']}"
-    )
+    if "prepared" in report:
+        p = report["prepared"]
+        report["window_command"] = (
+            f"{cfg.kolla_venv}/bin/python {Path(__file__).resolve()} window "
+            f"--credential-generation {p['credential_generation']} --preparation-generation {p['preparation_generation']}"
+        )
     report["kolla_running"] = bool(
         runner.run(
             ["pgrep", "-f", f"^{cfg.kolla_venv}/bin/python3 {cfg.kolla_venv}/bin/kolla-ansible"], check=False
@@ -529,7 +577,9 @@ def prepare(runner: Runner, args: argparse.Namespace) -> int:
     print(json.dumps(report, indent=1))
     if report["active"]["alert"]:
         print(
-            f"ALERT: active worker leaf expires {report['active']['leaf_not_after']}; run the window", file=sys.stderr
+            f"ALERT: active worker leaf expires {active['leaf_not_after']} (grant {grant_id} expires"
+            f" {active['grant_expires']}); run the window",
+            file=sys.stderr,
         )
         return 2
     return 0
@@ -933,8 +983,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare", help="report validity and mint the next credential generation (unattended)")
-    p.add_argument("--alert-hours", type=int, default=72)
-    p.add_argument("--reuse-days", type=int, default=6)
+    p.add_argument("--alert-hours", type=int, default=96)
+    p.add_argument("--mint-hours", type=int, default=120, help="mint when the active leaf has at most this left")
+    p.add_argument("--min-prepared-hours", type=int, default=120, help="discard an unused generation below this")
     w = sub.add_parser("window", help="run the offline rotation (operator)")
     w.add_argument("--credential-generation", required=True)
     w.add_argument("--preparation-generation", required=True)
