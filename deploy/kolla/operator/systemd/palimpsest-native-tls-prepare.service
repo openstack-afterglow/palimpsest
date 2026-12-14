@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare the next Palimpsest native worker TLS generation (no service impact)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pieroot
+ExecStart=/etc/kolla/.venv/bin/python /usr/local/libexec/palimpsest/native_tls_rotation.py prepare
+TimeoutStartSec=30min

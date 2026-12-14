@@ -3162,6 +3162,20 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-14 native worker TLS rotation tooling (operator, not packaged): the
+worker leaf lives at most seven days and each rotation needs an offline window,
+so `deploy/kolla/operator/native_tls_rotation.py` turns the ad hoc operator
+scripts into one reviewed tool. `prepare` (weekly timer) only reads
+`preparation-evidence` and mints the next credential generation on the
+deployment host; `window` (operator-started) orders grant suspension, native
+disable, build-worker stop, barrier and paired dump, drain probe,
+`rotate-worker-tls`, `rotate-preparation`, staging, re-enable and grant
+re-registration, and on failure restarts the Hub with native disabled. Pure
+helpers (generation names, grant fitting to the leaf rule, vars switch,
+credential merge, barrier record) are covered by
+`tests/test_kolla_native_tls_rotation.py`. It lives outside `palimpsest_local`,
+so it does not change the worker package hash.
+
 2026-12-14 0.3.47 image-job deletion (Hub and client): Build & Run users had no
 way to remove a duplicate or unwanted import/build result; the Hub had no delete
 route for image jobs or published images. `services/image_jobs.delete_job`, behind
@@ -4758,9 +4772,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d9109a04a4d0bc94467f1e16d18aa840cc73e287290dd9838591fafad1401b53",
-  "reviewed_at": "2026-12-13T15:18:19Z",
-  "summary": "0.3.47: owner-scoped DELETE /v1/image-jobs/{job_id} metadata-only deletion with reference refusals"
+  "source_sha256": "c3dce2dad4e86f18b7e84863cd24de37ea8739437d3fcc8424440277741c88ca",
+  "reviewed_at": "2026-12-14T10:13:21Z",
+  "summary": "Operator native worker TLS rotation tool (prepare timer, operator window) outside the package"
 }
 ```
 <!-- architecture-review:end -->

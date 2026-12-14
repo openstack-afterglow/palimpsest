@@ -2392,6 +2392,57 @@ change needs a fresh enrollment instead.
 8. Fetch `recovery-digests`, register and select a run grant whose
    `source_package_sha256` is the new package, then enable native.
 
+### Scheduled preparation and the rotation window
+
+The worker leaf lasts at most seven days, so a TLS rotation is due every week.
+[`deploy/kolla/operator/native_tls_rotation.py`](../deploy/kolla/operator/native_tls_rotation.py)
+(standard library only, run as the Kolla deployment user with passwordless
+`sudo`) splits the work:
+
+- `prepare` runs unattended from `palimpsest-native-tls-prepare.timer`
+  (Mondays 18:00 UTC). It reads `preparation-evidence` through a one-off API
+  container on controller1, reports the active leaf and CA validity, and mints
+  the next credential generation with `palimpsest admin native material
+  --reuse-worker-ssh-key` (chain and SSH key checked). A prepared generation
+  stays reusable for six days; an older unused one is deleted before a new one
+  is minted. It changes nothing on the controllers, the database or the worker.
+  `/var/lib/palimpsest-native-tls/status.json` holds the result and the exact
+  `window` command. The unit fails (exit 2) when the active leaf or CA has less
+  than 72 hours left.
+- `window --credential-generation G --preparation-generation P` is the offline
+  rotation, started by an operator. It refuses to start while another
+  `kolla-ansible` runs, the environment is not `ready`, or the prepared
+  material, reviewed profile, selected grant file or scoped `clouds.yaml`
+  (`/dev/shm/plm-clouds/clouds.yaml`, removed afterwards by the operator) is
+  missing. It then performs the procedure above in order: suspend the selected
+  grant; disable native and reconfigure the controllers; stop the build worker
+  (stopping the API first makes it halt on an uncertain claim); stop the API,
+  close Hub database sessions, take the paired dump and write the barrier;
+  drain probe; `preparation-evidence` (must be drained); `rotate-worker-tls`;
+  derive the profile (only the two generation fields change);
+  `rotate-preparation`; archive the old staged generation, add the new one to
+  `passwords.yml` and switch the vars; `native_stage`; enable native;
+  reconfigure the controllers and the build worker; and register and select
+  the next grant (the selected grant's limits, the new preparation generation
+  and the latest expiry that keeps `max(expires + 48 h, cleanup) < leaf
+  notAfter`). It refuses to register a grant while recovery digests list open
+  runs. If a step fails it re-applies native disabled, reconfigures and starts
+  the API, worker and build worker, and exits 1; review the log in
+  `/var/log/palimpsest-native-tls/` before retrying. `--dry-run` runs only the
+  preflight.
+
+Install on the deployment host:
+
+```bash
+sudo install -D -m 0755 deploy/kolla/operator/native_tls_rotation.py /usr/local/libexec/palimpsest/native_tls_rotation.py
+sudo install -m 0644 deploy/kolla/operator/systemd/palimpsest-native-tls-prepare.* /etc/systemd/system/
+sudo install -m 0644 deploy/kolla/operator/plm-native-action.yml /etc/kolla/.venv/share/kolla-ansible/ansible/
+sudo systemctl daemon-reload && sudo systemctl enable --now palimpsest-native-tls-prepare.timer
+```
+
+Paths default to the DMS Lab layout; pass `--config FILE` (JSON with the
+`Config` field names) for another deployment.
+
 ### Controller-scoped persistent receipt spool
 
 The API alone receives `/var/lib/palimpsest/native-evidence:rw` from

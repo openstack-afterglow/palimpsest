@@ -1,0 +1,11 @@
+---
+# Offline native actions (native_drain_probe, native_stage, ...) for the installed
+# palimpsest role. Install beside Kolla's site.yml; pass kolla_action and the
+# reviewed barrier variables with -e. See docs/install.md.
+- name: Palimpsest native offline action operator play
+  hosts: palimpsest
+  gather_facts: true
+  tasks:
+    - name: Run the released role
+      ansible.builtin.include_role:
+        name: palimpsest
