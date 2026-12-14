@@ -24,20 +24,63 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
-## 2026-12-14 0.3.47 image-job deletion (source; release and rollout pending at writing)
+## 2026-12-13..14 0.3.47 image-job deletion released, deployed, worker package rotated
 
 - Owner asked (Afterglow session) for a supported way to delete two duplicate
   internal `alpine:3.20` import jobs created in project SYSTEM during the
   Afterglow Build & Run check (`9d228dfa…`, `6139923c…`; keep `49cd5834…`).
   The Hub had no delete route, so 0.3.47 adds `DELETE /v1/image-jobs/{job_id}`
   and `HubClient.delete_image_job` (see ARCHITECTURE Maintenance 2026-12-14).
-- Before final ownership and locking changes, the Hub suite passed 3504
-  tests with 101 skips. This is not live verification.
-- Deployment note: Hub 0.3.47 also ships the 0.3.45/0.3.46 `palimpsest_local`
-  changes, so the active native environment's worker package differs from the
-  new image. New native run grants need `rotate-worker-package` first; that
-  rotation (and the pending 2026-12-13 worker TLS rotation) stays separately
-  authorized and is not part of this change.
+- **Release:** PR #178 squash-merged as `c3564b90`, tag `0.3.47`. Release run
+  49130345723 and Hub image run 49130345713 succeeded. PyPI wheel
+  `e2743fd9…`, sdist `85e2a231…`. amd64 digests: api `29c53ef0…`, worker
+  `2ec63194…`, build-worker `2696d51b…` (build-worker pin left at `5a1efaa4…`).
+  Local: Hub suite 3505 passed, 101 skipped.
+- **Rollout (2026-12-13 20:31–20:46Z, after the owner-chosen end of the C8
+  read-only grant):**
+  - Rollout directory `/etc/kolla/palimpsest-rollout-0347-20261213T203158Z`.
+  - Busy check: image jobs, builds and instances had no active rows; the
+    export table was empty.
+  - Operator `/etc/kolla` lock: a uv-native candidate changed only
+    `palimpsest-client` 0.3.44 → 0.3.47, and the lock hashes equal PyPI.
+    The venv got `palimpsest-client==0.3.47` with `uv pip install --no-deps`.
+    The first attempt failed on root-owned `palimpsest_local/__pycache__`
+    files left by earlier `sudo` runs; those caches and the stale 0.3.44
+    dist-info were removed before the reinstall.
+  - The first candidate lock was stale: it was generated before another
+    session pinned Lumen 0.6.38 and briefly reverted that pin. The original
+    files were restored from the rollout backup (hashes verified) and the
+    lock was regenerated. Always regenerate the candidate right before
+    applying it and check the original hashes.
+  - Grant `native-cpu-02-sql-06` suspended (`sha256:057add37…`).
+  - Image tag and api/worker refs changed, native disabled. Writers stopped
+    for a paired backup `/var/backups/palimpsest-pre-0.3.47-20261213T203501Z`
+    (SQL 47 tables on controller3, CAS 64 payloads on controller1; restore
+    not tested).
+  - Controllers reconfigured (rc 0); API and worker run the 0.3.47 digests.
+  - Offline window: barrier `rotation-20261213T203737Z.json`
+    (`f9c9d6ff…`), `preparation-evidence` `sha256:89bc4205…` drained,
+    `rotate-worker-package` `4733d311…` → `6c7750dd…` (evidence
+    `sha256:10be59d9…`; equal to `package_archive()` of the operator 0.3.47
+    venv and of the API image), `rotate-preparation` receipt
+    `sha256:dfe1c4d8…`. New generation `p20261213-pkg047`; credentials
+    `g20261209t3` kept, so no `native_stage`.
+  - Native re-enabled and controllers reconfigured (rc 0). `recovery-digests`
+    runs `{}`. Grant `native-cpu-02-sql-07` (copy of sql-06 with the new
+    generation and package, expires 2026-12-14T09:00Z) registered
+    (`sha256:f61c7bab…`) and selected (`sha256:a54dd404…`).
+  - Build-worker playbook rc 0. The build worker halted while the API was
+    stopped (`Worker claim response uncertain … WorkerHalted`, 22 restarts)
+    and settled its pending claim by itself once the API was back; it has
+    polled with 204 since 20:42Z. Stop the build worker before stopping the
+    API in the next offline window.
+  - `/v1/ready` 200. No 5xx or non-INFO API lines since 20:36Z.
+- **Live use:** the Afterglow 1.44.4 dashboard (SYSTEM, user pieroot) deleted
+  `9d228dfa…` and `6139923c…` (two `DELETE /v1/image-jobs/{job_id}` 204). The
+  job, image, membership and retention rows are gone; `49cd5834…` remains.
+- **Open:** no native canary ran in the new generation. The worker leaf
+  expires 2026-12-16T10:58Z, so grants are limited to that window until the
+  separately authorized worker TLS rotation.
 
 ## 2026-12-09 M4-04 console case D′ on deployed Hub 0.3.43 (88/111)
 
