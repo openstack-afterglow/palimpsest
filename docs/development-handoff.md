@@ -24,6 +24,39 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-14 Worker TLS rotated to p20261214t4/g20261214t4; grant sql-08
+
+- Owner-approved. Ran 00:43–00:52Z, outside the C8 read-only grant (next
+  window 2026-12-14T22:00Z). Rotation directory
+  `/etc/kolla/palimpsest-rotation-t4-20261214T004317Z`.
+- Grant `native-cpu-02-sql-07` suspended (`sha256:f40c6cbb…`).
+- Material `g20261214t4`, made from the operator 0.3.47 venv with
+  `--reuse-worker-ssh-key`. Preparer directory `/root/plm-rot-preparer-t4`.
+  CA notAfter 2027-01-13T00:43:29Z, leaf notAfter 2026-12-21T00:43:29Z. The
+  chain verifies and the SSH key is identical.
+- Native disabled and controllers reconfigured (rc 0). The build worker was
+  stopped **before** the API this time, so there was no WorkerHalted loop.
+- Window: barrier `rotation-20261214T004510Z.json` (`f2b18361…`, paired dump
+  `470df105…`). `preparation-evidence` `sha256:78992c46…`, drained, package
+  `6c7750dd…`. `rotate-worker-tls` evidence `sha256:06c322dd…`.
+  `rotate-preparation` receipt `sha256:e522c728…`; the profile changed only
+  the two generation fields.
+- `prestage-t4.sh` archived the staged `g20261209t3` directory off the bind on
+  c1–c3, added the `g20261214t4` secrets to `passwords.yml` and switched the
+  vars. `native_stage` ran (failed=0) and each controller now holds only
+  `g20261214t4`.
+- Native re-enabled; controllers reconfigured (rc 0). A Lumen reconfigure
+  from another session overlapped on controller1 with different tags; both
+  finished. Build-worker playbook rc 0 (restarts 0, claims polling 204).
+- `recovery-digests` runs `{}`. Grant `native-cpu-02-sql-08` (sql-07 with
+  generation `p20261214t4`, expires 2026-12-18T22:00Z, cleanup 23:00Z, 2.7 h
+  inside the leaf validity rule) registered (`sha256:f990ada1…`) and selected
+  (`sha256:0d9766a6…`). Environment `ready` at `p20261214t4`.
+- `/v1/ready` 200. No API 5xx/non-INFO lines and no build-worker warnings
+  after the window. No native canary ran.
+- Next: the worker leaf expires 2026-12-21T00:43Z; rotate before about
+  2026-12-19.
+
 ## 2026-12-13..14 0.3.47 image-job deletion released, deployed, worker package rotated
 
 - Owner asked (Afterglow session) for a supported way to delete two duplicate
