@@ -24,6 +24,40 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-14 Native TLS rotation tooling installed; first automated window and canary
+
+- Owner chose: weekly unattended **prepare** only; the offline **window** is
+  started by an operator; on failure the Hub comes back with native disabled.
+- `deploy/kolla/operator/native_tls_rotation.py` (not packaged, so the worker
+  package hash is unchanged), systemd `palimpsest-native-tls-prepare.timer`
+  (Mondays 18:00 UTC) and the `plm-native-action.yml` play. Installed on the
+  deployment host as `/usr/local/libexec/palimpsest/native_tls_rotation.py`;
+  timer enabled.
+- `prepare` (09:41Z, then once through systemd as `pieroot`): active
+  `p20261214t4`/`g20261214t4`, leaf 159 h left, no alert; minted `g20261214`
+  (leaf 2026-12-21T09:41:18Z, CA 2027-01-13). The systemd run reused it.
+  `window --dry-run` passed. Note: `preparation-evidence` reports
+  `drained: false` while the API runs, so the window checks drain only after
+  the barrier.
+- **Owner-approved real window** 09:56:16–10:01:59Z, rc 0: sql-08 suspended
+  (`4bd7e17d…`), native disabled and reconfigured, build worker stopped
+  first, barrier `rotation-20261214T095723Z.json` (`2659ed08…`, dump
+  `6d7e09a0…`), `rotate-worker-tls` (`5cdc8dbc…`), `rotate-preparation`
+  (`4c2210e3…`), credentials staged (controllers hold only `g20261214`),
+  native re-enabled, controllers and build worker reconfigured, grant
+  `native-cpu-02-sql-09` (expires 2026-12-19T08:00Z) registered (`3e66ec95…`)
+  and selected (`55b92c14…`). Hub API down about 09:57–10:00Z.
+  Workdir `/etc/kolla/palimpsest-rotation-g20261214-20261214T095616Z`.
+- After: environment `ready` at `p20261214`, `/v1/ready` 200, no API 5xx and
+  no build-worker warnings, restarts 0.
+- CPU canary `f7eb152d-54b9-44f0-936a-478400198240` (run
+  `native-7a54c294…`, 10:03–10:12Z): `deleted`, exit 0, all checks true;
+  operation settled `deleted`, 10 effects confirmed and 8 absent, all six
+  resource kinds absent.
+- Next: the timer mints a new generation on Monday 18:00Z; run the printed
+  `window` command before the leaf expires 2026-12-21T09:41Z. Stage the scoped
+  `clouds.yaml` in `/dev/shm/plm-clouds/` first and remove it afterwards.
+
 ## 2026-12-14 Worker TLS rotated to p20261214t4/g20261214t4; grant sql-08
 
 - Owner-approved. Ran 00:43–00:52Z, outside the C8 read-only grant (next

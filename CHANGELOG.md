@@ -4,6 +4,14 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Add `deploy/kolla/operator/native_tls_rotation.py` with a weekly
+  `palimpsest-native-tls-prepare` systemd timer. `prepare` reports the active
+  worker leaf and CA validity, mints the next credential generation on the
+  deployment host and fails the unit when less than 72 hours remain; `window`
+  runs the whole offline TLS rotation for an operator, including the next run
+  grant, and brings the Hub back with native disabled if a step fails. Also
+  ship the `plm-native-action.yml` operator play. Not part of the package.
+
 ## [0.3.47] - 2026-12-14
 
 - Add `DELETE /v1/image-jobs/{job_id}` (204) and `HubClient.delete_image_job`.

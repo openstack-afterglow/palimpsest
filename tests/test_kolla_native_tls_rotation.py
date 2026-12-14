@@ -1,0 +1,171 @@
+"""Operator native worker TLS rotation tool: generation naming, grant fitting and config edits."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+TOOL = Path(__file__).parent.parent / "deploy" / "kolla" / "operator" / "native_tls_rotation.py"
+HOUR = 3600
+
+
+@pytest.fixture(scope="module")
+def tool():
+    spec = importlib.util.spec_from_file_location("native_tls_rotation", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    sys.modules.pop(spec.name, None)
+
+
+STAGE_VARS = """\
+palimpsest_native_sql_enabled: false
+palimpsest_native_credentials_generation:
+  cpu-native: g20261209t3
+palimpsest_native_profiles:
+  cpu-native:
+    enabled: true
+    preparation_generation: p20261213-pkg047
+    credentials_generation: g20261209t3
+    manifest_digest: "sha256:8e6c"
+"""
+
+
+def test_generation_names_are_unique_per_day(tool):
+    day = dt.date(2026, 12, 21)
+    assert tool.next_generation(day, set()) == ("g20261221", "p20261221")
+    assert tool.next_generation(day, {"g20261221"}) == ("g20261221b", "p20261221b")
+    assert tool.next_generation(day, {"g20261221", "p20261221b"}) == ("g20261221c", "p20261221c")
+
+
+def _base_grant(cleanup_window=HOUR):
+    expires = int(time.time()) + 24 * HOUR
+    return {
+        "grant_id": "native-cpu-02-sql-08",
+        "preparation_generation": "p20261214t4",
+        "source_package_sha256": "6c7750dd",
+        "expires_unix": expires,
+        "cleanup_expires_unix": expires + cleanup_window,
+        "limits": {"max": 1},
+        "recovery": {"runs": {}},
+    }
+
+
+@pytest.mark.parametrize("cleanup_window", [HOUR, 72 * HOUR])
+def test_fitted_grant_satisfies_the_hub_leaf_rule(tool, cleanup_window):
+    leaf = int(time.time()) + 7 * 24 * HOUR
+    grant = tool.fit_grant(_base_grant(cleanup_window), "p20261221", leaf, "native-cpu-02-sql-09")
+    assert max(grant["expires_unix"] + 48 * HOUR, grant["cleanup_expires_unix"]) < leaf
+    assert grant["expires_unix"] % HOUR == 0
+    assert grant["cleanup_expires_unix"] - grant["expires_unix"] == cleanup_window
+    assert grant["preparation_generation"] == "p20261221" and grant["grant_id"] == "native-cpu-02-sql-09"
+    assert grant["source_package_sha256"] == "6c7750dd" and grant["limits"] == {"max": 1}
+    assert "recovery" not in grant
+
+
+def test_a_leaf_too_short_for_a_grant_is_refused(tool):
+    leaf = int(time.time()) + 49 * HOUR
+    with pytest.raises(tool.StepError, match="no room"):
+        tool.fit_grant(_base_grant(), "p20261221", leaf, "native-cpu-02-sql-09")
+
+
+def test_next_grant_id_keeps_the_numbering_width(tool):
+    assert tool.next_grant_id("native-cpu-02-sql-08") == "native-cpu-02-sql-09"
+    assert tool.next_grant_id("native-cpu-02-sql-099") == "native-cpu-02-sql-100"
+    with pytest.raises(tool.StepError):
+        tool.next_grant_id("native-cpu-02-sql")
+
+
+def test_generation_switch_touches_only_the_three_generation_lines(tool):
+    updated = tool.switch_generation_vars(
+        STAGE_VARS, "cpu-native", ("g20261209t3", "p20261213-pkg047"), ("g20261221", "p20261221")
+    )
+    assert updated == (
+        STAGE_VARS.replace("cpu-native: g20261209t3", "cpu-native: g20261221")
+        .replace("preparation_generation: p20261213-pkg047", "preparation_generation: p20261221")
+        .replace("credentials_generation: g20261209t3", "credentials_generation: g20261221")
+    )
+    with pytest.raises(tool.StepError):  # the old generation is no longer staged
+        tool.switch_generation_vars(updated, "cpu-native", ("g20261209t3", "p20261213-pkg047"), ("g2", "p2"))
+
+
+def test_native_enable_flag_round_trips(tool):
+    enabled = tool.set_native_enabled(STAGE_VARS, True)
+    assert "palimpsest_native_sql_enabled: true" in enabled
+    assert tool.set_native_enabled(enabled, False) == STAGE_VARS
+    with pytest.raises(tool.StepError):
+        tool.set_native_enabled("other: 1\n", True)
+
+
+def _passwords():
+    return {
+        f"palimpsest_native_{kind}": {"cpu-native": {"g1": f"{kind}-g1"}}
+        for kind in ("ca_cert", "ca_key", "worker_ssh_private_key", "ceph_conf", "issuer_keyring")
+    }
+
+
+def test_new_generation_gets_fresh_tls_and_carried_ceph_material(tool):
+    passwords = _passwords()
+    fragment = {
+        f"palimpsest_native_{k}": {"cpu-native": {"g2": f"{k}-g2"}}
+        for k in ("ca_cert", "ca_key", "worker_ssh_private_key")
+    }
+    tool.merge_credentials(passwords, fragment, "cpu-native", "g1", "g2")
+    assert passwords["palimpsest_native_ca_key"]["cpu-native"] == {"g1": "ca_key-g1", "g2": "ca_key-g2"}
+    assert passwords["palimpsest_native_ceph_conf"]["cpu-native"]["g2"] == "ceph_conf-g1"
+    with pytest.raises(tool.StepError, match="already has g2"):
+        tool.merge_credentials(passwords, fragment, "cpu-native", "g1", "g2")
+
+
+def test_barrier_record_matches_the_role_contract(tool):
+    record = json.loads(tool.barrier_record(("c3", "c1", "c2"), "ab" * 32, "rotation", 1000))
+    assert record == {
+        "controllers": ["c1", "c2", "c3"],
+        "expires_at": 1000 + 2 * HOUR,
+        "issued_at": 1000,
+        "legacy_writers_excluded": True,
+        "maintenance_barrier": True,
+        "no_bound_open_runs_or_effects": True,
+        "paired_sql_backup_sha256": "ab" * 32,
+        "purpose": "rotation",
+    }
+
+
+def test_admin_image_requires_a_digest_pinned_reference(tool):
+    digest = "a" * 64
+    text = f"palimpsest_api_image_ref: ghcr.io/o/palimpsest-hub-api@sha256:{digest}\nother: x\n"
+    assert tool.image_ref(text) == f"ghcr.io/o/palimpsest-hub-api@sha256:{digest}"
+    with pytest.raises(tool.StepError):
+        tool.image_ref("palimpsest_api_image_ref: ghcr.io/o/palimpsest-hub-api:0.3.47\n")
+
+
+def test_alert_when_the_leaf_is_close_to_expiry(tool):
+    now = 1_800_000_000
+    evidence = {
+        "generation": "p1",
+        "credential_generation": "g1",
+        "state": "ready",
+        "drained": True,
+        "preparation": {
+            "tls_validity": {"leaf_not_after_unix": now + 100 * HOUR, "ca_not_after_unix": now + 600 * HOUR}
+        },
+    }
+    assert tool.evaluate(evidence, now, 72)["alert"] is False
+    assert tool.evaluate(evidence, now, 120)["alert"] is True
+
+
+def test_config_file_rejects_unknown_keys(tool, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"controllers": ["a"], "controller_addresses": ["10.0.0.1"]}))
+    cfg = tool.Config.load(str(path))
+    assert cfg.controllers == ("a",) and cfg.profile == "cpu-native"
+    path.write_text(json.dumps({"controler": ["a"]}))
+    with pytest.raises(SystemExit, match="unknown config keys"):
+        tool.Config.load(str(path))
