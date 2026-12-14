@@ -24,6 +24,28 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-14 M4-16 quota override proven live on deployed Hub 0.3.47 (89/111)
+
+- Owner approved `approve_now`. Production Hub was 0.3.47 (all three
+  controllers `palimpsest-hub-api@sha256:29c53ef0…`, started 11:30Z), so the
+  proof ran there, 18:42:09–18:43:36Z, with the reviewed script
+  `m416-live-20261214/m416_live.py`.
+- One temporary SYSTEM user with exactly one member binding: Hub non-admin,
+  admin usage GET and override PUT both 403. Admin set the member's private
+  limit 2→3 (bytes unchanged): both the admin usage view and the member's own
+  quota view showed 3 with `source=override` while the owner's own limit stayed
+  2; removal returned both views to 2/`tier`; history revisions 2 and 1 record
+  actor, time and old/new limits; tier policies unchanged.
+- Cleanup closed: three tokens revoked (Keystone 404, member Hub 401), user
+  deleted (404). The two override audit rows stay by design.
+- Independent ruling `ADJUDICATION-M4-16.md`: CHECK WITH LIMITS (0.3.47 not
+  0.3.32; raw HTTP, not `HubClient`/CLI; lowering without auto-delete,
+  publish-time enforcement and project/paid subjects not shown live).
+- C8: the harness pins Hub 0.3.43. The owner chose to retarget C8 to 0.3.47
+  (`owner-selections/c8-retarget-0347-20261214.json`); harness rev77 and a new
+  independent review come before the next read window. M4-10 stays unchecked.
+- Next unchecked item: M4-10.
+
 ## 2026-12-14 Unattended worker TLS rotation (`auto`) installed and verified
 
 - Owner asked for the window to run on its own before the grant expires and
