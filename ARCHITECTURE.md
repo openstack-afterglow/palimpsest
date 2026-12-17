@@ -4776,9 +4776,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "ce62d7ea7acabdff9d5b3feb1194d79d9a0cffb0023355344c2b986efecb0ed1",
-  "reviewed_at": "2026-12-14T11:33:32Z",
-  "summary": "Native TLS auto: unattended window before grant expiry, application credential, failure latch"
+  "source_sha256": "33b62ced69a15193db0ae8ce75e0724c439573a913a16e4a8b2e8b7ade6611e3",
+  "reviewed_at": "2026-12-17T21:13:15Z",
+  "summary": "native_tls_rotation window stops the remote build worker before the first controller reconfigure; no structure change"
 }
 ```
 <!-- architecture-review:end -->

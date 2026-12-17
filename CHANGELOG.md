@@ -14,6 +14,10 @@ All notable changes to Palimpsest Local are documented here.
   until a person clears the failure. Alerts (exit 2) under 96 hours of leaf or
   24 hours of grant. Also ship the `plm-native-action.yml` operator play. Not
   part of the package.
+- `native_tls_rotation.py window` stops the build worker before the first
+  controller reconfigure. That reconfigure recreates the Hub API, and the first
+  unattended rotation (2026-12-17 18:01 UTC) left the still-claiming build worker
+  halted (`WorkerHalted`) until the build worker reconfigure restarted it.
 
 ## [0.3.47] - 2026-12-14
 

@@ -2421,8 +2421,9 @@ a rotation is due every three to four days.
   `kolla-ansible` runs, the environment is not `ready`, or the prepared
   material, reviewed profile, selected grant file or scoped `clouds.yaml` is
   missing. It then performs the procedure above in order: suspend the selected
-  grant; disable native and reconfigure the controllers; stop the build worker
-  (stopping the API first makes it halt on an uncertain claim); stop the API,
+  grant; stop the build worker (any later API restart, including the next
+  controller reconfigure, makes a running build worker halt on an uncertain
+  claim); disable native and reconfigure the controllers; stop the API,
   close Hub database sessions, take the paired dump and write the barrier;
   drain probe; `preparation-evidence` (must be drained); `rotate-worker-tls`;
   derive the profile (only the two generation fields change);
