@@ -18,6 +18,7 @@ All notable changes to Palimpsest Local are documented here.
   controller reconfigure. That reconfigure recreates the Hub API, and the first
   unattended rotation (2026-12-17 18:01 UTC) left the still-claiming build worker
   halted (`WorkerHalted`) until the build worker reconfigure restarted it.
+- The build worker emits an INFO startup message even when no jobs are claimed.
 
 ## [0.3.47] - 2026-12-14
 

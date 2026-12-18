@@ -2637,8 +2637,10 @@ flowchart LR
 
 `NovaController.create`의 선택적 `boot_volume_type`은 명시한 bounded type name/UUID를 boot BDM과 생성 전 durable descriptor/spec digest에 함께 결합한다(Nova2.67+). 생략하면 기존 request/descriptor 형태를 유지한다. 실제 생성된 Cinder type은 별도로 관찰하며 요청 type만으로 물리 HDD·Ceph backend 성능을 추론하지 않는다. 기존 exact-owner/DOTFalse/uncertain-create 비재생 계약은 그대로다.
 
-Hub observability is a projection of request and claimed-job execution, not a new
-SQL or blob authority. A request with no matching route logs `<unmatched>`
+Hub observability reports process startup, requests, and claimed-job execution;
+it is not a SQL or blob authority. The build worker emits a fixed INFO startup
+message before loading settings; the message does not assert readiness.
+A request with no matching route logs `<unmatched>`
 rather than the supplied path; request query bytes are counted, never decoded
 into log values. Worker task termination logs the persisted safe status/code,
 not the underlying exception or external process output. Hub-only DEBUG does
@@ -4776,9 +4778,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "33b62ced69a15193db0ae8ce75e0724c439573a913a16e4a8b2e8b7ade6611e3",
-  "reviewed_at": "2026-12-17T21:13:15Z",
-  "summary": "native_tls_rotation window stops the remote build worker before the first controller reconfigure; no structure change"
+  "source_sha256": "94b1de3e215ad14d5c6b431ea145ab6c7a101b15525677409021d8d888225f94",
+  "reviewed_at": "2026-12-18T17:04:27Z",
+  "summary": "Reviewed build-worker startup logging and formatted stderr regression: one fixed INFO line before settings, no readiness claim or credential data, no changes to networking, claim settlement or deployment."
 }
 ```
 <!-- architecture-review:end -->

@@ -1006,6 +1006,7 @@ async def _drain_blocking(stop: threading.Event, function, *args):
 
 async def main() -> None:
     configure_logging()
+    logger.info("Build worker starting")
     settings = get_build_worker_settings()
     _seal_worker_memory()
     key = read_worker_key(settings.palimpsest_hub_build_worker_key_file)
