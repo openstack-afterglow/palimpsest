@@ -66,25 +66,26 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.45 (published 2026-12-09; client only):** A held native Lima VZ run can be removed after a macOS update rewrote a pinned root-owned tool such as `/usr/bin/ssh` in place. `rm` of a held run (dispatch preflight and destruction) accepts changed mtime/ctime when path, inode, owner, size, mode and SHA-256 are unchanged; all other operations keep the exact pin. Used to remove the held M3 run on the Apple-silicon test host. Hub images stay on 0.3.43.
 - **0.3.46 (prepared 2026-12-10; client only):** Native Lima VZ runs `limactl` under umask 022, so a caller with a restrictive umask (for example 077) no longer gets Lima boot inputs such as `kernel.cmdline` written 0600 and a launch-incomplete HOLD. Other provider actors keep the caller's umask. Hub images stay on 0.3.43.
 - **0.3.47 (published and Hub images deployed 2026-12-13; Hub images and client):** `DELETE /v1/image-jobs/{job_id}` lets the owner remove a finished image job and the image it published (metadata only; payload bytes, layer rows and shared logical nodes stay), and `HubClient.delete_image_job` calls it. Running jobs, jobs used by a non-deleted instance or devcontainer launch, managed images and images referenced as an extension base, native run or migration/composition record are refused with 409. No table change. The Hub image also carries the 0.3.45/0.3.46 client changes to `palimpsest_local`; the production worker package was rotated to match (`p20261213-pkg047`), and the Afterglow dashboard deleted two duplicate SYSTEM import jobs through the new route.
+- **0.3.48 (prepared; publication and deployment pending):** The build worker emits a fixed INFO startup message even when no jobs are claimed. No API or schema change. The planned rollout updates only the build-worker image; the controller API and export worker stay on 0.3.47.
 
 
 ## Install from PyPI
 
-Requires Python 3.11 or newer. Prefer an isolated uv tool, or a pip virtual environment:
+Requires Python 3.11 or newer. After publication, prefer an isolated uv tool or a pip virtual environment:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.42"
+uv tool install --python 3.11 "palimpsest-client==0.3.48"
 palimpsest --version
 
 # Alternative: pip, without modifying the system Python.
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.42"
+.venv/bin/python -m pip install "palimpsest-client==0.3.48"
 .venv/bin/palimpsest --version
 ```
 
 If uv's tool directory is not on `PATH`, run `uv tool update-shell` explicitly
 and open a new terminal. One-off use: `uvx --python 3.11 --from
-palimpsest-client==0.3.42 palimpsest --version`.
+palimpsest-client==0.3.48 palimpsest --version`.
 
 Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the

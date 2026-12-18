@@ -4,6 +4,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.48] - 2026-12-19
+
 - Add `deploy/kolla/operator/native_tls_rotation.py` with the
   `palimpsest-native-tls-auto` systemd timer (hourly 18:00–21:00 UTC). `auto`
   reports the active worker leaf, CA and grant validity and, once the selected
@@ -18,6 +20,7 @@ All notable changes to Palimpsest Local are documented here.
   controller reconfigure. That reconfigure recreates the Hub API, and the first
   unattended rotation (2026-12-17 18:01 UTC) left the still-claiming build worker
   halted (`WorkerHalted`) until the build worker reconfigure restarted it.
+- The build worker emits an INFO startup message even when no jobs are claimed.
 
 ## [0.3.47] - 2026-12-14
 

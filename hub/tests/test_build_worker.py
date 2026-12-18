@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -1338,6 +1339,31 @@ def test_failed_recovery_logs_exact_identity_and_safe_underlying_category(harnes
     assert "settlement unavailable protocol=recipe" in caplog.text
     assert f"channel={pending['channel']} sequence={pending['sequence']} cause=OSError" in caplog.text
     assert [call[0] for call in transport.calls] == ["GET"] and harness.journal.load() == pending
+
+
+def test_main_emits_safe_formatted_startup_info():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio\n"
+            "from palimpsest_hub import build_worker as worker\n"
+            "def stop_before_loading_settings():\n"
+            "    raise SystemExit(0)\n"
+            "worker.get_build_worker_settings = stop_before_loading_settings\n"
+            "asyncio.run(worker.main())\n",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert not result.stdout
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} "
+        r"\[INFO\] palimpsest_hub\.build_worker: Build worker starting\n",
+        result.stderr,
+    )
 
 
 def test_run_logs_cause_category_without_exception_contents(monkeypatch, caplog):
