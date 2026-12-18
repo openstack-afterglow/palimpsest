@@ -38,14 +38,33 @@ files_modified:
   `zz-palimpsest-release-035.yml`, worker-only `kolla-ansible pull`, graceful stop
   (exit 0, journal `claim_pending` at stop), worker-only `reconfigure`
   (`ok=94 changed=2 failed=0`). New container started 2026-12-18T18:30:23.9Z; its
-  first stream line is the INFO line; claim polling resumed. Rollback = restore the
+  first stream line is the INFO line. After the start, three claim POSTs returned
+  204 on one controller (log window of about 90 s); the worker-journal cursor
+  advance required by the rollout plan was not checked. Rollback = restore the
   old digest `sha256:5a1efaa406cc4142b5cf0c8f07f9d79652527cd052f3b158d36452b82b14539e`.
-- **Why claims warn:** worker 0.3.36/0.3.48 log `claim response uncertain ...
-  BuildTimeout` every 10-60 min (HTTP client timeout 10 s). Two measured 30 s stalls
-  coincided with Keepalived VIP transitions caused by another operator's controller
-  reconfigure at 15:40Z. Other warnings have no Hub-side trace; the worker VM showed
+- **Claim warnings (cause not established):** worker 0.3.36 logged `claim response
+  uncertain ... BuildTimeout` every 10-60 min; the 0.3.48 worker logged the same
+  warning at 18:33:08, 20:06:58 and 21:49:37Z (HTTP client timeout 10 s). Two
+  measured 30 s Hub-side stalls on 12-18 (15:41:06Z and 15:42:03Z) began during
+  Keepalived VIP transitions (FAULT/BACKUP/MASTER 15:38:53-15:41:33Z). The VIP
+  event was not shown to be caused by anyone; the same minute (15:40:31Z) holds this
+  session's own `docker restart` of the worker container, so the restart cannot be
+  excluded as a trigger. Other warnings have no Hub-side trace. The worker VM showed
   heavy disk I/O stall (`/proc/pressure/io` full avg10 up to 97 %, boot volume on
-  `ceph_hdd`). Cause not proven; no code change was justified.
+  `ceph_hdd`); that is a candidate cause, not a finding. No code change was made.
+- **Review status of 0.3.48:** PR #187 (`4527cb95`) merged, was released and was
+  deployed with CI as its only review; no independent review preceded the release.
+  The architecture stamp refresh in that PR was therefore not review-gated.
+  A retrospective independent read-only review (`review-release-0348-4527cb95.md`,
+  sha256 `07a5029f9f4c05810178e3fb53e6fe94ffa3d02bc3d831b18553a837a546fec1`)
+  found the startup log line and its regression test sound, the version pins
+  aligned and the stamp digest equal to the committed bytes, but it cannot backdate
+  the review: the process exception stays recorded. Open findings, not fixed here:
+  `README.md:94` still says the commands install 0.3.42, and the worker-only rollout
+  text does not warn that the common Kolla default image tag is now 0.3.48 for API
+  and export worker too, so keeping them on 0.3.47 needs explicit image overrides or
+  a strictly scoped build-worker reconfigure. The next immutable release needs
+  independent review before the stamp and publication.
 - **Infra incident 12-18:** nova-compute and neutron agents on compute5/6/7 (and
   neutron agents on compute10) were down from 02:58Z; the worker VM lives on
   compute7. Owner restored the hosts; the VM was SHUTOFF and needed `server start`
