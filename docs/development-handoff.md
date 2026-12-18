@@ -24,6 +24,49 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F3 (M4-10 unchecked)
+
+- **0.3.48 (PR #187, merge `4527cb95`, tag `0.3.48`):** the build worker logs one
+  fixed INFO line, `Build worker starting`, after `configure_logging()`. Reason:
+  the C8 platform gate STOPs on a non-empty current-start worker stream without an
+  actual INFO line, and the worker never logged INFO. No claim, timeout or journal
+  behavior changed. Release and image workflows passed; PyPI `palimpsest-client`
+  0.3.48 and GHCR images (build worker index
+  `sha256:ed561367ee6c6e1484ecd1c4d96ab053d78800b3f4c52e38418f12b52c5af904`,
+  linux/amd64) exist. Controllers stay on 0.3.47.
+- **Deployed to the build worker only (owner-approved runbook):** pin edit in
+  `zz-palimpsest-release-035.yml`, worker-only `kolla-ansible pull`, graceful stop
+  (exit 0, journal `claim_pending` at stop), worker-only `reconfigure`
+  (`ok=94 changed=2 failed=0`). New container started 2026-12-18T18:30:23.9Z; its
+  first stream line is the INFO line; claim polling resumed. Rollback = restore the
+  old digest `sha256:5a1efaa406cc4142b5cf0c8f07f9d79652527cd052f3b158d36452b82b14539e`.
+- **Why claims warn:** worker 0.3.36/0.3.48 log `claim response uncertain ...
+  BuildTimeout` every 10-60 min (HTTP client timeout 10 s). Two measured 30 s stalls
+  coincided with Keepalived VIP transitions caused by another operator's controller
+  reconfigure at 15:40Z. Other warnings have no Hub-side trace; the worker VM showed
+  heavy disk I/O stall (`/proc/pressure/io` full avg10 up to 97 %, boot volume on
+  `ceph_hdd`). Cause not proven; no code change was justified.
+- **Infra incident 12-18:** nova-compute and neutron agents on compute5/6/7 (and
+  neutron agents on compute10) were down from 02:58Z; the worker VM lives on
+  compute7. Owner restored the hosts; the VM was SHUTOFF and needed `server start`
+  and then `server reboot --hard` (each owner-approved, one VM) before its network
+  returned.
+- **C8 windows (read-only; no `case`, no `finish`):** D1 (diagnostic) found a
+  host_sync `NameError`, a sadf baseline omission and a build-worker daemon-ctime
+  condition (fixed in rev107, one extra `docker restart` approved). F1 (12-17
+  22:30Z): platform STOP, jump-host keyscan returned no key. F2 (12-18 16:00Z):
+  dns, inventory, auth-path, all three disk lanes PASS; platform STOP (worker stream
+  without INFO; ProxySQL log probe failed on c2 and c3, cause not identified).
+  F3 (18:45Z) was an inventory-only observation of the 0.3.48 image; the owner
+  approved that exact image (`c8-build-worker-image-0348.json`). Rev109 harness
+  (`5703be26...`) and formal runners F4-F8 (`cd090ff6...`) have independent READY
+  reviews; F4 opens no earlier than 22:31Z. Fixed in rev108/109: KST-midnight settle
+  rule (all controllers same KST trigger day), typed keyscan/recorder/Kolla STOP ids.
+- **Not done:** no formal window has passed all five gates; M4-10 stays unchecked.
+  Known risks for the next windows: sporadic worker claim warnings (any non-INFO
+  line in the scoring window STOPs), other operators' controller reconfigure during a
+  window, the VM I/O stall, and the unexplained ProxySQL probe failures.
+
 ## 2026-12-17 First unattended worker TLS rotation; build worker halt fixed
 
 - `auto` at 18:00:14Z found grant `native-cpu-02-sql-10` (expiry 12-19 10:00Z)
