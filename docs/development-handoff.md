@@ -24,6 +24,26 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-17 First unattended worker TLS rotation; build worker halt fixed
+
+- `auto` at 18:00:14Z found grant `native-cpu-02-sql-10` (expiry 12-19 10:00Z)
+  inside the 48 h window and ran the whole window: minted `g20261217`, rotated
+  `p20261214b/g20261214b -> p20261217/g20261217` (leaf 2026-12-24 18:00:16Z,
+  CA 2027-01-16), registered and selected `native-cpu-02-sql-11` (expiry
+  12-22 17:00Z), Hub ready, `rotation complete` at 18:07:24Z; unit exit 0. The
+  19–21Z runs said `wait`; no `window-failed`, `alert` false. Log
+  `/var/log/palimpsest-native-tls/auto-20261217T180003Z.log`.
+- After: Hub `/v1/ready` 200; controller API/worker restarts 0 and no 5xx since
+  18:05:57Z. HAProxy `palimpsest-public_back` on the VIP holder shows 3 5xx,
+  `econ` 3, `chkdown` 2 since its last reload (1d13h, so not window-only).
+- Defect: the window's first controller reconfigure (18:00:38Z) recreated the
+  Hub API before the build worker was stopped (18:02:22Z). The build worker
+  logged `WorkerHalted` at 18:01:16Z ("retained state requires safe
+  disposition") until the build worker reconfigure restarted it at 18:06:47Z;
+  no halt since, only the `BuildTimeout` claim warnings that predate the window.
+  The 12-14 manual window had the same order. Fixed: `window` now stops the
+  build worker first; regression test fails on the old order.
+
 ## 2026-12-14 M4-16 quota override proven live on deployed Hub 0.3.47 (89/111)
 
 - Owner approved `approve_now`. Production Hub was 0.3.47 (all three

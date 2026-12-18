@@ -254,3 +254,52 @@ def test_nightly_runs_rotate_before_the_grant_expires(tool):
         assert rotations, grant_hour
         first = rotations[0]
         assert grant_expires - first > 24 * HOUR  # a whole further night of retries remains
+
+
+def test_window_stops_the_build_worker_before_any_controller_reconfigure(tool, tmp_path, monkeypatch):
+    """The first controller reconfigure recreates the Hub API; a build worker still claiming then halts
+    (WorkerHalted, 2026-12-17 18:01Z). The window must stop it first, and a failed window must restart it."""
+    events: list[str] = []
+
+    class FakeRunner(tool.Runner):
+        def run(self, argv, check=True, **kwargs):
+            return ""
+
+        def sql(self, query):
+            return [("ready", "p-old", "grant-01", "")]
+
+        def admin_json(self, *args):
+            return {"credential_generation": "g-old"}
+
+        def ssh_ok(self, address, command):
+            return True
+
+        def sudo(self, *args, **kwargs):
+            return ""
+
+        def read_root(self, path):
+            return STAGE_VARS
+
+        def reconfigure_controllers(self):
+            events.append("reconfigure-controllers")
+
+        def reconfigure_build_worker(self):
+            events.append("reconfigure-build-worker")
+
+        def build_worker_ssh(self, command):
+            events.append("build-worker-stop" if "docker stop" in command else "build-worker-start")
+            return "build-worker-stopped"
+
+        def ssh(self, address, command, **kwargs):
+            if "docker stop" in command:
+                events.append("hub-stop")
+                raise tool.StepError("stop the window here")
+            return ""
+
+    monkeypatch.setattr(tool, "_exists", lambda runner, path: True)
+    runner = FakeRunner(tool.Config(kolla_dir=str(tmp_path)), None)
+    args = type("Args", (), {"credential_generation": "g-new", "preparation_generation": "p-new", "dry_run": False})
+
+    assert tool.window(runner, args) == 1
+    assert events[:3] == ["build-worker-stop", "reconfigure-controllers", "hub-stop"]
+    assert events[-2:] == ["reconfigure-build-worker", "build-worker-start"]

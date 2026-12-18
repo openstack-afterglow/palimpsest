@@ -788,14 +788,16 @@ def window(runner: Runner, args: argparse.Namespace) -> int:
                 )
             )
         )
-        _edit_root(runner, cfg.native_globals, lambda text: set_native_enabled(text, False))
-        native_disabled = True
-        runner.reconfigure_controllers()
+        # Stop the build worker before any controller reconfigure: that reconfigure recreates the Hub API, and a
+        # build worker whose claim is cut by it halts with retained state (WorkerHalted). _safe_stop restarts it.
         runner.note(
             runner.build_worker_ssh(
                 "sudo -n docker stop -t 60 palimpsest_hub_build_worker >/dev/null && echo build-worker-stopped"
             ).strip()
         )
+        _edit_root(runner, cfg.native_globals, lambda text: set_native_enabled(text, False))
+        native_disabled = True
+        runner.reconfigure_controllers()
         barrier_name, barrier_sha = _start_barrier(runner, workdir, f"native worker TLS rotation {new_prep}/{new_cred}")
         _probe(runner, barrier_name, barrier_sha)
         prep_file = f"{cfg.state_root}/prep/prep-{new_cred}.json"
