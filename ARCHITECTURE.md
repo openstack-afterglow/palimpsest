@@ -4778,9 +4778,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "94b1de3e215ad14d5c6b431ea145ab6c7a101b15525677409021d8d888225f94",
-  "reviewed_at": "2026-12-18T17:04:27Z",
-  "summary": "Reviewed build-worker startup logging and formatted stderr regression: one fixed INFO line before settings, no readiness claim or credential data, no changes to networking, claim settlement or deployment."
+  "source_sha256": "d1059956c1f93b32373b9eb2c0d7ba1893f935678b0fd99c70ac60d4f1704978",
+  "reviewed_at": "2026-12-18T17:11:57Z",
+  "summary": "Reviewed 0.3.48 package versions, companion locks, Kolla image default and release docs. No API or schema change; only the build-worker target is in rollout scope."
 }
 ```
 <!-- architecture-review:end -->
