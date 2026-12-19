@@ -41,6 +41,7 @@ EXTERNAL_NAME = "private_provider"
 JUMP = "wireguard-dmslab"
 JUMP_SOURCE = "172.30.0.50/32"
 CLIENTS = 4
+DIAG_MAX_BYTES = 256 * 1024  # console tail kept per server for failure diagnostics
 BOOT_GIB, RBD_GIB, SHARE_GIB = 20, 60, 400
 TARGETS = ("rbd", "cephfs", "nfs")
 ROUNDS = 3
@@ -181,10 +182,66 @@ class Bench:
         self.nfs_server = None
         self.sg = None
         self.key = None
+        self.names = {}  # server id -> name, for diagnostics only
+        self.diagnosed = set()
 
     def need(self, seconds):
         if self.end - self.clock() < seconds:
             raise Stop("window exhausted")
+
+    # ---- diagnostics (best effort; never blocks or alters provisioning/cleanup) ----
+    def diagnose(self, server, reason, name=None):
+        """Save a server's console tail (<= DIAG_MAX_BYTES, mode 0600) and status/fault/host to the campaign dir; ledger the path.
+
+        Read-only provider calls, no retries; any failure is ledgered best-effort and swallowed.
+        """
+        if server in self.diagnosed:
+            return
+        self.diagnosed.add(server)
+        name = name or self.names.get(server) or str(server)
+        try:
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:80] or "server"
+            record = {"server": server, "name": name, "reason": str(reason)[:300], "console_error": None, "info_error": None,
+                      "info": None, "console_truncated": False}
+            console = ""
+            try:
+                console = str(self.cloud.console(server) or "")
+            except Exception as error:  # noqa: BLE001 - diagnostics must not raise
+                record["console_error"] = f"{type(error).__name__}: {error}"[:300]
+            data = console.encode("utf-8", "replace")
+            if len(data) > DIAG_MAX_BYTES:
+                data, record["console_truncated"] = data[-DIAG_MAX_BYTES:], True
+            info_fn = getattr(self.cloud, "server_info", None)
+            if info_fn is not None:
+                try:
+                    info = info_fn(server)
+                    record["info"] = json.loads(json.dumps(info, default=str))
+                except Exception as error:  # noqa: BLE001
+                    record["info_error"] = f"{type(error).__name__}: {error}"[:300]
+            path = self.out / f"diagnostics-{safe}.json"
+            record["console_tail"] = data.decode("utf-8", "replace")
+            blob = json.dumps(record, sort_keys=True, indent=1).encode()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(blob)
+            os.chmod(path, 0o600)
+            info = record["info"] if isinstance(record["info"], dict) else {}
+            self.ledger.write("server_diagnostics", server=server, name=name, reason=record["reason"], file=str(path),
+                              console_bytes=len(data), console_error=record["console_error"], status=info.get("status"),
+                              fault=info.get("fault"), host=info.get("host"))
+        except Exception as error:  # noqa: BLE001
+            try:
+                self.ledger.write("server_diagnostics_failed", server=server, error=f"{type(error).__name__}: {error}"[:300])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def diagnose_all(self, reason):
+        try:
+            servers = list(self.cloud.list_owned()["servers"])
+        except Exception:  # noqa: BLE001
+            servers = list(self.names)
+        for server in servers:
+            self.diagnose(server, reason)
 
     # ---- provisioning ---------------------------------------------------
     def provision(self):
@@ -202,6 +259,7 @@ class Bench:
             self.ledger.write("volume", id=boot, name=f"{name}-boot")
             self.ledger.write("volume", id=rbd, name=f"{name}-rbd")
             server = self.cloud.server(name, user_data(pub), [boot, rbd], sg)
+            self.names[server] = name
             self.ledger.write("server", id=server, name=name)
             fip, address = self.cloud.floating_ip(self.marker, server)
             self.ledger.write("floating-ip", id=fip, address=address, server=server)
@@ -222,6 +280,7 @@ class Bench:
             known = self.out / f"known_hosts-{client['name']}"
             known.write_text(f"{client['address']} {line}\n")
             client["remote"] = self.remote_factory(client["address"], key, known)
+        started = self.clock()
         for client in self.clients:
             deadline = self.clock() + 1200
             while True:
@@ -232,9 +291,11 @@ class Bench:
                 if code == 0 and "READY" in text:
                     break
                 if self.clock() > deadline:
+                    self.diagnose(client["server"], "not ready over SSH", client["name"])
                     raise Stop(f"{client['name']} not ready over SSH")
                 self.sleep(15)
-            self.ledger.write("client_ready", name=client["name"], address=client["address"])
+            self.ledger.write("client_ready", name=client["name"], address=client["address"],
+                              ready_after_s=round(self.clock() - started, 1))
 
     def manila_failure(self, proto, error):
         self.retain.add(error.sid)
@@ -282,6 +343,7 @@ class Bench:
         self.cloud.allow_port(self.sg, 2049, "192.168.0.0/24")
         payload = user_data(self.pub).replace('"jq"]', '"jq", "nfs-kernel-server"]')
         server = self.cloud.server(name, payload, [boot, data], self.sg)
+        self.names[server] = name
         fip, address = self.cloud.floating_ip(self.marker, server)
         private = self.cloud.private_ip(server)
         self.ledger.write("nfs_server", server=server, boot=boot, data=data, address=address, private=private)
@@ -418,6 +480,8 @@ class Bench:
         except (subprocess.SubprocessError, OSError, RuntimeError, TimeoutError, ValueError, KeyError) as error:
             status, detail = "failed", f"{type(error).__name__}: {error}"[:400]
         finally:
+            if status not in ("complete", "window_end"):
+                self.diagnose_all(detail or status)
             self.cleanup(keep_storage=status not in ("complete", "window_end"))
         self.ledger.write("final", status=status, detail=detail)
         return status, detail
@@ -498,6 +562,12 @@ class SdkCloud:
 
     def console(self, server):
         return self.c.compute.get_server_console_output(server, length=300)["output"]
+
+    def server_info(self, server):
+        s = self.c.compute.get_server(server)
+        return {"status": s.status, "vm_state": getattr(s, "vm_state", None), "task_state": getattr(s, "task_state", None),
+                "power_state": getattr(s, "power_state", None), "fault": s.fault, "host": getattr(s, "hypervisor_hostname", None),
+                "compute_host": getattr(s, "compute_host", None), "created_at": s.created_at, "updated_at": s.updated_at}
 
     def allow_port(self, sg, port, cidr):
         self.c.network.create_security_group_rule(security_group_id=sg, direction="ingress", ethertype="IPv4", protocol="tcp",

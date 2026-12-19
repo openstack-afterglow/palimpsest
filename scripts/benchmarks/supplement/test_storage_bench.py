@@ -161,6 +161,132 @@ def test_problem_deletes_vms_but_keeps_volumes_and_shares():
     FakeRemote.fail_fio = False
 
 
+class DiagCloud(FakeCloud):
+    """Client c3 never answers over SSH; console/info behavior is configurable."""
+
+    def __init__(self, info_raises=False, big=False):
+        super().__init__()
+        self.info_raises, self.big = info_raises, big
+        self.names = {}
+
+    def server(self, name, data, volumes, sg):
+        sid = super().server(name, data, volumes, sg)
+        self.names[sid] = name
+        return sid
+
+    def console(self, server):
+        return CONSOLE + ("x" * (sb.DIAG_MAX_BYTES * 2) if self.big else "boot log\n")
+
+    def server_info(self, server):
+        if self.info_raises:
+            raise RuntimeError("info boom")
+        return {"status": "ACTIVE", "fault": None, "host": "compute-7"}
+
+
+class StuckRemote(FakeRemote):
+    def ssh(self, command, timeout=300):
+        if self.address == STUCK[0]:
+            return 255, "", "refused"
+        return super().ssh(command, timeout)
+
+
+STUCK = [None]
+
+
+def stuck_bench(d, cloud):
+    ticks = iter(range(0, 10**7, 100))
+
+    class R(StuckRemote):
+        def __init__(self, address, key, known):
+            super().__init__(address, key, known)
+            self.address = address
+
+    out = Path(d)
+    clock = lambda: next(ticks)  # noqa: E731
+    b = sb.Bench(cloud, R, out, marker="sb-test", end=10**12, clock=clock, sleep=lambda s: None)
+    return b, out
+
+
+def run_stuck(cloud, d):
+    # fake floating ips are 172.30.9.<n>; the last client's address is the stuck one
+    b, out = stuck_bench(d, cloud)
+    orig = cloud.floating_ip
+
+    def fip(marker, server):
+        f, a = orig(marker, server)
+        if cloud.names.get(server, "").endswith("-c3"):
+            STUCK[0] = a
+        return f, a
+
+    cloud.floating_ip = fip
+    return b, out
+
+
+def check_stuck(b, out, cloud):
+    status, detail = b.run()
+    assert status == "stopped" and "c3 not ready over SSH" in detail
+    ev = events(out)
+    ready = [e for e in ev if e["event"] == "client_ready"]
+    assert len(ready) == 3 and all("ready_after_s" in e for e in ready)
+    diag = [e for e in ev if e["event"] == "server_diagnostics"]
+    c3 = [e for e in diag if e["name"].endswith("-c3")]
+    assert len(c3) == 1, "diagnosed exactly once (before cleanup), not duplicated"
+    assert ev.index(c3[0]) < next(i for i, e in enumerate(ev) if e["event"] == "cleanup_begin")
+    assert Counter(k for k, _ in cloud.deleted)["servers"] == 4, "cleanup unchanged"
+    assert ev[-1]["event"] == "final"
+    return c3[0]
+
+
+def test_unready_client_console_is_saved_before_cleanup():
+    with tempfile.TemporaryDirectory() as d:
+        cloud = DiagCloud()
+        b, out = run_stuck(cloud, d)
+        e = check_stuck(b, out, cloud)
+        path = Path(e["file"])
+        assert path.parent == out and path.stat().st_mode & 0o777 == 0o600
+        saved = json.loads(path.read_text())
+        assert "boot log" in saved["console_tail"] and saved["info"]["host"] == "compute-7"
+        assert e["status"] == "ACTIVE" and e["host"] == "compute-7"
+
+
+def test_diagnostics_are_size_bounded():
+    with tempfile.TemporaryDirectory() as d:
+        cloud = DiagCloud(big=True)
+        b, out = run_stuck(cloud, d)
+        e = check_stuck(b, out, cloud)
+        assert e["console_bytes"] == sb.DIAG_MAX_BYTES
+        assert json.loads(Path(e["file"]).read_text())["console_truncated"] is True
+
+
+def test_diagnostic_failures_never_block_cleanup():
+    with tempfile.TemporaryDirectory() as d:
+        cloud = DiagCloud(info_raises=True)
+        b, out = run_stuck(cloud, d)
+        orig = cloud.console
+        seen = []
+
+        def console(server):
+            if server in seen:  # first call per server is the host-key wait
+                raise RuntimeError("console boom")
+            seen.append(server)
+            return orig(server)
+
+        cloud.console = console
+        e = check_stuck(b, out, cloud)
+        assert "console boom" in e["console_error"]
+        assert "info boom" in json.loads(Path(e["file"]).read_text())["info_error"]
+
+
+def test_diagnostics_write_error_is_swallowed():
+    with tempfile.TemporaryDirectory() as d:
+        cloud = DiagCloud()
+        b, out = run_stuck(cloud, d)
+        b.out = out / "missing" / "dir"  # file write fails; ledger lives on its own path
+        b.ledger = sb.Ledger(out / "ledger.jsonl", "sb-test")
+        b.diagnose("srv-x", "test")
+        assert [e["event"] for e in events(out)] == ["server_diagnostics_failed"]
+
+
 def test_fio_summary_picks_dominant_direction():
     row = sb.fio_summary("noise\n" + FIO)
     assert row["bw_mib_s"] == 100 and row["clat_p95_ms"] == 4 and row["clat_p99_ms"] == 5
