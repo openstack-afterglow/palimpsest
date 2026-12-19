@@ -24,6 +24,25 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
+
+- Source `32768e75b78cc9e099c7380059bedf4ff6309b2d` on `fix/worker-claim-uncertain`
+  supersedes the diagnostic rule in the entry below. Only watchdog shutdown
+  during the response wait after a completed write can defer the warning; INFO
+  still requires durable, exact empty settlement. No protocol or journal change.
+- Observed real TLS POST exceptions (outermost first), one matching empty GET per case:
+  - Full POST, no response: macOS `ResponseWaitDeadline ← BrokenPipeError`;
+    Linux `ResponseWaitDeadline ← ConnectionResetError`. Both INFO `settled empty`.
+  - Blocked POST write: `BuildTimeout ← BrokenPipeError` on both; WARNING `uncertain`.
+  - Server-initiated reset before deadline: `RemoteDisconnected` on both; WARNING `uncertain`.
+- Same five-module command as below: macOS `/tmp/review-venv` (3.12.13, OpenSSL 3.5.6)
+  **560 passed, 2 warnings in 53.23 s**; Docker `python:3.12-slim` linux/amd64
+  (3.12.16, OpenSSL 3.5.10) **560 passed, 2 warnings in 102.95 s**. Warnings
+  are dependency deprecations. [Test setup and decision](worker-claim-timeout.md).
+- Ruff check/format check passed on the three Python files. Working/staged architecture
+  guards returned 1 for the stale source snapshot; stamp deliberately unchanged.
+  Independent review of this revision remains pending. No push, rollout, or production C8 result.
+
 ## 2026-12-19 Local proposal: classify an authoritatively empty claim timeout (not released)
 
 - Source `55bd79c8ac775d50e2b2d84759c6dd85958d02d2` on `fix/worker-claim-uncertain`,
