@@ -91,7 +91,8 @@ Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the
 root wheel alone does not update running Kolla containers.
 
-The commands above select version 0.3.42 after its formal publication. Check the
+The commands above select version 0.3.48, the current release in `pyproject.toml`
+and `CHANGELOG.md`. Check the
 [release handoff](docs/development-handoff.md) for actual PyPI/image receipts and
 the deployment-server package/lock selection. Older release and production
 receipts remain historical and do not establish the currently running version.
