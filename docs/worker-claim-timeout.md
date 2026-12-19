@@ -22,7 +22,7 @@ Paths below are relative to `hub/src/palimpsest_hub/` unless noted.
   exceeded, not necessarily 10 s waiting for the Hub. `process_one`
   even clears the journal *inside* the 204 context. Without a usable response,
   a completed client write does not prove when (or whether) the Hub received or committed the POST.
-- `api/builds.py:230-252,261-275` and `api/image_jobs.py:317-329`: both routes
+- `api/builds.py:228-252,261-275` and `api/image_jobs.py:317-329`: both routes
   require the worker key and canonical identity. GET on the same claim route
   is a **state-changing fence**, `no-store`, not a queue probe.
   `services/builds.py:68-75,143-181,207-211` and
@@ -86,7 +86,7 @@ Observed chains below are outermost first, **not** a list of accepted causes.
 
 | POST failure | macOS / CPython 3.12.13 / OpenSSL 3.5.6 | Linux amd64 / CPython 3.12.16 / OpenSSL 3.5.10 | Diagnostic on both |
 | --- | --- | --- | --- |
-| Watchdog in response wait | `ResponseWaitDeadline ← BrokenPipeError` | `ResponseWaitDeadline ← ConnectionResetError` | INFO `settled empty` after GET |
+| Watchdog in response wait | `ResponseWaitDeadline ← BrokenPipeError` | `ResponseWaitDeadline ← ConnectionResetError` or `← BrokenPipeError` (2 and 3 of 5 independent review runs) | INFO `settled empty` after GET |
 | Watchdog in write | `BuildTimeout ← BrokenPipeError` | `BuildTimeout ← BrokenPipeError` | WARNING `uncertain` before GET |
 | Peer reset | `RemoteDisconnected` | `RemoteDisconnected` | WARNING `uncertain` before GET |
 

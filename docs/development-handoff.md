@@ -32,9 +32,19 @@ files_modified:
   still requires durable, exact empty settlement. No protocol or journal change.
 - Observed real TLS POST exceptions (outermost first), one matching empty GET per case:
   - Full POST, no response: macOS `ResponseWaitDeadline ← BrokenPipeError`;
-    Linux `ResponseWaitDeadline ← ConnectionResetError`. Both INFO `settled empty`.
+    Linux `ResponseWaitDeadline ← ConnectionResetError` or `← BrokenPipeError` (an independent review
+    saw 2 and 3 of 5 runs). Both INFO `settled empty`.
   - Blocked POST write: `BuildTimeout ← BrokenPipeError` on both; WARNING `uncertain`.
   - Server-initiated reset before deadline: `RemoteDisconnected` on both; WARNING `uncertain`.
+- Independent review of `5778947..6ac536b` (Claude Opus reviewer, not an Astra/Sol signoff): READY,
+  no P0/P1. Fail-before for the final revision: base worker plus only the `ResponseWaitDeadline` class
+  gives 6 failed / 216 passed (five targeted tests plus one macOS-only flake below); twelve mutants
+  checked, ten caught. Open, not fixed here: P2 macOS-only flake in unchanged `_terminate`
+  (`os.killpg` EPERM after the child exits; `test_executor_bounds_pipes_and_uses_clean_process_group`
+  fails when only `test_build_worker.py test_image_executor.py` run together on macOS; Linux and the
+  five-module set pass; production runs on Linux); P3 no test for the `time.monotonic() < end` guard
+  (write ends after the deadline before the timer fires); P3 a narrow attribution race at the
+  `ResponseWaitDeadline` raise that affects only the log level. Architecture stamp still stale.
 - Same five-module command as below: macOS `/tmp/review-venv` (3.12.13, OpenSSL 3.5.6)
   **560 passed, 2 warnings in 53.23 s**; Docker `python:3.12-slim` linux/amd64
   (3.12.16, OpenSSL 3.5.10) **560 passed, 2 warnings in 102.95 s**. Warnings
