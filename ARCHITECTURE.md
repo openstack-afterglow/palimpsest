@@ -2640,6 +2640,10 @@ flowchart LR
 Hub observability reports process startup, requests, and claimed-job execution;
 it is not a SQL or blob authority. The build worker emits a fixed INFO startup
 message before loading settings; the message does not assert readiness.
+A timed-out claim poll is INFO only after authoritative recovery proves no
+assignment for the same request and the empty checkpoint is durable. A
+recovered assignment is not a benign poll: it still requires exact-lease
+disposition. See the [claim diagnostic proposal](docs/worker-claim-timeout.md).
 A request with no matching route logs `<unmatched>`
 rather than the supplied path; request query bytes are counted, never decoded
 into log values. Worker task termination logs the persisted safe status/code,
@@ -3163,6 +3167,10 @@ uv run python scripts/test_lanes.py run gate2
 구조 영향이 없는 bugfix/refactor도 source를 읽은 뒤 이 문서 `Maintenance`의 최신 summary에 영향 없음과 이유를 남긴다. 계획 문서나 roadmap만 갱신하고 구현 상태를 승격하지 않는다.
 
 ## Maintenance
+
+2026-12-19 local worker diagnostic proposal: distinguish a verified empty
+claim settlement from an assigned or unresolved attempt. No change to lease,
+HTTP timeout, journal, or execution semantics; independent review pending.
 
 2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
 `external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how

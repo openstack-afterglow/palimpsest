@@ -754,14 +754,16 @@ class BuildWorker:
             )
             raise WorkerHalted("claim outcome uncertain; journal retained") from exc
 
-    def reconcile(self):
+    def reconcile(self) -> dict | None:
+        """Return the pending record only for a verified, durably settled empty GET."""
         record = self.journal.load()
         if record is None:
             return
         if record.get("phase") == "claim_pending":
-            record = self._recover_claim(record)
-            if record is None:
-                return
+            claimed = self._recover_claim(record)
+            if claimed is None:
+                return record
+            record = claimed
         if record.get("phase") not in {"claimed", "executing", "output_pending", "fail_pending", "terminal"}:
             raise WorkerHalted("invalid worker journal phase")
         _uuid(record["id"])
@@ -899,11 +901,14 @@ class BuildWorker:
 
         record = None
         pending = None
+        awaiting_response = False
         try:
             for candidate in ("image", "recipe"):
                 pending = self.journal.begin_claim(candidate)
                 route = self._claim_route(candidate)
+                awaiting_response = True
                 with self.transport.request("POST", route, headers=self._claim_headers(pending)) as response:
+                    awaiting_response = False
                     if response.status == 204:
                         self.journal.clear()
                         continue
@@ -934,14 +939,30 @@ class BuildWorker:
             if record is None:
                 if pending is None:
                     raise WorkerHalted("claim outcome uncertain; journal retained") from exc
-                logger.warning(
-                    "Worker claim response uncertain protocol=%s channel=%s sequence=%s cause=%s",
-                    pending["protocol"],
-                    pending["channel"],
-                    pending["sequence"],
-                    _safe_error_class(exc),
-                )
-                self.reconcile()
+                log, outcome = logger.warning, "uncertain"
+                try:
+                    empty = self.reconcile()
+                    # The watchdog can wrap other failures (e.g. refused TLS or redirect).
+                    # An empty receipt proves no assignment, not that those failures are benign.
+                    if (
+                        empty == pending
+                        and awaiting_response
+                        and isinstance(exc, (BuildTimeout, TimeoutError))
+                        and (
+                            exc.__cause__ is None
+                            or isinstance(exc.__cause__, (TimeoutError, BuildTimeout, http.client.RemoteDisconnected))
+                        )
+                    ):
+                        log, outcome = logger.info, "settled empty"
+                finally:
+                    log(
+                        "Worker claim response %s protocol=%s channel=%s sequence=%s cause=%s",
+                        outcome,
+                        pending["protocol"],
+                        pending["channel"],
+                        pending["sequence"],
+                        _safe_error_class(exc),
+                    )
                 return True
             # The exact lease is durable: invalid descriptors fail this attempt,
             # rather than poisoning the worker as an unidentified claim.

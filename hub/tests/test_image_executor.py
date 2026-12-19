@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -223,6 +224,27 @@ def test_empty_image_queue_falls_back_to_recipe_only_after_durable_204(harness):
     assert not instance.process_one()
     assert transport.calls == [("POST", "/v1/image-worker/claim"), ("POST", "/v1/build-worker/claim")]
     assert harness.journal.load() is None
+
+
+def test_deadline_interrupted_image_poll_settles_empty_without_fallback(harness, caplog):
+    def disconnected():
+        raise worker.BuildTimeout("deadline expired") from http.client.RemoteDisconnected("private diagnostic")
+
+    def settle_empty():
+        pending = harness.journal.load()
+        return Response(200, {**{k: pending[k] for k in ("channel", "protocol", "sequence")}, "claim": None})
+
+    caplog.set_level("INFO", logger=worker.__name__)
+    instance, transport = harness.make([disconnected, settle_empty])
+    assert instance.process_one()
+    assert transport.calls == [("POST", "/v1/image-worker/claim"), ("GET", "/v1/image-worker/claim")]
+    assert harness.journal.load() is None and not harness.executions
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        (
+            "INFO",
+            f"Worker claim response settled empty protocol=image channel={harness.journal.cursor['channel']} sequence=1 cause=BuildTimeout",
+        )
+    ]
 
 
 @pytest.mark.parametrize("response", [OSError("lost claim"), Response(500), Response(202, {"id": JOB})])

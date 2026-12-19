@@ -1231,10 +1231,19 @@ def claim_settlement(journal, identity=None):
     return {**{key: pending[key] for key in ("channel", "sequence", "protocol")}, "claim": identity}
 
 
-def test_lost_idle_response_settles_by_get_then_uses_next_sequence(harness):
+@pytest.mark.parametrize(
+    "error, level, outcome",
+    [
+        (worker.BuildTimeout, "INFO", "settled empty"),
+        (TimeoutError, "INFO", "settled empty"),
+        (OSError, "WARNING", "uncertain"),
+    ],
+)
+def test_lost_idle_response_settles_by_get_then_uses_next_sequence(harness, caplog, error, level, outcome):
+    caplog.set_level("INFO", logger=worker.__name__)
     instance, transport = harness.make(
         [
-            OSError("lost idle response"),
+            error("private response details"),
             lambda: Response(200, claim_settlement(harness.journal)),
             Response(204),
         ]
@@ -1242,6 +1251,12 @@ def test_lost_idle_response_settles_by_get_then_uses_next_sequence(harness):
     assert instance.process_one()
     assert harness.journal.load() is None
     first = dict(harness.journal.cursor)
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        (
+            level,
+            f"Worker claim response {outcome} protocol=recipe channel={first['channel']} sequence=2 cause={error.__name__}",
+        )
+    ]
     assert not instance.process_one()
     assert [call[0] for call in transport.calls] == ["POST", "GET", "POST"]
     assert transport.calls[0][4] == transport.calls[1][4]
@@ -1249,11 +1264,11 @@ def test_lost_idle_response_settles_by_get_then_uses_next_sequence(harness):
     assert not harness.manifests
 
 
-def test_lost_claimed_response_recovers_exact_lease_but_never_executes(harness):
+def test_lost_claimed_response_recovers_exact_lease_but_never_executes(harness, caplog):
     identity = {"id": BUILD_ID, "lease": LEASE}
     instance, transport = harness.make(
         [
-            OSError("lost accepted response"),
+            worker.BuildTimeout("lost accepted response"),
             lambda: Response(200, claim_settlement(harness.journal, identity)),
             Response(200, terminal()),
             Response(200, terminal()),
@@ -1262,6 +1277,7 @@ def test_lost_claimed_response_recovers_exact_lease_but_never_executes(harness):
     assert instance.process_one()
     assert [call[0] for call in transport.calls] == ["POST", "GET", "POST", "GET"]
     assert transport.calls[2][:3] == ("POST", f"/v1/build-worker/builds/{BUILD_ID}/fail", LEASE)
+    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
     assert harness.journal.load() is None and not harness.manifests
 
 
@@ -1322,12 +1338,52 @@ def test_invalid_durable_claim_sequence_is_fail_closed(harness, sequence):
     assert not transport.calls
 
 
+def test_deadline_wrapping_tls_failure_still_warns_with_empty_receipt(harness, caplog):
+    def masked_failure():
+        raise worker.BuildTimeout("deadline expired") from ssl.SSLError("private diagnostic")
+
+    instance, _ = harness.make([masked_failure, lambda: Response(200, claim_settlement(harness.journal))])
+    assert instance.process_one()
+    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+    assert "private diagnostic" not in caplog.text
+
+
+def test_accepted_headers_contradict_empty_settlement_even_on_body_timeout(harness, caplog, monkeypatch):
+    accepted = Response(202)
+
+    def expire(size):
+        raise worker.BuildTimeout("private body read")
+
+    monkeypatch.setattr(accepted, "read1", expire)
+    instance, transport = harness.make([accepted, lambda: Response(200, claim_settlement(harness.journal))])
+    assert instance.process_one()
+    assert [call[0] for call in transport.calls] == ["POST", "GET"]
+    assert not harness.manifests and harness.journal.load() is None
+    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+
+
+def test_noop_reconcile_after_204_is_not_an_empty_get_receipt(harness, caplog, monkeypatch):
+    response = Response(204)
+
+    def expire_on_exit():
+        raise worker.BuildTimeout("deadline after durable idle")
+
+    monkeypatch.setattr(response, "close", expire_on_exit)
+    instance, transport = harness.make([response])
+    assert instance.process_one()
+    assert [call[0] for call in transport.calls] == ["POST"]
+    assert harness.journal.load() is None
+    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+
+
 def test_claim_diagnostic_never_logs_exception_payload(harness, caplog):
-    instance, _ = harness.make([OSError("credential-like-value-must-not-log"), Response(503)])
+    instance, _ = harness.make([worker.BuildTimeout("credential-like-value-must-not-log"), Response(503)])
     with pytest.raises(worker.WorkerHalted):
         instance.process_one()
     assert "credential-like-value-must-not-log" not in caplog.text
-    assert "protocol=recipe" in caplog.text and "sequence=2" in caplog.text and "cause=OSError" in caplog.text
+    assert "protocol=recipe" in caplog.text and "sequence=2" in caplog.text and "cause=BuildTimeout" in caplog.text
+    assert {r.levelname for r in caplog.records} == {"WARNING"}
+    assert "settlement unavailable" in caplog.text and harness.journal.load()["phase"] == "claim_pending"
 
 
 def test_failed_recovery_logs_exact_identity_and_safe_underlying_category(harness, caplog):
