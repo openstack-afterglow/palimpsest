@@ -236,3 +236,46 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+class _UnhashableQuota:
+    """Mimics openstacksdk QuotaSet: item access, a usage mapping and __hash__ = None."""
+
+    __hash__ = None
+
+    def __init__(self, limits, usage):
+        self._limits, self.usage = limits, usage
+
+    def __getitem__(self, name):
+        return self._limits[name]
+
+
+def _sdk_cloud_with(compute, storage):
+    import types
+
+    cloud = b4.SdkCloud.__new__(b4.SdkCloud)
+    cloud.auth_warnings = ()
+    conn = types.SimpleNamespace(
+        current_project_id="p",
+        compute=types.SimpleNamespace(get_quota_set=lambda *a, **k: compute),
+        block_storage=types.SimpleNamespace(get_quota_set=lambda *a, **k: storage))
+    cloud.local = threading.local()
+    cloud.local.conn = conn
+    return cloud
+
+
+def test_real_preflight_accepts_unhashable_quota_sets_and_refuses_shortfall(monkeypatch=None):
+    import types
+
+    sys.modules.setdefault("rbd_pair", types.ModuleType("rbd_pair"))
+    sys.modules["rbd_pair"].wait_health = lambda extra_warnings=(): ["AUTH_INSECURE_KEYS_ALLOWED"]
+    compute = _UnhashableQuota({"cores": 64, "instances": 40}, {"cores": 26, "instances": 4})
+    storage = _UnhashableQuota({"volumes": 1000, "gigabytes": 10000}, {"volumes": 60, "gigabytes": 5186})
+    assert _sdk_cloud_with(compute, storage).preflight(16, 4) == {"ceph_warnings": ["AUTH_INSECURE_KEYS_ALLOWED"]}
+    short = _UnhashableQuota({"cores": 30, "instances": 40}, {"cores": 26, "instances": 4})
+    try:
+        _sdk_cloud_with(short, storage).preflight(16, 4)
+    except b4.Stop as error:
+        assert "cores" in str(error)
+    else:
+        raise AssertionError("shortfall must stop")

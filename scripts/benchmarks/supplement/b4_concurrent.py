@@ -274,9 +274,10 @@ class SdkCloud:
         warnings = wait_health(extra_warnings=self.auth_warnings)
         compute = self.c.compute.get_quota_set(self.c.current_project_id, usage=True)
         storage = self.c.block_storage.get_quota_set(self.c.current_project_id, usage=True)
-        need = {("cores", compute): cores, ("instances", compute): cores // CORES_PER_VM,
-                ("volumes", storage): volumes, ("gigabytes", storage): volumes * BOOT_GIB}
-        for (name, quota), amount in need.items():
+        # QuotaSet objects are unhashable (openstacksdk sets __hash__ = None), so they cannot be dict keys.
+        need = (("cores", compute, cores), ("instances", compute, cores // CORES_PER_VM),
+                ("volumes", storage, volumes), ("gigabytes", storage, volumes * BOOT_GIB))
+        for name, quota, amount in need:
             limit, used = quota[name], quota.usage.get(name)
             if type(limit) is not int or type(used) is not int or (limit >= 0 and limit - used < amount):
                 raise Stop(f"quota not available: {name}")
