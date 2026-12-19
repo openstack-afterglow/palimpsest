@@ -10,16 +10,16 @@ empty poll, a failed attempt, a SQL lock wait, a network fault or slow fsync.
 
 Paths below are relative to `hub/src/palimpsest_hub/` unless noted.
 
-- `build_worker.py:343-361,457-495,896-935`: under a local exclusive flock the
+- `build_worker.py` (`Journal.begin_claim` and `BuildWorker.process_one`): under a local exclusive flock the
   worker fsyncs `claim_pending` (protocol, channel UUID, increasing sequence)
   before one POST. It polls image first, then recipe on 204; 202 must supply an
   exact job/lease UUID pair which is journaled before execution.
-- `build_worker.py:140-145,182-241`: a fresh `HTTPSConnection` has a **10 s
+- `build_worker.py` (`HttpsTransport.request`): a fresh `HTTPSConnection` has a **10 s
   socket timeout** and, on claims, a separate **30 s monotonic deadline**.
   Expiry shuts down the socket and is checked across the response context,
   including local processing. A socket timeout before expiry can surface as
   `TimeoutError`; `BuildTimeout` means the absolute deadline fired/was
-  exceeded, not necessarily 10 s waiting for the Hub. `build_worker.py:909-913`
+  exceeded, not necessarily 10 s waiting for the Hub. `process_one`
   even clears the journal *inside* the 204 context. Without a usable response,
   the client cannot infer whether the POST was sent, committed, or arrived late.
 - `api/builds.py:230-252,261-275` and `api/image_jobs.py:317-329`: both routes
@@ -36,7 +36,7 @@ Paths below are relative to `hub/src/palimpsest_hub/` unless noted.
   deadline. Older sequences get 409. If GET wins the race, it commits empty;
   a delayed POST cannot take a job. If POST wins, GET returns empty or the
   original job/lease. Eligible unclaimed work remains available to a new poll.
-- `build_worker.py:635-655,676-707,720-785`: recovery checks the exact binding
+- `build_worker.py` (`_recover_claim` and `reconcile`): recovery checks the exact binding
   and typed outcome. Empty checkpoints idle; an assignment is **not executed**:
   persist its identity, clean up, fail the exact attempt, verify terminal
   status, then dispose. This is at-most-once execution, **not** guaranteed
@@ -47,19 +47,30 @@ Paths below are relative to `hub/src/palimpsest_hub/` unless noted.
 
 ## Diagnostic decision
 
-At `5778947:hub/src/palimpsest_hub/build_worker.py:933-945` the WARNING **precedes**
-settlement. In the proposal (`build_worker.py:757-767,938-966`) only a timeout
-before the POST yields a response, followed by an exact empty GET **and** a
-successful idle checkpoint, earns `INFO ... settled empty`. Cause, channel,
-protocol and sequence remain observable; no exception payload or lease is
-logged. A recovered assignment, other transport/protocol failure, timeout
-masking a TLS failure, late timeout after a 204, or failed settlement still
-warns. Returning normally from `reconcile()` alone is not proof of an empty
-receipt. No retries, backoff, wire, lock, timeout or state transitions change.
-Lengthening the timeout would delay detection without proving the disposition.
+At `5778947` every uncertain POST logged WARNING before settlement. Now only
+plausible pre-response timeouts defer their diagnostic. They earn `INFO ...
+settled empty` only after a GET for the same claim returns empty **and** the
+idle checkpoint succeeds. A recovered assignment or failed recovery still
+warns. All other failures log `WARNING ... uncertain` **before** recovery, so
+a process exit during disposition cannot erase the diagnostic. If the worker
+saw 202 and subsequently verifies an empty receipt, it also logs `WARNING ...
+contradicted`: both claim services commit the assignment before returning it.
+No retries, wire, timeout or state transitions change.
 
-Tests under `hub/tests/`: `test_build_worker.py:1229` onward covers both log
-levels, exact headers, sequence advance, restart, assignment and failed GET;
+**Loopback TLS evidence (macOS, CPython 3.12.13, OpenSSL 3.5.6).** The server
+read the POST and sent no response. With a 1 s absolute deadline (shorter than
+the 10 s idle timeout), the watchdog shut down the socket. `HttpsTransport`
+raised `BuildTimeout` from `BrokenPipeError` (EPIPE); even after an exact empty
+GET this was WARNING. Unlike `http.client.RemoteDisconnected` from EOF while
+reading the HTTP status line, EPIPE does not identify a read: the same deadline
+wrapper covers `connection.request()`, which writes using `sendall()`. An empty
+receipt cannot rule out a failed write. Do not add `BrokenPipeError` or generic
+`OSError` to the INFO causes. These observations do not identify a production
+stall. Only the fixed outer error category is logged, not the exception payload.
+
+Tests under `hub/tests/`: `test_build_worker.py` covers the loopback POST/GET,
+wrapped non-timeout causes, warning order, contradiction, exact headers,
+sequence advance, restart, assignment and failed GET;
 `test_image_executor.py:229` onward checks the image route and no fallback.
 `test_builds.py:656-714`, `test_image_jobs.py:892-964` and
 `test_build_ownership.py:466-540` exercise replay, GET-before-POST, in-flight

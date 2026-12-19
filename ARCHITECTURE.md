@@ -2643,7 +2643,8 @@ message before loading settings; the message does not assert readiness.
 A timed-out claim poll is INFO only after authoritative recovery proves no
 assignment for the same request and the empty checkpoint is durable. A
 recovered assignment is not a benign poll: it still requires exact-lease
-disposition. See the [claim diagnostic proposal](docs/worker-claim-timeout.md).
+disposition. Non-candidates warn before recovery; a 202 followed by a verified
+empty receipt also warns as a contradiction. See the [claim diagnostic proposal](docs/worker-claim-timeout.md).
 A request with no matching route logs `<unmatched>`
 rather than the supplied path; request query bytes are counted, never decoded
 into log values. Worker task termination logs the persisted safe status/code,
@@ -3170,7 +3171,8 @@ uv run python scripts/test_lanes.py run gate2
 
 2026-12-19 local worker diagnostic proposal: distinguish a verified empty
 claim settlement from an assigned or unresolved attempt. No change to lease,
-HTTP timeout, journal, or execution semantics; independent review pending.
+HTTP timeout, journal, or execution semantics; review follow-up adds real TLS
+coverage. The revised snapshot has not been stamped.
 
 2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
 `external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how

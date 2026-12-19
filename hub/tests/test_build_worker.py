@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.client
 import io
+import ipaddress
 import json
 import os
 import re
@@ -14,10 +16,15 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from palimpsest_hub import build_worker as worker
 
@@ -1338,13 +1345,121 @@ def test_invalid_durable_claim_sequence_is_fail_closed(harness, sequence):
     assert not transport.calls
 
 
-def test_deadline_wrapping_tls_failure_still_warns_with_empty_receipt(harness, caplog):
-    def masked_failure():
-        raise worker.BuildTimeout("deadline expired") from ssl.SSLError("private diagnostic")
+def _loopback_tls_context(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "loopback")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
+    return context, cert_path
 
-    instance, _ = harness.make([masked_failure, lambda: Response(200, claim_settlement(harness.journal))])
+
+def test_real_tls_deadline_before_response_settles_empty(harness, tmp_path, monkeypatch, caplog):
+    receipt = {}
+    calls = []
+    client_eof = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append(("POST", self.path))
+            receipt.update(
+                protocol="image",
+                channel=self.headers["X-Palimpsest-Worker-Channel"],
+                sequence=int(self.headers["X-Palimpsest-Claim-Sequence"]),
+                claim=None,
+            )
+            # No response bytes: wait for the client's watchdog to shut down the socket.
+            self.connection.settimeout(5)
+            if self.rfile.read(1) == b"":
+                client_eof.set()
+
+        def do_GET(self):
+            calls.append(("GET", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(receipt).encode())
+
+    context, cert = _loopback_tls_context(tmp_path)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        transport = worker.HttpsTransport(f"https://127.0.0.1:{server.server_port}", "k" * 32)
+        transport.context.load_verify_locations(cafile=cert)
+        request = transport.request
+        failures = []
+
+        @contextmanager
+        def bounded_request(method, path, **kwargs):
+            if method == "POST":
+                kwargs["deadline"] = time.monotonic() + 1
+            try:
+                with request(method, path, **kwargs) as response:
+                    yield response
+            except worker.BuildTimeout as exc:
+                failures.append(exc)
+                raise
+
+        monkeypatch.setattr(transport, "request", bounded_request)
+        instance, _ = harness.make([])
+        instance.transport = transport
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        caplog.set_level("INFO", logger=worker.__name__)
+        try:
+            assert instance.process_one()
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert calls == [("POST", "/v1/image-worker/claim"), ("GET", "/v1/image-worker/claim")]
+    assert client_eof.is_set()
+    (timeout,) = failures
+    # Depending on the TLS stack, shutdown during getresponse() can look like
+    # a broken pipe or EOF before the status line. Never generalize to OSError.
+    expected = {
+        BrokenPipeError: ("WARNING", "uncertain"),
+        http.client.RemoteDisconnected: ("INFO", "settled empty"),
+    }
+    cause = type(timeout.__cause__)
+    assert cause in expected
+    level, outcome = expected[cause]
+    assert harness.journal.load() is None
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        (
+            level,
+            f"Worker claim response {outcome} protocol=image channel={receipt['channel']} sequence=1 cause=BuildTimeout",
+        )
+    ]
+
+
+@pytest.mark.parametrize("cause", [ssl.SSLError, OSError])
+def test_deadline_wrapping_non_timeout_warns_before_empty_receipt(harness, caplog, cause):
+    def masked_failure():
+        raise worker.BuildTimeout("deadline expired") from cause("private diagnostic")
+
+    def settle_empty():
+        assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+        return Response(200, claim_settlement(harness.journal))
+
+    caplog.set_level("INFO", logger=worker.__name__)
+    instance, _ = harness.make([masked_failure, settle_empty])
     assert instance.process_one()
-    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
     assert "private diagnostic" not in caplog.text
 
 
@@ -1355,11 +1470,19 @@ def test_accepted_headers_contradict_empty_settlement_even_on_body_timeout(harne
         raise worker.BuildTimeout("private body read")
 
     monkeypatch.setattr(accepted, "read1", expire)
-    instance, transport = harness.make([accepted, lambda: Response(200, claim_settlement(harness.journal))])
+
+    def settle_empty():
+        assert [r.levelname for r in caplog.records] == ["WARNING"]
+        assert "response uncertain" in caplog.text
+        return Response(200, claim_settlement(harness.journal))
+
+    instance, transport = harness.make([accepted, settle_empty])
     assert instance.process_one()
     assert [call[0] for call in transport.calls] == ["POST", "GET"]
     assert not harness.manifests and harness.journal.load() is None
-    assert any(r.levelname == "WARNING" and "cause=BuildTimeout" in r.getMessage() for r in caplog.records)
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+    assert "response contradicted protocol=recipe" in caplog.records[-1].getMessage()
+    assert "cause=BuildTimeout" in caplog.records[-1].getMessage()
 
 
 def test_noop_reconcile_after_204_is_not_an_empty_get_receipt(harness, caplog, monkeypatch):

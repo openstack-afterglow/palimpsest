@@ -85,6 +85,18 @@ def _safe_error_class(exc: Exception) -> str:
     return "Exception"
 
 
+def _log_claim_response(level, outcome, pending, exc):
+    logger.log(
+        level,
+        "Worker claim response %s protocol=%s channel=%s sequence=%s cause=%s",
+        outcome,
+        pending["protocol"],
+        pending["channel"],
+        pending["sequence"],
+        _safe_error_class(exc),
+    )
+
+
 def _seal_worker_memory() -> None:
     """Deny same-UID recipe ptrace/proc-memory access before loading the key.
 
@@ -902,6 +914,7 @@ class BuildWorker:
         record = None
         pending = None
         awaiting_response = False
+        accepted = False
         try:
             for candidate in ("image", "recipe"):
                 pending = self.journal.begin_claim(candidate)
@@ -914,6 +927,7 @@ class BuildWorker:
                         continue
                     if response.status != 202:
                         raise WorkerHalted("claim outcome uncertain")
+                    accepted = True
                     value = _json_response(response)
                     identity = {
                         **pending,
@@ -939,30 +953,30 @@ class BuildWorker:
             if record is None:
                 if pending is None:
                     raise WorkerHalted("claim outcome uncertain; journal retained") from exc
-                log, outcome = logger.warning, "uncertain"
-                try:
-                    empty = self.reconcile()
-                    # The watchdog can wrap other failures (e.g. refused TLS or redirect).
-                    # An empty receipt proves no assignment, not that those failures are benign.
-                    if (
-                        empty == pending
-                        and awaiting_response
-                        and isinstance(exc, (BuildTimeout, TimeoutError))
-                        and (
-                            exc.__cause__ is None
-                            or isinstance(exc.__cause__, (TimeoutError, BuildTimeout, http.client.RemoteDisconnected))
-                        )
-                    ):
-                        log, outcome = logger.info, "settled empty"
-                finally:
-                    log(
-                        "Worker claim response %s protocol=%s channel=%s sequence=%s cause=%s",
-                        outcome,
-                        pending["protocol"],
-                        pending["channel"],
-                        pending["sequence"],
-                        _safe_error_class(exc),
+                # An empty receipt does not make an unrelated TLS or transport failure benign.
+                defer = (
+                    awaiting_response
+                    and isinstance(exc, (BuildTimeout, TimeoutError))
+                    and (
+                        exc.__cause__ is None
+                        or isinstance(exc.__cause__, (TimeoutError, BuildTimeout, http.client.RemoteDisconnected))
                     )
+                )
+                if defer:
+                    empty = None
+                    try:
+                        empty = self.reconcile()
+                    finally:
+                        if empty == pending:
+                            _log_claim_response(logging.INFO, "settled empty", pending, exc)
+                        else:
+                            _log_claim_response(logging.WARNING, "uncertain", pending, exc)
+                else:
+                    _log_claim_response(logging.WARNING, "uncertain", pending, exc)
+                    empty = self.reconcile()
+                    if accepted and empty == pending:
+                        # The Hub commits the assignment receipt before returning 202.
+                        _log_claim_response(logging.WARNING, "contradicted", pending, exc)
                 return True
             # The exact lease is durable: invalid descriptors fail this attempt,
             # rather than poisoning the worker as an unidentified claim.
