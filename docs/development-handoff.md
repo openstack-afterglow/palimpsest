@@ -24,7 +24,7 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
-## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F3 (M4-10 unchecked)
+## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F6 (M4-10 unchecked)
 
 - **0.3.48 (PR #187, merge `4527cb95`, tag `0.3.48`):** the build worker logs one
   fixed INFO line, `Build worker starting`, after `configure_logging()`. Reason:
@@ -81,10 +81,29 @@ files_modified:
   (`5703be26...`) and formal runners F4-F8 (`cd090ff6...`) have independent READY
   reviews; F4 opens no earlier than 22:31Z. Fixed in rev108/109: KST-midnight settle
   rule (all controllers same KST trigger day), typed keyscan/recorder/Kolla STOP ids.
-- **Not done:** no formal window has passed all five gates; M4-10 stays unchecked.
-  Known risks for the next windows: sporadic worker claim warnings (any non-INFO
-  line in the scoring window STOPs), other operators' controller reconfigure during a
-  window, the VM I/O stall, and the unexplained ProxySQL probe failures.
+- **F4-F6 and grant expiry (12-18 22:31Z to 12-19 09:00Z):** F4 (22:31Z) dns PASS,
+  inventory STOP `EnvelopeExpired` (the exact request cap is not identified; rev110
+  records typed route/cap/elapsed/deadline category). F5 (00:32Z) dns, inventory
+  and auth-path PASS (first formal window with inventory and auth-path both PASS);
+  platform STOP: build-worker recorder `log_birth` (docker 29.1.3 creates the json
+  log 982,678 ns after the container `StartedAt`, so the strict `birth <= StartedAt`
+  rule failed on every start) and ProxySQL c3 `table_grammar` (subtype unknown).
+  Rev111 (`4b5e62cf...`) allows the log birth up to 100 ms after `StartedAt` for the
+  owner-qualified worker only and types the ProxySQL failure subtypes; the owner
+  confirmed the 100 ms bound afterwards (`c8-log-birth-tolerance-20261219.json`);
+  limit: a same-path replacement inside the first 100 ms without a sibling is not
+  detected. F6 (02:33Z) dns PASS, inventory STOP: the build-worker host-key scan
+  returned no key while controllers and jump host matched. The worker VM
+  stalls on disk I/O (journald watchdog kill at 23:10:45Z coincided with a worker
+  claim warning; boot volume on `ceph_hdd`, no faster volume type exists). Cause
+  of the claim warnings is not proven. F7/F8 slots (04:35Z, 06:37Z) were not used:
+  the owner's direction answer arrived after 09:00Z, when the grant had expired.
+- **Not done:** no formal window has passed all five gates; `finish` and the case
+  never ran; M4-10 stays unchecked. A new grant is required. Open items before
+  another attempt: worker VM disk I/O (any non-INFO worker line in the scoring window
+  STOPs; the host-key scan needs a timely sshd), the c3 ProxySQL grammar subtype, the
+  README findings from the 0.3.48 retrospective review (stale 0.3.42 sentence, shared
+  Kolla default tag warning), and an independent review before the next stamp.
 
 ## 2026-12-17 First unattended worker TLS rotation; build worker halt fixed
 
