@@ -1,0 +1,26 @@
+{
+  "registered_before_run": "2026-12-17",
+  "basis": "Existing digest-pinned service matrix (docs/docker-hub-service-matrix.md). Only redis and nginx carry a functional probe. postgres and mysql are excluded on purpose: their unchanged default process refuses to start without an initialization secret (POSTGRES_PASSWORD / MYSQL_ROOT_PASSWORD) and Palimpsest cannot inject environment, so a failure there reflects missing initialization, not image incompatibility; they are recorded as default-process observation only (probe_not_defined) and the report must say so. Probe exit 77 means the tool is absent and is recorded as probe_unavailable, never as a pass. Images without an entry get default-process observation only, which is not a functional pass.",
+  "images": {
+    "redis": {
+      "memory_mib": 512,
+      "readiness": "Ready to accept connections",
+      "exec": [
+        "/bin/sh",
+        "-c",
+        "command -v redis-cli >/dev/null || exit 77; redis-cli -h 127.0.0.1 ping"
+      ],
+      "expect": "PONG"
+    },
+    "nginx": {
+      "memory_mib": 512,
+      "readiness": "start worker processes",
+      "exec": [
+        "/bin/sh",
+        "-c",
+        "if command -v curl >/dev/null; then curl -s http://127.0.0.1/; elif command -v wget >/dev/null; then wget -qO- http://127.0.0.1/; else exit 77; fi"
+      ],
+      "expect": "Welcome to nginx!"
+    }
+  }
+}

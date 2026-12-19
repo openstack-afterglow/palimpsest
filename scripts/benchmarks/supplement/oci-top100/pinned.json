@@ -1,0 +1,608 @@
+{
+  "captured_at": "2026-12-17T10:03:16Z",
+  "selection": "Docker Hub library, ordering=pull_count page1 (100); boundary verified vs ascending page (101st<=25340104<27518409)",
+  "tag": "latest",
+  "platform": "linux/amd64",
+  "images": [
+    {
+      "name": "nginx",
+      "pull_count": 13735950677,
+      "status": "pinned",
+      "amd64_digest": "sha256:54404a4fa906bf6875627a8517696cb2d0da2292b805a16969914e577d395469"
+    },
+    {
+      "name": "memcached",
+      "pull_count": 13474250361,
+      "status": "pinned",
+      "amd64_digest": "sha256:e63a71485b4e4c4f6fdca65cea34bbb1fb6f75a6508f1338f53643292d04211d"
+    },
+    {
+      "name": "postgres",
+      "pull_count": 13322494041,
+      "status": "pinned",
+      "amd64_digest": "sha256:daf0de86e8e4383cbd4ed02785a77d0e86968feb0610c6e928720394a5d1f372"
+    },
+    {
+      "name": "busybox",
+      "pull_count": 13135091000,
+      "status": "pinned",
+      "amd64_digest": "sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339"
+    },
+    {
+      "name": "alpine",
+      "pull_count": 12727931592,
+      "status": "pinned",
+      "amd64_digest": "sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1"
+    },
+    {
+      "name": "redis",
+      "pull_count": 11981799753,
+      "status": "pinned",
+      "amd64_digest": "sha256:4c66dca3c1a2ef28c0f5967e7a12302740a331785af5d39450e02d024b234177"
+    },
+    {
+      "name": "ubuntu",
+      "pull_count": 10265167679,
+      "status": "pinned",
+      "amd64_digest": "sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
+    },
+    {
+      "name": "python",
+      "pull_count": 9939325812,
+      "status": "pinned",
+      "amd64_digest": "sha256:78fdee7f4025af531d8d25dc5712ad17d1e7db548185122a5d25b97af4178f8e"
+    },
+    {
+      "name": "node",
+      "pull_count": 7753437177,
+      "status": "pinned",
+      "amd64_digest": "sha256:86c78f34c538c01f3b2ee47fdb39fddf7992152d7abf9a4623884ff886731689"
+    },
+    {
+      "name": "mysql",
+      "pull_count": 5369139095,
+      "status": "pinned",
+      "amd64_digest": "sha256:62cd5fc0d9728037d615af48d90d3e3c01534d83ca9187a319964cfc501273c4"
+    },
+    {
+      "name": "mongo",
+      "pull_count": 4980836598,
+      "status": "pinned",
+      "amd64_digest": "sha256:d1abe5d5fdd87e8f4b69dc66cc7f969d56dc723de91cb17bb5a56ab428f06dd8"
+    },
+    {
+      "name": "httpd",
+      "pull_count": 4770475021,
+      "status": "pinned",
+      "amd64_digest": "sha256:2b01acd4a9fd067b35b1afee5f92ab814d17ef0bd772ce617f9dee79adb93b0b"
+    },
+    {
+      "name": "rabbitmq",
+      "pull_count": 3953726848,
+      "status": "pinned",
+      "amd64_digest": "sha256:a09aa27ff42770c7d7750ba37f2f162d2aec38cdd993d4bef91a653a3169f557"
+    },
+    {
+      "name": "docker",
+      "pull_count": 3720443791,
+      "status": "pinned",
+      "amd64_digest": "sha256:d4d8c35cb1c8c6a6ca8e6d964ae88b30e6b47046eb433f2a86397702e056850c"
+    },
+    {
+      "name": "traefik",
+      "pull_count": 3639525395,
+      "status": "pinned",
+      "amd64_digest": "sha256:dc8d40892232d26d94ef3548e9d72df94ef693bbd06503e02dd0bdc422672074"
+    },
+    {
+      "name": "hello-world",
+      "pull_count": 3412772770,
+      "status": "pinned",
+      "amd64_digest": "sha256:d1a8d0a4eeb63aff09f5f34d4d80505e0ba81905f36158cc3970d8e07179e59e"
+    },
+    {
+      "name": "mariadb",
+      "pull_count": 3317817776,
+      "status": "pinned",
+      "amd64_digest": "sha256:430ac7555f97779cb7aed55773932ef4abda8c42463e650c8086b4f8b6947806"
+    },
+    {
+      "name": "golang",
+      "pull_count": 2857097630,
+      "status": "pinned",
+      "amd64_digest": "sha256:6fe2543c0b54c17b8b2f76b53fa15c6b4136bcf5bbb2f3f142546d688ca39ae8"
+    },
+    {
+      "name": "openjdk",
+      "pull_count": 2619353348,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "debian",
+      "pull_count": 1869694392,
+      "status": "pinned",
+      "amd64_digest": "sha256:1c2fd3096624441883bc13fd646c376664b3ee8a990fde0f6246e567349512e9"
+    },
+    {
+      "name": "registry",
+      "pull_count": 1810262248,
+      "status": "pinned",
+      "amd64_digest": "sha256:d0fc43ca211844e3b8a41aed0c6c5c98306d4766d550d105e75b76b4a3a7c684"
+    },
+    {
+      "name": "ruby",
+      "pull_count": 1609047910,
+      "status": "pinned",
+      "amd64_digest": "sha256:6bd28cde10af820706f11ae72cd0c7ff4574c4ff8fbe99984cd90820a5221487"
+    },
+    {
+      "name": "wordpress",
+      "pull_count": 1523866854,
+      "status": "pinned",
+      "amd64_digest": "sha256:b7e75a20416ceefe24762ce6b007fb5fe22aaf10c4de72e5435a7f1a926c021f"
+    },
+    {
+      "name": "php",
+      "pull_count": 1435820355,
+      "status": "pinned",
+      "amd64_digest": "sha256:262f3083f4ccfb92d40438212d2a0348a68be14f9f753af5e50e0a8da3397d8e"
+    },
+    {
+      "name": "sonarqube",
+      "pull_count": 1233771616,
+      "status": "pinned",
+      "amd64_digest": "sha256:35e22784550520d6af0e9fce51e81dc1845656c016ec683dda20aaec6137a01c"
+    },
+    {
+      "name": "centos",
+      "pull_count": 1187949839,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "haproxy",
+      "pull_count": 1145090986,
+      "status": "pinned",
+      "amd64_digest": "sha256:ccededf1eac7e02b8e8ef606e9ef36f16f6ff813c579ef7ce07621a8ce612061"
+    },
+    {
+      "name": "influxdb",
+      "pull_count": 1126570342,
+      "status": "pinned",
+      "amd64_digest": "sha256:c7e221886adfc18fd1ef5add0b14048bdcc06384d6ca1a39bca5c2e53f668c2e"
+    },
+    {
+      "name": "consul",
+      "pull_count": 1060457075,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "nextcloud",
+      "pull_count": 1054625136,
+      "status": "pinned",
+      "amd64_digest": "sha256:8f6f90db7785e2c7698792ab17c2b5ce0b88fc05c491403dcb982e6d59359660"
+    },
+    {
+      "name": "elasticsearch",
+      "pull_count": 996423546,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "amazonlinux",
+      "pull_count": 996075509,
+      "status": "pinned",
+      "amd64_digest": "sha256:9c9a76af4f4c96ccfa85f5a0ac89d1d3bcb433d12146b301419165992f1a686a"
+    },
+    {
+      "name": "tomcat",
+      "pull_count": 837415185,
+      "status": "pinned",
+      "amd64_digest": "sha256:ab47b9c25227a5367185c0425dbb405c13a4a06fc618bb6f760a2fd2b92f8326"
+    },
+    {
+      "name": "caddy",
+      "pull_count": 807595038,
+      "status": "pinned",
+      "amd64_digest": "sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
+    },
+    {
+      "name": "maven",
+      "pull_count": 802806372,
+      "status": "pinned",
+      "amd64_digest": "sha256:63ffd03cf5098bf36b1b08f064974fd0b4100b5df6c00bef1f993389c5827165"
+    },
+    {
+      "name": "eclipse-mosquitto",
+      "pull_count": 706294308,
+      "status": "pinned",
+      "amd64_digest": "sha256:339bc867f81aff6a22c106563858b2b52612b38e4aa783d8a8e018202168d984"
+    },
+    {
+      "name": "telegraf",
+      "pull_count": 652314439,
+      "status": "pinned",
+      "amd64_digest": "sha256:d73b9899290b2c229ac4c932f6ca82a368c98d331375ed0e9c003ef0f4cf9588"
+    },
+    {
+      "name": "bash",
+      "pull_count": 597242324,
+      "status": "pinned",
+      "amd64_digest": "sha256:d229ae7c3a312e1b4816122d941e01f799fd01e0987217c9d0948b42e1d78b29"
+    },
+    {
+      "name": "vault",
+      "pull_count": 556396685,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "eclipse-temurin",
+      "pull_count": 416773129,
+      "status": "pinned",
+      "amd64_digest": "sha256:9732b1c9dff273bc6957727651d8ec17d8d9fd961d774539c54f5f67b0a54db6"
+    },
+    {
+      "name": "adminer",
+      "pull_count": 415389854,
+      "status": "pinned",
+      "amd64_digest": "sha256:7f648240b601af1aad47dfb48496e2f91bf30623319b261a885aad6aa79a0584"
+    },
+    {
+      "name": "ghost",
+      "pull_count": 384486245,
+      "status": "pinned",
+      "amd64_digest": "sha256:a836c1447399b400a64002e70dcf2d357a8ffc169e7ff4241ddac642b88f3e8f"
+    },
+    {
+      "name": "kong",
+      "pull_count": 367011262,
+      "status": "pinned",
+      "amd64_digest": "sha256:53b30021ac5f7feaa61f7024403b70b582d918f391a67e4031406e1a74891b62"
+    },
+    {
+      "name": "zookeeper",
+      "pull_count": 363668908,
+      "status": "pinned",
+      "amd64_digest": "sha256:b3f7e454caf0dcd5b2a3ca979cb569aef816a931db39708de3d33e412f623348"
+    },
+    {
+      "name": "solr",
+      "pull_count": 360204194,
+      "status": "pinned",
+      "amd64_digest": "sha256:cd7653b159a6a21a2cad4898d3b33b9f13e7f86653a9e879ebe96eb3fd5bd046"
+    },
+    {
+      "name": "neo4j",
+      "pull_count": 338360287,
+      "status": "pinned",
+      "amd64_digest": "sha256:1d3f7f7ac5e7786b674675fbc2868fab48c0468aa6a09c7f2948c99ea9c36699"
+    },
+    {
+      "name": "gradle",
+      "pull_count": 313394873,
+      "status": "pinned",
+      "amd64_digest": "sha256:23f5fe8a4a613a0f40410f9e9c4d25b75e4f5f5182cd22ba4f0ca497dc3342d4"
+    },
+    {
+      "name": "cassandra",
+      "pull_count": 280013587,
+      "status": "pinned",
+      "amd64_digest": "sha256:382facc92234327c9b0396372e068a82e57af3ecc6bc791175abb9f21df70ac9"
+    },
+    {
+      "name": "mongo-express",
+      "pull_count": 279393763,
+      "status": "pinned",
+      "amd64_digest": "sha256:16ec1773958dcc4baa97c9256ef36cb537f6fa86343f4d8b2eb65e174bdd13c3"
+    },
+    {
+      "name": "nats",
+      "pull_count": 276069105,
+      "status": "pinned",
+      "amd64_digest": "sha256:74b80b793c2acfae6f1ed78f352cb3dc309317a2d38401e5ee2b5193f6c44a50"
+    },
+    {
+      "name": "buildpack-deps",
+      "pull_count": 268505352,
+      "status": "pinned",
+      "amd64_digest": "sha256:418d00adcc0e5ec7b817bf01ce5f1395e38699d13276b22a09f1f704c17ba7bb"
+    },
+    {
+      "name": "composer",
+      "pull_count": 265401526,
+      "status": "pinned",
+      "amd64_digest": "sha256:4c28df625de3530e432f037b38e9009bf080ac2a35686fd8edf0984b15dd9cfd"
+    },
+    {
+      "name": "perl",
+      "pull_count": 257390648,
+      "status": "pinned",
+      "amd64_digest": "sha256:df6a5c0befeb27e09f61db1291869c65ca65dfa3950abdc0db1f0ee3a0158a3f"
+    },
+    {
+      "name": "percona",
+      "pull_count": 244706904,
+      "status": "pinned",
+      "amd64_digest": "sha256:caab4e854bd75040d07802bf1862bfef1d2b4db0acbc9c4aaf5c21c698fdd393"
+    },
+    {
+      "name": "kibana",
+      "pull_count": 225693203,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "drupal",
+      "pull_count": 213035976,
+      "status": "pinned",
+      "amd64_digest": "sha256:6b9eeec038ac848ec7121926c8bc09e9a38437037d299af3cf0558aa42d99ca5"
+    },
+    {
+      "name": "couchdb",
+      "pull_count": 210933571,
+      "status": "pinned",
+      "amd64_digest": "sha256:9200e623878bf4036fdf449355e83bd274a27d28384448cb0d52be7028be7e44"
+    },
+    {
+      "name": "logstash",
+      "pull_count": 203166092,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "rust",
+      "pull_count": 200961290,
+      "status": "pinned",
+      "amd64_digest": "sha256:0571742fdbe2bffe2064dbbcad9475471b77777589ea7d45f06a54670c96faa0"
+    },
+    {
+      "name": "amazoncorretto",
+      "pull_count": 167888366,
+      "status": "pinned",
+      "amd64_digest": "sha256:94601b1b3c7ffa239d712fd8f8a3bae879864ded9b900b2da7a87f5f63460a18"
+    },
+    {
+      "name": "chronograf",
+      "pull_count": 158430710,
+      "status": "pinned",
+      "amd64_digest": "sha256:d6616b0087e9dc6beed389fd83d2140bc33684145a4d81b93d2d0875911dd8aa"
+    },
+    {
+      "name": "jenkins",
+      "pull_count": 149817510,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "java",
+      "pull_count": 143259467,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "fedora",
+      "pull_count": 142438373,
+      "status": "pinned",
+      "amd64_digest": "sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88"
+    },
+    {
+      "name": "matomo",
+      "pull_count": 141997069,
+      "status": "pinned",
+      "amd64_digest": "sha256:1331d580f875480a8849775c58897446dec6a7cef3e1437e80607a753b141a6c"
+    },
+    {
+      "name": "teamspeak",
+      "pull_count": 138330304,
+      "status": "pinned",
+      "amd64_digest": "sha256:80e99c0d02d852f40f930465417b3c392b96dae69a5809e357985309e0f3676b"
+    },
+    {
+      "name": "sentry",
+      "pull_count": 124986548,
+      "status": "pinned",
+      "amd64_digest": "sha256:3150da91ef77bf6ec8d3f7cb554bfb201de911b6e1de224e9515d2a2a9953ed2"
+    },
+    {
+      "name": "nats-streaming",
+      "pull_count": 107877650,
+      "status": "pinned",
+      "amd64_digest": "sha256:cfeaa9d128d0dfdfbe254f3cab4ca9c6b562a03d4dbd695d64f3f4d1383a6255"
+    },
+    {
+      "name": "phpmyadmin",
+      "pull_count": 104454566,
+      "status": "pinned",
+      "amd64_digest": "sha256:ec508ad6e288af0fe9a56ce70c6cc8e1a7207fb7ab273f1f9fd2052f5151434a"
+    },
+    {
+      "name": "adoptopenjdk",
+      "pull_count": 102897198,
+      "status": "pinned",
+      "amd64_digest": "sha256:f872bb02bbb761d09d3b96fbd2140ea24173651da14de39db23185e522531f8d"
+    },
+    {
+      "name": "flink",
+      "pull_count": 98796406,
+      "status": "pinned",
+      "amd64_digest": "sha256:06883f6efb19bfc4190e22f6836905e3277f631ff4b36e5da91324ce5c26077d"
+    },
+    {
+      "name": "couchbase",
+      "pull_count": 91233015,
+      "status": "pinned",
+      "amd64_digest": "sha256:fb5dab5ed9307dcf7ce4a198322d0efec2cda903f1f53c7080178d7aae95b1ff"
+    },
+    {
+      "name": "joomla",
+      "pull_count": 89589882,
+      "status": "pinned",
+      "amd64_digest": "sha256:b739c35a774e63e02633e9b8f4e8da34bd89a4fee99b54dee70d0ab08eeaebee"
+    },
+    {
+      "name": "swarm",
+      "pull_count": 83389110,
+      "status": "pinned",
+      "amd64_digest": "sha256:b09c61cb20e925723210a2d2504043766381d59751079ca6e57ca9c4a71ebe3c"
+    },
+    {
+      "name": "groovy",
+      "pull_count": 79638724,
+      "status": "pinned",
+      "amd64_digest": "sha256:7ae545d852fd2a02c6e8bc3dff8f64d254aa1f6eae3da14524c87df6c261957b"
+    },
+    {
+      "name": "rethinkdb",
+      "pull_count": 77985610,
+      "status": "pinned",
+      "amd64_digest": "sha256:659bc2922c73a0a6e1207f6e45746a872ffde451a4ea34cf81dfb05ef486c393"
+    },
+    {
+      "name": "rocket.chat",
+      "pull_count": 77494791,
+      "status": "pinned",
+      "amd64_digest": "sha256:f2cf45465657164ce2dcdfe049488578c9863a4ffcafbc8bba7060aa6067cc45"
+    },
+    {
+      "name": "redmine",
+      "pull_count": 76449721,
+      "status": "pinned",
+      "amd64_digest": "sha256:bfb6bab69b6c3ab0a9fa2868354edc8583c83e2ba1492ba890378f69ed3c01c4"
+    },
+    {
+      "name": "elixir",
+      "pull_count": 70133094,
+      "status": "pinned",
+      "amd64_digest": "sha256:b7ceef908588bd53274a6e348e56c8b424f6c6b4e5fe700937097bddde7db1e0"
+    },
+    {
+      "name": "erlang",
+      "pull_count": 66569346,
+      "status": "pinned",
+      "amd64_digest": "sha256:0649c06a07845789148baf80dd543e3c49c7c29e6a9cf218fa4a7a678d04a8a0"
+    },
+    {
+      "name": "kapacitor",
+      "pull_count": 60939185,
+      "status": "pinned",
+      "amd64_digest": "sha256:c8c04c16ef594f396a2e5bc54d94b020eec89f5568fda86815ad5a87ac14343a"
+    },
+    {
+      "name": "odoo",
+      "pull_count": 59400746,
+      "status": "pinned",
+      "amd64_digest": "sha256:fe3c4dbcd6d6c299103ad9b1c10ef8c309e6faf8b537c1ad7a7a7c6754451fa7"
+    },
+    {
+      "name": "owncloud",
+      "pull_count": 58610414,
+      "status": "pinned",
+      "amd64_digest": "sha256:5c77bfdf8cfaf99ec94309be2687032629f4f985d6bd388354dfd85475aa5f21"
+    },
+    {
+      "name": "jruby",
+      "pull_count": 52247172,
+      "status": "pinned",
+      "amd64_digest": "sha256:0273ce15a316c18eb3f9d5fb83aaeac50a57916aa86f94672e892139dea6eaf4"
+    },
+    {
+      "name": "mediawiki",
+      "pull_count": 50851226,
+      "status": "pinned",
+      "amd64_digest": "sha256:67cb70d64dbad2850def4dbaf6f8f0c795446d351560e934f8ddb18cc631ab02"
+    },
+    {
+      "name": "rockylinux",
+      "pull_count": 48565750,
+      "status": "pinned",
+      "amd64_digest": "sha256:aec7b43ad559a9374e65e18a201a3e837a77073e4cdc514b086b3cc717488e80"
+    },
+    {
+      "name": "oraclelinux",
+      "pull_count": 48029211,
+      "status": "unresolved_no_latest_tag",
+      "amd64_digest": null
+    },
+    {
+      "name": "jetty",
+      "pull_count": 47274831,
+      "status": "pinned",
+      "amd64_digest": "sha256:8e68ecc9155691754361d77368c0344018b6fbd692aee9fed610580219e5e2d1"
+    },
+    {
+      "name": "mono",
+      "pull_count": 44043397,
+      "status": "pinned",
+      "amd64_digest": "sha256:d2ae1881a608fb6401bcebbf0d444fc2fcadf0db27f07c87153a79e7b14e861a"
+    },
+    {
+      "name": "clojure",
+      "pull_count": 43063693,
+      "status": "pinned",
+      "amd64_digest": "sha256:f53ad61ba9a5a09f85ce4b80fbac80cec5ca28b2553da34ab50a099ad2f0a66d"
+    },
+    {
+      "name": "arangodb",
+      "pull_count": 42915361,
+      "status": "pinned",
+      "amd64_digest": "sha256:b3a7b110e12770ea9558e125b34d672703daf2473bdad5447f026364cb338899"
+    },
+    {
+      "name": "swift",
+      "pull_count": 42709015,
+      "status": "pinned",
+      "amd64_digest": "sha256:a7ccecd008cf59629610e994ab04f889d551b8ccc5a377284119f504fd56bbec"
+    },
+    {
+      "name": "pypy",
+      "pull_count": 42012510,
+      "status": "pinned",
+      "amd64_digest": "sha256:3cb5249cc7347b6394ee4c9b3b3808e9a1534fdb4e007e393b42fcae5421634a"
+    },
+    {
+      "name": "archlinux",
+      "pull_count": 38914882,
+      "status": "pinned",
+      "amd64_digest": "sha256:02487d5634a88ef78f93874fa4008dfd60c20cd785cb7dccb0757b130cf49662"
+    },
+    {
+      "name": "ros",
+      "pull_count": 37308368,
+      "status": "pinned",
+      "amd64_digest": "sha256:d7df6116dc7a1e64723c8e5e1b8c2a2eb0bfdd3750a49a924564308ec8a85b7e"
+    },
+    {
+      "name": "xwiki",
+      "pull_count": 35461614,
+      "status": "pinned",
+      "amd64_digest": "sha256:155787fee0544aa7cd8e4622848b3690e676e27d867c5a014dd0775364d694d1"
+    },
+    {
+      "name": "gcc",
+      "pull_count": 34485163,
+      "status": "pinned",
+      "amd64_digest": "sha256:e39ae7249417fb9ffc7a0dde6c830297a69184af2fe02994a57bf3c292ec57e2"
+    },
+    {
+      "name": "hylang",
+      "pull_count": 29020108,
+      "status": "pinned",
+      "amd64_digest": "sha256:52a0cdc93ad0db5bfb36dc5029236f15569634f53982b82b13c5f00f54223445"
+    },
+    {
+      "name": "znc",
+      "pull_count": 28631557,
+      "status": "pinned",
+      "amd64_digest": "sha256:9d605fead6e0ebbfe70dd885d44a7e1d1a915dbf7cf1d17e64a45ee22fe6c788"
+    },
+    {
+      "name": "tomee",
+      "pull_count": 27518409,
+      "status": "pinned",
+      "amd64_digest": "sha256:6b87253f1fc5f91ed4f65e83aea38559adc14cf26916a163f441e8d870787184"
+    }
+  ]
+}
