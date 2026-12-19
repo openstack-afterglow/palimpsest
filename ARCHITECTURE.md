@@ -2640,8 +2640,9 @@ flowchart LR
 Hub observability reports process startup, requests, and claimed-job execution;
 it is not a SQL or blob authority. The build worker emits a fixed INFO startup
 message before loading settings; the message does not assert readiness.
-A timed-out claim poll is INFO only after authoritative recovery proves no
-assignment for the same request and the empty checkpoint is durable. A
+A timed-out claim poll is INFO only if the watchdog shut down the socket while
+waiting for response headers after the full POST write, authoritative recovery
+proves no assignment for that request, and the empty checkpoint is durable. A
 recovered assignment is not a benign poll: it still requires exact-lease
 disposition. Non-candidates warn before recovery; a 202 followed by a verified
 empty receipt also warns as a contradiction. See the [claim diagnostic proposal](docs/worker-claim-timeout.md).

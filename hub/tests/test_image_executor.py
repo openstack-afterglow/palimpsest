@@ -228,7 +228,7 @@ def test_empty_image_queue_falls_back_to_recipe_only_after_durable_204(harness):
 
 def test_deadline_interrupted_image_poll_settles_empty_without_fallback(harness, caplog):
     def disconnected():
-        raise worker.BuildTimeout("deadline expired") from http.client.RemoteDisconnected("private diagnostic")
+        raise worker.ResponseWaitDeadline("deadline expired") from http.client.RemoteDisconnected("private diagnostic")
 
     def settle_empty():
         pending = harness.journal.load()

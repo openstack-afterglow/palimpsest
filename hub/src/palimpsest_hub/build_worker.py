@@ -65,6 +65,10 @@ class BuildTimeout(BuildFailed):
     pass
 
 
+class ResponseWaitDeadline(BuildTimeout):
+    """The deadline shut down this socket after the request write, while awaiting headers."""
+
+
 class DevcontainerImageMetadata(BuildFailed):
     """Managed executor refused verified image metadata."""
 
@@ -197,14 +201,19 @@ class HttpsTransport:
         socket_lock = threading.Lock()
         connected_socket = None
 
+        waiting_for_headers = False
+        shutdown_during_wait = False
+
         def expire():
-            expired.set()
+            nonlocal shutdown_during_wait
             with socket_lock:
+                expired.set()
                 active = connected_socket or connection.sock
-            if active is not None:
-                # close() alone cannot interrupt a response's retained makefile.
-                with suppress(OSError):
-                    active.shutdown(socket.SHUT_RDWR)
+                if active is not None:
+                    # close() alone cannot interrupt a response's retained makefile.
+                    with suppress(OSError):
+                        active.shutdown(socket.SHUT_RDWR)
+                        shutdown_during_wait = waiting_for_headers
 
         timer = threading.Timer(max(0, end - time.monotonic()), expire)
         timer.daemon = True
@@ -232,7 +241,13 @@ class HttpsTransport:
                 # last byte is sent. Keep connect/send idle bounds, but wait
                 # for that receipt only until this unchanged absolute lease.
                 connection.sock.settimeout(max(0.001, end - time.monotonic()))
+            # request() has returned from sending both headers and body. A late
+            # write completion must not reclassify a write-phase deadline.
+            with socket_lock:
+                waiting_for_headers = not expired.is_set() and time.monotonic() < end
             response = connection.getresponse()
+            with socket_lock:
+                waiting_for_headers = False
             try:
                 # Never consume or follow a Location, including same-origin redirects.
                 if 300 <= response.status < 400:
@@ -243,6 +258,10 @@ class HttpsTransport:
             finally:
                 response.close()
         except Exception as exc:
+            with socket_lock:
+                if waiting_for_headers and shutdown_during_wait:
+                    raise ResponseWaitDeadline("HTTP request deadline exceeded") from exc
+                waiting_for_headers = False
             if expired.is_set() or time.monotonic() >= end:
                 raise BuildTimeout("HTTP request deadline exceeded") from exc
             raise
@@ -954,15 +973,7 @@ class BuildWorker:
                 if pending is None:
                     raise WorkerHalted("claim outcome uncertain; journal retained") from exc
                 # An empty receipt does not make an unrelated TLS or transport failure benign.
-                defer = (
-                    awaiting_response
-                    and isinstance(exc, (BuildTimeout, TimeoutError))
-                    and (
-                        exc.__cause__ is None
-                        or isinstance(exc.__cause__, (TimeoutError, BuildTimeout, http.client.RemoteDisconnected))
-                    )
-                )
-                if defer:
+                if awaiting_response and isinstance(exc, ResponseWaitDeadline):
                     empty = None
                     try:
                         empty = self.reconcile()
