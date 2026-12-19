@@ -66,6 +66,7 @@ def prepare_runtime(catalog: AssetCatalog, config: dict) -> dict:
         **config,
         "schema": SCHEMA,
         "storage_read_only": True,
+        "storage_binding": "consumer-clone",
         "stacks": [],
         "blob_paths": {},
     }

@@ -17,6 +17,7 @@ SCHEMA = "palimpsest.external-layer-runtime.v2"
 RUNTIME_ROOT = "/srv/palimpsest"
 HELPER_PATH = "/usr/libexec/palimpsest-external-layers"
 UNIT_NAME = "palimpsest-external-layers.service"
+SETRO_UNIT = "palimpsest-store-readonly.service"
 
 
 def _fail(message: str) -> None:
@@ -57,6 +58,7 @@ def _validate(manifest: object) -> dict:
             "activation_commands",
             "checks",
             "storage_read_only",
+            "storage_binding",
             "command_links",
             "blob_paths",
             "consumer_state_root",
@@ -77,6 +79,16 @@ def _validate(manifest: object) -> dict:
     storage_read_only = item.get("storage_read_only", False)
     if not isinstance(storage_read_only, bool):
         _fail("storage_read_only must be a boolean")
+    # "consumer-clone": the store is this VM's private copy-on-write clone of the sealed
+    # source volume. The guest sets the kernel read-only flag before mounting, because
+    # the provider does not deliver a read-only attachment for tenant volumes.
+    # NovaController always attaches clones for read-only bindings, so manifests for
+    # Nova consumers must select consumer-clone; "shared" then fails the sysfs check.
+    storage_binding = item.get("storage_binding", "shared")
+    if storage_binding not in ("shared", "consumer-clone"):
+        _fail("storage_binding must be shared or consumer-clone")
+    if storage_binding == "consumer-clone" and not storage_read_only:
+        _fail("consumer-clone storage requires storage_read_only")
     state_root = _path(
         item.get("consumer_state_root", "/var/lib/palimpsest/consumer"), absolute=True, label="consumer_state_root"
     )
@@ -95,6 +107,7 @@ def _validate(manifest: object) -> dict:
         "arch": item["arch"],
         "filesystem_uuid": filesystem_uuid,
         "storage_read_only": storage_read_only,
+        "storage_binding": storage_binding,
         "consumer_state_root": state_root,
         "stacks": [],
     }
@@ -599,10 +612,19 @@ def build_external_layer_user_data(manifest: object) -> str:
     )
     gate = f"[Unit]\nRequires={UNIT_NAME}\nAfter={UNIT_NAME}\n"
     systemd_arch = {"x86_64": "x86-64", "aarch64": "arm64"}[policy["arch"]]
+    device = "/dev/disk/by-uuid/" + policy["filesystem_uuid"]
+    clone = policy["storage_binding"] == "consumer-clone"
+    device_unit = "dev-disk-by\\x2duuid-" + policy["filesystem_uuid"].replace("-", "\\x2d") + ".device"
+    setro_unit = (
+        "[Unit]\nDescription=Set the private Palimpsest store clone read-only before mounting\n"
+        f"Requires={device_unit}\nAfter={device_unit}\nBefore=srv-palimpsest.mount\nDefaultDependencies=no\n"
+        f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/sbin/blockdev --setro {device}\n"
+    )
     mount_unit = (
         "[Unit]\nDescription=Prepopulated Palimpsest external layer filesystem\n"
         f"AssertArchitecture={systemd_arch}\n"
-        "[Mount]\nWhat=/dev/disk/by-uuid/" + policy["filesystem_uuid"] + "\n"
+        + (f"Requires={SETRO_UNIT}\nAfter={SETRO_UNIT}\n" if clone else "")
+        + "[Mount]\nWhat=" + device + "\n"
         "Where=/srv/palimpsest\nType=ext4\nOptions="
         + ("ro,noload," if policy["storage_read_only"] else "")
         + "nosuid,nodev\nTimeoutSec=90\n"
@@ -618,6 +640,7 @@ def build_external_layer_user_data(manifest: object) -> str:
     )
     files = [
         (HELPER_PATH, "0755", helper),
+        *([(f"/etc/systemd/system/{SETRO_UNIT}", "0644", setro_unit)] if clone else []),
         ("/etc/systemd/system/srv-palimpsest.mount", "0644", mount_unit),
         (f"/etc/systemd/system/{UNIT_NAME}", "0644", service),
         ("/etc/systemd/system/ssh.service.d/palimpsest-runtime.conf", "0644", gate),

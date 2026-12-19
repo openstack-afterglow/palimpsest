@@ -387,3 +387,197 @@ def test_nova_build_uncertain_registration_timeout_is_typed_and_never_replayed(n
     assert isinstance(failed.value.__cause__, module.subprocess.TimeoutExpired)
     assert len(calls) == 2
     assert [event[0] for event in events] == ["create", "guest-result"]
+
+
+class CloneStorage:
+    def __init__(self, provider, *, clone_status="available", source_id="11111111-1111-4111-8111-111111111111"):
+        self.provider, self.clone_status, self.created = provider, clone_status, []
+        self.volumes = {
+            source_id: {
+                "id": source_id,
+                "project_id": "project-one",
+                "status": "available",
+                "size": 16,
+                "volume_type": "ceph_hdd",
+                "metadata": {"readonly": "True"},
+                "attachments": [],
+            },
+        }
+        self.raise_on_create = None
+        self.mismatch = {}
+
+    def get_volume(self, identity):
+        return self.volumes[identity]
+
+    def create_volume(self, **body):
+        intent = json.loads((self.provider.receipts / "job-one.json").read_text())
+        assert intent["phase"] == "consumer-clone-intent" and intent["consumer_clones"][-1]["clone_volume_id"] is None
+        assert self.provider.servers == {}
+        if self.raise_on_create:
+            raise self.raise_on_create
+        identity = f"22222222-2222-4222-8222-{len(self.created):012d}"
+        self.created.append(body)
+        self.volumes[identity] = {
+            "id": identity,
+            "project_id": "project-one",
+            "status": self.clone_status,
+            "source_volume_id": body["source_volid"],
+            "attachments": [],
+            **self.mismatch,
+        }
+        return {"id": identity}
+
+
+def test_read_only_binding_attaches_a_private_cow_clone_never_the_shared_source(tmp_path):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    source = "11111111-1111-4111-8111-111111111111"
+    provider.block_storage = storage = CloneStorage(provider)
+    bodies = []
+    create = provider.create_server
+    provider.create_server = lambda **body: bodies.append(body) or create(**body)
+    record = controller.create(**_request(), data_volumes=[{"id": source, "read_only": True}])
+    (clone_body,) = storage.created
+    assert clone_body["source_volid"] == source and clone_body["size"] == 16 and clone_body["volume_type"] == "ceph_hdd"
+    attached = [m["uuid"] for m in bodies[0]["block_device_mapping_v2"][1:]]
+    assert attached == ["22222222-2222-4222-8222-000000000000"] and source not in attached
+    assert all(m["delete_on_termination"] is False for m in bodies[0]["block_device_mapping_v2"])
+    assert record["consumer_clones"] == [{"source_volume_id": source, "clone_volume_id": attached[0]}]
+    assert record["phase"] == "created" and record["descriptor"]["volumes"] == [{"id": source, "read_only": True}]
+
+
+def test_failed_clone_requests_no_server_and_keeps_the_clone_in_the_receipt(tmp_path, monkeypatch):
+    import palimpsest_local.nova_build as nova_build
+
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = CloneStorage(provider, clone_status="error")
+    monkeypatch.setattr(nova_build.time, "sleep", lambda seconds: None)
+    with pytest.raises(ArtifactValidationError, match="consumer clone"):
+        controller.create(
+            **_request(), data_volumes=[{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+        )
+    record = json.loads((controller.receipts / "job-one.json").read_text())
+    assert provider.servers == {} and record["phase"] == "consumer-clone-failed"
+    inspected = controller.inspect("job-one")
+    assert inspected["uncertain_create"] is False and inspected["uncertain_clone"] is False
+    assert record["consumer_clones"][0]["clone_volume_id"] == "22222222-2222-4222-8222-000000000000"
+    with pytest.raises(ArtifactValidationError, match="intent already exists"):
+        controller.create(
+            **_request(), data_volumes=[{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+        )
+
+
+def test_unmarked_shared_source_is_refused_before_any_intent_or_clone(tmp_path):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    storage.volumes["11111111-1111-4111-8111-111111111111"]["metadata"] = {}
+    with pytest.raises(ArtifactValidationError, match="read-only"):
+        controller.create(
+            **_request(), data_volumes=[{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+        )
+    assert storage.created == [] and not list(controller.receipts.iterdir())
+
+
+def _source(storage, identity):
+    storage.volumes[identity] = {**storage.volumes["11111111-1111-4111-8111-111111111111"], "id": identity}
+
+
+def test_two_read_only_sources_attach_their_clones_in_binding_order(tmp_path):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    second = "33333333-3333-4333-8333-333333333333"
+    _source(storage, second)
+    bodies = []
+    create = provider.create_server
+    provider.create_server = lambda **body: bodies.append(body) or create(**body)
+    record = controller.create(
+        **_request(),
+        data_volumes=[
+            {"id": "11111111-1111-4111-8111-111111111111", "read_only": True},
+            {"id": second, "read_only": True},
+        ],
+    )
+    assert [b["source_volid"] for b in storage.created] == ["11111111-1111-4111-8111-111111111111", second]
+    attached = [m["uuid"] for m in bodies[0]["block_device_mapping_v2"][1:]]
+    assert attached == [c["clone_volume_id"] for c in record["consumer_clones"]] and len(set(attached)) == 2
+
+
+def test_clones_take_their_binding_slot_between_writable_volumes(tmp_path):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    first, last = "55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666"
+    for identity in (first, last):
+        storage.volumes[identity] = {
+            "id": identity,
+            "project_id": "project-one",
+            "status": "available",
+            "attachments": [],
+        }
+    bodies = []
+    create = provider.create_server
+    provider.create_server = lambda **body: bodies.append(body) or create(**body)
+    controller.create(
+        **_request(),
+        data_volumes=[
+            {"id": first, "read_only": False},
+            {"id": "11111111-1111-4111-8111-111111111111", "read_only": True},
+            {"id": last, "read_only": False},
+        ],
+    )
+    attached = [m["uuid"] for m in bodies[0]["block_device_mapping_v2"][1:]]
+    assert attached == [first, "22222222-2222-4222-8222-000000000000", last]
+
+
+def test_uncertain_clone_request_keeps_intent_requests_no_server_and_refuses_rerun(tmp_path):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    storage.raise_on_create = TimeoutError("response lost")
+    binding = [{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+    with pytest.raises(TimeoutError):
+        controller.create(**_request(), data_volumes=binding)
+    record = json.loads((controller.receipts / "job-one.json").read_text())
+    assert record["phase"] == "consumer-clone-intent" and record["consumer_clones"][0]["clone_volume_id"] is None
+    assert provider.servers == {}
+    inspected = controller.inspect("job-one")
+    assert inspected["uncertain_create"] is False and inspected["uncertain_clone"] is True
+    with pytest.raises(ArtifactValidationError, match="intent already exists"):
+        controller.create(**_request(), data_volumes=binding)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"project_id": "other"},
+        {"source_volume_id": "44444444-4444-4444-8444-444444444444"},
+        {"attachments": [{"server_id": "x"}]},
+    ],
+)
+def test_mismatched_clone_identity_fails_without_server(tmp_path, mismatch):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    storage.mismatch = mismatch
+    with pytest.raises(ArtifactValidationError, match="does not match"):
+        controller.create(
+            **_request(), data_volumes=[{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+        )
+    assert provider.servers == {}
+    assert json.loads((controller.receipts / "job-one.json").read_text())["phase"] == "consumer-clone-failed"
+
+
+@pytest.mark.parametrize("state", [{"status": "in-use"}, {"attachments": [{"server_id": "x"}]}])
+def test_attached_or_busy_source_is_refused_before_any_intent(tmp_path, state):
+    controller, provider = _controller(tmp_path)
+    provider.receipts = controller.receipts
+    provider.block_storage = storage = CloneStorage(provider)
+    storage.volumes["11111111-1111-4111-8111-111111111111"].update(state)
+    with pytest.raises(ArtifactValidationError, match="available and unattached"):
+        controller.create(
+            **_request(), data_volumes=[{"id": "11111111-1111-4111-8111-111111111111", "read_only": True}]
+        )
+    assert storage.created == [] and not list(controller.receipts.iterdir())

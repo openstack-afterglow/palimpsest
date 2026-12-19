@@ -483,6 +483,7 @@ class NovaController:
         data_volumes = data_volumes or []
         if len({v.get("id") for v in data_volumes}) != len(data_volumes):
             _fail("data volume IDs must be unique")
+        clone_sources = []
         for item in data_volumes:
             if not isinstance(item, dict) or set(item) != {"id", "read_only"} or type(item["read_only"]) is not bool:
                 _fail("volume binding requires ID and explicit read-only boolean")
@@ -493,9 +494,24 @@ class NovaController:
                 metadata = _field(volume, "metadata", {}) or {}
                 if str(metadata.get("readonly", "")).lower() != "true":
                     _fail("shared volume is not provider-marked read-only")
-                if _field(volume, "attachments", []) and not _field(volume, "is_multiattach", False):
-                    _fail("in-use shared volume lacks multiattach capability")
-            elif _field(volume, "attachments", []) or _field(volume, "status") != "available":
+                # Clone only a quiescent sealed source: an attached source may still be written.
+                if _field(volume, "status") != "available" or _field(volume, "attachments", []):
+                    _fail("read-only source must be available and unattached before cloning")
+                # Cinder's v3 attachment flow does not deliver access_mode=ro to Nova for
+                # tenant contexts, so a shared attachment is guest-writable. Each consumer
+                # instead receives its own copy-on-write clone; the source is never attached.
+                # The clone later takes this binding's slot, so attach order follows bindings.
+                clone_sources.append(
+                    {
+                        "id": item["id"],
+                        "size": _field(volume, "size"),
+                        "volume_type": _field(volume, "volume_type"),
+                        "slot": len(mapping),
+                    }
+                )
+                mapping.append({})
+                continue
+            if _field(volume, "attachments", []) or _field(volume, "status") != "available":
                 _fail("writable build volume must be exclusively unattached and available")
             mapping.append(
                 {
@@ -565,15 +581,76 @@ class NovaController:
                 if self._read(job_id) != record:
                     _fail("aborted-before-request receipt changed before verification")
                 raise NovaCreateAborted(str(exc)) from exc
+        if clone_sources:
+            self._consumer_clones(record, name, clone_sources, mapping)
         server = self.connection.compute.create_server(**request)
         record.update(server_id=_field(server, "id"), phase="created")
         self._save(record)
         return record
 
+    def _consumer_clones(self, record: dict, name: str, sources: list[dict], mapping: list[dict]) -> None:
+        """Create one durable-recorded COW clone per read-only source after the create intent.
+
+        Each clone intent is saved before the provider call, so an uncertain clone is
+        visible in the receipt and never silently recreated. Clones are retained with
+        the boot volume (delete_on_termination=False), like every other job volume.
+        """
+        clones = record.setdefault("consumer_clones", [])
+        for index, source in enumerate(sources):
+            entry = {"source_volume_id": source["id"], "clone_volume_id": None}
+            clones.append(entry)
+            record["phase"] = "consumer-clone-intent"
+            self._save(record)
+            volume = self.connection.block_storage.create_volume(
+                name=f"{name}-layer-{index}",
+                size=source["size"],
+                volume_type=source["volume_type"],
+                source_volid=source["id"],
+                metadata={"palimpsest_job": record["job_id"], "palimpsest_consumer_clone_of": source["id"]},
+            )
+            entry["clone_volume_id"] = _uuid(_field(volume, "id"))
+            self._save(record)
+            deadline = time.monotonic() + 900
+            while True:
+                current = self.connection.block_storage.get_volume(entry["clone_volume_id"])
+                status = _field(current, "status")
+                if status == "available":
+                    break
+                if status in ("error", "error_deleting") or time.monotonic() >= deadline:
+                    record["phase"] = "consumer-clone-failed"
+                    self._save(record)
+                    _fail("consumer clone did not become available; no server requested, clones retained")
+                time.sleep(2)
+            if (
+                _field(current, "project_id") != self.project_id
+                or _field(current, "source_volume_id", _field(current, "source_volid")) != source["id"]
+                or _field(current, "attachments", [])
+            ):
+                record["phase"] = "consumer-clone-failed"
+                self._save(record)
+                _fail("consumer clone identity does not match its read-only source")
+            mapping[source["slot"]] = {
+                "source_type": "volume",
+                "destination_type": "volume",
+                "uuid": entry["clone_volume_id"],
+                "boot_index": -1,
+                "delete_on_termination": False,
+            }
+        record["phase"] = "create-intent"
+        self._save(record)
+
     def inspect(self, job_id: str) -> dict:
         record = self._read(job_id)
         if record.get("phase") == "aborted-before-request":
             return {**record, "uncertain_create": False}
+        # Both clone phases stop before create_server: no server can exist. Only an
+        # interrupted clone call leaves the clone itself uncertain.
+        if record.get("phase") in ("consumer-clone-intent", "consumer-clone-failed"):
+            return {
+                **record,
+                "uncertain_create": False,
+                "uncertain_clone": record["phase"] == "consumer-clone-intent",
+            }
         if "server_id" not in record:
             return {**record, "uncertain_create": True}
         server = self._owned(record)

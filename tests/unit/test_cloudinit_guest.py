@@ -1448,3 +1448,35 @@ def test_external_consumer_refuses_unqualified_scratch_without_mutation(external
     with pytest.raises(RuntimeError):
         namespace["consumer_state"](policy, {"device": "8:16"})
     assert created == []
+
+
+def test_consumer_clone_store_is_set_kernel_read_only_before_its_read_only_mount(external_manifest):
+    import yaml
+
+    from palimpsest_local.external_layers import SETRO_UNIT, build_external_layer_user_data
+
+    manifest = {**external_manifest, "storage_read_only": True, "storage_binding": "consumer-clone"}
+    data = yaml.safe_load(build_external_layer_user_data(manifest))
+    files = {item["path"]: item["content"] for item in data["write_files"]}
+    setro = files[f"/etc/systemd/system/{SETRO_UNIT}"]
+    uuid_value = manifest["filesystem_uuid"]
+    assert f"ExecStart=/usr/sbin/blockdev --setro /dev/disk/by-uuid/{uuid_value}" in setro
+    assert "Before=srv-palimpsest.mount" in setro
+    # systemd-escape --path /dev/disk/by-uuid/12345678-1234-5678-9abc-123456789abc, suffixed .device
+    device_unit = r"dev-disk-by\x2duuid-12345678\x2d1234\x2d5678\x2d9abc\x2d123456789abc.device"
+    assert uuid_value == "12345678-1234-5678-9abc-123456789abc"
+    assert f"Requires={device_unit}\n" in setro and f"After={device_unit}\n" in setro
+    assert "DefaultDependencies=no" in setro
+    mount = files["/etc/systemd/system/srv-palimpsest.mount"]
+    assert f"Requires={SETRO_UNIT}" in mount and f"After={SETRO_UNIT}" in mount and "Options=ro,noload," in mount
+    shared = yaml.safe_load(build_external_layer_user_data({**external_manifest, "storage_read_only": True}))
+    assert not any(item["path"].endswith(SETRO_UNIT) for item in shared["write_files"])
+
+
+@pytest.mark.parametrize("binding,readonly", [("clone", True), ("consumer-clone", False), (None, True)])
+def test_consumer_clone_binding_requires_known_value_and_read_only_storage(external_manifest, binding, readonly):
+    from palimpsest_local.errors import ArtifactValidationError
+    from palimpsest_local.external_layers import build_external_layer_user_data
+
+    with pytest.raises(ArtifactValidationError):
+        build_external_layer_user_data({**external_manifest, "storage_read_only": readonly, "storage_binding": binding})
