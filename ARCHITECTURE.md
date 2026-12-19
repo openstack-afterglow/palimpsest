@@ -4815,9 +4815,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "1c73c85d51ed3e803a7aaec3214b089b71740cf526c36ab86b6d2a0d53bfc126",
-  "reviewed_at": "2026-12-19T01:28:28Z",
-  "summary": "Reviewed per-consumer COW store clones: nova_build create/_consumer_clones/inspect, external_layers consumer-clone setro unit, nova_runtime/cloud_cli binding plumbing, tests and CLI/VM docs. Independent review READY-WITH-NITS (nit fixed); unit-tested, not live-verified."
+  "source_sha256": "aa28b754086067e2c110be0e1b7fb340e0c210ddfbd1b7c571f8b028ec30a4ab",
+  "reviewed_at": "2026-12-19T10:07:26Z",
+  "summary": "Reviewed per-consumer COW store clones (nova_build create/_consumer_clones/inspect, external_layers consumer-clone setro unit, nova_runtime/cloud_cli plumbing, tests, CLI/VM docs); independent review READY-WITH-NITS, nit fixed. 2026-12-19 follow-up: ruff format of external_layers mount unit expression only, no behavior change. Unit-tested, not live-verified."
 }
 ```
 <!-- architecture-review:end -->

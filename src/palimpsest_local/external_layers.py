@@ -624,7 +624,9 @@ def build_external_layer_user_data(manifest: object) -> str:
         "[Unit]\nDescription=Prepopulated Palimpsest external layer filesystem\n"
         f"AssertArchitecture={systemd_arch}\n"
         + (f"Requires={SETRO_UNIT}\nAfter={SETRO_UNIT}\n" if clone else "")
-        + "[Mount]\nWhat=" + device + "\n"
+        + "[Mount]\nWhat="
+        + device
+        + "\n"
         "Where=/srv/palimpsest\nType=ext4\nOptions="
         + ("ro,noload," if policy["storage_read_only"] else "")
         + "nosuid,nodev\nTimeoutSec=90\n"
