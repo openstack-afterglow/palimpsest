@@ -1,10 +1,14 @@
 """Offline tests for storage_bench (fake cloud + fake SSH): plan, NFS fallback, retention policy."""
 
 import json
+import shlex
+import subprocess
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import storage_bench as sb  # noqa: E402
@@ -125,6 +129,7 @@ def test_full_run_with_manila_nfs_cleans_everything():
         assert b.run() == ("complete", "")
         ev = events(out)
         kinds = Counter(e["event"] for e in ev)
+        assert not kinds["guest_diagnostics"] and "readiness_failure" not in ev[-1]
         assert kinds["control"] == 2 * sb.CONTROL_SAMPLES and kinds["single"] == 9 * 4 and kinds["metadata"] == 9
         assert kinds["scale"] == 18 * len(sb.SCALE_PROFILES) and kinds["qd_sweep"] == 3 * len(sb.QD_SWEEP)
         assert {e["nfs_mode"] for e in ev if e["event"] == "mounted"} == {"manila"}
@@ -193,10 +198,10 @@ class StuckRemote(FakeRemote):
 STUCK = [None]
 
 
-def stuck_bench(d, cloud):
+def stuck_bench(d, cloud, remote_cls=StuckRemote):
     ticks = iter(range(0, 10**7, 100))
 
-    class R(StuckRemote):
+    class R(remote_cls):
         def __init__(self, address, key, known):
             super().__init__(address, key, known)
             self.address = address
@@ -207,9 +212,9 @@ def stuck_bench(d, cloud):
     return b, out
 
 
-def run_stuck(cloud, d):
+def run_stuck(cloud, d, remote_cls=StuckRemote):
     # fake floating ips are 172.30.9.<n>; the last client's address is the stuck one
-    b, out = stuck_bench(d, cloud)
+    b, out = stuck_bench(d, cloud, remote_cls)
     orig = cloud.floating_ip
 
     def fip(marker, server):
@@ -285,6 +290,100 @@ def test_diagnostics_write_error_is_swallowed():
         b.ledger = sb.Ledger(out / "ledger.jsonl", "sb-test")
         b.diagnose("srv-x", "test")
         assert [e["event"] for e in events(out)] == ["server_diagnostics_failed"]
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome"),
+    [(1, "ready_check_failed"), (0, "ready_check_failed"), (255, "ssh_error"), (-15, "ssh_error"), (None, "ssh_timeout")],
+)
+def test_guest_diagnostics_before_readiness_stop(tmp_path, code, outcome):
+    probes = []
+    expected_commands = [
+        "cloud-init status --long",
+        "sudo -n tail -n 300 /var/log/cloud-init-output.log",
+        "sudo -n grep -iE 'error|fail|warn' /var/log/cloud-init.log | tail -n 100",
+        "dpkg-query -W fio ceph-common nfs-common jq",
+        "systemctl is-system-running",
+        "cat /etc/resolv.conf",
+        "ip -br addr",
+        "ip route",
+        "grep -rh ^deb /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; ls /etc/apt/sources.list.d/",
+        "timeout 10 apt-get -s install fio",
+    ]
+    oversized = '\x00"🛰' * (sb.GUEST_DIAG_MAX_BYTES // 3)
+
+    class GuestRemote(StuckRemote):
+        def ssh(self, command, timeout=300):
+            if self.address != STUCK[0] or command.startswith("sudo umount"):
+                return super().ssh(command, timeout)
+            if command.startswith("cloud-init status --wait"):
+                stderr = oversized + "readiness stderr"
+                if code is None:
+                    raise subprocess.TimeoutExpired(command, timeout, stderr=stderr.encode())
+                return code, "not installed", stderr
+            assert 0 < timeout <= 60
+            probes.append(command)
+            if expected_commands[0] in command:
+                raise subprocess.TimeoutExpired(command, timeout, output=b"partial output", stderr=b"partial error")
+            if expected_commands[1] in command:
+                raise OSError("SSH launch failed")
+            if expected_commands[3] in command:
+                return 1, "jq installed", "fio missing"
+            return 0, oversized + "out end", oversized + "err end"
+
+    cloud = DiagCloud()
+    b, out = run_stuck(cloud, tmp_path, GuestRemote)
+    provision = b.provision
+    path = out / "diagnostics-sb-test-c3-guest.json"
+
+    def verify_before_stop():
+        try:
+            provision()
+        except sb.Stop as error:
+            assert str(error) == "sb-test-c3 not ready over SSH"
+            assert path.exists() and not cloud.deleted
+            raise
+
+    b.provision = verify_before_stop
+    check_stuck(b, out, cloud)
+    assert len(probes) == len(expected_commands)
+    # The grep command is shell-quoted in transit; unwrap it before checking the probe.
+    for command, probe in zip(expected_commands, probes, strict=True):
+        assert command in shlex.split(probe)[-1]
+    assert path.stat().st_mode & 0o777 == 0o600
+    ev = events(out)
+    diag = [e for e in ev if e["event"] == "guest_diagnostics"]
+    assert len(diag) == 1 and diag[0]["file"] == str(path)
+    assert diag[0]["file_bytes"] == path.stat().st_size <= 256 * 1024
+    assert ev.index(diag[0]) < next(i for i, e in enumerate(ev) if e["event"] == "cleanup_begin")
+    checks = json.loads(path.read_text())["checks"]
+    assert checks["cloud_init_status"]["error"] == "TimeoutExpired"
+    assert checks["cloud_init_status"]["stdout"] == "partial output"
+    assert checks["cloud_init_status"]["stderr"] == "partial error"
+    assert checks["cloud_init_output"]["error"] == "OSError: SSH launch failed"
+    assert checks["packages"]["exit_code"] == 1 and checks["packages"]["stderr"] == "fio missing"
+    for label in ("cloud_init_warnings", "system_state", "resolver", "addresses", "routes", "apt_sources", "apt_simulation"):
+        for stream, suffix in (("stdout", "out end"), ("stderr", "err end")):
+            assert checks[label][f"{stream}_truncated"] is True
+            assert checks[label][stream].endswith(suffix)
+            assert len(json.dumps(checks[label][stream])) <= sb.GUEST_STREAM_MAX_BYTES
+    assert [kind for kind, _ in cloud.deleted] == ["fips"] * 4 + ["servers"] * 4 + ["sgs"]
+    assert len(next(e for e in ev if e["event"] == "storage_retained")["volumes"]) == 8
+    last = ev[-1]["readiness_failure"]
+    assert (last["name"], last["ssh_exit_code"], last["outcome"]) == ("sb-test-c3", code, outcome)
+    assert last["stderr"].endswith("readiness stderr")
+    assert len(json.dumps(last["stderr"])) <= sb.READINESS_STDERR_MAX_BYTES
+
+
+def test_guest_diagnostic_write_failure_preserves_stop_and_cleanup(tmp_path):
+    cloud = DiagCloud()
+    b, out = run_stuck(cloud, tmp_path)
+    (out / "diagnostics-sb-test-c3-guest.json").mkdir()
+    check_stuck(b, out, cloud)
+    ev = events(out)
+    failure = next(e for e in ev if e["event"] == "guest_diagnostics_failed")
+    assert "IsADirectoryError" in failure["error"]
+    assert ev[-1]["readiness_failure"]["stderr"] == "refused"
 
 
 def test_fio_summary_picks_dominant_direction():

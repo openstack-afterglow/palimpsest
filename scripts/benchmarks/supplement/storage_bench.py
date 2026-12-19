@@ -42,6 +42,22 @@ JUMP = "wireguard-dmslab"
 JUMP_SOURCE = "172.30.0.50/32"
 CLIENTS = 4
 DIAG_MAX_BYTES = 256 * 1024  # console tail kept per server for failure diagnostics
+GUEST_DIAG_MAX_BYTES = 256 * 1024  # entire guest JSON, including escaping and metadata
+GUEST_STREAM_MAX_BYTES = 12 * 1024  # per stdout/stderr JSON string (10 commands)
+GUEST_DIAG_TIMEOUT_S = 15  # per SSH call, including connection setup
+READINESS_STDERR_MAX_BYTES = 1024
+GUEST_CHECKS = (
+    ("cloud_init_status", "cloud-init status --long"),
+    ("cloud_init_output", "sudo -n tail -n 300 /var/log/cloud-init-output.log"),
+    ("cloud_init_warnings", "sudo -n grep -iE 'error|fail|warn' /var/log/cloud-init.log | tail -n 100"),
+    ("packages", "dpkg-query -W fio ceph-common nfs-common jq"),
+    ("system_state", "systemctl is-system-running"),
+    ("resolver", "cat /etc/resolv.conf"),
+    ("addresses", "ip -br addr"),
+    ("routes", "ip route"),
+    ("apt_sources", "grep -rh ^deb /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; ls /etc/apt/sources.list.d/"),
+    ("apt_simulation", "timeout 10 apt-get -s install fio"),
+)
 BOOT_GIB, RBD_GIB, SHARE_GIB = 20, 60, 400
 TARGETS = ("rbd", "cephfs", "nfs")
 ROUNDS = 3
@@ -170,6 +186,16 @@ class Remote:
         return out
 
 
+def diagnostic_tail(text, limit):
+    if isinstance(text, bytes):  # TimeoutExpired may carry raw subprocess output
+        text = text.decode("utf-8", "replace")
+    text = text or ""
+    tail = text[-limit:]
+    while len(json.dumps(tail)) > limit:  # control characters and Unicode can expand on disk
+        tail = tail[max(1, len(tail) // 2):]
+    return tail, len(tail) < len(text)
+
+
 class Bench:
     def __init__(self, cloud, remote_factory, out, *, marker, end, clock=time.time, sleep=time.sleep):
         self.cloud, self.remote_factory = cloud, remote_factory
@@ -184,6 +210,7 @@ class Bench:
         self.key = None
         self.names = {}  # server id -> name, for diagnostics only
         self.diagnosed = set()
+        self.readiness_failure = None
 
     def need(self, seconds):
         if self.end - self.clock() < seconds:
@@ -243,6 +270,42 @@ class Bench:
         for server in servers:
             self.diagnose(server, reason)
 
+    def diagnose_guest(self, client):
+        """Collect bounded, read-only evidence over the existing SSH remote before Stop."""
+        server, name = client["server"], client["name"]
+        try:
+            checks = {}
+            cap = GUEST_STREAM_MAX_BYTES + 1  # extra byte exposes truncation
+            for label, command in GUEST_CHECKS:
+                # Bound both SSH streams at the guest and retain the probe's exit status.
+                probe = f"{{ {command}; }} 2> >(tail -c {cap} >&2) | tail -c {cap}"
+                code, stdout, stderr, error = None, "", "", None
+                try:
+                    code, stdout, stderr = client["remote"].ssh(f"bash -o pipefail -c {shlex.quote(probe)}", GUEST_DIAG_TIMEOUT_S)
+                except subprocess.TimeoutExpired as exc:
+                    stdout, stderr, error = exc.stdout, exc.stderr, "TimeoutExpired"
+                except Exception as exc:  # noqa: BLE001 - continue to the next probe
+                    error = f"{type(exc).__name__}: {exc}"[:300]
+                stdout, stdout_truncated = diagnostic_tail(stdout, GUEST_STREAM_MAX_BYTES)
+                stderr, stderr_truncated = diagnostic_tail(stderr, GUEST_STREAM_MAX_BYTES)
+                checks[label] = {"command": command, "exit_code": code, "error": error, "stdout": stdout,
+                                 "stderr": stderr, "stdout_truncated": stdout_truncated, "stderr_truncated": stderr_truncated}
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80] or "server"
+            path = self.out / f"diagnostics-{safe}-guest.json"
+            blob = json.dumps({"server": server, "name": name, "checks": checks}, sort_keys=True).encode()
+            if len(blob) > GUEST_DIAG_MAX_BYTES:
+                raise ValueError("guest diagnostics exceeded size budget")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(blob)
+            self.ledger.write("guest_diagnostics", server=server, name=name, file=str(path), file_bytes=len(blob))
+        except Exception as error:  # noqa: BLE001 - never replace the readiness Stop
+            try:
+                self.ledger.write("guest_diagnostics_failed", server=server, name=name, error=f"{type(error).__name__}: {error}"[:300])
+            except Exception:  # noqa: BLE001
+                pass
+
     # ---- provisioning ---------------------------------------------------
     def provision(self):
         key = self.out / "id_ed25519"
@@ -285,12 +348,22 @@ class Bench:
             deadline = self.clock() + 1200
             while True:
                 try:
-                    code, text, _ = client["remote"].ssh("cloud-init status --wait >/dev/null; command -v fio && echo READY", 900)
-                except subprocess.TimeoutExpired:
-                    code, text = 255, ""
+                    code, text, stderr = client["remote"].ssh("cloud-init status --wait >/dev/null; command -v fio && echo READY", 900)
+                except subprocess.TimeoutExpired as error:
+                    code, text, stderr = None, "", error.stderr
                 if code == 0 and "READY" in text:
                     break
                 if self.clock() > deadline:
+                    snippet, _ = diagnostic_tail(stderr, READINESS_STDERR_MAX_BYTES)
+                    if code is None:
+                        outcome = "ssh_timeout"
+                    elif code == 255 or code < 0:  # OpenSSH error or locally signaled process
+                        outcome = "ssh_error"
+                    else:
+                        outcome = "ready_check_failed"
+                    self.readiness_failure = {"name": client["name"], "ssh_exit_code": code, "stderr": snippet,
+                                              "outcome": outcome}
+                    self.diagnose_guest(client)
                     self.diagnose(client["server"], "not ready over SSH", client["name"])
                     raise Stop(f"{client['name']} not ready over SSH")
                 self.sleep(15)
@@ -483,7 +556,8 @@ class Bench:
             if status not in ("complete", "window_end"):
                 self.diagnose_all(detail or status)
             self.cleanup(keep_storage=status not in ("complete", "window_end"))
-        self.ledger.write("final", status=status, detail=detail)
+        extra = {"readiness_failure": self.readiness_failure} if self.readiness_failure is not None else {}
+        self.ledger.write("final", status=status, detail=detail, **extra)
         return status, detail
 
 

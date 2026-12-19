@@ -4776,9 +4776,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "ce62d7ea7acabdff9d5b3feb1194d79d9a0cffb0023355344c2b986efecb0ed1",
-  "reviewed_at": "2026-12-14T11:33:32Z",
-  "summary": "Native TLS auto: unattended window before grant expiry, application credential, failure latch"
+  "source_sha256": "2da108caec263b971183fcadf99a557cd6ece93c477a8f1491da033ff96ac5db",
+  "reviewed_at": "2026-12-19T14:30:43Z",
+  "summary": "Reviewed scripts/benchmarks/supplement storage readiness diagnostics: bounded read-only SSH probes before Stop and final ledger metadata; no architecture, provider, retention or measurement contract change."
 }
 ```
 <!-- architecture-review:end -->
