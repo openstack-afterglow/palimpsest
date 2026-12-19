@@ -24,6 +24,29 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-19 Local proposal: classify an authoritatively empty claim timeout (not released)
+
+- Source `55f0ddfa2c2d2dc6f926186a0f5dd8a519fd31b9` on `fix/worker-claim-uncertain`,
+  based on `5778947`. [Claim path, locking, evidence and diagnostic decision](worker-claim-timeout.md).
+  The previous warning did not distinguish a failed assignment from an empty receipt.
+  Timing causes remain unproven. No timeout, recovery, scoring or release change.
+- Local Hub-only environment: `~/.local/bin/uv venv -p 3.12 .venv` (3.12.13),
+  `UV_PROJECT_ENVIRONMENT="$PWD/.venv" ~/.local/bin/uv sync --project hub --frozen --extra dev`.
+  The new empty-timeout assertion failed before the fix (1 failed, 4 passed, 141 deselected).
+  Final focused portable run: **350 passed, 2 dependency deprecation warnings, 15.57 s**.
+  Command from `hub/` (umask 022):
+
+  ```sh
+  ../.venv/bin/python -m pytest -q tests/test_build_worker.py tests/test_image_executor.py     tests/test_builds.py tests/test_build_ownership.py     tests/test_image_jobs.py::test_image_lost_claim_responses_and_delayed_post_are_authoritatively_settled     tests/test_image_jobs.py::test_recovery_waits_for_inflight_image_claim_transaction     tests/test_image_jobs.py::test_image_claim_recovery_requires_worker_key_and_identity
+  ```
+
+- Ruff check and format check passed on the three changed Python files. Separate
+  MariaDB/process and live lanes not run. Architecture guard passed at base;
+  working and staged checks report a stale snapshot after source change. No
+  independent reviewer available, so no stamp. Review and stamp before integration;
+  release, deployment and live verification require separate owner approval.
+  No C8 result or M4-10 status change.
+
 ## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F3 (M4-10 unchecked)
 
 - **0.3.48 (PR #187, merge `4527cb95`, tag `0.3.48`):** the build worker logs one
