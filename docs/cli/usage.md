@@ -247,15 +247,20 @@ are refused rather than repaired. Writes/copy-up/deletion whiteouts never modify
 the SquashFS blobs. Space consumption is bounded by the selected boot/scratch
 volume's capacity, not an implicit memory tmpfs or inherited `TMPDIR`.
 
-For multiple guests sharing the same Cinder multiattach volume, set
-`storage_read_only: true` and precreate `blobs/sha256`, every `layers/<hex>`, and
+For multiple guests using the same sealed store, set `storage_read_only: true`
+and precreate `blobs/sha256`, every `layers/<hex>`, and
 every `runtimes/<name>` directory before finalizing the clean filesystem.
 Mountpoint directories must be empty, root-owned and not group/world-writable.
 Each guest owns its own loop/overlay mount state, upper/work and native configuration;
-the shared filesystem contains only immutable bytes and empty mountpoints.
+the store contains only immutable bytes and empty mountpoints.
 Do not multiattach a writable ext4 filesystem or use `noload` to hide a dirty
 filesystem. A guest-local read-only mount alone does not prove the other
-attachments are read-only; verify provider attachment policy separately.
+attachments are read-only. Consumers created by Palimpsest's Nova controller
+(`cloud launch-batch`) never attach the shared volume: each gets its own
+copy-on-write clone (`storage_binding: consumer-clone`), which costs its full
+size in Cinder quota and is retained until deleted from the receipt's
+`consumer_clones`. Use the `shared` default only for an externally attached,
+provider-enforced read-only volume.
 
 For an already frozen v1 store, write the v2 policy and generated activation files
 outside that store. Quiesce all runtime users, then unmount the old exports and

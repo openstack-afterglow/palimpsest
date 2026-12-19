@@ -3164,6 +3164,20 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
+`external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how
+Nova consumers receive a sealed layer store. Live A/B on DMS Lab showed that Cinder's
+v3 attachment flow does not deliver `access_mode=ro` to Nova for tenant credentials,
+so a read-only-marked shared or `multiattach` volume reached the guest writable. The
+controller now never attaches a `read_only` source; it creates one durable-recorded
+clone per source after the create intent and attaches the clone in the binding's own
+slot, and `inspect()` reports both clone phases as `uncertain_create: false` with an
+`uncertain_clone` flag for an interrupted clone call. The guest side and the quota and
+cleanup limits are described in the external-layer contract (the 2026-12-18
+"per-consumer store clones" paragraph). Reviewed by an independent reviewer
+(2026-12-19, not an Astra/Sol signoff); this exact source is unit-tested, not
+live-verified.
+
 2026-12-14 native worker TLS rotation tooling (operator, not packaged): the
 worker leaf lives at most seven days and each rotation needs an offline window,
 so `deploy/kolla/operator/native_tls_rotation.py` turns the ad hoc operator
@@ -4681,6 +4695,29 @@ guest mount tables, overlay upper/work state, native config, homes or caches.
 This does not turn writable ext4 into a clustered filesystem or add automatic
 provider provisioning. Fresh multi-instance evidence is recorded separately.
 
+2026-12-18 per-consumer store clones: on DMS Lab the Cinder v3 attachment flow
+does not deliver `access_mode=ro` to Nova for non-admin (tenant) credentials, so a
+read-only-marked shared volume, including a `multiattach` one, is attached guest-
+writable (attachment `attach_mode=ro`, no libvirt `<readonly/>`; observed live).
+`NovaController.create` therefore never attaches a `read_only` source: after the
+durable create intent it creates one copy-on-write clone per source
+(`source_volid`), records each clone intent before the provider call
+(`consumer_clones`), waits for `available`, checks project/source/no attachments,
+and attaches only the clones (`delete_on_termination=false`, retained like other
+job volumes). The source must be `available` and unattached. A clone that ends in
+`error`, times out or mismatches leaves `consumer-clone-failed`; an interrupted clone
+call or status poll leaves `consumer-clone-intent` (`clone_volume_id` is null only if
+`create_volume` itself did not return). Neither requests a server, and the
+existing intent refuses a rerun. Nova consumer manifests must use
+`storage_binding: consumer-clone`; the `shared` default fails the guest sysfs check. The runtime manifest's `storage_binding: consumer-clone` adds a
+oneshot unit that sets the clone's kernel read-only flag before the
+`ro,noload` mount, so the guest's sysfs read-only attestation still holds. The
+guarantee is write isolation (a guest can only change its own clone), not a
+provider-enforced read-only attachment. Each retained clone counts its full source
+size against the Cinder gigabytes quota even though RBD stores it copy-on-write
+(a 16-consumer batch of a 100 GiB store reserves 1.6 TiB), and no automatic reclaim
+path exists yet: clone IDs are only recorded in `consumer_clones` for operator cleanup.
+
 2026-11-07 M1 closure: `spec.md` records M1-01…M1-28 checked and M1 completion
 declared (35/108; receipts `M1-27-comparison-final527.json` and
 `M1-28-gate-application530.json`) for the local Lima VZ arm64 development
@@ -4778,9 +4815,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "d1059956c1f93b32373b9eb2c0d7ba1893f935678b0fd99c70ac60d4f1704978",
-  "reviewed_at": "2026-12-18T17:11:57Z",
-  "summary": "Reviewed 0.3.48 package versions, companion locks, Kolla image default and release docs. No API or schema change; only the build-worker target is in rollout scope."
+  "source_sha256": "aa28b754086067e2c110be0e1b7fb340e0c210ddfbd1b7c571f8b028ec30a4ab",
+  "reviewed_at": "2026-12-19T10:07:26Z",
+  "summary": "Reviewed per-consumer COW store clones (nova_build create/_consumer_clones/inspect, external_layers consumer-clone setro unit, nova_runtime/cloud_cli plumbing, tests, CLI/VM docs); independent review READY-WITH-NITS, nit fixed. 2026-12-19 follow-up: ruff format of external_layers mount unit expression only, no behavior change. Unit-tested, not live-verified."
 }
 ```
 <!-- architecture-review:end -->

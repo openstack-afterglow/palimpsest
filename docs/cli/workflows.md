@@ -641,7 +641,9 @@ uses canonical `blob_paths` in place—no duplicate layer copies or hardlinks th
 invalidate the source CAS link-count invariant.
 
 Cleanly unmount the worker filesystem, detach its writer and mark the provider
-multiattach volume read-only before consumers. Keep original/derived/catalog bytes.
+volume read-only (`readonly=True` metadata) before consumers. The sealed source must
+stay `available` and unattached: consumers never attach it. Keep
+original/derived/catalog bytes.
 
 An `umount` in the shell is not proof of release. The capture worker now runs in a
 private mount namespace, but earlier capture workers, operator shells and services
@@ -660,8 +662,19 @@ Bind this already sealed volume using `cloud assets … bind-store`, then use
 same pre-mounted catalog/bytes. The explicit batch contains `cloud`, `project_id`,
 `receipts`, `assets_root`, `asset_id`, `volume_id`, and `instances` with complete
 instance requests plus cloud-init paths. Verification and atomic consumer reservation
-precede concurrent creation. Creation returns `created-not-ready`, never guest/GPU
-success. Every guest independently requires full UUID, blockRO=1, ext4 no-replay,
+precede concurrent creation. For each consumer the Nova controller first creates a
+private copy-on-write Cinder clone of the sealed volume (recorded in the job
+receipt's `consumer_clones` before the provider call) and attaches only that clone;
+a clone that fails or is uncertain stops that consumer before any server request.
+Cinder does not deliver read-only attachments to Nova for tenant credentials on DMS
+Lab, so isolation comes from the clone, not the attachment. Each clone counts its
+full source size against the Cinder gigabytes quota (16 consumers of a 100 GiB store
+reserve 1.6 TiB) and is retained with the job; delete the clones listed in
+`consumer_clones` once their consumer is gone. Consumer manifests use
+`storage_binding: consumer-clone`, whose oneshot sets the clone's kernel read-only
+flag before mounting. Creation returns `created-not-ready`, never guest/GPU
+success. Every guest independently requires full UUID, blockRO=1 (set in the guest
+for a clone), ext4 no-replay,
 content hashes and read-only lower identities, then mounts private writable
 OverlayFS stacks and exports using boot-local upper/work. Optional
 `consumer_state_root` selects an explicitly owned separate ext4/XFS scratch

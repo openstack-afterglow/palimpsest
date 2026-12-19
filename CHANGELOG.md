@@ -4,6 +4,16 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- `cloud launch-batch` and other Nova consumers no longer attach a shared
+  read-only layer store. Each consumer gets its own copy-on-write Cinder clone
+  of the sealed volume, recorded in the job receipt's `consumer_clones`; the
+  source must be `available` and unattached. Each clone counts its full size
+  against the Cinder gigabytes quota and is retained until an operator deletes
+  it. Consumer manifests use the new `storage_binding: consumer-clone`, which
+  sets the clone's kernel read-only flag before the read-only mount. Reason:
+  DMS Lab Cinder does not deliver read-only attachments to Nova for tenant
+  credentials, so the shared volume was guest-writable.
+
 ## [0.3.48] - 2026-12-19
 
 - Add `deploy/kolla/operator/native_tls_rotation.py` with the

@@ -105,6 +105,18 @@ For a provider-managed cloud VM:
    `layers/<hex>` and `runtimes/<name>` directories. Layer/stack mountpoints
    must be empty. Set manifest `storage_read_only: true` and make **all**
    provider attachments block-level read-only before either guest boots.
+   For consumers created through Palimpsest's Nova controller, set
+   `storage_binding: consumer-clone`: the controller always attaches each
+   consumer's own copy-on-write clone of the sealed volume (which must be
+   `available` and unattached) and the guest sets the clone's kernel
+   read-only flag before mounting. This isolates writes; it is not
+   provider-enforced read-only access (DMS Lab does not deliver read-only
+   attachments for tenant credentials, verified 2026-12-18). Every retained
+   clone counts its full size against the Cinder quota and is not reclaimed
+   automatically; delete clones listed in the job receipt's `consumer_clones`
+   once their consumer is gone. The `shared`
+   default is only for externally attached, provider-enforced read-only
+   volumes.
    No writable guest or external writer may share that filesystem. This uses
    `ro,noload,nosuid,nodev`, not clustered writable ext4; `noload` must not
    substitute for clean filesystem preparation. Each guest has private boot-disk

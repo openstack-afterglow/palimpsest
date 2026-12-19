@@ -136,7 +136,7 @@ def register_build(catalog: AssetCatalog, result: dict, *, name: str | None = No
 
 
 def launch_batch(config: dict) -> dict:
-    """Verify/preacquire before fan-out; every consumer mounts the same frozen RO store."""
+    """Verify/preacquire before fan-out; every consumer mounts its own COW clone of the frozen RO store."""
     catalog = AssetCatalog(Path(config["assets_root"]), config["project_id"])
     inspected = catalog.inspect(config["asset_id"], verify=True)
     asset_id = next(iter(inspected["assets"]))
