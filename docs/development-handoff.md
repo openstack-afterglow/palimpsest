@@ -50,6 +50,17 @@ files_modified:
   explicit owner approval before publishing, deploying, changing the campaign harness or
   rerunning C6 on a named VM. No push, release, cloud/SSH connection or experiment change.
 
+## 2026-12-19 Docs-only fixes for the 0.3.48 review findings
+
+- Two open findings from the retrospective 0.3.48 review (entry below) are fixed in
+  docs only: `README.md` now says the install commands select 0.3.48 (was 0.3.42),
+  and `docs/install.md` (offline cutover) warns that the Kolla default
+  `palimpsest_image_tag` `0.3.48` (`deploy/kolla/ansible/roles/palimpsest/defaults/main.yml:4`,
+  refs at lines 14-16) also applies to the API and export worker, so keeping them on
+  0.3.47 needs explicit image-ref overrides or a strictly scoped build-worker run.
+- No code, release, package, image, deployment or live-system change. Stamps and
+  spec.md checkboxes were not touched. Not verified against any running host.
+
 ## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F3 (M4-10 unchecked)
 
 - **0.3.48 (PR #187, merge `4527cb95`, tag `0.3.48`):** the build worker logs one
