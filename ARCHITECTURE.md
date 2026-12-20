@@ -2640,6 +2640,12 @@ flowchart LR
 Hub observability reports process startup, requests, and claimed-job execution;
 it is not a SQL or blob authority. The build worker emits a fixed INFO startup
 message before loading settings; the message does not assert readiness.
+A timed-out claim poll is INFO only if the watchdog shut down the socket while
+waiting for response headers after the full POST write, authoritative recovery
+proves no assignment for that request, and the empty checkpoint is durable. A
+recovered assignment is not a benign poll: it still requires exact-lease
+disposition. Non-candidates warn before recovery; a 202 followed by a verified
+empty receipt also warns as a contradiction. See the [claim diagnostic proposal](docs/worker-claim-timeout.md).
 A request with no matching route logs `<unmatched>`
 rather than the supplied path; request query bytes are counted, never decoded
 into log values. Worker task termination logs the persisted safe status/code,
@@ -3163,6 +3169,13 @@ uv run python scripts/test_lanes.py run gate2
 구조 영향이 없는 bugfix/refactor도 source를 읽은 뒤 이 문서 `Maintenance`의 최신 summary에 영향 없음과 이유를 남긴다. 계획 문서나 roadmap만 갱신하고 구현 상태를 승격하지 않는다.
 
 ## Maintenance
+
+2026-12-19 local worker diagnostic proposal: distinguish a verified empty
+claim settlement from an assigned or unresolved attempt. No change to lease,
+HTTP timeout, journal, or execution semantics; review follow-up adds real TLS
+coverage. Independent review of `5778947..6ac536b` returned READY (open P2/P3
+follow-ups are in the handoff); the snapshot was stamped on 2026-12-20 after
+merging dev `5673eb5`. Unit-tested, not live-verified.
 
 2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
 `external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how
@@ -4815,9 +4828,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "aa28b754086067e2c110be0e1b7fb340e0c210ddfbd1b7c571f8b028ec30a4ab",
-  "reviewed_at": "2026-12-19T10:07:26Z",
-  "summary": "Reviewed per-consumer COW store clones (nova_build create/_consumer_clones/inspect, external_layers consumer-clone setro unit, nova_runtime/cloud_cli plumbing, tests, CLI/VM docs); independent review READY-WITH-NITS, nit fixed. 2026-12-19 follow-up: ruff format of external_layers mount unit expression only, no behavior change. Unit-tested, not live-verified."
+  "source_sha256": "47c0683d9602a540be95be66194a8579171ba579078244e499bbd5e4514f09be",
+  "reviewed_at": "2026-12-20T17:47:23Z",
+  "summary": "Reviewed build-worker claim timeout classification (build_worker.py ResponseWaitDeadline/INFO settled-empty rule, ineligible-failure WARNING, 202-vs-empty contradiction warning; tests in test_build_worker.py and test_image_executor.py); independent review of 5778947..6ac536b READY, no P0/P1, open P2 macOS-only _terminate flake and P3 deadline-guard test gap recorded in the handoff. Merged onto dev 5673eb5. Unit-tested, not live-verified."
 }
 ```
 <!-- architecture-review:end -->

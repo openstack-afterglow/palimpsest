@@ -24,6 +24,68 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
+
+- Source `32768e75b78cc9e099c7380059bedf4ff6309b2d` on `fix/worker-claim-uncertain`
+  supersedes the diagnostic rule in the entry below. Only watchdog shutdown
+  during the response wait after a completed write can defer the warning; INFO
+  still requires durable, exact empty settlement. No protocol or journal change.
+- Observed real TLS POST exceptions (outermost first), one matching empty GET per case:
+  - Full POST, no response: macOS `ResponseWaitDeadline ← BrokenPipeError`;
+    Linux `ResponseWaitDeadline ← ConnectionResetError` or `← BrokenPipeError` (an independent review
+    saw 2 and 3 of 5 runs). Both INFO `settled empty`.
+  - Blocked POST write: `BuildTimeout ← BrokenPipeError` on both; WARNING `uncertain`.
+  - Server-initiated reset before deadline: `RemoteDisconnected` on both; WARNING `uncertain`.
+- Independent review of `5778947..6ac536b` (Claude Opus reviewer, not an Astra/Sol signoff): READY,
+  no P0/P1. Fail-before for the final revision: base worker plus only the `ResponseWaitDeadline` class
+  gives 6 failed / 216 passed (five targeted tests plus one macOS-only flake below); twelve mutants
+  checked, ten caught. Open, not fixed here: P2 macOS-only flake in unchanged `_terminate`
+  (`os.killpg` EPERM after the child exits; `test_executor_bounds_pipes_and_uses_clean_process_group`
+  fails when only `test_build_worker.py test_image_executor.py` run together on macOS; Linux and the
+  five-module set pass; production runs on Linux); P3 no test for the `time.monotonic() < end` guard
+  (write ends after the deadline before the timer fires); P3 a narrow attribution race at the
+  `ResponseWaitDeadline` raise that affects only the log level. Architecture stamp still stale.
+- Same five-module command as below: macOS `/tmp/review-venv` (3.12.13, OpenSSL 3.5.6)
+  **560 passed, 2 warnings in 53.23 s**; Docker `python:3.12-slim` linux/amd64
+  (3.12.16, OpenSSL 3.5.10) **560 passed, 2 warnings in 102.95 s**. Warnings
+  are dependency deprecations. [Test setup and decision](worker-claim-timeout.md).
+- Ruff check/format check passed on the three Python files. Working/staged architecture
+  guards returned 1 for the stale source snapshot; stamp deliberately unchanged.
+  Independent review of this revision remains pending. No push, rollout, or production C8 result.
+- 2026-12-21 integration onto dev `5673eb5` (merge commit, no source change): the reviewed
+  snapshot was stamped (`python3 scripts/check_architecture.py --stamp --summary ...`) and the
+  Maintenance note updated; working/staged guards pass (838 files). Same five-module command:
+  macOS hub `.venv` (3.12) **560 passed, 2 warnings in 63.78 s**; Docker `python:3.12`
+  linux/amd64 (3.12.16) **560 passed, 2 warnings in 127.95 s**. Ruff check/format clean
+  repository-wide. P2/P3 above stay open. Still unit-tested only, not live-verified.
+
+## 2026-12-19 Local proposal: classify an authoritatively empty claim timeout (not released)
+
+- Source `55bd79c8ac775d50e2b2d84759c6dd85958d02d2` on `fix/worker-claim-uncertain`,
+  based on `5778947`. Independent read-only review of `8c465d8` reported no P0/P1.
+  The follow-up restores immediate WARNINGs for failures ineligible for INFO and reports
+  a 202 contradicted by a verified empty receipt. Recovery and timeout behavior did not change.
+  [Claim path, real TLS evidence and classification decision](worker-claim-timeout.md).
+- Local fail-before, **final tests**: ran the first two modules below from `hub/` with
+  `PYTHONPATH` pointing to a temporary copy of the Hub package with `5778947`'s
+  `build_worker.py` substituted. Result: **4 failed, 213 passed in 2.81 s**. The base
+  lacks the two recipe INFO outcomes, the image INFO outcome and the 202 contradiction warning.
+- Revised source, same Python 3.12.13 venv, from `hub/` (umask 022):
+
+  ```sh
+  /tmp/review-venv/bin/python -m pytest -q -p no:cacheprovider \
+    tests/test_build_worker.py tests/test_image_executor.py tests/test_builds.py \
+    tests/test_build_ownership.py tests/test_image_jobs.py
+  ```
+
+  **555 passed, 2 dependency deprecation warnings in 46.68 s**. The TLS server received
+  one POST and returned the matching empty receipt to one GET. The observed POST exception
+  was `BuildTimeout` from `BrokenPipeError`, classified WARNING without widening the allow-list.
+- Ruff check and format check passed on all three branch-changed Python files. Working and
+  staged architecture guards returned 1 (stale source snapshot); no stamp was refreshed.
+  Review the revised snapshot before stamping or integration. No MariaDB/process or live
+  qualification, release, deployment, C8 result or M4-10 status change.
+
 ## 2026-12-19 Docs-only fixes for the 0.3.48 review findings
 
 - Two open findings from the retrospective 0.3.48 review (entry below) are fixed in

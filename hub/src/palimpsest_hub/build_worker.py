@@ -65,6 +65,10 @@ class BuildTimeout(BuildFailed):
     pass
 
 
+class ResponseWaitDeadline(BuildTimeout):
+    """The deadline shut down this socket after the request write, while awaiting headers."""
+
+
 class DevcontainerImageMetadata(BuildFailed):
     """Managed executor refused verified image metadata."""
 
@@ -83,6 +87,18 @@ def _safe_error_class(exc: Exception) -> str:
         if isinstance(exc, kind):
             return kind.__name__
     return "Exception"
+
+
+def _log_claim_response(level, outcome, pending, exc):
+    logger.log(
+        level,
+        "Worker claim response %s protocol=%s channel=%s sequence=%s cause=%s",
+        outcome,
+        pending["protocol"],
+        pending["channel"],
+        pending["sequence"],
+        _safe_error_class(exc),
+    )
 
 
 def _seal_worker_memory() -> None:
@@ -185,14 +201,19 @@ class HttpsTransport:
         socket_lock = threading.Lock()
         connected_socket = None
 
+        waiting_for_headers = False
+        shutdown_during_wait = False
+
         def expire():
-            expired.set()
+            nonlocal shutdown_during_wait
             with socket_lock:
+                expired.set()
                 active = connected_socket or connection.sock
-            if active is not None:
-                # close() alone cannot interrupt a response's retained makefile.
-                with suppress(OSError):
-                    active.shutdown(socket.SHUT_RDWR)
+                if active is not None:
+                    # close() alone cannot interrupt a response's retained makefile.
+                    with suppress(OSError):
+                        active.shutdown(socket.SHUT_RDWR)
+                        shutdown_during_wait = waiting_for_headers
 
         timer = threading.Timer(max(0, end - time.monotonic()), expire)
         timer.daemon = True
@@ -220,7 +241,13 @@ class HttpsTransport:
                 # last byte is sent. Keep connect/send idle bounds, but wait
                 # for that receipt only until this unchanged absolute lease.
                 connection.sock.settimeout(max(0.001, end - time.monotonic()))
+            # request() has returned from sending both headers and body. A late
+            # write completion must not reclassify a write-phase deadline.
+            with socket_lock:
+                waiting_for_headers = not expired.is_set() and time.monotonic() < end
             response = connection.getresponse()
+            with socket_lock:
+                waiting_for_headers = False
             try:
                 # Never consume or follow a Location, including same-origin redirects.
                 if 300 <= response.status < 400:
@@ -231,6 +258,10 @@ class HttpsTransport:
             finally:
                 response.close()
         except Exception as exc:
+            with socket_lock:
+                if waiting_for_headers and shutdown_during_wait:
+                    raise ResponseWaitDeadline("HTTP request deadline exceeded") from exc
+                waiting_for_headers = False
             if expired.is_set() or time.monotonic() >= end:
                 raise BuildTimeout("HTTP request deadline exceeded") from exc
             raise
@@ -754,14 +785,16 @@ class BuildWorker:
             )
             raise WorkerHalted("claim outcome uncertain; journal retained") from exc
 
-    def reconcile(self):
+    def reconcile(self) -> dict | None:
+        """Return the pending record only for a verified, durably settled empty GET."""
         record = self.journal.load()
         if record is None:
             return
         if record.get("phase") == "claim_pending":
-            record = self._recover_claim(record)
-            if record is None:
-                return
+            claimed = self._recover_claim(record)
+            if claimed is None:
+                return record
+            record = claimed
         if record.get("phase") not in {"claimed", "executing", "output_pending", "fail_pending", "terminal"}:
             raise WorkerHalted("invalid worker journal phase")
         _uuid(record["id"])
@@ -899,16 +932,21 @@ class BuildWorker:
 
         record = None
         pending = None
+        awaiting_response = False
+        accepted = False
         try:
             for candidate in ("image", "recipe"):
                 pending = self.journal.begin_claim(candidate)
                 route = self._claim_route(candidate)
+                awaiting_response = True
                 with self.transport.request("POST", route, headers=self._claim_headers(pending)) as response:
+                    awaiting_response = False
                     if response.status == 204:
                         self.journal.clear()
                         continue
                     if response.status != 202:
                         raise WorkerHalted("claim outcome uncertain")
+                    accepted = True
                     value = _json_response(response)
                     identity = {
                         **pending,
@@ -934,14 +972,22 @@ class BuildWorker:
             if record is None:
                 if pending is None:
                     raise WorkerHalted("claim outcome uncertain; journal retained") from exc
-                logger.warning(
-                    "Worker claim response uncertain protocol=%s channel=%s sequence=%s cause=%s",
-                    pending["protocol"],
-                    pending["channel"],
-                    pending["sequence"],
-                    _safe_error_class(exc),
-                )
-                self.reconcile()
+                # An empty receipt does not make an unrelated TLS or transport failure benign.
+                if awaiting_response and isinstance(exc, ResponseWaitDeadline):
+                    empty = None
+                    try:
+                        empty = self.reconcile()
+                    finally:
+                        if empty == pending:
+                            _log_claim_response(logging.INFO, "settled empty", pending, exc)
+                        else:
+                            _log_claim_response(logging.WARNING, "uncertain", pending, exc)
+                else:
+                    _log_claim_response(logging.WARNING, "uncertain", pending, exc)
+                    empty = self.reconcile()
+                    if accepted and empty == pending:
+                        # The Hub commits the assignment receipt before returning 202.
+                        _log_claim_response(logging.WARNING, "contradicted", pending, exc)
                 return True
             # The exact lease is durable: invalid descriptors fail this attempt,
             # rather than poisoning the worker as an unidentified claim.
