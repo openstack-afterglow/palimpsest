@@ -53,6 +53,19 @@ For an existing Kolla deployment, use this offline cutover:
    bootstrap before replacing old containers; do not use it with running writers.
 4. Verify all cohorts are on the same release before reopening ingress.
 
+Image tag warning (0.3.48 onward): the Kolla role default
+`palimpsest_image_tag` is `"0.3.48"` (`deploy/kolla/ansible/roles/palimpsest/defaults/main.yml:4`),
+and the API, worker/export and build-worker image refs are all built from it
+(same file, lines 14-16). A build-worker-only run of `palimpsest-build-worker.yml`
+includes the same role, so it pulls and starts 0.3.48 unless overridden; the
+aggregate `--tags palimpsest` run moves the API and export containers to 0.3.48 too.
+To keep a cohort on 0.3.47, pass explicit per-cohort overrides of the image ref
+variables (for example `palimpsest_api_image_ref` and `palimpsest_worker_image_ref`
+set to `ghcr.io/openstack-afterglow/palimpsest-hub-api:0.3.47` and
+`.../palimpsest-hub-worker:0.3.47`), or limit the run to the build-worker play with
+the build-worker ref set to the intended tag. Do not rely on the default tag for a
+mixed-version set of cohorts.
+
 Before rolling back, stop writers and run the 0.3.34 image's
 `palimpsest-hub-bootstrap --check-volume-downgrade`. Stop on refusal; do not
 drop ledger tables or bypass the guard. Keep publication ingress blocked for
