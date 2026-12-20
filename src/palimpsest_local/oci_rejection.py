@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import stat
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
@@ -173,12 +174,25 @@ def recent_rejections(state):
         raise PalimpsestError("OCI rejection history unavailable") from None
 
 
+def _lock(fd, *, seconds=0.05):
+    """Bounded wait so two campaign runs failing together both get recorded."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.002)
+
+
 def record_rejection(state, diagnostic):
     from .native_material import write_private_at
 
     try:
         with _directory(state, create=True) as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock(fd)
             rows = [diagnostic.record(), *_load(fd)[: _LIMIT - 1]]
             write_private_at(fd, _FILE, json.dumps(rows).encode(), replace=True)
         return True

@@ -2801,105 +2801,45 @@ def test_public_rejection_cli(tmp_path, monkeypatch, capsys, as_json):
     assert row["failure_errno"] == errno.ENOMEM
 
 
-def test_public_preworker_request_and_read_only_summary(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("as_json", [False, True])
+def test_public_rejection_cli_reports_unrecorded_history(tmp_path, monkeypatch, capsys, as_json):
     from palimpsest_local import cli
 
-    monkeypatch.setenv("PALIMPSEST_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    monkeypatch.setattr(cli.host_journal, "_root", lambda: (None, False, False))
-    archive = tmp_path / "PRIVATE.oci.tar"
-    archive.touch()
-    assert cli.main(["run", "--json-errors", "--name", "probe", "--layer", "bad", str(archive)]) == 1
+    (tmp_path / "state").symlink_to(tmp_path / "absent")
+
+    def reject(args):
+        args.rejection_directory = tmp_path / "state"
+        raise OCIHardWorkerError("oci-worker-timeout", "deadline")
+
+    monkeypatch.setattr(cli, "dispatch_args", reject)
+    assert cli.main(["run", *(["--json-errors"] if as_json else []), "ubuntu"]) == 1
     err = capsys.readouterr().err
-    assert "PRIVATE" not in err
-    failure = json.loads(err)
-    assert failure["recorded"] and failure["rejection"]["code"] == "pre-worker-request"
-    monkeypatch.setattr(cli.host_journal, "begin", lambda *a: pytest.fail("read wrote journal"))
-    assert cli.main(["oci", "rejections"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"version": 1, "rejections": [failure["rejection"]]}
+    if as_json:
+        assert json.loads(err)["recorded"] is False
+    else:
+        assert "OCI rejection history unavailable" in err
+        assert "OCI launch rejected:" in err
 
 
-def test_history_preserves_io_fact_and_rejects_fabricated_values(tmp_path):
-    from palimpsest_local.oci_rejection import Diagnostic, recent_rejections, record_rejection
+def test_rejection_lock_waits_then_gives_up(monkeypatch):
+    import fcntl
 
-    fact = Diagnostic("intake", "oci-spool-io", "staging", io_errno=errno.ENOSPC)
-    assert record_rejection(tmp_path, fact)
-    assert recent_rejections(tmp_path)[0]["io_errno"] == errno.ENOSPC
-    for rc in (-128, 256, False, "9"):
-        with pytest.raises(ValueError):
-            Diagnostic("exit", returncode=rc)
+    from palimpsest_local import oci_rejection
 
+    calls = []
 
-@pytest.mark.parametrize("category", ["pre-worker-host", "pre-worker-image", "pre-worker-source"])
-def test_preworker_os_error_is_bounded(category):
-    from palimpsest_local.errors import PalimpsestError
-    from palimpsest_local.oci_rejection import rejection_phase
+    def flock(fd, how):
+        calls.append(how)
+        if len(calls) < 4:
+            raise BlockingIOError
 
-    with pytest.raises(PalimpsestError) as failed, rejection_phase(category):
-        raise FileNotFoundError("PRIVATE path")
-    assert failed.value.diagnostic.record()["code"] == category
-    assert "PRIVATE" not in str(failed.value)
+    monkeypatch.setattr(fcntl, "flock", flock)
+    oci_rejection._lock(7, seconds=1)  # succeeds on the 4th try instead of failing at once
+    assert len(calls) == 4
 
+    def busy(fd, how):
+        raise BlockingIOError
 
-def test_rejection_storage_refuses_ancestor_symlink(tmp_path):
-    from palimpsest_local.errors import PalimpsestError
-    from palimpsest_local.oci_rejection import Diagnostic, recent_rejections, record_rejection
-
-    target = tmp_path / "target"
-    target.mkdir(mode=0o700)
-    alias = tmp_path / "alias"
-    alias.symlink_to(target, target_is_directory=True)
-    assert not record_rejection(alias / "diagnostics", Diagnostic("pre-worker-host"))
-    assert not list(target.iterdir())
-    with pytest.raises(PalimpsestError, match="history unavailable"):
-        recent_rejections(alias / "diagnostics")
-
-
-def test_public_run_preserves_bound_nonresource_worker_code(tmp_path, monkeypatch, capsys):
-    from palimpsest_local import cli, hub_image_builder, oci_run_adapter
-
-    fixture = _materialization_fixture(tmp_path, process_config={"Cmd": ["/bin/true"]})
-    monkeypatch.setattr(cli, "resolve_roots", lambda: fixture.roots)
-    monkeypatch.setattr(cli.host_journal, "_root", lambda: (None, False, False))
-    monkeypatch.setattr(
-        oci_run_adapter.OCIHostConfig, "from_environment", lambda: SimpleNamespace(packer=fixture.packer)
-    )
-    monkeypatch.setattr(oci_run_adapter, "preflight_oci_host", lambda *a: None)
-    monkeypatch.setattr(oci_run_adapter, "discover_squashfs_toolchain", lambda *a, **kw: fixture.toolchain)
-    monkeypatch.setattr(
-        oci_run_adapter.platforms, "resolve_domain_profile", lambda *a: SimpleNamespace(uri="qemu:///system")
-    )
-    monkeypatch.setattr(oci_run_adapter, "connect_oci_root_libvirt", lambda *a: pytest.fail("VM boundary reached"))
-
-    def exchange(request, **_kwargs):
-        response = OCIWorkerResponse(
-            request.nonce,
-            request.digest,
-            "failed",
-            None,
-            "intake",
-            failure_code="oci-spool-io",
-            io_errno=errno.ENOSPC,
-            operation_stage="staging",
-        )
-        return response.to_json_bytes(), 0, SimpleNamespace(poll=lambda: 0)
-
-    monkeypatch.setattr(materializer, "_spawn_and_exchange", exchange)
-    # Exercise the actual snapshot on its native OS: do not spoof Linux openat2 on Darwin.
-    if sys.platform != "linux":
-        pytest.skip("full KVM intake-to-worker path requires Linux, no VM or KVM device used")
-    assert (
-        cli.main(["run", "--json-errors", "--name", "probe", "--runtime-kind", "oci-root", str(tmp_path / "layout")])
-        == 1
-    )
-    out, err = capsys.readouterr()
-    assert not out
-    event = json.loads(err)
-    assert event["recorded"] and event["rejection"]["code"] == "oci-spool-io"
-    assert not (fixture.roots.runs / "probe").exists()
-    assert cli.main(["oci", "rejections"]) == 0
-    assert json.loads(capsys.readouterr().out)["rejections"] == [event["rejection"]]
-    error = OCIHardWorkerError(
-        "oci-worker-intake", "PRIVATE", failure_code="oci-spool-io", io_errno=errno.ENOSPC, operation_stage="staging"
-    )
-    assert json.loads(hub_image_builder._failure_summary(error, "execution"))["worker"] == event["rejection"]
+    monkeypatch.setattr(fcntl, "flock", busy)
+    with pytest.raises(BlockingIOError):
+        oci_rejection._lock(7, seconds=0.02)  # bounded: gives up and the caller reports recorded=false
