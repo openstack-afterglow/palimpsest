@@ -69,7 +69,7 @@ _FAILURE_CODES = {
     **OCI_WORKER_EXCEPTION_CODES,
     OCIHardWorkerError: frozenset(
         "oci-image-receipt oci-worker-input oci-worker-protocol oci-worker-resource "
-        "oci-worker-interrupted "
+        "oci-worker-interrupted oci-worker-signal oci-worker-exit oci-worker-empty-response "
         "oci-worker-scratch oci-worker-spawn oci-worker-timeout oci-worker-authority "
         "oci-worker-intake oci-worker-internal oci-worker-invalid_request oci-worker-pack "
         "oci-worker-source oci-worker-store oci-worker-toolchain oci-worker-unsupported".split()
@@ -941,6 +941,7 @@ def _failure_summary(exc: Exception, stage: str) -> str:
         LayerCache.materialize.__code__: "materialization",
     }
     code = None
+    worker = None
     code_stage = None
     number = None
     failure_stage = None
@@ -961,6 +962,7 @@ def _failure_summary(exc: Exception, stage: str) -> str:
                     code = candidate
                     category = kind.__name__
                     if kind is OCIHardWorkerError:
+                        worker = cause.diagnostic.record()
                         code_stage = "materialization"
                         operation = cause.operation_stage
                         if type(operation) is str:
@@ -1018,6 +1020,8 @@ def _failure_summary(exc: Exception, stage: str) -> str:
         if cause.__cause__ is not None and cause.__cause__ is not cause.__context__:
             pending.append(cause.__cause__)
     summary = {"stage": code_stage or stage, "category": category, "errno": number}
+    if worker is not None:
+        summary["worker"] = worker
     if code is not None:
         summary["code"] = code
     if failure_stage is not None:

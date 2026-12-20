@@ -3164,6 +3164,14 @@ uv run python scripts/test_lanes.py run gate2
 
 ## Maintenance
 
+2026-12-20 — Public OCI materializer rejection evidence. `oci_rejection.Diagnostic`
+projects only worker-protocol enums, approved errnos and bounded process status. The CLI
+publishes it independently of the host command journal and of the later run reservation:
+`STATE/diagnostics/oci-launch-rejections-v1.json` is an owner-private, 32-record diagnostic
+history, never launch, lease, or cleanup authority. Read-only `oci rejections` does not
+initialize state. No lifecycle/coordinator, guest, admission, Hub API or DB protocol change.
+See the [source hop table and v1 operator contract](docs/oci-launch-rejections.md).
+
 2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
 `external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how
 Nova consumers receive a sealed layer store. Live A/B on DMS Lab showed that Cinder's
@@ -4815,9 +4823,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "aa28b754086067e2c110be0e1b7fb340e0c210ddfbd1b7c571f8b028ec30a4ab",
-  "reviewed_at": "2026-12-19T10:07:26Z",
-  "summary": "Reviewed per-consumer COW store clones (nova_build create/_consumer_clones/inspect, external_layers consumer-clone setro unit, nova_runtime/cloud_cli plumbing, tests, CLI/VM docs); independent review READY-WITH-NITS, nit fixed. 2026-12-19 follow-up: ruff format of external_layers mount unit expression only, no behavior change. Unit-tested, not live-verified."
+  "source_sha256": "b2264390f68f1ccefff37dc377f3fc5312c054ecd5ecc11c3f32cfd889b26ae8",
+  "reviewed_at": "2026-12-20T11:43:13Z",
+  "summary": "Reviewed OCI public preparation/worker/CLI path, validated owner-local history, read-only monitoring, builder summary, regression tests and docs. No guest, coordinator, admission, Hub API/DB or cleanup authority changes. No native qualification."
 }
 ```
 <!-- architecture-review:end -->

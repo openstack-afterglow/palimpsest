@@ -1100,7 +1100,19 @@ def test_executor_main_reports_wrapped_known_code_without_source_echo(tmp_path, 
     assert stopped.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert json.loads(captured.err) == {
+    summary = json.loads(captured.err)
+    if kind is builder.OCIHardWorkerError:
+        assert summary.pop("worker") == {
+            "code": code,
+            "error_category": code.removeprefix("oci-worker-"),
+            "failure_code": None,
+            "operation_stage": None,
+            "failure_stage": None,
+            "failure_errno": None,
+            "io_errno": None,
+            "returncode": None,
+        }
+    assert summary == {
         "stage": stage,
         "category": kind.__name__,
         "errno": None,

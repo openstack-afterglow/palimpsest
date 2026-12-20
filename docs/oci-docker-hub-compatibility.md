@@ -1,5 +1,13 @@
 # Docker Hub image-to-VM compatibility
 
+## C6 launch rejections (2026-12-20)
+
+The campaign reported 10 of 31 images rejected in 3–14 seconds: ubuntu, debian, mongo,
+mariadb, httpd, rabbitmq, wordpress, nextcloud, tomcat and maven. Their generic materializer
+messages do **not** identify the nested failure code. No cause has been established for those
+ten images. The [launch rejection runbook](oci-launch-rejections.md) describes evidence for
+the **next** invocation, not a reclassification or a new compatibility result.
+
 ## Scope and current public boundary
 
 The public OCI-root runtime accepts a local uncompressed OCI image-layout

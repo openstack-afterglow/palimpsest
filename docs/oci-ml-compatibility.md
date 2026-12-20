@@ -1,5 +1,9 @@
 # OCI machine-learning image compatibility
 
+For a host materializer failure **before** run reservation, use the
+[launch rejection runbook](oci-launch-rejections.md). A missing lifecycle receipt is expected
+at that point; do not confuse the materializer with the post-READY launch worker below.
+
 ## Execution checkpoints
 
 Both pinned archives below were acquired and verified through the public
