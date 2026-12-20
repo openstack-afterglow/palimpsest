@@ -24,6 +24,32 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-20 — Local OCI launch rejection diagnostics (not released)
+
+- Product `473d88a` on `feat/oci-failure-code-visibility`, based on `5778947`.
+  [Runbook and file:line hop table](oci-launch-rejections.md). `run --json-errors` preserves
+  the bound worker code or the observed host/process outcome, even without a host journal;
+  `oci rejections` reads up to 32 private records. No fake failed run, guest/ELF change,
+  Hub API/DB migration, or admission/cleanup policy change. The 10/31 historical C6
+  rejections still have **no established nested cause**. No C6 run was repeated.
+- Same final 13-module selection (`tests/unit/test_{oci_worker_protocol,oci_source,hub_image_builder,run_source,oci_run_request,oci_run_adapter,oci_public_cli,cli_reference,cli_contract,runtime_dispatch,host_journal,oci_docker_hub_cli_live_contract,architecture_guard}.py`):
+  macOS `.venv/bin/python -m pytest -q -rs` **1,422 passed, 8 skipped** (54.71 s);
+  Docker `--rm --init --platform linux/amd64`, Python 3.12, read-only bind copied into
+  `/work`, **1,426 passed, 4 skipped** (96.37 s). Linux skips: kernel openat2 unavailable
+  (1), bounded privileged cgroup (2) and scratch (1). macOS skips: Linux worker/syscall,
+  procfs and full intake path (4), openat2 (1), cgroup/scratch (3). Linux exercised a
+  bound non-resource response through public run, rejection history and private builder
+  summary; no VM was started. These are not full-suite, native KVM or live registry proofs.
+- Interim tests caught host preflight and registry auth collapsing into a generic source
+  rejection; now preflight and typed auth/TLS/network/absence are distinguished without
+  copying messages. Docker `--init` reaps orphaned fixture descendants; no privileged
+  host action. Ruff check and format check (13 Python files), OpenSpec strict validation,
+  generated CLI reference, lane inventory and diff check passed. Architecture narrative
+  and required source stamp updated after source review; working/staged guards passed.
+- Astra/Sol and independent review were unavailable. Next: independent review, then seek
+  explicit owner approval before publishing, deploying, changing the campaign harness or
+  rerunning C6 on a named VM. No push, release, cloud/SSH connection or experiment change.
+
 ## 2026-12-18 Build worker startup INFO released (0.3.48); M4-10 C8 windows F1-F3 (M4-10 unchecked)
 
 - **0.3.48 (PR #187, merge `4527cb95`, tag `0.3.48`):** the build worker logs one
