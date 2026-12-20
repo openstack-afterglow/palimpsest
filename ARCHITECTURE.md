@@ -4823,9 +4823,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "b2264390f68f1ccefff37dc377f3fc5312c054ecd5ecc11c3f32cfd889b26ae8",
-  "reviewed_at": "2026-12-20T11:43:13Z",
-  "summary": "Reviewed OCI public preparation/worker/CLI path, validated owner-local history, read-only monitoring, builder summary, regression tests and docs. No guest, coordinator, admission, Hub API/DB or cleanup authority changes. No native qualification."
+  "source_sha256": "47d2b883d24935d302c89c2d9ce1faf38dffc9602ea04b697a2ee5c922ab7ee0",
+  "reviewed_at": "2026-12-20T18:44:42Z",
+  "summary": "Reviewed OCI public preparation/worker/CLI path, validated owner-local history (bounded 50 ms history-lock wait, failure returns unrecorded), read-only monitoring, builder summary, regression tests and docs; review P1 (restore raw messages) declined to keep remote text hidden. Merged onto dev 5673eb5. No guest, coordinator, admission, Hub API/DB or cleanup authority changes. No native qualification."
 }
 ```
 <!-- architecture-review:end -->

@@ -49,6 +49,15 @@ files_modified:
 - Astra/Sol and independent review were unavailable. Next: independent review, then seek
   explicit owner approval before publishing, deploying, changing the campaign harness or
   rerunning C6 on a named VM. No push, release, cloud/SSH connection or experiment change.
+- 2026-12-21 integration onto dev `5673eb5` (merge commit): `d039690` (bounded 50 ms history-lock
+  wait; a lock still held after it returns unrecorded, never blocks the launch; unrecorded-history CLI
+  tests) had left the stamp stale. An independent review of this branch had run earlier; its P1
+  (restore raw remote messages) was declined to keep the existing hidden-remote-text contract. The
+  follow-up `d039690` was read by the release engineer, not re-reviewed independently. Stamp refreshed with
+  `python3 scripts/check_architecture.py --stamp --summary ...`; working/staged guards pass (839 files).
+  Same 13 modules: macOS `.venv` **1,419 passed, 7 skipped** (51.30 s); Docker `python:3.12`
+  linux/amd64 (3.12.16, clean copy without `__pycache__`) **1,422 passed, 4 skipped** (97.86 s).
+  Repository-wide Ruff check/format, CLI reference and lane manifest checks pass.
 
 ## 2026-12-19 Docs-only fixes for the 0.3.48 review findings
 
