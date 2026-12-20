@@ -52,6 +52,12 @@ files_modified:
 - Ruff check/format check passed on the three Python files. Working/staged architecture
   guards returned 1 for the stale source snapshot; stamp deliberately unchanged.
   Independent review of this revision remains pending. No push, rollout, or production C8 result.
+- 2026-12-21 integration onto dev `5673eb5` (merge commit, no source change): the reviewed
+  snapshot was stamped (`python3 scripts/check_architecture.py --stamp --summary ...`) and the
+  Maintenance note updated; working/staged guards pass (838 files). Same five-module command:
+  macOS hub `.venv` (3.12) **560 passed, 2 warnings in 63.78 s**; Docker `python:3.12`
+  linux/amd64 (3.12.16) **560 passed, 2 warnings in 127.95 s**. Ruff check/format clean
+  repository-wide. P2/P3 above stay open. Still unit-tested only, not live-verified.
 
 ## 2026-12-19 Local proposal: classify an authoritatively empty claim timeout (not released)
 
