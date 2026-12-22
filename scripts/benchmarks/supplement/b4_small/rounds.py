@@ -2,7 +2,7 @@
 
 A failed VM is an outcome (console saved, VM deleted, its volumes retained), not a reason to stop. No host constraint.
 Layer path = per-VM copy-on-write clone of ONE snapshot of ONE built layer store (the product's #190 design), not a multi-attached volume.
-Usage: rounds.py plan|run OUT SIZES ROUNDS HOURS
+Usage: rounds.py plan|run OUT SIZES ROUNDS HOURS [START_ROUND]
 """
 import json, os, random, runpy, statistics, sys, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import small
 from small import EXP, FLAVOR, RAM_MIB, ROOT, b4
 
+AUTH_TRIES, AUTH_WAIT_S = 10, 20
 MAX_FAILED_VMS, MAX_DEAD_BATCHES, ADMIT_TRIES, ADMIT_WAIT_S = 40, 3, 12, 300
 
 
@@ -82,9 +83,9 @@ class Rounds(b4.Orchestrator):
         if self.failed_vms >= MAX_FAILED_VMS or self.dead >= MAX_DEAD_BATCHES:
             raise b4.Stop(f"failure bound: {self.failed_vms} failed VMs, {self.dead} dead batches in a row")
 
-    def run_rounds(self, sizes, rounds):
+    def run_rounds(self, sizes, rounds, start=0):
         spent = []
-        for rnd in range(rounds):
+        for rnd in range(start, rounds):
             t = self.monotonic()
             if self.end - self.clock() < 1.3 * max(spent, default=4500) + 2700:
                 self.rec("window_end", completed_rounds=rnd)
@@ -96,6 +97,17 @@ class Rounds(b4.Orchestrator):
 
 
 class Cloud(small.SmallCloud):
+    @property
+    def c(self):
+        """Authentication changes nothing, so a public-endpoint timeout is retried (it stopped rounds10 at 31/100 batches)."""
+        for n in range(AUTH_TRIES):
+            try:
+                return super().c
+            except Exception as error:
+                if n == AUTH_TRIES - 1 or not any(t in str(error) for t in ("timed out", "Could not find versioned identity", "Unable to establish")):
+                    raise
+                time.sleep(AUTH_WAIT_S)
+
     def _named(self, rows, key, suffixes):
         names = {f"{self.marker}-{key}{s}" for s in suffixes}
         return [r.id for r in rows if r.name in names and r.project_id == self.bench.PROJECT
@@ -112,11 +124,12 @@ def main(argv):
     mode, out, sizes, rounds, hours = argv[0], ROOT / argv[1], [int(x) for x in argv[2].split(",")], int(argv[3]), float(argv[4])
     if max(sizes) > b4.HARD_VM_LIMIT:
         raise SystemExit("above the approved simultaneous-VM limit")
+    start = int(argv[5]) if len(argv) > 5 else 0  # continue an interrupted campaign with the same per-round order
     now = time.time(); end = now + hours * 3600
     overlap = runpy.run_path(str(EXP / "b4-20261221b/run.py"), run_name="b4run")["c8_approval_overlap"]
     overlap(now, end)
     if mode == "plan":
-        b = [x for r in range(rounds) for x in round_batches(r, sizes)]
+        b = [x for r in range(start, rounds) for x in round_batches(r, sizes)]
         print(json.dumps({"batches": len(b), "vms": sum(x["c"] for x in b), "peak": max(x["c"] for x in b), "round0": b[:10], "c8_overlap": False}))
         return 0
     os.umask(0o077)
@@ -141,10 +154,10 @@ def main(argv):
     orch = Rounds(cloud, out / "ledger.jsonl", end=end, marker=marker, build=art["build"], template_store=art["store"], out=out,
                   argv=_python_argv("torch-cpu", {"timeout_seconds": 300, "matrix_size": 1024, "iterations": 10}),
                   golden_image=art["image"], base_image=bench.BASE, guest=bench.GUEST.decode(), store_snapshot=art["snapshot"])
-    orch.rec("begin", flavor=fl.name, sizes=sizes, rounds=rounds, artifacts_from="b4-20261218")
+    orch.rec("begin", flavor=fl.name, sizes=sizes, rounds=rounds, start_round=start, artifacts_from="b4-20261218")
     status = "failed"
     try:
-        orch.run_rounds(sizes, rounds)
+        orch.run_rounds(sizes, rounds, start)
         orch.cleanup()
         status = "complete"
     except BaseException as error:

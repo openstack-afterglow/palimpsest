@@ -53,3 +53,24 @@ def test_order_alternates_and_pairs():
             assert all(b[i]["c"] == b[i + 1]["c"] and b[i]["path"] != b[i + 1]["path"] for i in range(0, 10, 2))
             firsts.append([x["path"] for x in b[::2]])
         assert {tuple(x) for x in firsts} == {tuple(firsts[0]), tuple(firsts[1])}
+
+
+def test_authentication_timeout_is_retried_but_other_errors_are_not(monkeypatch):
+    import pytest
+    import rounds, small
+    calls, waits = [], []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) < 4:
+            raise RuntimeError("Request to https://keystone timed out")
+        return "conn"
+
+    monkeypatch.setattr(small.SmallCloud, "c", property(flaky), raising=False)
+    monkeypatch.setattr(rounds.time, "sleep", waits.append)
+    cloud = object.__new__(rounds.Cloud)
+    assert cloud.c == "conn" and len(waits) == 3
+    monkeypatch.setattr(small.SmallCloud, "c", property(lambda self: (_ for _ in ()).throw(RuntimeError("project mismatch"))), raising=False)
+    with pytest.raises(RuntimeError, match="project mismatch"):
+        cloud.c
+    assert len(waits) == 3
