@@ -34,3 +34,19 @@ With an existing harness image, `--fixtures <path>` skips registry fixture prepa
 image name the directory must contain `<name>/image.json` and `<name>/layers/<sha256>.squashfs`.
 The harness checks sizes and digests and copies the records, not the private bootstrap inputs,
 into the evidence. Use this option to repeat boots from the same fixture image bytes.
+
+## Where the output of an instance goes
+
+- **Nova console log**: only the carrier's own lines (`palimpsest-init: <event> key=value ...`,
+  each bounded) and the SSH server's log. Use it to see why an instance did not become ready and
+  to read the SSH host key. It never contains workload output.
+- **Workload output**: stdout and stderr of the image's command, unchanged and in arrival order,
+  in `/.palimpsest/state/log/workload.log` on the boot volume. At 16 MiB the file becomes
+  `workload.log.1` (replacing the previous one), so at most 32 MiB are kept; a reboot appends.
+  Read it over SSH as root, for example `tail -f /.palimpsest/state/log/workload.log`.
+- **Result report**: the first 8192 bytes of each stream are sent to the Hub with the first
+  result, as in `oci-chroot`, with the bootstrap capability redacted.
+
+The log is not masked: it holds whatever the workload prints, and it stays on the instance's own
+volume. If the volume is full the workload keeps running and the console says
+`workload-log writable=0` once.

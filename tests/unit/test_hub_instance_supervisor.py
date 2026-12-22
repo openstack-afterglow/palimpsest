@@ -6,8 +6,10 @@ prove behaviour as a real PID 1: orphan adoption, signals from the kernel, ACPI 
 
 import os
 import signal
+import stat
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -676,3 +678,117 @@ def test_environment_and_exit_codes_follow_the_runner():
     assert supervision.environment({"env": ["PATH=/opt/bin", "A=b=c"]}) == {"PATH": "/opt/bin", "HOME": "/", "A": "b=c"}
     assert supervision.environment({})["PATH"] == supervision.DEFAULT_PATH
     assert supervision.exit_code(3 << 8) == 3 and supervision.exit_code(signal.SIGKILL) == -9
+
+
+# --- workload output (review N7) ------------------------------------------------------------------
+
+
+def test_workload_output_is_kept_in_a_bounded_rotating_file(tmp_path):
+    path = tmp_path / "log/workload.log"
+    log = supervision.WorkloadLog(str(path), limit=1000)
+    for number in range(40):
+        log("stdout" if number % 2 else "stderr", (b"%02d" % number) * 50)  # 100 bytes each, 4000 in all.
+    current, rotated = path.read_bytes(), (tmp_path / "log/workload.log.1").read_bytes()
+    assert (
+        len(current) <= 1000
+        and len(rotated) <= 1000
+        and sorted(os.listdir(tmp_path / "log"))
+        == [
+            "workload.log",
+            "workload.log.1",
+        ]
+    )
+    # The newest output is kept, in order, across the rotation; the oldest is gone.
+    assert (rotated + current).endswith(b"38" * 50 + b"39" * 50) and b"00" * 50 not in rotated + current
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    log(b"stdout", b"x" * 5000)  # One chunk larger than the bound keeps its tail.
+    assert path.read_bytes() == b"x" * 1000
+    log.close()
+    log.close()
+    # A reboot appends to what is there and counts it against the bound.
+    again = supervision.WorkloadLog(str(path), limit=1000)
+    again("stdout", b"y")
+    assert (
+        again.size == 1 and path.read_bytes() == b"y" and (tmp_path / "log/workload.log.1").read_bytes() == b"x" * 1000
+    )
+    again.close()
+
+
+def test_the_workload_log_is_never_written_through_a_link_or_to_something_that_is_not_a_file(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (tmp_path / "log").mkdir()
+    (tmp_path / "log/workload.log").symlink_to(outside)
+    log = supervision.WorkloadLog(str(tmp_path / "log/workload.log"))
+    with pytest.raises(OSError):
+        log("stdout", b"secret")
+    assert outside.read_text() == "keep"
+    (tmp_path / "log/workload.log").unlink()
+    os.mkfifo(tmp_path / "log/workload.log")
+    with pytest.raises(OSError):
+        log("stdout", b"secret")  # Opening a FIFO for writing without a reader must not block PID 1.
+
+
+def test_a_log_that_cannot_be_written_is_reported_once_and_does_not_disturb_the_workload(tmp_path, handlers):
+    value, client = make(tmp_path, "for n in 1 2 3 4 5; do echo line $n; sleep 0.05; done")
+
+    def broken(channel, data):
+        raise OSError(28, "No space left on device")
+
+    value.sink = broken
+    assert value.run() == "idle"
+    assert client.reports[0]["status"] == "ready" and client.reports[0]["stdout"].count("line") == 5
+    assert value.events.count("workload-log") == 1
+
+
+def test_the_carrier_sends_workload_output_to_the_state_partition_and_only_its_own_lines_to_the_console(
+    tmp_path, handlers, monkeypatch
+):
+    """Nothing the workload prints reaches the console: only `console(...)` events do."""
+    lines = []
+    opened = []
+    real_open = os.open
+
+    def recording_open(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(supervision, "power_buttons", lambda: [])
+    monkeypatch.setattr(os, "open", recording_open)
+    log = tmp_path / "state/log/workload.log"
+    marker = "token-printed-by-the-workload"
+    runtime = SimpleNamespace(
+        spec={
+            "instance_id": "12345678-1234-4234-8234-123456789abc",
+            "command": [
+                "/bin/sh",
+                "-c",
+                f"echo {marker}; echo {marker}-err >&2; head -c 300000 /dev/zero | tr '\\0' z",
+            ],
+            "readiness_argv": [],
+            "expires_at": time.time() + 30,
+            "runtime": {"env": [], "working_dir": str(tmp_path), "user": str(os.getuid())},
+        },
+        client=Client(),
+        result_settled=False,
+        undelivered=False,
+    )
+    value = supervision.Supervisor.for_runtime(
+        runtime, console=lambda event, **fields: lines.append((event, fields)), log=str(log)
+    )
+    value.identity, value.reap_all, value.inline_calls = None, False, True
+    assert value.run() == "idle"
+    value.sink.close()
+    written = log.read_bytes()
+    assert written.count(marker.encode()) == 2 and written.count(b"z") == 300000
+    assert ("workload-log", {"path": str(log), "bytes": supervision.LOG_BYTES, "rotated": 1}) in lines
+    assert marker not in repr(lines) and "/dev/console" not in opened
+    assert isinstance(value.sink, supervision.WorkloadLog) and supervision.LOG_BYTES == 16 * 1024**2
+
+
+def test_shutdown_closes_the_log_so_that_the_state_partition_can_be_remounted_read_only(tmp_path, handlers):
+    value, client = make(tmp_path, "echo up; touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"])
+    value.sink = supervision.WorkloadLog(str(tmp_path / "log/workload.log"))
+    client.on_report = value.request_stop
+    assert value.run() == "shutdown"
+    assert value.sink.fd is None and (tmp_path / "log/workload.log").read_bytes() == b"up\n"

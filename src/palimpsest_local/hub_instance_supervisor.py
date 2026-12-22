@@ -9,6 +9,8 @@ uptime) and the same user and group resolution against the image's own account f
 
 Differences that follow from being PID 1 rather than a systemd service: there is no time bound
 after readiness, orphans are reaped here, and a finished one-shot command leaves the VM running.
+Workload output goes to a bounded rotating file on the state partition (`WorkloadLog`), not to
+the console; the first bytes of it are still part of the result report, as in the runner.
 
 Calls to the Hub never run in the loop: each is a child process with a total deadline, so a Hub
 that stops answering cannot delay the power button, output, reaping or a restart.
@@ -22,10 +24,14 @@ from __future__ import annotations
 import os
 import selectors
 import signal
+import stat
 import struct
 import time
 
 MAX_CAPTURE = 8192
+# Workload output kept on the state partition: this much in the current file and as much in the
+# one rotated file. Both fit in the margin the guest requires free before a first boot.
+LOG_BYTES = 16 * 1024**2
 POWER = "power"
 # struct input_event on 64-bit Linux: two 64-bit time fields, type, code, value.
 INPUT_EVENT = struct.Struct("<qqHHi")
@@ -130,6 +136,58 @@ def exit_code(status: int) -> int:
     return min(255, os.WEXITSTATUS(status))
 
 
+class WorkloadLog:
+    """Workload output on the state partition: bounded, rotating, readable over SSH.
+
+    Output of an image's command is not the carrier's to print: it is unbounded, and it can hold
+    whatever the workload prints, while a Nova console log is readable by everyone who may see
+    the server and keeps only its last part. So the bytes go to `path` instead, unchanged, with
+    stdout and stderr in arrival order. When `path` would grow beyond `limit` it becomes
+    `path.1`, replacing the previous one: at most `2 * limit` bytes are kept.
+
+    Writing is best effort and never blocks the loop for long: a full or read-only partition
+    raises OSError, which the supervisor counts and reports once on the console.
+    """
+
+    def __init__(self, path: str, limit: int = LOG_BYTES):
+        self.path, self.limit = path, limit
+        self.fd: int | None = None
+        self.size = 0
+
+    def _open(self) -> None:
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(self.path, flags, 0o600)
+        try:
+            information = os.fstat(fd)
+            if not stat.S_ISREG(information.st_mode):
+                raise OSError("workload log is not a regular file")
+        except OSError:
+            os.close(fd)
+            raise
+        self.fd, self.size = fd, information.st_size
+
+    def __call__(self, channel: str, data: bytes) -> None:
+        data = data[-self.limit :]
+        if self.fd is None:
+            self._open()
+        if self.size + len(data) > self.limit:
+            self.close()
+            os.replace(self.path, self.path + ".1")
+            self._open()
+        view = memoryview(data)
+        while view:
+            written = os.write(self.fd, view)
+            self.size += written
+            view = view[written:]
+
+    def close(self) -> None:
+        """Before the state partition is remounted read-only: no descriptor may stay open for writing."""
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            os.close(fd)
+
+
 def power_off() -> None:  # pragma: no cover - only meaningful as PID 1 of a VM
     import ctypes
 
@@ -201,6 +259,7 @@ class Supervisor:
         # Hub calls run in child processes (see `_offload`). `inline_calls` runs them in the loop
         # instead; it exists for tests of the loop's own decisions and is never set by the carrier.
         self.inline_calls = inline_calls
+        self._sink_failed = False
         self._body: bytes | None = None  # The sealed result of this boot; None: ask the ledger.
         self._result = ("ready", None)  # What `undelivered` refers to, for the console line.
         self._first_attempt = False  # The next delivery outcome is this boot's first.
@@ -209,7 +268,13 @@ class Supervisor:
         self._restart_next: tuple | None = None  # The newest restart-status not sent yet.
 
     @classmethod
-    def for_runtime(cls, runtime, *, console):  # pragma: no cover - needs the switched root
+    def for_runtime(cls, runtime, *, console, log: str):
+        """The supervisor of a booted instance. `log` is the workload log on the state partition.
+
+        The console is given to `console` only: PID 1's own bounded diagnostics. No workload byte
+        is written to it.
+        """
+
         def read(path):
             try:
                 with open(path, encoding="utf-8", errors="replace") as stream:
@@ -218,9 +283,9 @@ class Supervisor:
                 return None
 
         spec = runtime.spec
-        stream = os.open("/dev/console", os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
         power = power_buttons()
         console("power-button", sources=len(power))
+        console("workload-log", path=log, bytes=LOG_BYTES, rotated=1)
         return cls(
             spec,
             client=runtime.client,
@@ -231,7 +296,7 @@ class Supervisor:
             resuming=runtime.result_settled,
             undelivered=runtime.undelivered,
             console=console,
-            sink=lambda channel, data: os.write(stream, data),
+            sink=WorkloadLog(log),
             power=power,
         )
 
@@ -299,7 +364,7 @@ class Supervisor:
                     break
 
     def _pump(self, timeout: float) -> None:
-        """Forward workload output to the console; keep only the first bytes for the report."""
+        """Forward workload output to the sink; keep only the first bytes for the report."""
         if not self.selector.get_map():
             self.clock.sleep(timeout)
             return
@@ -326,8 +391,11 @@ class Supervisor:
             capture.extend(chunk[: MAX_CAPTURE - len(capture)])
             try:
                 self.sink(key.data, chunk)
+                self._sink_failed = False
             except OSError:
-                pass
+                if not self._sink_failed:  # Once per outage, not once per chunk.
+                    self._sink_failed = True
+                    self.console("workload-log", writable=0)
 
     def _step(self, timeout: float | None = None) -> None:
         self._pump(self.tick if timeout is None else timeout)
@@ -621,7 +689,7 @@ class Supervisor:
             delay = min(delay * 2, self.restart_cap)
             if self.stopping:
                 break
-            # Output of a restarted command still reaches the console; the sealed report is not reopened.
+            # Output of a restarted command still reaches the log; the sealed report is not reopened.
             self.main = self._spawn(self.spec["command"], capture=True)
             started = self.clock.time()
             self._restart_report(self.restarts, code, "running")
@@ -651,4 +719,7 @@ class Supervisor:
         self._terminate_everything()
         if self.reap_all:
             self._reap()
+        close = getattr(self.sink, "close", None)
+        if close is not None:
+            close()  # The state partition is remounted read-only next.
         return "shutdown"

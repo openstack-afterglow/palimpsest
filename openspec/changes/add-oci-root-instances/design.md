@@ -26,7 +26,7 @@ Both modes share image jobs, published layers, quota, instance rows, readiness/r
 4. It mounts SquashFS layers read-only and composes OverlayFS with the upper on the boot volume.
 5. It moves the pseudo-filesystems and switches the actual root (`switch_actual_root` in `nova_ceph_boot.py` is the reviewed precedent).
 6. It validates the workload identity, starts SSH and the workload, and checks liveness after the readiness probe before reporting. Assembly, pending result, and acknowledged result are separate durable states.
-7. It stays as PID 1: reaps children, forwards output to the console, applies the restart policy, handles ACPI shutdown.
+7. It stays as PID 1: reaps children, writes workload output to a bounded rotating log on the state partition (`/.palimpsest/state/log/workload.log`, 16 MiB plus one rotated file), applies the restart policy, handles ACPI shutdown. The console carries only the carrier's own diagnostics, never workload output. There is no option to send workload output to the console.
 
 Failure before step 6 reports `error` through the existing result endpoint and prints a bounded reason on the console. It never falls back to `oci-chroot`.
 

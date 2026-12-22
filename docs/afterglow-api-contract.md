@@ -134,7 +134,10 @@ Instance responses carry `runtime_mode`; `mode` keeps its layer-provenance
 meaning. Guest-facing only: for an `oci-root` instance the first-result
 endpoint answers 204 to an identical replay of the result it already stored,
 also after the bootstrap capability expired; it accepts no new or different
-result then, and `oci-chroot` instances are unchanged. No deployed Hub offers `oci-root` yet and no carrier has been booted.
+result then, and `oci-chroot` instances are unchanged. An `oci-root` instance's
+Nova console log holds carrier diagnostics only; workload output is in
+`/.palimpsest/state/log/workload.log` on the instance (bounded, rotating,
+readable over SSH), and its first 8192 bytes per stream are in `result`. No deployed Hub offers `oci-root` yet and no carrier has been booted.
 
 ### Layer composition
 

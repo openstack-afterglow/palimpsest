@@ -52,6 +52,8 @@ STATE = RESERVED_ROOT + "/state"
 # Read-only bind of the initramfs, so that the carrier's static tools and Python library stay
 # reachable under the reserved directory after the root switch.
 CARRIER_VIEW = RESERVED_ROOT + "/carrier"
+# Output of the image's command: `workload.log` and one rotated `workload.log.1`, 16 MiB each.
+WORKLOAD_LOG = STATE + "/log/workload.log"
 NEWROOT = "/newroot"
 METADATA_HOST = "169.254.169.254"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
@@ -1252,7 +1254,7 @@ def main() -> int:
         return 1
     return lifecycle(
         Runtime(),
-        prepare=lambda runtime: supervisor.Supervisor.for_runtime(runtime, console=console),
+        prepare=lambda runtime: supervisor.Supervisor.for_runtime(runtime, console=console, log=WORKLOAD_LOG),
         start_ssh=lambda runtime: ssh.start(runtime.keys, console=console),
         supervise=lambda value: value.run(),
         power_off=supervisor.power_off,
