@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from palimpsest_local import hub_instance_root as guest_init
 from palimpsest_local.image_manifest import manifest_from_result
 from palimpsest_local.oci_image import RESERVED_PATH_POLICY_ID
 from pydantic import ValidationError
@@ -282,10 +284,96 @@ async def test_oci_root_refuses_an_image_not_proven_free_of_the_reserved_directo
 @pytest.mark.asyncio
 async def test_oci_root_boot_volume_must_hold_layers_writable_capacity_and_carrier(instance_hub, monkeypatch):
     h = instance_hub
-    body = await oci_root_body(h, monkeypatch, boot_gib=4, writable_gib=3)
+    # 24 GiB of writable space and the guest's margin do not fit in what ext4 leaves of 25 GiB.
+    body = await oci_root_body(h, monkeypatch, boot_gib=25, writable_gib=24)
     response = await h.client.post("/v1/instances", json=body)
     assert response.status_code == 422 and "too small for the oci-root layers" in response.text
+    assert "boot_gib must be at least 26 " in response.text
     await nothing_happened(h)
+    # What fits is not refused for a flat 1 GiB that a small volume does not lose.
+    fitting = {**body, "request_id": str(uuid4()), "boot_gib": 4, "writable_gib": 3}
+    assert (await h.client.post("/v1/instances", json=fitting)).status_code == 202
+
+
+# Free 4 KiB blocks of the state file system after PID 1 grew it, by boot volume size in GiB.
+# Measured on 2026-12-23 with e2fsprogs of Ubuntu 24.04: `mke2fs` with the carrier builder's exact
+# arguments for the shipped 64 MiB file system, then `resize2fs` to the volume minus the 161 MiB in
+# front of the state partition, then `dumpe2fs -h`. The 4 GiB value agrees with what the guest
+# printed in local TCG (`state ... bytes=3991379968`, df: 3877672 KiB available with 3776 KiB used).
+MEASURED_FREE_BLOCKS = {
+    2: 466598,
+    3: 720534,
+    4: 974452,
+    6: 1482324,
+    8: 1990187,
+    12: 3005922,
+    16: 4021657,
+    18: 4529529,
+    19: 4783465,
+    20: 5037401,
+    24: 6053145,
+    32: 8084624,
+    48: 12147591,
+    64: 16210567,
+}
+EXT4_WITHHELD = 16 * 1024**2  # `f_bavail` is `f_bfree` minus ext4's reserved clusters.
+PID1_FILES = 8 * 1024**2  # Host key, journal use and directories PID 1 made before the check.
+
+
+def guest_accepts(boot_gib, layer_bytes, writable_gib):
+    """The guest's own first-boot check against the measured free space of that volume size."""
+    available = MEASURED_FREE_BLOCKS[boot_gib] * 4096 - EXT4_WITHHELD - PID1_FILES
+    spec = {"layers": [{"size_bytes": size} for size in layer_bytes], "writable_bytes": writable_gib * 1024**3}
+    return available >= guest_init.capacity_needed(spec)
+
+
+def hub_admits(boot_gib, layer_bytes, writable_gib):
+    spec = {
+        "layers": [{"size_bytes": size} for size in layer_bytes],
+        "writable_gib": writable_gib,
+        "boot_gib": boot_gib,
+    }
+    try:
+        oci_root.require_capacity(spec)
+    except HTTPException as error:
+        assert error.status_code == 422 and f"at least {oci_root.minimum_boot_gib(spec)} " in error.detail
+        assert oci_root.minimum_boot_gib(spec) > boot_gib
+        return False
+    assert oci_root.minimum_boot_gib(spec) <= boot_gib
+    return True
+
+
+def test_hub_admission_never_allocates_a_volume_that_the_guest_then_refuses():
+    """Review N4: 1 GiB of headroom ignored ext4's own share, about 3 % of the volume."""
+    assert oci_root.GUEST_CAPACITY_MARGIN == guest_init.CAPACITY_MARGIN
+    # The reviewer's example: a 1 GiB layer and the largest writable size that the old rule allowed.
+    assert guest_accepts(18, [1024**3], 16) and not guest_accepts(19, [1024**3], 17)
+    assert not hub_admits(19, [1024**3], 17)
+    admitted = refused_with_room = 0
+    for boot_gib in MEASURED_FREE_BLOCKS:
+        for layers in ([4096], [300 * 1024**2], [1024**3], [3 * 1024**3, 700 * 1024**2, 4096], [7 * 1024**3]):
+            largest_hub = largest_guest = 0
+            for writable_gib in range(1, boot_gib):
+                hub, in_guest = (
+                    hub_admits(boot_gib, layers, writable_gib),
+                    guest_accepts(boot_gib, layers, writable_gib),
+                )
+                # The one direction that must never happen: admitted, allocated, refused by the guest.
+                assert in_guest or not hub, (boot_gib, layers, writable_gib)
+                largest_hub = writable_gib if hub else largest_hub
+                largest_guest = writable_gib if in_guest else largest_guest
+                admitted += hub
+            # And the estimate is not wasteful: at most 1 GiB of writable size below what really fits.
+            assert largest_guest - largest_hub <= 1, (boot_gib, layers, largest_hub, largest_guest)
+            refused_with_room += largest_guest > largest_hub
+    assert admitted > 500 and refused_with_room > 0
+    # The estimate itself: 4 % of the volume and 256 MiB, monotonic, and never above what was measured.
+    for boot_gib, blocks in MEASURED_FREE_BLOCKS.items():
+        measured = blocks * 4096 - EXT4_WITHHELD - PID1_FILES
+        assert oci_root.guest_capacity(boot_gib) <= measured
+        assert measured - oci_root.guest_capacity(boot_gib) < boot_gib * 1024**3 // 80 + 128 * 1024**2
+    capacities = [oci_root.guest_capacity(size) for size in range(1, 4097)]
+    assert capacities == sorted(capacities) and oci_root.guest_capacity(100) == 96 * 1024**3 - 256 * 1024**2
 
 
 @pytest.mark.asyncio

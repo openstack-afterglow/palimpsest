@@ -174,11 +174,57 @@ def qualified(spec, settings) -> dict:
     }
 
 
+# What the guest must find free on the grown state partition, beyond the layers and the upper:
+# `hub_instance_root.CAPACITY_MARGIN`. The guest refuses the first boot below it.
+GUEST_CAPACITY_MARGIN = 256 * 1024**2
+# What a boot volume loses before the guest can count it. Measured with the carrier's own
+# `mke2fs` arguments and `resize2fs` for 2 to 64 GiB volumes: the grown ext4 keeps 3.2 to 3.5 % of
+# the partition for inode tables and group metadata (it inherits the dense inode ratio of the
+# minimal file system the carrier ships), plus 161 MiB of boot partition and partition table,
+# 16 MiB that ext4 withholds from `f_bavail`, and the files PID 1 itself keeps. 4 % and 256 MiB
+# cover all measured sizes with between 90 MiB (2 GiB) and 650 MiB (64 GiB) to spare.
+VOLUME_OVERHEAD_DIVISOR = 25
+VOLUME_OVERHEAD_FIXED = 256 * 1024**2
+
+
+def guest_capacity(boot_gib: int) -> int:
+    """Bytes of a boot volume that the Hub counts on for layers, the upper and the guest's margin."""
+    volume = boot_gib * 1024**3
+    return volume - -(-volume // VOLUME_OVERHEAD_DIVISOR) - VOLUME_OVERHEAD_FIXED
+
+
+def capacity_needed(spec) -> int:
+    """The guest's own first-boot requirement (`hub_instance_root.capacity_needed`), from the request."""
+    return sum(layer["size_bytes"] for layer in spec["layers"]) + spec["writable_gib"] * 1024**3 + GUEST_CAPACITY_MARGIN
+
+
+def minimum_boot_gib(spec) -> int:
+    needed = capacity_needed(spec)
+    # x - x/25 - fixed >= needed; the estimate is then corrected for the rounding.
+    boot = max(
+        1, -(-(needed + VOLUME_OVERHEAD_FIXED) * VOLUME_OVERHEAD_DIVISOR // ((VOLUME_OVERHEAD_DIVISOR - 1) * 1024**3))
+    )
+    while guest_capacity(boot) < needed:
+        boot += 1
+    while boot > 1 and guest_capacity(boot - 1) >= needed:
+        boot -= 1
+    return boot
+
+
 def require_capacity(spec) -> None:
-    """Layer bytes and the upper both live on the boot volume; leave one GiB for the carrier itself."""
-    needed = sum(layer["size_bytes"] for layer in spec["layers"]) + (spec["writable_gib"] + 1) * 1024**3
-    if needed > spec["boot_gib"] * 1024**3:
-        raise HTTPException(422, "Boot volume is too small for the oci-root layers, writable capacity and carrier")
+    """Refuse before allocation what the guest would refuse after it.
+
+    Layer bytes and the upper both live on the boot volume, next to the carrier's boot partition
+    and the file system's own metadata. The arithmetic mirrors the guest's check
+    (`guest_disk_capacity_insufficient`) and is compared with it over a range of sizes in
+    `tests/test_instance_oci_root.py`.
+    """
+    if capacity_needed(spec) > guest_capacity(spec["boot_gib"]):
+        raise HTTPException(
+            422,
+            "Boot volume is too small for the oci-root layers, writable capacity and carrier; "
+            f"boot_gib must be at least {minimum_boot_gib(spec)} for this image and writable_gib",
+        )
 
 
 def base_images(spec, settings) -> dict:

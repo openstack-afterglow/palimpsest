@@ -1067,6 +1067,11 @@ def test_first_boot_checks_capacity_for_layers_and_writable_space_before_downloa
     monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=1, f_frsize=4096))
     assert code(runtime.layers) == "guest_disk_capacity_insufficient"
     assert runtime.downloads == []
+    # The sum the Hub's admission mirrors (review N4): layers, the upper and the fixed margin.
+    needed = init.capacity_needed(runtime.spec)
+    assert needed == len(LAYER_A) + len(LAYER_B) + 1024**3 + 256 * 1024**2
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=needed - 1, f_frsize=1))
+    assert code(runtime.layers) == "guest_disk_capacity_insufficient"
 
 
 def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_switch(runtime, monkeypatch, tmp_path):

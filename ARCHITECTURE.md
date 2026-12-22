@@ -11,6 +11,7 @@
 - **Refusals under the admission mutex, still before allocation.** `application` layers; an image without proof that it is free of the reserved `/.palimpsest` directory; a boot volume smaller than layers + `writable_gib` + 1 GiB; a carrier whose live Glance hash differs from the pin (through the existing `provider_inputs` check).
 - **Reserved-directory proof.** The proof is the completed image job's own manifest: `source.metadata.image.reserved_path_policy` equals `dev.pieroot.palimpsest.reserved-root.v1` and every manifest layer carries a `source.conversion` receipt, i.e. each layer passed the converter that rejects `.palimpsest` members. Jobs without a manifest must be rebuilt. `source_instance_id` is accepted only when the source row was itself admitted as `oci-root`. The Hub does not open layer bytes; the guest checks the mounted lowers again.
 - **Stored binding and second fence.** An `oci-root` row stores `runtime_mode` and `oci_root` (`contract`, `reserved_root`, pinned `carrier`). `allocation_authority` recomputes it before the Cinder and the Nova POST; a removed or re-pinned carrier ends the row with `create_inputs_changed` and no further provider call.
+- **Boot volume capacity.** `require_capacity` refuses, before allocation, a volume the guest would refuse after it: layer bytes + `writable_gib` + the guest's 256 MiB margin must fit in `boot_gib` minus 4 % (rounded up) minus 256 MiB. The 4 % covers the grown ext4's own share (3.2 to 3.5 % measured for 2 to 64 GiB with the carrier's `mke2fs` arguments), the fixed part the 161 MiB in front of the state partition and what ext4 withholds from `f_bavail`. The refusal names the smallest sufficient `boot_gib`. `hub/tests/test_instance_oci_root.py` compares the rule with the guest's own check over those measured sizes.
 - **Guest input.** Nova `user_data` for `oci-root` is one JSON document (`schema` `palimpsest.instance.oci-root.bootstrap.v1`, `contract`, `reserved_root`, `spec`) with the same capability, layer list, runtime, command, readiness, CA and restart fields as the runner spec. It contains no cloud-config and no code. The layer, result and restart-status endpoints are unchanged.
 - **Rollback hazard.** A Hub older than this change ignores `runtime_mode`; if it advanced a stored `oci-root` row it would send cloud-config to a carrier. Delete `oci-root` rows before downgrading.
 
@@ -4870,9 +4871,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "65d9f7c0a46e2d05794d41840fa2345b14310a4e460b18ce2bda41af70c7349a",
-  "reviewed_at": "2026-12-22T18:36:05Z",
-  "summary": "Review N3: OCI-root /dev gets fd, stdin, stdout and stderr links; a non-root workload owns its output pipes."
+  "source_sha256": "5e179d6c7e7290199d8efdceb24d7b6d29dfa119d760ecd628393686430aa292",
+  "reviewed_at": "2026-12-22T18:39:18Z",
+  "summary": "Review N4: Hub oci-root boot volume admission mirrors the guest's free-space check (4 % of the volume plus 256 MiB, plus the guest margin)."
 }
 ```
 <!-- architecture-review:end -->

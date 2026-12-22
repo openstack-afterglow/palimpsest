@@ -738,6 +738,16 @@ def partition_of(device: str, sysfs: str = "/sys/class/block") -> tuple[str, int
     return "/dev/" + disk, number
 
 
+def capacity_needed(spec: dict) -> int:
+    """Free bytes the grown state partition must have before a first boot downloads anything.
+
+    The Hub's admission (`instance_oci_root.require_capacity`) estimates what a boot volume of a
+    given size leaves free and requires this same sum of it, so that a volume the Hub admits is
+    not refused here after it was allocated.
+    """
+    return sum(layer["size_bytes"] for layer in spec["layers"]) + spec["writable_bytes"] + CAPACITY_MARGIN
+
+
 def dev_links(directory: str) -> None:
     """The standard-stream names of `/dev` as links into procfs; they move with `/dev` at the switch."""
     for name, target in DEV_LINKS:
@@ -1005,8 +1015,7 @@ class Runtime:
                 fail("resume_state_invalid")
         else:
             available = os.statvfs(STATE)
-            needed = sum(layer["size_bytes"] for layer in spec["layers"]) + spec["writable_bytes"] + CAPACITY_MARGIN
-            if available.f_bavail * available.f_frsize < needed:
+            if available.f_bavail * available.f_frsize < capacity_needed(spec):
                 fail("guest_disk_capacity_insufficient")
             os.mkdir(STATE + "/layers", 0o700)
         mounts = []
