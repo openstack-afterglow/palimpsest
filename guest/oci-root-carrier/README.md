@@ -59,3 +59,28 @@ into the evidence. Use this option to repeat boots from the same fixture image b
 The log is not masked: it holds whatever the workload prints, and it stays on the instance's own
 volume. If the volume is full the workload keeps running and the console says
 `workload-log writable=0` once.
+
+## When the Hub refuses a pending result
+
+A `ready` result that the Hub has not acknowledged is sent again, byte for byte, for as long as
+the instance runs. After the bootstrap capability expired the Hub acknowledges only a result it
+already stored, so a refusal (4xx other than 408, 425, 429) then means the Hub calls the instance
+failed, and the guest stops the workload and holds with `result_undelivered`.
+
+One refusal is not taken for that. The Hub's 404 has no mark that tells it from a 404 or 403 of a
+proxy in front of it, and stopping a healthy workload cannot be undone. The guest requires **five
+refusals in a row whose first and last are at least 300 s apart**; any other outcome in between
+(no answer, 5xx) starts the count again. The console says `result-refused expired=1 needed=5
+seconds=300` at the first refusal of a run and `result ... refused=1 expired=1` when it is final.
+This also holds after a reboot: the boot sequence does not decide on a refusal, it starts the
+workload and leaves the count to the supervisor. A workload of an instance the Hub really failed
+therefore runs for about five more minutes. The other option, a Hub-specific marker in the refusal,
+would be exact but changes the guest-facing API; it was not chosen.
+
+## Known limits
+
+- **A stalled disk stalls PID 1.** The workload log, the result ledger and `boot.json` are written
+  by PID 1 with ordinary blocking file I/O on the boot volume. A full or read-only volume is an
+  error and is handled; storage that neither answers nor fails (a hung Ceph or iSCSI backend) is
+  not: a write blocks in the kernel, and with it output forwarding, reaping, restarts, Hub calls
+  and the power button, until the storage returns. This is not redesigned here.

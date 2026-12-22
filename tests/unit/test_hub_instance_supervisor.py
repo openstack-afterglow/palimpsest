@@ -387,15 +387,71 @@ def test_a_ready_result_that_the_hub_refuses_after_the_expiry_stops_the_workload
         "touch ready; exec sleep 30",
         readiness=["/bin/sh", "-c", "test -e ready"],
         redeliver_base=0.05,
+        redeliver_cap=0.1,
         ttl=1.0,
+        refusals_final=4,
+        refusal_span=0.6,
     )
     client.delivered, client.refusal = False, supervision.REFUSED
     started = time.time()
     with pytest.raises(ValueError, match="^result_undelivered$"):
         value.run()
-    # Refusals before the expiry were retried; the first one after it ended the workload.
-    assert len(client.replays) >= 3 and time.time() - started >= 0.9 and wait_gone(value.main)
-    assert max(client.replays) >= value.spec["expires_at"] > client.replays[-2]
+    # Refusals before the expiry were retried and do not count. After it, review R7: not the first
+    # refusal but the fourth in a row or later, and not before they span 0.6 s.
+    assert time.time() - started >= 1.5 and wait_gone(value.main)
+    late = [at for at, _ in client.sends if at >= value.spec["expires_at"]]
+    assert len(late) >= 4 and late[-1] - late[0] >= 0.5 and len(client.sends) > len(late)
+    assert value.events.count("result-refused") == 1 and value.events[-1] == "command-stopped"
+
+
+def test_one_refusal_after_the_expiry_does_not_stop_a_healthy_workload(tmp_path, handlers):
+    """Review R7: a single 404 or 403 from a proxy in front of the Hub was taken for the Hub's verdict."""
+    value, client = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        redeliver_base=0.05,
+        redeliver_cap=0.1,
+        ttl=0.5,
+        refusals_final=3,
+        refusal_span=0.0,
+    )
+    # After the expiry: refused twice, no answer (the count starts again), refused twice, acknowledged.
+    answers = [supervision.REFUSED] * 2 + [supervision.UNANSWERED] + [supervision.REFUSED] * 2
+    main, late = [], []
+
+    def after_the_expiry():
+        if time.time() < value.spec["expires_at"]:
+            client.refusal = supervision.UNANSWERED
+            return
+        main.append(value.main)
+        late.append(answers[len(late)] if len(late) < len(answers) else supervision.ACKNOWLEDGED)
+        client.delivered, client.refusal = late[-1] == supervision.ACKNOWLEDGED, late[-1]
+        if client.delivered:
+            value.request_stop()
+
+    client.delivered = False
+    client.on_report = client.on_replay = after_the_expiry
+    assert value.run() == "shutdown"  # Used to raise result_undelivered at the first refusal.
+    assert late == answers + [supervision.ACKNOWLEDGED] and client.settled == 1 and value.undelivered is False
+    assert len(set(main)) == 1 and value.restarts == 0  # The same command through all of it.
+    assert value.events.count("result-refused") == 2  # Once per run of refusals.
+    # Enough refusals in too short a time are not final either: the span is required as well.
+    value, client = make(
+        tmp_path,
+        "exec sleep 30",
+        readiness=["/bin/sh", "-c", "exit 0"],
+        resuming=True,
+        undelivered=True,
+        redeliver_base=0.02,
+        redeliver_cap=0.02,
+        ttl=-1.0,
+        refusals_final=2,
+        refusal_span=3600.0,
+    )
+    client.delivered, client.refusal = False, supervision.REFUSED
+    client.on_replay = lambda: len(client.sends) >= 8 and value.request_stop()
+    assert value.run() == "shutdown" and value._refusals >= 8 and value.undelivered is True
 
 
 def test_a_stored_result_whose_reply_was_lost_is_acknowledged_after_the_expiry_and_the_workload_keeps_running(
@@ -881,6 +937,8 @@ def test_the_log_is_closed_when_supervision_ends_with_a_failure(tmp_path, handle
         readiness=["/bin/sh", "-c", "test -e ready"],
         redeliver_base=0.05,
         ttl=0.3,
+        refusals_final=1,
+        refusal_span=0.0,
     )
     value.sink = supervision.WorkloadLog(str(tmp_path / "log/workload.log"))
     value.sink("stdout", b"x")

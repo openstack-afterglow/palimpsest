@@ -1457,7 +1457,7 @@ def test_a_lost_ready_report_is_replayed_identically_on_the_next_boot(assembled)
     assert third.result_settled is True and third.undelivered is True and third.spec["capability"] == CAPABILITY
 
 
-def test_a_pending_ready_result_is_replayed_after_the_expiry_and_held_only_when_the_hub_refuses_it(assembled):
+def test_a_pending_ready_result_is_replayed_after_the_expiry_and_a_refusal_is_left_to_the_supervisor(assembled):
     """Review N6: the Hub may have stored the result when only its 204 was lost."""
     Hub.answers = [False]
     assembled.client.report("ready", stdout="up")
@@ -1478,11 +1478,13 @@ def test_a_pending_ready_result_is_replayed_after_the_expiry_and_held_only_when_
     silent.state()
     silent.identify()
     assert silent.undelivered is True and silent.spec["expires_at"] == NOW + 3600
-    # The Hub refuses the replay after the expiry: it never had the result and failed the instance.
+    # The Hub (or a proxy in front of it) refuses the replay after the expiry. Review R7: one refusal
+    # decides nothing; the workload is served and the supervisor counts refusals over time.
     Hub.answers = [init.REFUSED]
     refused = assembled.again(now=NOW + 3600)
     refused.state()
-    assert code(refused.identify) == "result_undelivered"
+    refused.identify()  # Used to raise result_undelivered on this single answer.
+    assert refused.undelivered is True and refused.result_settled is True
     assert ledger(assembled)["state"] == "pending" and Hub.sent[-1] == body
     # A refusal before the expiry is not final: the supervisor retries until then.
     Hub.answers = [init.REFUSED]

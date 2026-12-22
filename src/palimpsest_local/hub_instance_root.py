@@ -1234,8 +1234,9 @@ class Runtime:
         (`bootstrap_expired`), so PID 1 holds with a console reason instead of serving a workload
         the Hub does not know. A pending result is replayed whatever the expiry says, because the
         Hub may have stored it when only its reply was lost; it then acknowledges the identical
-        bytes again. PID 1 holds with `result_undelivered` only when the Hub refuses the replay
-        after the expiry: then the Hub never had the result and calls the instance failed.
+        bytes again. A refusal of the replay is left to the supervisor, which holds with
+        `result_undelivered` only after repeated refusals after the expiry: then the Hub never
+        had the result and calls the instance failed.
         """
         self.stage = "metadata"
         now = self.clock.time  # Asked when the user data is validated, after any retries.
@@ -1296,8 +1297,8 @@ class Runtime:
             self.unsettled = outcome == ACKNOWLEDGED and bool(getattr(self.client, "unsettled", False))
             if self.unsettled:
                 console("result-state", recorded=0)
-            if outcome == REFUSED and self.clock.time() >= observed["expires_at"]:
-                fail("result_undelivered")
+            # A refusal, also after the expiry, is not decided here: one 404 can be a proxy's. The
+            # supervisor keeps replaying and stops the workload only for repeated refusals.
 
     def name_host(self) -> None:
         """The kernel's host name, as `/etc/hostname` says. Without it `hostname` prints `(none)`.

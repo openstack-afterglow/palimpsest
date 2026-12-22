@@ -425,6 +425,13 @@ class Supervisor:
     drain_seconds = 2.0
     redeliver_base = 2.0
     redeliver_cap = 60.0
+    # After the expiry a refusal of the pending `ready` result is the Hub's verdict only when it
+    # is repeated: this many refusals in a row, the first and the last at least this far apart.
+    # A single 404 or 403 can come from a proxy in front of the Hub that is being restarted or
+    # reconfigured, and stopping a healthy workload for it cannot be undone. Any other outcome
+    # in between (no answer, a server error) starts the count again.
+    refusals_final = 5
+    refusal_span = 300.0
     # Recording the Hub's acknowledgement on a state partition that cannot be written now.
     settle_base = 2.0
     settle_cap = 60.0
@@ -478,6 +485,8 @@ class Supervisor:
             self.selector.register(descriptor, selectors.EVENT_READ, POWER)
         self._redeliver_at = 0.0
         self._redeliver_delay = 0.0
+        self._refusals = 0  # Consecutive refusals after the expiry, and when the first one came.
+        self._refused_since = 0.0
         # The Hub acknowledged the result in this boot, but the ledger on the state partition
         # could not be rewritten (full or read-only). Only that local write is repeated.
         self._unsettled = unsettled
@@ -760,11 +769,14 @@ class Supervisor:
         """Deliver the pending result without blocking: start a call, or look at the one in flight.
 
         An attempt that was not acknowledged is repeated with a doubling delay. What ends the
-        attempts for a `ready` result is a refusal after the bootstrap capability expired: the Hub
-        acknowledges an identical replay of a result it already stored even then, so a refusal
-        means it never stored it and has failed the instance. This guest must not keep serving a
-        workload the Hub calls failed: the workload is stopped and PID 1 holds with
-        `result_undelivered`. Without an answer nothing is known, and the workload keeps running.
+        attempts for a `ready` result is a repeated refusal after the bootstrap capability
+        expired: the Hub acknowledges an identical replay of a result it already stored even
+        then, so its refusal means it never stored it and has failed the instance. This guest
+        must not keep serving a workload the Hub calls failed: the workload is stopped and PID 1
+        holds with `result_undelivered`. One refusal is not taken for that verdict, because the
+        Hub puts no mark of its own on a 404 and a proxy in front of it can answer the same:
+        `refusals_final` refusals in a row over at least `refusal_span` seconds are required.
+        Without an answer nothing is known, and the workload keeps running.
         An error result is not sent again after the expiry; it stays pending.
         """
         self._settle_ledger()
@@ -786,20 +798,29 @@ class Supervisor:
         first, self._first_attempt = self._first_attempt, False
         if outcome == ACKNOWLEDGED:
             # What the Hub said is kept here first; writing it down may have to wait for the disk.
-            self.undelivered = False
+            self.undelivered, self._refusals = False, 0
             self._unsettled, self._settle_at, self._settle_delay = True, 0.0, 0.0
             self._settle_ledger()
             self.console("result", status=status, code=code or "-", delivered=1, **({} if first else {"replayed": 1}))
             return
         if first:
             self.console("result", status=status, code=code or "-", delivered=0)
-        if self.clock.time() >= self.spec["expires_at"] and (outcome == REFUSED or status != "ready"):
+        now = self.clock.time()
+        if now >= self.spec["expires_at"] and status != "ready":
             self.undelivered = False
-            if status != "ready":
-                return
-            self.console("result", status=status, code=code or "-", delivered=0, refused=1, expired=1)
-            self._stop_main()
-            raise ValueError("result_undelivered")
+            return
+        if now >= self.spec["expires_at"] and outcome == REFUSED:
+            if self._refusals == 0:
+                self._refused_since = now
+                self.console("result-refused", expired=1, needed=self.refusals_final, seconds=int(self.refusal_span))
+            self._refusals += 1
+            if self._refusals >= self.refusals_final and now - self._refused_since >= self.refusal_span:
+                self.undelivered = False
+                self.console("result", status=status, code=code or "-", delivered=0, refused=1, expired=1)
+                self._stop_main()
+                raise ValueError("result_undelivered")
+        else:
+            self._refusals = 0
         self._redeliver_delay = min(max(self._redeliver_delay * 2, self.redeliver_base), self.redeliver_cap)
         self._redeliver_at = self.clock.time() + self._redeliver_delay
 
