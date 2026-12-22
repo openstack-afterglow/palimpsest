@@ -68,6 +68,34 @@ manifest, working and staged architecture guard passed. Two fresh carrier builds
 TCG suite on that disk passed 16/16 cases, 197/197 checks, 25 boots
 (`evidence/n-review/final/summary.json`). Still TCG and stand-ins only: 2.6 and section 3 stay open.
 
+### Second review follow-up, `73792e9..2a313a4` (2026-12-23, local only)
+
+Each fix is its own commit with a regression test that failed before it
+(`~/.cache/palimpsest-oci-root/evidence/r-review/regression-before-fix.log`):
+
+- [x] R1 `16faacf` an acknowledgement that cannot be written to `result.json` is kept and only the
+      write is retried; a full volume still reboots into the verified workload with SSH; supervision
+      that ends by exception terminates the command
+- [x] R2 `ca3b8ce` the Hub's name: retried until `expires_at` on a first boot, deferred on a reboot
+      (`origin resolved=0 deferred=1`, later calls ask the DHCP name servers); unavailable layer
+      downloads retried until the expiry, wrong size or digest final
+- [x] R3 `5b4e597` the power button is read during boot retries
+- [x] R4 `61ebfa9` Hub: expired identical `oci-root` replay is 204 for stopped rows too, row unchanged
+- [x] R5 `972e904` replay at boot and failed-boot report in a child with a 30 s total deadline
+- [x] R6 `dac9014` a Hub call that cannot be forked is an unanswered attempt
+- [x] R7 `980fb48` five consecutive refusals over 300 s after the expiry before a `ready` workload is
+      stopped; decided by the supervisor, never at boot. Known limit documented: stalled storage
+      stalls PID 1
+- [x] harness `869418a` cases `dns-outage-reboot`, `dns-outage-reboot-pending`, `full-state-disk`,
+      `power-button-metadata-outage`
+
+Ran at `869418a` (clean tree): 625 passed, 18 skipped (`hub_instance_*`, `cli_contract`,
+`hub_contract`); Hub 363 passed, 17 skipped; Ruff, lane manifest and architecture guard passed. The
+carrier built from that commit (`disk.raw` SHA-256 `a208086a033e19b9d0563099af29b47d8311b01f8795a5023a5935d53359e36d`,
+reproducible) passed the TCG suite once: 20/20 cases, 240/240 checks, 34 boots
+(`evidence/r-review/final/summary.json`). R6, R7 and a failing supervision loop are unit-tested
+only. Nothing was run on Nova or under KVM: 2.6 and section 3 stay open.
+
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image
 - [ ] 3.2 Run the acceptance list for one image in both modes

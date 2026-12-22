@@ -24,6 +24,81 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-23 OCI-root second review follow-up, `73792e9..2a313a4` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of
+  `73792e9..2a313a4` confirmed R1 to R7 below. **Nothing here was run on Nova or under KVM**: unit
+  tests and local QEMU TCG with stand-in metadata, DHCP/DNS and Hub only. No push, PR, merge,
+  deployment, image upload, OpenStack or Hub call, or remote SSH.
+- Commits, one finding each, each with a regression test that failed before the fix
+  (`~/.cache/palimpsest-oci-root/evidence/r-review/regression-before-fix.log`):
+  - R1 `16faacf` (P2): a Hub acknowledgement that cannot be written to `result.json` (full or
+    read-only state partition) no longer ends supervision or fails the boot. It is kept in memory,
+    only the local write is repeated (2 s doubling to 60 s; `result-state recorded=0`, then
+    `recorded=1`), the Hub is not asked again. A reboot with a full volume serves the verified
+    workload and keeps the SSH keys of the last boot (`ssh-keys updated=0`). If supervision ends
+    with an exception the command's session is stopped, if need be killed and reaped directly.
+  - R2 `ca3b8ce` (P2): the Hub's name is no longer resolved in the client's constructor. First
+    boot: retried until `expires_at`. Reboot: one failed lookup prints `origin resolved=0
+    deferred=1`, the workload starts, later Hub calls ask the DHCP name servers themselves
+    (`dns_lookup`, A/AAAA over UDP, no search list, no TCP fallback). Layer downloads:
+    `layer_download_unavailable` is retried until the expiry; a 4xx, a wrong declared size and a
+    wrong digest stay final.
+  - R3 `5b4e597` (P3): the waits between boot retries read the power button
+    (`power-button pressed=1 stage=…`, read-only remount, power off).
+  - R4 `61ebfa9` (P3, Hub): an expired identical replay of the stored `oci-root` result gets 204 for
+    `stopping`/`stopped` rows too, row unchanged. `oci-chroot` unchanged; `hub/tests/golden` has no
+    diff against `73792e9`.
+  - R5 `972e904` (P3): the replay at boot and the error report of a failed boot run in a child with
+    a 30 s total deadline (`call_bounded`, the same fork as the supervisor's).
+  - R6 `dac9014` (P3): a Hub call that cannot be forked is one unanswered attempt
+    (`hub-call started=0`), retried with the redelivery delay.
+  - R7 `980fb48` (P3): a `ready` workload is stopped for a refused replay only after five refusals
+    in a row spanning at least 300 s after the expiry; the boot sequence no longer decides it. Not
+    chosen: a Hub-specific marker (changes the guest contract). Documented known limit: storage
+    that neither answers nor fails stalls PID 1's blocking writes.
+  - Harness `869418a`: four TCG cases (`dns-outage-reboot`, `dns-outage-reboot-pending`,
+    `full-state-disk`, `power-button-metadata-outage`); `hub-unresolvable` and `hub-refused` now
+    expire after 150 s and expect the failure at the expiry.
+- Behaviour to know: a first boot whose Hub name never resolves or whose Hub never serves a layer
+  now fails at the expiry of the bootstrap capability, not at once, and `hub-refused`-like failures
+  are `layer_download_unavailable`. The workload of an instance the Hub really failed runs about
+  five minutes longer, also after a reboot. Details for operators are in
+  [`guest/oci-root-carrier/README.md`](../guest/oci-root-carrier/README.md).
+- Verified at `869418a`, clean tree (`evidence/r-review/unit-tests.log`, `repo-checks.log`):
+  `tests/unit/test_hub_instance_*.py`, `test_cli_contract.py`, `test_hub_contract.py` with
+  `uv run --no-project --python 3.12 --with pytest --with-editable .` **625 passed, 18 skipped**
+  (the `hub_instance_*` files alone: 242 passed); Hub `.venv` `test_instance_oci_root`,
+  `test_oci_chroot_compat`, `test_instances` **363 passed, 17 skipped** (the 13 golden compat tests
+  pass, golden files unchanged); Ruff check and format check (794 files), lane manifest, working
+  and staged architecture guard passed.
+- Carrier: built from `869418a` (`source.json`: clean), second build byte-identical
+  (`--check-reproducible`). `~/.cache/palimpsest-oci-root/out/r-final/disk.raw`, SHA-256
+  `a208086a033e19b9d0563099af29b47d8311b01f8795a5023a5935d53359e36d`, 235929600 bytes.
+- TCG on that disk, one complete run: **20/20 cases, 240/240 checks, 34 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/r-review/final` (every case records the same disk digest).
+  Checks per case: `alpine-lifecycle` 60, `ubuntu-ready` 21, `alpine-scsi` 20, `dns-outage-reboot`
+  12, `unresponsive-hub` 12, `full-state-disk` 11, `dns-outage-reboot-pending` 10, `hub-refused` 9,
+  `hub-unresolvable` 9, `lost-report-expired` 9, `bad-user` 8, `corrupt-layer` 8, `nginx-stdout` 8,
+  `power-button-metadata-outage` 8, `stdout-as-user` 8, `lost-report-reboot` 7, `slow-metadata` 7,
+  `lost-report-same-boot` 6, `no-shell` 4, `early-exit` 3. A development run of the six new or
+  changed cases on a working-tree build is in `evidence/r-review/dev1` (all passed; that disk has
+  the same digest).
+- Not fixed, by decision or scope: the fork that starts the command or its probe (`_spawn`) is still
+  unguarded (supervision then ends, the command is terminated, PID 1 holds); layer downloads still
+  run in PID 1 (30 s per socket operation, `expires_at` in total); a first `ready` result still
+  needs a writable state partition; on a full volume a reboot cannot rewrite `/etc/resolv.conf`,
+  `hosts`, `hostname` (console `identity-files written=0 code=unsafe_runtime_network_file`, the code
+  name predates this and is misleading for "no space"); the stalled-storage limit above.
+- Not verified: anything on Nova or under KVM (task 2.6, section 3). In particular the real
+  metadata proxy and DNS of a Neutron network, whether Nova delivers the ACPI button early in boot,
+  the Hub behind its real proxy for R4/R5/R7 (which statuses a proxy really returns), ENOSPC on a
+  Ceph-backed volume, and no TCG case covers R4 (the stand-in Hub has no stopped rows; Hub tests only), the
+  30 s deadline of R5 at boot (the bounded child is used by every TCG replay, its timeout is
+  not), R6 (fork failure), R7 (refusals after the expiry) or a failing supervision loop: those
+  are unit-tested only. The R7 thresholds (5 refusals, 300 s) are
+  a judgement, not a measurement. Enabling the mode for users needs separate approval.
+
 ## 2026-12-23 OCI-root review follow-up of `73792e9` (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of `73792e9`
