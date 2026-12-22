@@ -84,6 +84,36 @@ def outcome_of(value) -> str:
     return ACKNOWLEDGED if value and not isinstance(value, str) else UNANSWERED
 
 
+def read_text(path: str, *, limit: int = 1024 * 1024, follow: bool = True) -> str | None:
+    """A bounded read of a file that the image or the user controls, or None.
+
+    PID 1 reads `/etc/passwd`, `/etc/group`, `/etc/shells` and root's `authorized_keys` from the
+    composed root. An image can put anything at those names. A FIFO would block a plain open
+    forever and a device could be read without end, so the open does not block and only a regular
+    file is read, up to `limit` bytes. A symbolic link is followed inside the composed root
+    unless `follow` is false.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow else os.O_NOFOLLOW))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, remaining = [], limit
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def runtime_identity(user: str, passwd: str | None, group: str | None) -> tuple[int, int]:
     """Numeric uid and gid of an OCI `user`, resolved against the image only.
 
@@ -275,13 +305,6 @@ class Supervisor:
         is written to it.
         """
 
-        def read(path):
-            try:
-                with open(path, encoding="utf-8", errors="replace") as stream:
-                    return stream.read(1024 * 1024)
-            except OSError:
-                return None
-
         spec = runtime.spec
         power = power_buttons()
         console("power-button", sources=len(power))
@@ -291,7 +314,9 @@ class Supervisor:
             client=runtime.client,
             env=environment(spec["runtime"]),
             cwd=spec["runtime"].get("working_dir") or "/",
-            identity=runtime_identity(spec["runtime"].get("user") or "0", read("/etc/passwd"), read("/etc/group")),
+            identity=runtime_identity(
+                spec["runtime"].get("user") or "0", read_text("/etc/passwd"), read_text("/etc/group")
+            ),
             # `resuming` here means: the first result is already decided (see Runtime.identify).
             resuming=runtime.result_settled,
             undelivered=runtime.undelivered,

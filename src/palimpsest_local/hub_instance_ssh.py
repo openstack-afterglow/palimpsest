@@ -10,7 +10,8 @@ image's shell or commands. What that binary does decided the rules below:
 
 * Key: only the Nova key pair's public keys, from the instance's own metadata. Never a password
   (`-s`). This Dropbear has no option for a key directory, so the keys are written to
-  `<root's home>/.ssh/authorized_keys` in the upper layer, replacing a file the image ships.
+  `<root's home>/.ssh/authorized_keys` in the upper layer, replacing a file the image ships
+  on the first boot. Later boots replace only the lines PID 1 wrote itself: what the user added stays.
 * User: the image's `root`. PID 1 does not edit the image's account files, so an image without a
   root account gets no SSH and a console line saying so.
 * Shell: the image's own. Dropbear runs every session and command through the account's shell and
@@ -34,8 +35,10 @@ import time
 
 try:
     from . import hub_instance_root as root
+    from . import hub_instance_supervisor as supervisor
 except ImportError:  # pragma: no cover - flat files in the carrier
     import hub_instance_root as root
+    import hub_instance_supervisor as supervisor
 
 TOOLS = root.CARRIER_VIEW + "/pal/bin"
 SERVER = TOOLS + "/dropbear"
@@ -44,6 +47,8 @@ KEYGEN = TOOLS + "/dropbearkey"
 BUSYBOX = TOOLS + "/busybox"
 DIRECTORY = root.STATE + "/ssh"
 HOST_KEY = DIRECTORY + "/host_ed25519"
+# The key lines PID 1 itself wrote to authorized_keys at the last boot: what it may remove again.
+NOVA_KEYS = "nova_keys"
 PORT = 22
 # What getusershell(3) offers when the image has no /etc/shells.
 DEFAULT_SHELLS = ("/bin/sh", "/bin/csh")
@@ -96,8 +101,16 @@ def public_host_key(output: str) -> str | None:
     return None
 
 
-def install_keys(home: str, keys: list[str], *, prefix: str = "") -> str:
-    """Write exactly the Nova keys to root's authorized_keys; never through an image symlink.
+def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | None = None) -> str:
+    """Put the Nova keys into root's authorized_keys; never through an image symlink.
+
+    PID 1 manages only the Nova keys. `record` is a file on the state partition that lists the
+    lines it wrote at the last boot:
+
+    * no record (first boot): the file becomes exactly the Nova keys. A file the image ships is
+      replaced: an image does not bring its own login.
+    * record present (reboot): the lines of the record are taken out, the current Nova keys are
+      put first, and every other line stays. Keys and options the user added over SSH survive.
 
     Dropbear refuses the file unless the home, `.ssh` and the file belong to root and are not
     writable by group or others, so those modes are set here.
@@ -119,7 +132,15 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "") -> str:
             os.chmod(path, 0o700)
         elif mode & 0o022:
             os.chmod(path, mode & ~0o022)
-    root.write_private(target, ("\n".join(keys) + "\n").encode())
+    lines = list(keys)
+    written = supervisor.read_text(record, follow=False) if record is not None else None
+    if written is not None:
+        managed = {line.strip() for line in written.splitlines()} | set(keys)
+        present = supervisor.read_text(target, follow=False) or ""
+        lines += [line for line in present.splitlines() if line.strip() and line.strip() not in managed]
+    root.write_private(target, ("\n".join(lines) + "\n").encode())
+    if record is not None:
+        root.write_private(record, ("\n".join(keys) + "\n").encode())
     return target
 
 
@@ -150,14 +171,7 @@ def start(keys: list[str], *, console, run=None, spawn=None, read=None, check=No
     spawn = spawn if spawn is not None else _spawn
     check = check if check is not None else listening
 
-    def read_text(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as stream:
-                return stream.read(1024 * 1024)
-        except OSError:
-            return None
-
-    read = read if read is not None else read_text
+    read = read if read is not None else supervisor.read_text
     try:
         chosen = plan(keys, read("/etc/passwd"), read("/etc/shells"))
         if not chosen["available"]:
@@ -165,7 +179,7 @@ def start(keys: list[str], *, console, run=None, spawn=None, read=None, check=No
             return None
         os.makedirs(DIRECTORY, mode=0o700, exist_ok=True)
         os.chmod(DIRECTORY, 0o700)
-        install_keys(chosen["home"], keys, prefix=prefix)
+        install_keys(chosen["home"], keys, prefix=prefix, record=DIRECTORY + "/" + NOVA_KEYS)
         if not os.path.lexists(HOST_KEY):
             run([KEYGEN, "-t", "ed25519", "-f", HOST_KEY], timeout=60)
         if os.path.islink(HOST_KEY) or os.stat(HOST_KEY).st_mode & 0o077:

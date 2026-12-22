@@ -12,11 +12,13 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
 from palimpsest_local import hub_instance_root as init
 from palimpsest_local import hub_instance_ssh as ssh
+from palimpsest_local import hub_instance_supervisor as supervision
 
 
 def public_key(payload=b"k" * 32):
@@ -113,6 +115,57 @@ def test_keys_replace_what_the_image_ships_with_modes_the_server_accepts_and_nev
         assert error.value.code == "ssh_home_unsafe" and list(outside.iterdir()) == []
 
 
+def test_a_reboot_keeps_the_keys_the_user_added_and_manages_only_the_nova_keys(tmp_path):
+    """Review P3: authorized_keys was rewritten from the Nova keys on every boot."""
+    image, record = tmp_path / "image", tmp_path / "state/nova_keys"
+    record.parent.mkdir()
+    (image / "root/.ssh").mkdir(parents=True)
+    target = image / "root/.ssh/authorized_keys"
+    target.write_text("ssh-ed25519 AAAA image-key\n")
+    other = public_key(b"o" * 32)
+    # First boot: exactly the Nova keys, and a record of what was written.
+    ssh.install_keys("/root", [KEY], prefix=str(image), record=str(record))
+    assert target.read_text() == KEY + "\n" and record.read_text() == KEY + "\n"
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    # The user adds a key with options, a comment and a second plain key.
+    added = f'command="/usr/bin/backup" {other} backup@host\n# my laptop\n{public_key(b"l" * 32)} me@laptop\n'
+    target.write_text(KEY + "\n" + added)
+    ssh.install_keys("/root", [KEY], prefix=str(image), record=str(record))
+    assert target.read_text() == KEY + "\n" + added and stat.S_IMODE(target.stat().st_mode) == 0o600
+    # The key pair's lines are managed: a removed Nova line comes back, a replaced one goes away.
+    target.write_text(added)
+    rotated = public_key(b"r" * 32)
+    ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
+    assert target.read_text() == rotated + "\n" + added and record.read_text() == rotated + "\n"
+    target.write_text(KEY + "\n" + rotated + "\n" + added)  # KEY is no longer managed: it is the user's now.
+    ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
+    assert target.read_text() == rotated + "\n" + KEY + "\n" + added
+    # A record that is not a plain file is not trusted: back to exactly the Nova keys.
+    record.unlink()
+    record.symlink_to(target)
+    ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
+    assert target.read_text() == rotated + "\n"
+    assert not record.is_symlink() and record.read_text() == rotated + "\n"  # Replaced, never written through.
+
+
+def test_files_of_the_image_are_read_without_blocking_and_only_when_regular(tmp_path):
+    """Review P3: a FIFO at /etc/passwd must not block PID 1; a device must not be read without end."""
+    plain = tmp_path / "passwd"
+    plain.write_text("root:x:0:0:root:/root:/bin/sh\n")
+    assert supervision.read_text(str(plain)) == "root:x:0:0:root:/root:/bin/sh\n"
+    assert supervision.read_text(str(plain), limit=4) == "root"
+    (tmp_path / "link").symlink_to(plain)
+    assert supervision.read_text(str(tmp_path / "link")) == "root:x:0:0:root:/root:/bin/sh\n"
+    assert supervision.read_text(str(tmp_path / "link"), follow=False) is None
+    os.mkfifo(tmp_path / "fifo")
+    started = time.time()
+    assert supervision.read_text(str(tmp_path / "fifo")) is None and time.time() - started < 2
+    assert supervision.read_text("/dev/zero") is None and supervision.read_text(str(tmp_path)) is None
+    assert supervision.read_text(str(tmp_path / "absent")) is None
+    (tmp_path / "binary").write_bytes(b"\xff\xfeok\n")
+    assert supervision.read_text(str(tmp_path / "binary")).endswith("ok\n")
+
+
 def test_available_means_an_ssh_banner_was_read_from_the_port_not_that_a_process_started():
     """Review P2-2: a server that rejects its arguments or cannot bind must not be announced."""
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -181,10 +234,14 @@ def test_start_writes_only_nova_keys_generates_the_host_key_once_and_prints_it(c
     assert lines[-1] == ("ssh-host-key", {"fingerprint": init.key_fingerprint(host), "key": host})
     assert lines[-2] == ("ssh", {"available": 1, "user": "root", "port": 22, "shell": "/bin/sh"})
     assert len(spawned) == 1 and "-s" in spawned[0]
-    # A reboot keeps the host key that clients pinned.
+    assert (directory / "nova_keys").read_text() == KEY + "\n"
+    # A reboot keeps the host key that clients pinned, and the keys the user added meanwhile.
     calls.clear()
+    with open(tmp_path / "image/root/.ssh/authorized_keys", "a") as stream:
+        stream.write("ssh-ed25519 AAAAuser added@later\n")
     assert ssh.start([KEY], run=run, check=lambda pid: None, **common) == 4321
     assert [call[1:3] for call in calls] == [["-y", "-f"]]
+    assert (tmp_path / "image/root/.ssh/authorized_keys").read_text() == KEY + "\nssh-ed25519 AAAAuser added@later\n"
     # A host key that others could read is not used.
     os.chmod(directory / "host_ed25519", 0o644)
     assert ssh.start([KEY], run=run, check=lambda pid: None, **common) is None
