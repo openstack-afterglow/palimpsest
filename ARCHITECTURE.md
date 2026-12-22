@@ -15,6 +15,18 @@
 
 Tested with real SQL and the fake provider only. No carrier image exists in any cloud, and no guest has consumed this user data through the API.
 
+### Guest side of the carrier — 2026-12-23 source (unit-tested only; never booted)
+
+Four stdlib-only files in `src/palimpsest_local` are meant to run flat from the carrier's `/bootstrap`:
+
+- `hub_instance_root.py` is `/init`'s program (`python3 -I -B`). Order: pseudo-filesystems and modules; one NIC with DHCP; mount the `PAL-STATE` ext4 partition at `/.palimpsest/state` and, on first boot only, grow it to the end of the boot volume; read Nova metadata and accept the user data only if `meta.palimpsest_instance_id` equals the document's instance; download each layer with the bootstrap capability to the state partition and verify size and SHA-256 (again on every boot); loop-mount read-only; refuse a layer that contains `.palimpsest`; compose OverlayFS with `upper`/`work` on the state partition; write `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` in the upper; move `/.palimpsest` into the new root and call the reviewed `nova_ceph_boot.switch_actual_root`. Mount, file-verification and root-switch helpers are imported from `nova_ceph_boot` unchanged.
+- **Reboot.** Before the first `ready` report the validated spec without the capability is written to `state/boot.json`. Its presence selects resume: no download, no growth, same upper; another instance's marker, a changed layer or a missing upper stops the boot. A first boot that finds a non-empty state partition stops too.
+- `hub_instance_supervisor.py` stays PID 1: starts the command with the OCI user, environment and working directory resolved against the image, runs the readiness probe, sends the same result and restart-status bodies as the `oci-chroot` runner, applies `unless-stopped` with the same delays, reaps orphans. Setup failures report `guest_execution_failed` or `guest_setup_timeout` (the Hub's vocabulary is closed); the precise code is printed on the console only.
+- `hub_instance_ssh.py` plans a static Dropbear under `/.palimpsest/carrier/pal/bin`: Nova key pair keys only, no passwords, the image's root shell or the carrier's labelled BusyBox, host key kept on the state partition and printed on the console. SSH failure does not fail the instance.
+- `hub_instance_carrier.py` is the portable half of the builder: a prepared runtime tree must equal a pin manifest exactly and contain no private key or seed; it adds `/init` and the four files and writes a deterministic initramfs. It does not build a disk.
+
+What is proven is limited to pure functions, a local HTTP server, injected syscalls and real child processes on macOS. No kernel behaviour, no SSH server, no carrier image and no boot.
+
 ## M5.5 stored layer composition
 
 The Hub composes an ordinary or legacy published `linux/amd64` Ubuntu OCI root with ordered, distinct payloads selected from recorded image extensions. Each selector pins a source publication UUID and manifest digest, plus the payload digest at an unambiguous logical slot. The service follows exact extension origins to the terminal recorded base, validates every prefix and graph membership, checks access to all cited publications, and includes every ancestor's audience. Matching bytes alone do not establish ancestry. Managed results cannot act as ordinary extension or migration inputs.

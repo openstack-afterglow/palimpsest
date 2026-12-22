@@ -24,6 +24,20 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-23 OCI-root Hub instances, phase 1 (local commits only; test-passed, not live-verified)
+
+- Branch `feat/oci-root-instances` in worktree `feat-oci-root`, based on dev `33bff17`. No push, PR, deploy, cloud, SSH or image upload. Change: [`openspec/changes/add-oci-root-instances`](../openspec/changes/add-oci-root-instances/tasks.md).
+- **Section 1 done (tasks 1.1-1.4 ticked).** `runtime_mode` on `POST /v1/instances`, default `oci-chroot`, separate from `spec["mode"]`. `oci-root` is refused with 422 before quota reads, locks or allocation when no carrier is configured (`PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS`, default empty), and with GPU or cluster profiles, `lifecycle=dev`, volumes, `application` layers, or an image without the converter's reserved-path proof. Details in ARCHITECTURE.md, "OCI-root Hub instances, phase 1".
+- **oci-chroot compatibility** is pinned to values recorded by running the test file against an unmodified export of origin/dev `33bff17` ([procedure](../hub/tests/golden/README.md)): user data and runner bytes, request digests, stored `spec_json`, Cinder/Nova arguments.
+- **Section 2 written, nothing ticked.** `src/palimpsest_local/hub_instance_{root,supervisor,ssh,carrier}.py`. Unit-tested on macOS only; see the status list in tasks.md. Found and fixed while staging: `python3 -I` keeps the script directory off `sys.path`, so the flat sibling import failed (`ModuleNotFoundError`, reproduced before the fix).
+- Checks run (hub `.venv`, Python 3.12.13, macOS):
+  - `cd hub && .venv/bin/python -m pytest tests/test_instance_oci_root.py tests/test_oci_chroot_compat.py tests/test_instances.py tests/test_instance_options.py tests/test_instance_lifecycle_api.py tests/test_instance_lifecycle.py tests/test_instance_restart.py tests/test_instance_runner_resume.py tests/test_instance_session_reporter.py -q` — **717 passed, 19 skipped in 123.59 s**.
+  - `PYTHONPATH=src hub/.venv/bin/python -m pytest tests/unit/test_hub_instance_carrier.py tests/unit/test_hub_instance_root.py tests/unit/test_hub_instance_ssh.py tests/unit/test_hub_instance_supervisor.py tests/unit/test_nova_boot_carrier.py tests/unit/test_nova_ceph_boot.py -q` — **261 passed**.
+  - Ruff check and format check clean on every changed file. Repository-wide `ruff check` reports 4 findings in files this branch does not touch (`hub/tests/test_image_jobs.py`, `src/palimpsest_local/oci_monitor_ipc.py`). The full suites were not run.
+  - `python3 scripts/check_architecture.py` reports a stale snapshot. Not stamped: there was no independent review.
+- **Open, needs the owner:** which pinned kernel, Python, BusyBox, e2fsprogs/util-linux and static Dropbear the carrier uses and where the Linux build runs; approval for a local KVM boot (2.6); whether the client/CLI gets a `runtime_mode` option (not in tasks.md section 1, not written); the Kolla variable for the carrier map (task 4.4).
+- **Known gaps in the design, not solved here:** the Hub host name is resolved by the initramfs' own resolver before the root switch; the workload and SSH run as root beside PID 1 and can read the retained restart capability in `/.palimpsest/state`; PID 1 does not verify the initramfs inventory at boot (the precedent did, against a per-run seed that the generic carrier does not have); Python stays resident as PID 1 and its memory is unmeasured; a Hub older than this change would send cloud-config to a carrier for a stored `oci-root` row.
+
 ## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
 
 - Source `32768e75b78cc9e099c7380059bedf4ff6309b2d` on `fix/worker-claim-uncertain`
