@@ -1249,7 +1249,9 @@ def scenario_silent_hub(
         machine.lines("hub-call") + machine.lines("result"),
     )
     done = guest.run(
-        "a=$(cat /srv/app/heartbeat); sleep 5; b=$(cat /srv/app/heartbeat); echo $a $b; "
+        # The workload rewrites the file every two seconds (`date > file`): a read can meet it empty.
+        'beat() { for n in 1 2 3 4 5 6 7 8 9 10; do v=$(cat /srv/app/heartbeat); [ -n "$v" ] && break; sleep 0.2; done; echo $v; }; '
+        "a=$(beat); sleep 5; b=$(beat); echo $a $b; "
         "grep -c 'workload: pid' /.palimpsest/state/log/workload.log; cat /.palimpsest/state/result.json"
     )
     words = done.stdout.split()
