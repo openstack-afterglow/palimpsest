@@ -62,3 +62,5 @@
 `cold.py`의 빈 캐시는 새 VM·새 볼륨·pip/Docker 캐시 없음을 뜻한다. 공유 Ceph의 OSD 캐시, Glance에 있는 Ubuntu
 기본 이미지, 외부 CDN 캐시는 비우지 않는다. Docker 경로의 공식 PyTorch 이미지는 CUDA를 포함해 압축 3.75 GB로,
 CPU 전용인 앞의 두 경로와 내용물 크기가 다르다. 따라서 이 둘 사이의 시간 차이는 방식의 차이로 해석하지 않는다.
+
+SRN 모델 분석은 [srn-deployment-model.md](srn-deployment-model.md)에 있다.

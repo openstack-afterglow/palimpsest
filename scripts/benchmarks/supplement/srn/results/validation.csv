@@ -1,0 +1,7 @@
+test,path,vms,measured_s,srn_s,srn_p5_s,srn_p95_s,error_pct
+20 VMs from a knee fit on 1-10 VMs,golden,20,231.486,159.7775,,,-30.9775
+20 VMs from a linear fit on 1-10 VMs,golden,20,231.486,245.006,,,5.8405
+20 VMs from a knee fit on 1-10 VMs,layer,20,182.6916,166.2669,,,-8.9904
+20 VMs from a linear fit on 1-10 VMs,layer,20,182.6916,149.0047,,,-18.4392
+replayed Ceph stall rounds10/r0-g20,golden,20,415.039,350.5182,307.1406,394.7252,-15.5457
+replayed Ceph stall rounds10/r2-l1,layer,1,429.514,280.4404,69.5407,430.3851,-34.7075
