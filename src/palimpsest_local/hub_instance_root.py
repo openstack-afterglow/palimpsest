@@ -528,6 +528,9 @@ class HubClient:
         self.ledger = None
         # The Hub acknowledged the result but the ledger could not be rewritten (see `deliver`).
         self.unsettled = False
+        # `hub_instance_supervisor.call_bounded` in PID 1: runs a network call in a child with a
+        # total deadline and returns its outcome. None: the call runs in this process.
+        self.isolate = None
         host, port = validate_origin(spec["origin"])
         self.host, self.port, self.resolver = host, port, resolver
         self.addresses: list[tuple] | None = None
@@ -714,7 +717,7 @@ class HubClient:
         return record["body"].encode() if record is not None and record["state"] == "pending" else None
 
     def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
-        """Seal and deliver in the calling process. Blocks for up to three bounded attempts.
+        """Seal and deliver: up to three attempts, in PID 1 within one total deadline (`isolate`).
 
         Used where nothing else needs PID 1 (a failed boot that then holds). The supervisor's
         loop uses `seal`, `send` and `settle` separately so that a silent Hub cannot stop it.
@@ -743,7 +746,11 @@ class HubClient:
         OSError. The Hub has the result all the same, so the answer is returned and `unsettled`
         tells the caller that only the local record is missing: the supervisor writes it later.
         """
-        outcome = self.send(body, attempts)
+        if self.isolate is None:
+            outcome = self.send(body, attempts)
+        else:
+            # Only the network part leaves this process; the ledger is written here, by PID 1.
+            outcome = self.isolate(lambda: self.send(body, attempts))
         if outcome == ACKNOWLEDGED:
             try:
                 self.settle()
@@ -990,6 +997,7 @@ class Runtime:
         set_hostname=None,
         watch=None,
         power_off=None,
+        isolate=None,
     ):
         self.syscalls = syscalls if syscalls is not None else precedent.Syscalls()
         self.set_hostname = set_hostname if set_hostname is not None else getattr(socket, "sethostname", None)
@@ -1000,6 +1008,7 @@ class Runtime:
         # `hub_instance_supervisor.PowerWatch` and `power_off`; without them waits only sleep.
         self.watch = watch
         self.power_off = power_off
+        self.isolate = isolate  # Given to every client: see `HubClient.isolate`.
         self.stage = "prepare_mounts"
         self.spec = None
         self.client = None
@@ -1181,6 +1190,7 @@ class Runtime:
         if ledger:
             client.ledger = self.ledger
         client.nameservers = name_servers(self.resolv)
+        client.isolate = self.isolate
         return client
 
     def _resolve(self, client, *, wait: bool) -> bool:
@@ -1527,7 +1537,13 @@ def start() -> tuple:
         import hub_instance_supervisor as supervisor
     limit = raise_file_limit()
     console("limits", nofile="-" if limit is None else f"{limit[0]}:{limit[1]}")
-    return Runtime(watch=supervisor.PowerWatch(), power_off=supervisor.power_off), ssh, supervisor
+    runtime = Runtime(
+        watch=supervisor.PowerWatch(),
+        power_off=supervisor.power_off,
+        # The replay at boot and the error report of a failed boot: 30 s in total, in a child.
+        isolate=lambda call: supervisor.call_bounded(call, console=console),
+    )
+    return runtime, ssh, supervisor
 
 
 def main() -> int:

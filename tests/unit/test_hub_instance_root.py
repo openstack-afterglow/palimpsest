@@ -638,6 +638,82 @@ def test_a_first_boot_retries_a_layer_only_while_the_hub_is_unavailable_and_only
         assert (3600 - init.RETRY_CAP <= clock.now - NOW <= 3600) if slept else clock.sleeps == []
 
 
+# --- Hub calls that PID 1 makes itself (review R5) ------------------------------------------------
+
+
+def silent_hub():
+    """A TCP listener that never accepts: the kernel completes the connection and nothing answers."""
+    import socket
+
+    listener = socket.create_server(("127.0.0.1", 0), backlog=8)
+    port = listener.getsockname()[1]
+    return listener, lambda timeout: http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+
+def test_the_replay_at_boot_and_the_error_report_of_a_failed_boot_have_a_total_deadline(tmp_path, monkeypatch):
+    """The boot sequence and `lifecycle` called the Hub in PID 1 with per-operation timeouts only:
+    three attempts of 15 s per socket operation against a Hub that accepts and says nothing."""
+    import time
+
+    from palimpsest_local import hub_instance_supervisor as supervision
+
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
+    listener, connect = silent_hub()
+    lines = []
+    try:
+        value = init.HubClient(spec(expires_at=int(time.time()) + 3600), connect=connect)
+        value.ledger = init.ResultLedger(str(tmp_path / "result.json"))
+        value.isolate = lambda call: supervision.call_bounded(
+            call, seconds=0.5, console=lambda name, **fields: lines.append(name)
+        )
+        started = time.time()
+        assert value.report("error", "guest_execution_failed", stderr="oci-root init failed at layers: x") is False
+        assert value.ledger.load()["state"] == "pending" and value.replay() == init.UNANSWERED
+        assert time.time() - started < 10 and lines == ["hub-call", "hub-call"]
+    finally:
+        listener.close()
+
+
+def test_only_the_network_part_of_a_delivery_leaves_pid_1(hub, tmp_path, monkeypatch):
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
+    value = client(hub)
+    value.ledger = init.ResultLedger(str(tmp_path / "result.json"))
+    isolated = []
+
+    def isolate(call):
+        isolated.append(json.loads((tmp_path / "result.json").read_text())["state"])
+        return call()
+
+    value.isolate = isolate
+    assert value.report("ready", stdout="up") is True
+    # Sealed before the call, acknowledged after it, both by the caller itself.
+    assert isolated == ["pending"] and value.ledger.load()["state"] == "acknowledged" and len(hub.puts) == 1
+    value.isolate = lambda call: init.UNANSWERED  # No process, or killed at the deadline.
+    other = client(hub)
+    other.ledger, other.isolate = init.ResultLedger(str(tmp_path / "other.json")), value.isolate
+    assert other.report("ready") is False and other.ledger.load()["state"] == "pending" and len(hub.puts) == 1
+
+
+def test_the_boot_sequence_gives_its_deadline_to_every_client_it_creates(assembled, monkeypatch):
+    from palimpsest_local import hub_instance_supervisor as supervision
+
+    Hub.answers = [False]
+    assembled.client.report("ready", stdout="up")
+    calls = []
+    again = assembled.again()
+    again.isolate = lambda call: calls.append("isolated") or call()
+    again.state()
+    again.identify()  # The replay of the pending result.
+    assert calls == ["isolated"] and again.client.isolate is again.isolate and again.undelivered is False
+    # What the carrier passes is the supervisor's bounded child.
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    monkeypatch.setattr(init, "raise_file_limit", lambda: None)
+    seen = {}
+    monkeypatch.setattr(supervision, "call_bounded", lambda call, **options: seen.update(options, call=call) or "x")
+    runtime, _, _ = init.start()
+    assert runtime.isolate("the call") == "x" and seen["call"] == "the call" and seen["console"] is init.console
+
+
 # --- root assembly with injected kernel effects ---------------------------------------------------
 
 

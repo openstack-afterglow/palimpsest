@@ -1063,3 +1063,30 @@ def test_the_supervisor_takes_over_the_power_devices_the_boot_sequence_listened_
     assert watch.descriptors == [] and ("power-button", {"sources": 1}) in lines
     assert value.run() == "shutdown" and ("power-button", {"pressed": 1}) in lines
     os.close(writer)
+
+
+# --- Hub calls of PID 1 outside the supervision loop (review R5) ----------------------------------
+
+
+def test_a_call_outside_the_loop_runs_in_a_child_with_a_total_deadline_and_is_collected(tmp_path):
+    for outcome in supervision.OUTCOMES:
+        assert supervision.call_bounded(lambda outcome=outcome: outcome, seconds=10) == outcome
+    assert supervision.call_bounded(lambda: True, seconds=10) == supervision.ACKNOWLEDGED
+    assert supervision.call_bounded(lambda: 1 / 0, seconds=10) == supervision.UNANSWERED
+    assert supervision.call_bounded(lambda: os._exit(77), seconds=10) == supervision.UNANSWERED
+
+    def silent():
+        (tmp_path / "pid").write_text(str(os.getpid()))
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(120)
+        return supervision.ACKNOWLEDGED
+
+    lines = []
+    started = time.time()
+    outcome = supervision.call_bounded(silent, seconds=0.5, console=lambda name, **fields: lines.append((name, fields)))
+    assert outcome == supervision.UNANSWERED and 0.5 <= time.time() - started < 5.0
+    assert lines == [("hub-call", {"timeout": 1, "seconds": 0})]
+    pid = int((tmp_path / "pid").read_text())
+    assert pid != os.getpid() and wait_gone(pid)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)  # Collected: no zombie is left to a PID 1 that may never reap again.

@@ -13,7 +13,8 @@ Workload output goes to a bounded rotating file on the state partition (`Workloa
 the console; the first bytes of it are still part of the result report, as in the runner.
 
 Calls to the Hub never run in the loop: each is a child process with a total deadline, so a Hub
-that stops answering cannot delay the power button, output, reaping or a restart.
+that stops answering cannot delay the power button, output, reaping or a restart. The boot
+sequence and a failed boot use the same kind of child through `call_bounded`.
 
 The loop is unit-tested with real child processes as an ordinary process. Signal delivery to a real
 PID 1, ACPI shutdown and power-off are exercised by the local TCG harness only. Stdlib only.
@@ -133,6 +134,66 @@ def outcome_of(value) -> str:
     if value in OUTCOMES:
         return value
     return ACKNOWLEDGED if value and not isinstance(value, str) else UNANSWERED
+
+
+def fork_call(call, *, alarm: int) -> int:
+    """Run `call` in a forked child and return its pid. Raises OSError when there is no process.
+
+    The child only talks to the network. Its exit status is the position of the call's outcome
+    in `OUTCOMES` (see `status_outcome`); anything that goes wrong in it is `UNANSWERED`.
+    """
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            for name in ("SIGTERM", "SIGINT", "SIGPWR"):
+                if hasattr(signal, name):
+                    signal.signal(getattr(signal, name), signal.SIG_DFL)
+            # Should the parent be unable to kill it: the default action of SIGALRM ends it.
+            signal.alarm(alarm)
+            status = OUTCOMES.index(outcome_of(call()))
+        except BaseException:
+            status = 1
+        os._exit(status)
+    return pid
+
+
+def status_outcome(status: int) -> str:
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+    return OUTCOMES[code] if code < len(OUTCOMES) else UNANSWERED
+
+
+def call_bounded(call, *, seconds: float = 30.0, console=lambda event, **fields: None, reap: float = 10.0) -> str:
+    """One Hub call with a total deadline, for PID 1 while it is not in the supervision loop.
+
+    The boot sequence replays a pending result, and a failed boot reports its error, before or
+    without a supervisor. Socket timeouts bound single operations only: a Hub that accepts the
+    connection and trickles or never answers would keep PID 1 there for minutes. The call runs
+    in the same kind of child as the supervisor's (`fork_call`); this waits for it, kills it at
+    `seconds` and collects it. No answer in time, and no process to ask with, is `UNANSWERED`.
+    """
+    try:
+        pid = fork_call(call, alarm=int(seconds) + 5)
+    except OSError:
+        return UNANSWERED
+    until, killed = time.monotonic() + seconds, False
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return UNANSWERED
+        if done == pid:
+            return UNANSWERED if killed else status_outcome(status)
+        if time.monotonic() >= until:
+            if killed:
+                return UNANSWERED  # Not collected in time; whoever reaps next takes it.
+            killed, until = True, time.monotonic() + reap
+            console("hub-call", timeout=1, seconds=int(seconds))
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.02)
 
 
 def read_text(path: str, *, limit: int = 1024 * 1024, follow: bool = True) -> str | None:
@@ -580,19 +641,7 @@ class Supervisor:
         for success. See `_finished`."""
         if self.inline_calls:
             return {"pid": None, "outcome": outcome_of(call())}
-        pid = os.fork()
-        if pid == 0:
-            status = 1
-            try:
-                for name in ("SIGTERM", "SIGINT", "SIGPWR"):
-                    if hasattr(signal, name):
-                        signal.signal(getattr(signal, name), signal.SIG_DFL)
-                # Should the parent be unable to kill it: the default action of SIGALRM ends it.
-                signal.alarm(int(self.call_deadline) + 5)
-                status = OUTCOMES.index(outcome_of(call()))
-            except BaseException:
-                status = 1
-            os._exit(status)
+        pid = fork_call(call, alarm=int(self.call_deadline) + 5)
         self.live.add(pid)
         return {"pid": pid, "until": self.clock.time() + self.call_deadline, "killed": False}
 
@@ -610,9 +659,7 @@ class Supervisor:
                 except (ProcessLookupError, PermissionError):
                     pass
             return None
-        status = self.statuses.pop(pid, 1 << 8)
-        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
-        return OUTCOMES[code] if code < len(OUTCOMES) else UNANSWERED
+        return status_outcome(self.statuses.pop(pid, 1 << 8))
 
     def _cancel_calls(self) -> None:
         """At shutdown: a pending result stays pending on the state partition for the next boot."""
