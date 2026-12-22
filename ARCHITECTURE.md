@@ -4872,8 +4872,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 {
   "schema_version": 1,
   "source_sha256": "eb479b714b76d4451c2bbb6e62c4d26f7fbb1a2044d525d5ea0328578f725d93",
-  "reviewed_at": "2026-12-22T19:05:51Z",
-  "summary": "Review P3: carrier builder writes disk.raw.sha256 and source.json (commit, clean tree, lock digest) beside the output."
+  "reviewed_at": "2026-12-22T19:05:52Z",
+  "summary": "Docs: API contract states that the oci-root carrier booted in local TCG only, not on Nova or KVM."
 }
 ```
 <!-- architecture-review:end -->

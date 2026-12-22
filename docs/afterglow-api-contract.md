@@ -137,7 +137,9 @@ also after the bootstrap capability expired; it accepts no new or different
 result then, and `oci-chroot` instances are unchanged. An `oci-root` instance's
 Nova console log holds carrier diagnostics only; workload output is in
 `/.palimpsest/state/log/workload.log` on the instance (bounded, rotating,
-readable over SSH), and its first 8192 bytes per stream are in `result`. No deployed Hub offers `oci-root` yet and no carrier has been booted.
+readable over SSH), and its first 8192 bytes per stream are in `result`. No deployed Hub offers `oci-root` yet. The carrier has been booted only in local
+QEMU full emulation (TCG) against stand-in metadata and Hub services; it has
+not been booted on Nova or under KVM.
 
 ### Layer composition
 
