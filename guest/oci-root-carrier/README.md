@@ -38,8 +38,12 @@ stored result is replayed after the capability expired; it waits about four minu
 same names opened by a command that runs as `nobody`), `dns-outage-reboot` and
 `dns-outage-reboot-pending` (the reboot gets a lease but no name service, with an acknowledged and
 with a pending result; the name service returns later), `full-state-disk` (the Hub acknowledges
-while the boot volume is full, then the full volume reboots and space is freed) and
-`power-button-metadata-outage` (the power button while a reboot retries metadata that answers 503).
+while the boot volume is full, then the full volume reboots and space is freed),
+`power-button-metadata-outage` (the power button while a reboot retries metadata that answers 503),
+`ssh-key-rotation` (the metadata lists another key pair at the reboot: the old key is refused, the
+new one accepted, a key the user added is kept) and `ssh-key-rotation-full-disk` (the same with a
+full boot volume: the old key is refused, the workload runs, space is freed with the user's key and
+the next boot installs the new key).
 `hub-unresolvable` and `hub-refused` set the capability to expire after 150 s, because an unresolved
 name and an unreachable Hub are now retried until then. A reboot is judged by its own part of the
 DHCP, DNS and metadata logs. This is not KVM, does
@@ -74,30 +78,70 @@ volume. If the volume is full the workload keeps running and the console says
   starts, and each later Hub call (replay of a pending result, first result of a boot that had not
   decided one, restart reports) asks the DHCP name servers itself, A and AAAA over UDP. That stub
   uses no search list, no TCP fallback and no `/etc/hosts`; it never reads the image's resolver
-  configuration.
+  configuration. It uses a reply only if it answers the question that was sent (transaction id,
+  name, type, class), follows CNAME records from that name for at most 8 hops and takes addresses
+  only from the name the chain ends at; a truncated or malformed reply is discarded as a whole.
+  TLS verifies the Hub's name on every connection, whatever address was found.
+- **The Hub's address changes.** After three Hub calls (or layer attempts) in a row without an
+  answer the addresses found earlier are given up: every later call asks the DHCP name servers
+  first, once and within its own deadline, and falls back to the former addresses if they say
+  nothing.
 - **Hub does not serve a layer.** No connection, a timeout, a transfer that ends early and the
   statuses 5xx, 408, 425, 429 are `layer_download_unavailable` and retried the same way until the
   expiry (`retry stage=layers`). Any other status, a declared size other than the layer's, too many
-  bytes or a local write error (`layer_download_failed`) and a wrong digest
-  (`layer_digest_mismatch`) fail the boot at once.
+  bytes or a local write error (`layer_download_failed`), a wrong digest
+  (`layer_digest_mismatch`) and a Hub certificate that does not verify (`hub_certificate_invalid`:
+  unknown issuer, another name, expired, or a guest clock outside its validity) fail the boot at
+  once. Each attempt runs in a child of PID 1 that is killed when the capability expires, however
+  slowly the Hub sends (`layer_download_deadline`).
 - **Power button while booting.** Between retries of DHCP, metadata, the Hub's name and layers PID 1
-  reads the power button: `power-button pressed=1 stage=…`, remount read-only, power off. A press
-  during a running helper (one DHCP attempt takes up to 25 s) is handled at the next wait.
+  reads the power button: `power-button pressed=1 stage=…`, remount read-only, power off. It is
+  also read while a layer is downloaded (the download is stopped and its partial file removed). A
+  press during a running helper (one DHCP attempt takes up to 25 s) or while a downloaded layer is
+  hashed is handled at the next wait.
 - **Boot volume full or read-only when the Hub acknowledges.** The acknowledgement is kept and only
   the write of `result.json` is repeated (2 s doubling to 60 s): `result-state recorded=0`, later
   `recorded=1`. The workload is not touched and the Hub is not asked again. A reboot in that state
   still starts the verified workload (the replay is acknowledged again) and keeps the SSH keys of
-  the last boot (`ssh-keys updated=0`), so that space can be freed over SSH. A first `ready` result
-  can still not be decided without a writable state partition.
+  the last boot (`ssh-keys updated=0`), so that space can be freed over SSH, unless Nova lists
+  other keys by then (next section). A first `ready` result can still not be decided without a
+  writable state partition.
 - **Hub accepts a connection and does not answer.** Every Hub call of PID 1 has a total deadline of
   30 s: in the supervision loop, at the replay during boot and at the error report of a failed
-  boot (`hub-call timeout=1 seconds=30`). Layer downloads are bounded per socket operation (30 s)
-  and by the expiry.
+  boot (`hub-call timeout=1 seconds=30`). A layer download attempt is bounded per socket operation
+  (30 s) and as a whole by the capability's expiry, at which its child process is killed.
 - **No process for a Hub call** (`hub-call started=0`): counted as no answer; a result is tried again
   with its doubling delay, a restart report is dropped.
 - **Supervision itself fails.** The command and its session are stopped, if need be killed and
   reaped directly (`command-stopped reason=supervision_failed`), and PID 1 holds. A held PID 1
   never leaves a workload running that nobody reads, restarts or reports.
+
+## SSH keys when Nova lists other keys
+
+PID 1 writes the instance's Nova keys to root's `authorized_keys` at every boot and records the
+lines it wrote in `/.palimpsest/state/ssh/nova_keys`. Lines that are not in that record are the
+user's and stay. Only a line exactly as PID 1 wrote it (`type base64`) is managed: the same key
+with options or a comment is the user's line and is not removed.
+
+When the keys in the metadata changed, a key that is no longer listed must not log in. The change
+is made so that it can be finished after a failure or a power loss at any point (the record first
+names old and new keys, then the file is replaced, then the record shrinks). If the boot volume is
+full or read-only:
+
+- **Same keys as at the last boot**: nothing has to be removed; SSH starts with the keys of the
+  last boot (`ssh-keys updated=0`).
+- **A key was withdrawn**: its line is overwritten in place with `#` characters, which needs no
+  free block (`ssh-keys updated=0 revoked=removed`), and SSH starts. A **new** Nova key is not
+  added in that boot, because the record that would name it cannot be written: until space is
+  freed only keys the user added themselves (and Nova keys that stayed) log in. Free space, reboot,
+  and the new key is installed.
+- **The withdrawn line cannot be removed or the file cannot be read completely** (read-only file
+  system, a file over 1 MiB): `ssh available=0 reason=revoked_key_not_removed`. SSH is not started
+  in that boot. The workload runs and is supervised as usual. Make the volume writable (extend it,
+  or free space from the workload) and reboot.
+
+`ssh-keys updated=1 record=0` means the file is right and only the record still names an old key
+as well; the next boot corrects that.
 
 ## When the Hub refuses a pending result
 
@@ -123,3 +167,9 @@ would be exact but changes the guest-facing API; it was not chosen.
   error and is handled; storage that neither answers nor fails (a hung Ceph or iSCSI backend) is
   not: a write blocks in the kernel, and with it output forwarding, reaping, restarts, Hub calls
   and the power button, until the storage returns. This is not redesigned here.
+- **A full volume and a new Nova key and no key of the user's**: the old key is removed, the new
+  one cannot be recorded, so nobody can log in until the volume has space (see above). The
+  alternative, adding a key that the record does not name, is how a withdrawn key used to survive.
+- **Leftover children of a command that exited**: PID 1 sends one SIGKILL to the command's process
+  group after the command itself was collected. If that group is already empty its number can have
+  been reused by an unrelated group (an SSH session); the window is one fork wide and is not closed.

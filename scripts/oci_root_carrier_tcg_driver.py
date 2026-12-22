@@ -391,6 +391,13 @@ class Guest:
         os.chmod(self.key, 0o600)
         self.known = "/tmp/known_hosts"
 
+    def identity(self, case: Path, name: str) -> str:
+        """Another private key of the case (`ssh-next`, `ssh-user`), usable as `run(..., key=)`."""
+        path = f"/tmp/ssh-key-{name}"
+        shutil.copyfile(case / name / "id_ed25519", path)
+        os.chmod(path, 0o600)
+        return path
+
     def pin(self, machine: Machine) -> str | None:
         lines = machine.lines("ssh-host-key")
         if not lines:
@@ -399,8 +406,10 @@ class Guest:
         Path(self.known).write_text(f"{GUEST} {found[2]}\n")
         return found[1]
 
-    def run(self, command: str, *, options: tuple[str, ...] = (), timeout: float = 180) -> subprocess.CompletedProcess:
-        argv = [*SSH, "-i", self.key, "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
+    def run(
+        self, command: str, *, options: tuple[str, ...] = (), timeout: float = 180, key: str | None = None
+    ) -> subprocess.CompletedProcess:
+        argv = [*SSH, "-i", key or self.key, "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
         argv += ["-o", f"UserKnownHostsFile={self.known}", *options, f"root@{GUEST}", command]
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
@@ -410,6 +419,7 @@ class Guest:
             "ssh.jsonl",
             {
                 "command": command,
+                "identity": os.path.basename(key or self.key),
                 "options": list(options),
                 "status": done.returncode,
                 "stdout": done.stdout[-4000:],
@@ -1616,6 +1626,171 @@ def scenario_power_during_outage(
     power_off(evidence, machine, "boot3")
 
 
+def refused(done: subprocess.CompletedProcess) -> bool:
+    """The server was reached and did not accept the key: not a timeout, not a refused connection."""
+    return done.returncode == 255 and "Permission denied" in done.stderr and not done.stdout
+
+
+def scenario_key_rotation(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review S1: Nova lists another key at a reboot. `full`: and the boot volume is full then.
+
+    Three keys: the Nova key of the first boot (`ssh`), the Nova key from the second boot on
+    (`ssh-next`), and a key the user adds to authorized_keys themselves (`ssh-user`).
+    """
+    full = bool(settings.get("full"))
+    following, own = guest.identity(case, "ssh-next"), guest.identity(case, "ssh-user")
+    line = {name: " ".join((case / name / "id_ed25519.pub").read_text().split()[:2]) for name in ("ssh", "ssh-next")}
+    added = " ".join((case / "ssh-user/id_ed25519.pub").read_text().split()[:2]) + " added@by-the-user"
+    keys = "cat /root/.ssh/authorized_keys; echo ---; cat /.palimpsest/state/ssh/nova_keys"
+
+    def files(done: subprocess.CompletedProcess) -> tuple[list[str], list[str]]:
+        file, _, record = done.stdout.partition("---\n")
+        return file.splitlines(), record.splitlines()
+
+    if not boot_ready(evidence, machine, "boot1"):
+        return
+    machine.wait(r"^palimpsest-init: ssh available=\d", 60)
+    fingerprint = guest.pin(machine)
+    done = guest.run(f"echo '{added}' >> /root/.ssh/authorized_keys && {keys}")
+    evidence.check(
+        "boot1: the Nova key logs in; the user adds a key; the record names the Nova key only",
+        done.returncode == 0 and files(done) == ([line["ssh"], added], [line["ssh"]]),
+        done.stdout + done.stderr[-200:],
+    )
+    evidence.check(
+        "boot1: the key Nova will list later is refused, the key the user added is accepted",
+        refused(guest.run("echo in", key=following)) and guest.run("echo in", key=own).stdout == "in\n",
+        evidence.records("ssh.jsonl")[-2:],
+    )
+    if full:
+        done = guest.run(FILL, timeout=600)
+        evidence.check(
+            "boot1: the boot volume is full; the state partition cannot be written",
+            "available-kb=0" in done.stdout and "state-full" in done.stdout,
+            done.stdout[-300:] + done.stderr[-300:],
+        )
+    power_off(evidence, machine, "boot1")
+    # Nova now lists the other key, and no longer the first.
+    shutil.copyfile(case / "meta_data.next.json", case / "meta_data.json.new")
+    os.replace(case / "meta_data.json.new", case / "meta_data.json")
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
+    evidence.check(
+        "boot2: the instance resumes and starts the workload",
+        bool(found) and "resume=1" in found[0] and not machine.lines("failed"),
+        found[0] if found else machine.text()[-600:],
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 120)
+    evidence.check(
+        "boot2: the host key is the one of the first boot",
+        guest.pin(machine) == fingerprint and fingerprint is not None,
+        machine.lines("ssh-host-key"),
+    )
+    if not full:
+        evidence.check(
+            "boot2: SSH is available and the key change needed no warning",
+            bool(machine.lines("ssh available=1")) and not machine.lines("ssh-keys"),
+            machine.lines("ssh"),
+        )
+        evidence.check(
+            "boot2: the withdrawn Nova key is refused",
+            refused(guest.run("echo in")),
+            evidence.records("ssh.jsonl")[-1:],
+        )
+        done = guest.run(
+            keys + "; echo ---; wc -l < /srv/app/boots; kill -0 $(cat /srv/app/pid) && echo alive", key=following
+        )
+        evidence.check(
+            "boot2: the new Nova key is accepted; authorized_keys is the new key and the user's line; the record is the new key",
+            done.returncode == 0
+            and files(done)[0] == [line["ssh-next"], added]
+            and files(done)[1][:1] == [line["ssh-next"]],
+            done.stdout + done.stderr[-200:],
+        )
+        evidence.check(
+            "boot2: the workload of the retained root runs (second start)",
+            done.stdout.split("---\n")[-1].split() == ["2", "alive"],
+            done.stdout[-80:],
+        )
+        evidence.check(
+            "boot2: the key the user added is still accepted",
+            guest.run("echo in", key=own).stdout == "in\n",
+            evidence.records("ssh.jsonl")[-1:],
+        )
+        evidence.check("boot2: nothing failed", not machine.lines("failed"), machine.lines("failed"))
+        power_off(evidence, machine, "boot2")
+        return
+    # A full volume: neither the record nor a new authorized_keys can be written. The line of the
+    # withdrawn key is overwritten where it is; the new key cannot be added before space is freed.
+    evidence.check(
+        "boot2: the console says the withdrawn key was removed without a new file, and SSH is available",
+        machine.lines("ssh-keys") == ["palimpsest-init: ssh-keys updated=0 revoked=removed"]
+        and bool(machine.lines("ssh available=1"))
+        and not machine.lines("failed"),
+        machine.lines("ssh") + machine.lines("failed"),
+    )
+    evidence.check(
+        "boot2: the withdrawn Nova key is refused on the full volume",
+        refused(guest.run("echo in")),
+        evidence.records("ssh.jsonl")[-1:],
+    )
+    evidence.check(
+        "boot2: the new Nova key is not installed while the record cannot be written (refused)",
+        refused(guest.run("echo in", key=following)),
+        evidence.records("ssh.jsonl")[-1:],
+    )
+    done = guest.run(
+        "df -k / | awk 'NR==2 {print \"available-kb=\" $4}'; pidof sleep > /dev/null && echo workload-running; "
+        "kill -0 $(cat /srv/app/pid) && echo command-alive; wc -l < /srv/app/boots; " + keys,
+        key=own,
+    )
+    head = done.stdout.split("ssh-", 1)[0].split("#", 1)[0].split()
+    evidence.check(
+        "boot2: the key the user added logs in; the volume is full and the workload runs (second start)",
+        done.returncode == 0 and head == ["available-kb=0", "workload-running", "command-alive", "2"],
+        done.stdout[:200] + done.stderr[-200:],
+    )
+    evidence.check(
+        "boot2: the withdrawn line is overwritten in place, the user's line is intact, the record still names the old key",
+        files(done)[0][-2:] == ["#" * len(line["ssh"]), added] and files(done)[1] == [line["ssh"]],
+        done.stdout[-700:],
+    )
+    done = guest.run("rm -f /fill-large /fill-rest; sync; df -k / | awk 'NR==2 {print \"available-kb=\" $4}'", key=own)
+    evidence.check(
+        "boot2: space is freed over SSH with the user's key",
+        done.returncode == 0 and "available-kb=0" not in done.stdout and "available-kb=" in done.stdout,
+        done.stdout + done.stderr[-200:],
+    )
+    power_off(evidence, machine, "boot2")
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: ssh available=\d|" + FAILED, 900)
+    evidence.check(
+        "boot3: with space again the key change completes without a warning",
+        bool(found) and "available=1" in found[0] and not machine.lines("ssh-keys") and not machine.lines("failed"),
+        machine.lines("ssh") + machine.lines("failed"),
+    )
+    guest.pin(machine)
+    evidence.check(
+        "boot3: the withdrawn Nova key is still refused",
+        refused(guest.run("echo in")),
+        evidence.records("ssh.jsonl")[-1:],
+    )
+    done = guest.run(keys, key=following)
+    evidence.check(
+        "boot3: the new Nova key is accepted; authorized_keys is the new key and the user's line; the record is the new key",
+        done.returncode == 0 and files(done) == ([line["ssh-next"], added], [line["ssh-next"]]),
+        done.stdout + done.stderr[-200:],
+    )
+    evidence.check(
+        "boot3: the key the user added is still accepted",
+        guest.run("echo in", key=own).stdout == "in\n",
+        evidence.records("ssh.jsonl")[-1:],
+    )
+    power_off(evidence, machine, "boot3")
+
+
 SCENARIOS = {
     "lifecycle": scenario_lifecycle,
     "ready-only": scenario_ready_only,
@@ -1629,6 +1804,7 @@ SCENARIOS = {
     "dns-outage": scenario_dns_outage,
     "full-disk": scenario_full_disk,
     "power-during-outage": scenario_power_during_outage,
+    "key-rotation": scenario_key_rotation,
 }
 
 

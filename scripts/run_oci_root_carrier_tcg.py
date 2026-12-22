@@ -234,6 +234,22 @@ CASES = {
     },
     # Review R3: the power button during a metadata outage on a reboot.
     "power-button-metadata-outage": {"scenario": "power-during-outage", "image": "alpine", "os_id": "alpine"},
+    # Review S1: Nova lists another key on the reboot; the user added one of their own before.
+    "ssh-key-rotation": {"scenario": "key-rotation", "image": "alpine", "os_id": "alpine"},
+    # ...and the boot volume is full at that reboot, so neither file of the change can be written anew.
+    "ssh-key-rotation-full-disk": {
+        "scenario": "key-rotation",
+        "image": "alpine",
+        "os_id": "alpine",
+        "full": True,
+        "volume_gib": 3,
+        # As in `full-state-disk`: a command that writes nothing after it started.
+        "command": [
+            "/bin/sh",
+            "-c",
+            "echo $$ > /srv/app/pid; echo boot >> /srv/app/boots; touch /run/workload-ready; exec sleep 100000",
+        ],
+    },
 }
 # Settings that shape the guest's input on the host and are not the driver's business.
 HOST_ONLY = ("image", "origin", "restart", "corrupt_index", "command", "readiness", "user", "expires_in")
@@ -474,6 +490,12 @@ def prepare_case(name: str, settings: dict, image: dict, images: Path, case: Pat
         "public_keys": {"tcg-run": public_key + " throwaway@tcg-run"},
     }
     (case / "meta_data.json").write_text(json.dumps(meta))
+    if settings["scenario"] == "key-rotation":
+        # What the metadata service says from the second boot on: one other key, and not the first.
+        # `ssh-user` is a key the user adds to authorized_keys over SSH; Nova never lists it.
+        rotated = {**meta, "public_keys": {"tcg-run-next": throwaway_ssh(case / "ssh-next") + " next@tcg-run"}}
+        (case / "meta_data.next.json").write_text(json.dumps(rotated))
+        throwaway_ssh(case / "ssh-user")
     driver = {key: value for key, value in settings.items() if key not in HOST_ONLY}
     if "corrupt_index" in settings:
         driver["corrupt_layer"] = layers[settings["corrupt_index"]]["digest"]
@@ -547,7 +569,13 @@ def run_suite(args, chosen: list[str]) -> int:
             results[name] = run_case(args, case)
         finally:
             # The private inputs of the isolated fake services are not needed for evidence.
-            for leftover in ("tls/server.key", "ssh/id_ed25519", "user_data"):
+            for leftover in (
+                "tls/server.key",
+                "ssh/id_ed25519",
+                "ssh-next/id_ed25519",
+                "ssh-user/id_ed25519",
+                "user_data",
+            ):
                 (case / leftover).unlink(missing_ok=True)
             shutil.rmtree(case / "layers", ignore_errors=True)
     document = {
