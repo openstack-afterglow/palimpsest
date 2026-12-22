@@ -28,6 +28,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -86,6 +87,13 @@ RETRY_CAP = 15.0
 UNKNOWN_EXPIRY_WAIT = 600.0
 METADATA_TRANSIENT = frozenset({"metadata_status", "metadata_unavailable"})
 DHCP_TRANSIENT = frozenset({"command_failed", "command_timeout"})
+# The Hub's name not resolving and the Hub not answering a layer request are the same kind of
+# failure: a first boot retries them until the bootstrap capability expires. What the Hub or the
+# bytes themselves refuse (a 4xx, a wrong size or digest) is `layer_download_failed` or
+# `layer_digest_mismatch` and is never retried.
+ORIGIN_TRANSIENT = frozenset({"origin_unresolved"})
+LAYER_TRANSIENT = frozenset({"layer_download_unavailable"})
+DNS_PORT = 53
 MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
 KEY_TYPES = (
     "ssh-ed25519",
@@ -392,6 +400,103 @@ def resolve_origin(host: str, port: int, resolver=socket.getaddrinfo) -> list[tu
     return addresses
 
 
+def name_servers(resolv: bytes) -> list[str]:
+    """The `nameserver` addresses of a resolver file, as DHCP gave them."""
+    found = []
+    for line in resolv.decode("ascii", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver" and _literal(parts[1]) is not None:
+            found.append(parts[1])
+    return found[:3]
+
+
+def _literal(host: str):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return family
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def dns_answers(reply: bytes, ident: bytes, kind: int, size: int) -> list[bytes]:
+    """The address records of one type in a DNS reply to our query; nothing else is read."""
+    if len(reply) < 12 or reply[:2] != ident or not reply[2] & 0x80 or reply[3] & 0x0F:
+        return []
+    questions, answers = struct.unpack(">HH", reply[4:8])
+
+    def skip(offset: int) -> int:
+        while offset < len(reply):
+            length = reply[offset]
+            if length & 0xC0:
+                return offset + 2  # A pointer ends a name.
+            if length == 0:
+                return offset + 1
+            offset += 1 + length
+        return len(reply)
+
+    offset, found = 12, []
+    for _ in range(questions):
+        offset = skip(offset) + 4
+    for _ in range(answers):
+        offset = skip(offset)
+        if offset + 10 > len(reply):
+            break
+        kind_, _, _, length = struct.unpack(">HHIH", reply[offset : offset + 10])
+        offset += 10
+        if offset + length > len(reply):
+            break
+        if kind_ == kind and length == size:
+            found.append(reply[offset : offset + length])
+        offset += length
+    return found
+
+
+def dns_lookup(host: str, port: int, servers: list[str], *, timeout: float = 3.0) -> list[tuple]:
+    """Addresses of `host` asked of the DHCP name servers directly: A and AAAA over UDP.
+
+    For a resolution that has to happen after the root switch. There the C library would read
+    the image's `/etc/nsswitch.conf` and `/etc/resolv.conf` and could load the image's resolver
+    libraries into this process; the image may also have none. This asks the servers DHCP named
+    and nothing of the image. It is a stub: no search list, no TCP for truncated replies, no
+    `/etc/hosts`. Raises OSError when there is no address; callers treat that as no answer.
+    """
+    family = _literal(host)
+    if family is not None:
+        return [(family, (host, port))]
+    try:
+        labels = host.rstrip(".").encode("ascii").split(b".")
+    except UnicodeError:
+        raise OSError("host name") from None
+    if any(not 0 < len(label) < 64 for label in labels):
+        raise OSError("host name")
+    question = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+    found = []
+    for server in servers:
+        server_family = _literal(server)
+        if server_family is None:
+            continue
+        for kind, family, size in ((1, socket.AF_INET, 4), (28, socket.AF_INET6, 16)):
+            ident = os.urandom(2)
+            query = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question + struct.pack(">HH", kind, 1)
+            try:
+                with socket.socket(server_family, socket.SOCK_DGRAM) as channel:
+                    channel.settimeout(timeout)
+                    channel.connect((server, DNS_PORT))  # Only this server's replies are received.
+                    channel.send(query)
+                    reply = channel.recv(4096)
+            except OSError:
+                continue
+            for raw in dns_answers(reply, ident, kind, size):
+                found.append((family, (socket.inet_ntop(family, raw), port)))
+        if found:
+            break
+    if not found:
+        raise OSError("origin unresolved")
+    return list(dict.fromkeys(found))[:8]
+
+
 def tls_context(spec: dict, bundle: str = CA_BUNDLE) -> ssl.SSLContext:
     """The carrier's public CA bundle plus the operator's instance CAs. Verification is never off."""
     context = ssl.create_default_context(cafile=bundle)
@@ -406,9 +511,16 @@ ACKNOWLEDGED, UNANSWERED, REFUSED = "acknowledged", "unanswered", "refused"
 
 
 class HubClient:
-    """The three guest calls of the instance-bootstrap API. `connect` is injected in tests."""
+    """The three guest calls of the instance-bootstrap API. `connect` is injected in tests.
 
-    def __init__(self, spec: dict, *, connect=None, clock=time):
+    Creating a client does not need the Hub's name to resolve. `resolve()` asks the C library
+    in the initramfs and raises `origin_unresolved`, which the boot retries or tolerates (see
+    `Runtime.identify`). A client that is still unresolved when it connects asks the DHCP name
+    servers itself (`dns_lookup`), every time until one call succeeds in the process that keeps
+    the client; that is how a reboot whose name service was down for a moment still reports.
+    """
+
+    def __init__(self, spec: dict, *, connect=None, clock=time, resolver=socket.getaddrinfo):
         self.spec = spec
         self.clock = clock
         self.reported = False
@@ -416,28 +528,49 @@ class HubClient:
         # The Hub acknowledged the result but the ledger could not be rewritten (see `deliver`).
         self.unsettled = False
         host, port = validate_origin(spec["origin"])
+        self.host, self.port, self.resolver = host, port, resolver
+        self.addresses: list[tuple] | None = None
+        self.nameservers: list[str] = []  # From DHCP; set by the boot sequence.
         if connect is None:
             context = tls_context(spec)
-            addresses = resolve_origin(host, port)
 
             def connect(timeout):
-                return PinnedHTTPSConnection(host, port, addresses, timeout=timeout, context=context)
+                if self.addresses is None:
+                    self.addresses = dns_lookup(host, port, self.nameservers)
+                return PinnedHTTPSConnection(host, port, self.addresses, timeout=timeout, context=context)
 
+        else:
+            self.addresses = []  # An injected connection needs no name.
         self.connect = connect
         self.base = "/v1/instance-bootstrap/" + spec["instance_id"]
 
+    def resolve(self) -> None:
+        """Resolve the Hub's name with the C library. Only before the root switch."""
+        if self.addresses is None:
+            self.addresses = resolve_origin(self.host, self.port, self.resolver)
+
     def download(self, layer: dict, target: str, deadline: float) -> None:
-        """Stream one layer to an exclusively created file; keep it only when size and digest match."""
+        """Stream one layer to an exclusively created file; keep it only when size and digest match.
+
+        One attempt. `layer_download_unavailable` is a Hub that could not be reached or did not
+        answer properly (no connection, a timeout, a transfer that ended early, 5xx, 408, 425,
+        429) and is
+        worth another attempt. Everything else is final: another status, a declared or received
+        size other than the layer's, the deadline, a local write error, a wrong digest.
+        """
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         kept = False
-        connection = self.connect(30)
+        connection = None
         try:
+            connection = self.connect(30)
             connection.request(
                 "GET",
                 self.base + "/layers/" + layer["digest"],
                 headers={"Authorization": "Bearer " + self.spec["capability"], "Connection": "close"},
             )
             response = connection.getresponse()
+            if response.status >= 500 or response.status in (408, 425, 429):
+                fail("layer_download_unavailable")
             declared = response.getheader("Content-Length")
             if response.status != 200 or (declared is not None and declared != str(layer["size_bytes"])):
                 fail("layer_download_failed")
@@ -451,17 +584,26 @@ class HubClient:
                 if count > layer["size_bytes"] or self.clock.time() >= deadline:
                     fail("layer_download_failed")
                 digest.update(chunk)
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(fd, view) :]
-            if count != layer["size_bytes"] or "sha256:" + digest.hexdigest() != layer["digest"]:
+                try:
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view) :]
+                except OSError:
+                    fail("layer_download_failed")  # The state partition, not the Hub.
+            if count < layer["size_bytes"]:
+                fail("layer_download_unavailable")  # The transfer ended early; the size was right.
+            if "sha256:" + digest.hexdigest() != layer["digest"]:
                 fail("layer_digest_mismatch")
-            os.fsync(fd)
+            try:
+                os.fsync(fd)
+            except OSError:
+                fail("layer_download_failed")
             kept = True
         except (OSError, http.client.HTTPException):
-            fail("layer_download_failed")
+            fail("layer_download_unavailable")
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
             os.close(fd)
             if not kept:
                 os.unlink(target)
@@ -996,10 +1138,32 @@ class Runtime:
         size = os.statvfs(STATE)
         console("state", device=self.device, grown=1, bytes=size.f_blocks * size.f_frsize)
 
-    def _client(self, spec: dict):
+    def _client(self, spec: dict, *, ledger: bool = True):
         client = self.client_factory(spec)
-        client.ledger = self.ledger
+        if ledger:
+            client.ledger = self.ledger
+        client.nameservers = name_servers(self.resolv)
         return client
+
+    def _resolve(self, client, *, wait: bool) -> bool:
+        """Resolve the Hub's name for `client`. False: not now, and the boot goes on without it.
+
+        `wait` is a first boot: nothing can be done without the Hub, so the lookup is retried
+        like DHCP and metadata until the bootstrap capability expires. Otherwise the instance
+        was assembled before, and one failed lookup must not hold it: the workload is started
+        and the calls that still need the Hub resolve the name themselves when they are made.
+        """
+        if wait:
+            self._retry("origin", client.resolve, ORIGIN_TRANSIENT)
+            return True
+        try:
+            client.resolve()
+            return True
+        except BootError as error:
+            if error.code not in ORIGIN_TRANSIENT:
+                raise
+            console("origin", resolved=0, deferred=1)
+            return False
 
     # 4. Which instance this is, and where its first boot stands.
     def identify(self) -> None:
@@ -1012,6 +1176,10 @@ class Runtime:
         | present   | absent             | reuse the assembly; run the first result again            |
         | present   | ready, pending     | replay; serve; keep replaying until the Hub answers       |
         | present   | ready, acknowledged| serve; no report, no capability                           |
+
+        The Hub's name: a first boot retries the lookup until the capability expires. On a reboot
+        one failed lookup is a console line (`origin resolved=0 deferred=1`): the replay of this
+        boot is skipped, the workload starts, and the supervisor's calls resolve the name later.
 
         Every row but the last needs the bootstrap capability from the user data. A result that is
         not decided yet needs it unexpired: after the expiry the Hub has failed the instance
@@ -1028,7 +1196,8 @@ class Runtime:
             if result["state"] == "pending":
                 try:
                     self.client = self._client(read_metadata(self._metadata, now=0)["spec"])
-                    self.client.replay()
+                    if self._resolve(self.client, wait=False):
+                        self.client.replay()
                 except BootError:
                     pass
             fail("first_boot_failed")
@@ -1036,6 +1205,7 @@ class Runtime:
             observed = read_metadata(self._metadata, now=now, known=self._expiry_known)
             self.spec, self.keys, self.hostname = observed["spec"], observed["authorized_keys"], observed["hostname"]
             self.client = self._client(self.spec)
+            self._resolve(self.client, wait=True)
             return
         retained = precedent.strict_json(precedent.read_regular(STATE + "/boot.json", private=True))
         self.spec = validate_spec(retained.get("spec"), retained=True)
@@ -1050,7 +1220,9 @@ class Runtime:
         if result is not None and result["state"] == "acknowledged":
             if self.spec.get("restart") is not None:
                 # Only the restart-status observation outlives the spent bootstrap capability.
-                self.client = self.client_factory({**self.spec, "capability": "", "expires_at": 0})
+                self.client = self._client({**self.spec, "capability": "", "expires_at": 0}, ledger=False)
+                # Unresolved: restart reports are observations and find the name when they are sent.
+                self._resolve(self.client, wait=False)
             return
         # The first result is undecided or unacknowledged: the capability is needed once more.
         try:
@@ -1064,6 +1236,11 @@ class Runtime:
             fail("resume_identity_mismatch")
         self.spec = observed
         self.client = self._client(observed)
+        if not self._resolve(self.client, wait=False):
+            # The workload is started first. A pending result is replayed by the supervisor, a
+            # result that is still to be decided is reported by it; both look the name up then.
+            self.undelivered = result is not None
+            return
         if result is not None:
             outcome = self.client.replay()
             self.undelivered = outcome != ACKNOWLEDGED
@@ -1103,7 +1280,11 @@ class Runtime:
         for index, layer in enumerate(spec["layers"]):
             path = self._layer_path(index)
             if not self.resuming:
-                self.client.download(layer, path, spec["expires_at"])
+                self._retry(
+                    "layers",
+                    lambda layer=layer, path=path: self.client.download(layer, path, spec["expires_at"]),
+                    LAYER_TRANSIENT,
+                )
             # Also after a download: the bytes that get mounted are the bytes on disk.
             precedent.verify_file(path, layer["digest"], layer["size_bytes"])
             source = "retained" if self.resuming else "hub"

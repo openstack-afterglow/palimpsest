@@ -203,7 +203,9 @@ def test_metadata_binds_the_user_data_to_the_hubs_instance_marker():
 @pytest.fixture
 def hub():
     """A local HTTP stand-in for the three instance-bootstrap guest routes."""
-    state = SimpleNamespace(layers={digest(LAYER_A): LAYER_A, digest(LAYER_B): LAYER_B}, puts=[], status=204)
+    state = SimpleNamespace(
+        layers={digest(LAYER_A): LAYER_A, digest(LAYER_B): LAYER_B}, puts=[], status=204, get_status=None, truncate=None
+    )
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -212,14 +214,14 @@ def hub():
         def do_GET(self):
             prefix = f"/v1/instance-bootstrap/{INSTANCE}/layers/"
             body = state.layers.get(self.path.removeprefix(prefix))
-            if self.headers["Authorization"] != "Bearer " + CAPABILITY or body is None:
-                self.send_response(404)
+            if self.headers["Authorization"] != "Bearer " + CAPABILITY or body is None or state.get_status:
+                self.send_response(state.get_status or 404)
                 self.end_headers()
                 return
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body[: state.truncate])
 
         def do_PUT(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -385,6 +387,257 @@ def test_hub_name_is_resolved_once_and_tls_still_verifies_that_name():
         listener.close()
 
 
+# --- the Hub's name and its layers when the network is not there yet (review R2) ------------------
+
+
+def dns_server(records):
+    """A UDP name server on a local port: `records[name]` is a list of IPv4 addresses, or a callable."""
+    import socket
+    import struct
+
+    channel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    channel.bind(("127.0.0.1", 0))
+    asked = []
+
+    def serve():
+        while True:
+            try:
+                query, sender = channel.recvfrom(4096)
+            except OSError:
+                return
+            labels, offset = [], 12
+            while query[offset]:
+                labels.append(query[offset + 1 : offset + 1 + query[offset]].decode())
+                offset += 1 + query[offset]
+            name, kind = ".".join(labels), struct.unpack(">H", query[offset + 1 : offset + 3])[0]
+            asked.append((name, kind))
+            found = records.get(name, [])
+            found = found() if callable(found) else found
+            if found is None:
+                continue  # No reply at all.
+            answers = b"".join(
+                b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(address) for address in found
+            )
+            if kind != 1:
+                answers, found = b"", []
+            flags = 0x8180 if found or kind != 1 else 0x8183
+            reply = query[:2] + struct.pack(">HHHHH", flags, 1, len(found), 0, 0) + query[12 : offset + 5] + answers
+            channel.sendto(reply, sender)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return channel, asked
+
+
+def test_the_stub_resolver_asks_the_dhcp_name_servers_and_nothing_of_the_image(monkeypatch):
+    assert init.name_servers(
+        b"# dhcp\nnameserver 192.0.2.53\nnameserver not-an-address\nsearch x\nnameserver ::1\n"
+    ) == [
+        "192.0.2.53",
+        "::1",
+    ]
+    channel, asked = dns_server({"hub.example.test": ["192.0.2.10", "192.0.2.11"], "silent.example.test": None})
+    monkeypatch.setattr(init, "DNS_PORT", channel.getsockname()[1])
+    try:
+        found = init.dns_lookup("hub.example.test", 8443, ["127.0.0.1"], timeout=1)
+        assert found == [(2, ("192.0.2.10", 8443)), (2, ("192.0.2.11", 8443))]
+        assert asked == [("hub.example.test", 1), ("hub.example.test", 28)]
+        # An address needs no name server; a name without a server, an answer or an address is an OSError.
+        assert init.dns_lookup("192.0.2.7", 443, []) == [(2, ("192.0.2.7", 443))]
+        for host, servers in (
+            ("hub.example.test", []),
+            ("nohub.example.test", ["127.0.0.1"]),
+            ("silent.example.test", ["127.0.0.1"]),
+            ("bad..name", ["127.0.0.1"]),
+        ):
+            with pytest.raises(OSError):
+                init.dns_lookup(host, 443, servers, timeout=0.2)
+    finally:
+        channel.close()
+    # Replies that are not ours, or cut short, yield nothing instead of an exception.
+    ident = b"\x12\x34"
+    assert (
+        init.dns_answers(b"", ident, 1, 4) == []
+        and init.dns_answers(ident + b"\x81\x80" + b"\x00" * 8, ident, 1, 4) == []
+    )
+    assert init.dns_answers(b"\x00\x00\x81\x80\x00\x01\x00\x01" + b"\x00" * 4, ident, 1, 4) == []
+    assert init.dns_answers(ident + b"\x81\x80\x00\x00\x00\x05\x00\x00\x00\x00\x03abc", ident, 1, 4) == []
+
+
+def test_a_client_is_created_without_the_name_and_looks_it_up_when_it_connects(monkeypatch):
+    """Review R2: one failed lookup in the constructor used to hold a healthy instance on reboot."""
+    monkeypatch.setattr(init, "tls_context", lambda bound: "context")
+    failures = [1, 1]
+
+    def resolver(host, port, type=0):
+        if failures:
+            failures.pop()
+            raise OSError("temporary failure in name resolution")
+        return [(2, 1, 6, "", ("192.0.2.10", port))]
+
+    value = init.HubClient(spec(), resolver=resolver)  # Used to raise origin_unresolved here.
+    assert value.addresses is None
+    assert code(value.resolve) == "origin_unresolved" and code(value.resolve) == "origin_unresolved"
+    value.resolve()
+    assert value.addresses == [(2, ("192.0.2.10", 443))]
+    value.resolve()  # Resolved once.
+    # Never resolved in the initramfs: the connection asks the DHCP name servers itself.
+    channel, asked = dns_server({"hub.example.test": ["192.0.2.20"]})
+    monkeypatch.setattr(init, "DNS_PORT", channel.getsockname()[1])
+    try:
+        late = init.HubClient(spec(), resolver=resolver)
+        with pytest.raises(OSError):
+            late.connect(1)  # No name server known: an OSError, which every caller counts as no answer.
+        assert late.send(b"{}") == init.UNANSWERED
+        late.report_restart(1, 1, "backoff")
+        late.nameservers = ["127.0.0.1"]
+        connection = late.connect(1)
+        assert connection.pinned_addresses == [(2, ("192.0.2.20", 443))] and connection.host == "hub.example.test"
+        assert late.addresses == connection.pinned_addresses and len(asked) == 2
+        late.connect(1)
+        assert len(asked) == 2
+    finally:
+        channel.close()
+
+
+def test_a_first_boot_retries_the_hubs_name_until_the_bootstrap_expires(runtime, monkeypatch):
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    runtime.resolv = b"nameserver 192.0.2.53\n"
+    runtime.client_factory = Hub
+    Hub.unresolved = 5
+    runtime.clock = clock = Ticking()
+    runtime.state()
+    runtime.identify()
+    assert clock.sleeps == [1.0, 2.0, 4.0, 8.0, 15.0] and Hub.unresolved == 0
+    assert runtime.client.nameservers == ["192.0.2.53"]
+    assert [fields for event, fields in lines if event == "retry"][0] == {
+        "stage": "origin",
+        "attempt": 1,
+        "code": "origin_unresolved",
+    }
+    # Never resolving ends at the expiry (NOW + 3600), not before and not never.
+    Hub.unresolved = 10**6
+    runtime.clock = clock = Ticking()
+    assert code(runtime.identify) == "origin_unresolved"
+    assert 3600 - init.RETRY_CAP <= clock.now - NOW <= 3600
+    Hub.unresolved = 0
+
+
+def test_a_reboot_whose_name_service_fails_once_starts_the_workload_and_resolves_later(assembled, monkeypatch):
+    """Review R2: acknowledged, pending and undecided instances all serve; none is held for a lookup."""
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    deferred = ("origin", {"resolved": 0, "deferred": 1})
+    # Undecided first result: the supervisor reports it; nothing is sent from the boot sequence.
+    Hub.unresolved = 1
+    undecided = assembled.again()
+    undecided.state()
+    undecided.identify()
+    assert undecided.result_settled is False and undecided.undelivered is False
+    assert undecided.client.spec["capability"] == CAPABILITY and Hub.sent == [] and lines.count(deferred) == 1
+    # Pending ready result: no replay now, the supervisor replays while the workload runs.
+    Hub.answers = [False]
+    assembled.client.report("ready", stdout="up")
+    Hub.unresolved = 1
+    pending = assembled.again()
+    pending.state()
+    pending.identify()
+    assert pending.result_settled is True and pending.undelivered is True and len(Hub.sent) == 1
+    assert pending.client.ledger is pending.ledger and lines.count(deferred) == 2
+    pending.compose(pending.layers())
+    # A pending error result: the replay is skipped, and the boot is held as before.
+    assembled.client.ledger.acknowledge()
+    settled = ledger(assembled)
+    (assembled.reserved / "state/result.json").write_text(
+        json.dumps({**settled, "state": "pending", "status": "error", "body": json.dumps({"status": "error"})})
+    )
+    Hub.unresolved = 1
+    failed = assembled.again()
+    failed.state()
+    assert code(failed.identify) == "first_boot_failed" and len(Hub.sent) == 1
+
+
+def test_a_reboot_of_an_acknowledged_instance_keeps_its_restart_reports_for_later_when_the_name_fails(
+    runtime, monkeypatch
+):
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
+    runtime.fetch = metadata(user_data=document(spec=spec(restart=restart)))
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.compose(runtime.layers())
+    runtime.retain()
+    settle(runtime)
+    Hub.unresolved = 3
+    again = init.Runtime(syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=Hub)
+    again.resolv = b"nameserver 192.0.2.53\n"
+    again.state()
+    again.identify()  # One lookup, no waiting, no failure.
+    assert Hub.unresolved == 2 and again.result_settled is True and again.undelivered is False
+    assert again.client.spec["restart"] == restart and again.client.ledger is None
+    assert again.client.nameservers == ["192.0.2.53"]
+    assert ("origin", {"resolved": 0, "deferred": 1}) in lines
+    Hub.unresolved = 0
+
+
+def test_a_layer_download_tells_a_hub_that_is_not_there_from_bytes_that_are_wrong(hub, tmp_path):
+    layer = spec()["layers"][0]
+    target = tmp_path / "0.squashfs"
+
+    def refused(timeout):
+        raise ConnectionRefusedError
+
+    value = init.HubClient(spec(), connect=refused, clock=SimpleNamespace(time=lambda: NOW))
+    assert code(value.download, layer, str(target), NOW + 60) == "layer_download_unavailable"
+    assert not target.exists()
+    hub.get_status = 503
+    assert code(client(hub).download, layer, str(target), NOW + 60) == "layer_download_unavailable"
+    hub.get_status = 403
+    assert code(client(hub).download, layer, str(target), NOW + 60) == "layer_download_failed"
+    hub.get_status = None
+    hub.truncate = 5  # The connection ends before the declared length arrived.
+    assert code(client(hub).download, layer, str(target), NOW + 60) == "layer_download_unavailable"
+    hub.truncate = None
+    hub.layers[layer["digest"]] = b"X" * len(LAYER_A)
+    assert code(client(hub).download, layer, str(target), NOW + 60) == "layer_digest_mismatch"
+    assert not target.exists()
+
+
+def test_a_first_boot_retries_a_layer_only_while_the_hub_is_unavailable_and_only_until_the_expiry(runtime):
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.patience = runtime.spec["expires_at"]
+    download = runtime.client.download
+    failures = ["layer_download_unavailable"] * 4
+    attempts = []
+
+    def flaky_download(layer, target, deadline):
+        attempts.append(layer["digest"])
+        if failures:
+            precedent.fail(failures.pop())
+        download(layer, target, deadline)
+
+    runtime.client.download = flaky_download
+    runtime.clock = clock = Ticking()
+    assert len(runtime.layers()) == 2
+    assert attempts == [digest(LAYER_A)] * 5 + [digest(LAYER_B)] and clock.sleeps == [1.0, 2.0, 4.0, 8.0]
+    # A wrong digest or a refusal is final at once; an unavailable Hub is final at the expiry.
+    for failure, slept in (
+        ("layer_digest_mismatch", False),
+        ("layer_download_failed", False),
+        ("layer_download_unavailable", True),
+    ):
+        shutil.rmtree(runtime.reserved / "state/layers")
+        runtime.kernel.loops = 0
+        runtime.clock = clock = Ticking()
+        runtime.client.download = lambda layer, target, deadline, failure=failure: precedent.fail(failure)
+        assert code(runtime.layers) == failure
+        assert (3600 - init.RETRY_CAP <= clock.now - NOW <= 3600) if slept else clock.sleeps == []
+
+
 # --- root assembly with injected kernel effects ---------------------------------------------------
 
 
@@ -523,6 +776,9 @@ def runtime(tmp_path, monkeypatch):
         def __init__(self, bound):
             self.spec = bound
 
+        def resolve(self):
+            pass
+
         def download(self, layer, target, deadline):
             downloads.append((layer["digest"], target, deadline))
             with open(target, "xb") as output:
@@ -648,7 +904,10 @@ def test_reboot_with_a_restart_policy_keeps_only_the_restart_status_client(runti
     settle(runtime)
     bound = []
     again = init.Runtime(
-        syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=lambda value: bound.append(value)
+        syscalls=runtime.kernel,
+        run=runtime.kernel.run,
+        fetch=metadata(),
+        client=lambda value: bound.append(value) or Hub(value),
     )
     again.state()
     again.identify()
@@ -757,8 +1016,11 @@ def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_
 
     class Client:
         def __init__(self, bound):
+            self.origin = bound["origin"]
+
+        def resolve(self):
             # What the real client does here: resolve the Hub's host name with the C library.
-            host, _ = init.validate_origin(bound["origin"])
+            host, _ = init.validate_origin(self.origin)
             seen.append((host, open(init.RESOLVER, "rb").read()))
 
     runtime.client_factory = Client
@@ -917,8 +1179,15 @@ class Hub:
     answers: list = []
     sent: list = []
 
+    unresolved = 0  # How many lookups of the Hub's name fail before one succeeds.
+
     def __init__(self, bound):
         self.spec, self.reported, self.ledger = bound, False, None
+
+    def resolve(self):
+        if Hub.unresolved > 0:
+            Hub.unresolved -= 1
+            precedent.fail("origin_unresolved")
 
     download = None
     result_body = init.HubClient.result_body
@@ -940,7 +1209,7 @@ class Hub:
 @pytest.fixture
 def assembled(runtime):
     """A first boot up to the verified assembly, with the ledger-aware client double."""
-    Hub.answers, Hub.sent = [], []
+    Hub.answers, Hub.sent, Hub.unresolved = [], [], 0
     downloads = runtime.client_factory
 
     class Client(Hub):
