@@ -186,6 +186,34 @@ def test_shutdown_kills_the_whole_session_of_the_command(tmp_path, handlers):
     assert wait_gone(int((tmp_path / "child.pid").read_text()))
 
 
+def test_a_child_is_in_its_own_session_before_spawn_returns_and_is_killed_directly_without_a_group(
+    tmp_path, handlers, monkeypatch
+):
+    """Review P2-1: a stop must not miss a child that has not created its group yet."""
+    value, _ = make(tmp_path, "exec sleep 30")
+    pid = value._spawn(["/bin/sh", "-c", "exec sleep 30"], capture=False)
+    assert os.getpgid(pid) == pid and os.getsid(pid) == pid  # Already true when _spawn returns.
+    value.main = pid
+
+    def no_group(target, number):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", no_group)
+    value._stop_main()
+    assert not value._alive(pid) and wait_gone(pid)
+
+
+def test_a_child_that_cannot_be_killed_does_not_block_the_stop_forever(tmp_path, handlers):
+    value, _ = make(tmp_path, "exec sleep 30", term_grace=0.1, kill_grace=0.2)
+    value.main = value._spawn(["/bin/sh", "-c", "exec sleep 30"], capture=False)
+    value._kill_group = lambda pid, number: None  # Signals have no effect.
+    started = time.time()
+    value._stop_main()
+    assert time.time() - started < 5 and "stop-unsettled" in value.events
+    os.kill(value.main, signal.SIGKILL)
+    os.waitpid(value.main, 0)
+
+
 def test_a_service_that_exits_before_it_is_ready_is_an_error(tmp_path, handlers):
     value, client = make(tmp_path, "echo bye >&2; exit 4", readiness=["/bin/sh", "-c", "exit 1"])
     assert value.run() == "idle"

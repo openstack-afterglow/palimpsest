@@ -97,6 +97,7 @@ class Supervisor:
     redeliver_base = 5.0
     redeliver_cap = 60.0
     term_grace = 10.0
+    kill_grace = 10.0
     tick = 0.2
 
     def __init__(
@@ -167,10 +168,14 @@ class Supervisor:
 
     def _spawn(self, argv: list[str], *, capture: bool) -> int:
         pipes = [os.pipe(), os.pipe()] if capture else []
+        # The parent learns through this pipe that the child has its own session and group, so a
+        # stop that follows immediately can signal the group.
+        joined, joining = os.pipe()
         pid = os.fork()
         if pid == 0:
             try:
                 os.setsid()
+                os.write(joining, b"s")
                 null = os.open(os.devnull, os.O_RDWR)
                 os.dup2(null, 0)
                 os.dup2(pipes[0][1] if capture else null, 1)
@@ -188,6 +193,12 @@ class Supervisor:
                 pass
             os._exit(127)
         self.live.add(pid)
+        os.close(joining)
+        try:
+            os.read(joined, 1)  # One byte, or end of file when the child is already gone.
+        except OSError:
+            pass
+        os.close(joined)
         for (reader, writer), channel in zip(pipes, ("stdout", "stderr"), strict=False):
             os.close(writer)
             os.set_blocking(reader, False)
@@ -244,8 +255,24 @@ class Supervisor:
     def _kill_group(self, pid: int, number: int) -> None:
         try:
             os.killpg(pid, number)
+            return
         except (ProcessLookupError, PermissionError):
             pass
+        if pid in self.live:
+            try:
+                os.kill(pid, number)  # No such group: the direct child is still ours to signal.
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def _settle(self, pid: int, phase: str) -> bool:
+        """Wait a bounded time for a killed child; say so instead of blocking PID 1 forever."""
+        until = self.clock.time() + self.kill_grace
+        while self._alive(pid) and self.clock.time() < until:
+            self._step(0.05)
+        if self._alive(pid):
+            self.console("stop-unsettled", phase=phase, pid=pid)
+            return False
+        return True
 
     def _close_outputs(self) -> None:
         for key in list(self.selector.get_map().values()):
@@ -296,8 +323,7 @@ class Supervisor:
             self._step(0.05)
         if self._alive(pid):
             self._kill_group(pid, signal.SIGKILL)
-            while self._alive(pid):
-                self._step(0.05)
+            self._settle(pid, "probe")
             return False
         return self.statuses.pop(pid, 1) == 0
 
@@ -355,8 +381,7 @@ class Supervisor:
                 self._step(0.05)
         # Also after a clean exit: no leftover children of the command's session.
         self._kill_group(self.main, signal.SIGKILL)
-        while self._alive(self.main):
-            self._step(0.05)
+        self._settle(self.main, "command")
         self._close_outputs()
 
     def _serve(self) -> None:
