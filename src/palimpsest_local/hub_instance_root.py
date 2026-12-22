@@ -352,6 +352,7 @@ class HubClient:
     def __init__(self, spec: dict, *, connect=None, clock=time):
         self.spec = spec
         self.clock = clock
+        self.reported = False
         host, port = validate_origin(spec["origin"])
         if connect is None:
             context = tls_context(spec)
@@ -455,6 +456,7 @@ class HubClient:
 
     def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
         """Deliver the one sealed result. The identical body is retried; execution never is."""
+        self.reported = True
         body = self.result_body(status, code, exit_code, stdout, stderr)
         for _ in range(3):
             try:
@@ -757,9 +759,59 @@ class Runtime:
         self.stage = "running"
 
 
+# Fixed codes that reach PID 1 as a plain ValueError from the stdlib-only supervisor module.
+_VALUE_CODES = frozenset({"invalid_runtime_identity"})
+
+
 def failure_code(error: BaseException) -> str:
     """A fixed internal code, never arbitrary exception text."""
-    return error.code if isinstance(error, BootError) else "guest_execution_failed"
+    if isinstance(error, BootError):
+        return error.code
+    if type(error) is ValueError and str(error) in _VALUE_CODES:
+        return str(error)
+    return "guest_execution_failed"
+
+
+def lifecycle(runtime, *, prepare, start_ssh, supervise, power_off, hold, console=console) -> int:
+    """Everything PID 1 does, under one guard: PID 1 must never exit, because that panics the kernel.
+
+    Any failure, at any stage and of any exception type, prints one bounded console line, sends the
+    error result when none was sent and the bootstrap capability is still held, and then holds:
+    `hold` reaps forever and keeps the disk as evidence. A power-off that fails or returns is held
+    the same way. Only a real power-off ends this function, by never returning.
+    """
+    try:
+        runtime.boot()
+        runtime.stage = "supervisor"
+        supervisor = prepare(runtime)
+        runtime.stage = "ssh"
+        start_ssh(runtime)
+        runtime.stage = "supervise"
+        supervise(supervisor)
+        runtime.stage = "power_off"
+        power_off()
+        code = "power_off_failed"  # It returned.
+    except BaseException as error:
+        code = "power_off_failed" if runtime.stage == "power_off" else failure_code(error)
+    try:
+        console("failed", stage=runtime.stage, code=code)
+        client = runtime.client
+        if (
+            runtime.stage != "power_off"
+            and client is not None
+            and client.spec.get("capability")
+            and not getattr(client, "reported", False)
+        ):
+            # The Hub's result vocabulary is closed; the precise code stays on the console.
+            reported = "guest_setup_timeout" if code == "command_timeout" else "guest_execution_failed"
+            client.report("error", reported, stderr="oci-root init failed at " + runtime.stage + ": " + code)
+    except BaseException:
+        try:
+            console("failed", stage="report", code="report_failed")
+        except BaseException:
+            pass
+    hold()
+    return 1
 
 
 def main() -> int:
@@ -774,23 +826,14 @@ def main() -> int:
     if precedent._runtime_identity() != ("linux", 0, 1):
         print("palimpsest oci-root init refused: Linux root initramfs PID 1 required", file=sys.stderr)
         return 1
-
-    runtime = Runtime()
-    try:
-        runtime.boot()
-    except BaseException as error:
-        code = failure_code(error)
-        console("failed", stage=runtime.stage, code=code)
-        if runtime.client is not None:
-            # The Hub's result vocabulary is closed; the precise code stays on the console.
-            reported = "guest_setup_timeout" if code == "command_timeout" else "guest_execution_failed"
-            runtime.client.report("error", reported, stderr="oci-root init failed at " + runtime.stage + ": " + code)
-        precedent.retain_pid1()
-        return 1
-    ssh.start(runtime.keys, console=console)
-    supervisor.Supervisor.for_runtime(runtime, console=console).run()
-    supervisor.power_off()
-    return 0
+    return lifecycle(
+        Runtime(),
+        prepare=lambda runtime: supervisor.Supervisor.for_runtime(runtime, console=console),
+        start_ssh=lambda runtime: ssh.start(runtime.keys, console=console),
+        supervise=lambda value: value.run(),
+        power_off=supervisor.power_off,
+        hold=precedent.retain_pid1,
+    )
 
 
 if __name__ == "__main__":

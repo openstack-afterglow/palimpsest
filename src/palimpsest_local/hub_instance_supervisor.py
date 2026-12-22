@@ -81,7 +81,10 @@ def power_off() -> None:  # pragma: no cover - only meaningful as PID 1 of a VM
     import ctypes
 
     os.sync()
-    ctypes.CDLL(None, use_errno=True).reboot(0x4321FEDC)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # A successful power-off does not return. PID 1 holds instead of exiting when this raises.
+    libc.reboot(0x4321FEDC)
+    raise OSError(ctypes.get_errno(), "power-off returned")
 
 
 class Supervisor:

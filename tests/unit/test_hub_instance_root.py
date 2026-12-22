@@ -616,3 +616,97 @@ def test_only_a_linux_root_pid_1_runs_and_failures_expose_fixed_codes_only(monke
         precedent.fail("layer_digest_mismatch")
     except precedent.BootError as error:
         assert init.failure_code(error) == "layer_digest_mismatch"
+
+
+# --- the whole life of PID 1 (review P1-3) --------------------------------------------------------
+
+
+def boot_error(value):
+    error = precedent.BootError(value)
+    error.code = value
+    return error
+
+
+class Life:
+    """`lifecycle` with every stage injectable. `hold` stands for the endless reaping loop."""
+
+    def __init__(self, **stages):
+        self.events, self.reports, self.order = [], [], []
+        self.runtime = SimpleNamespace(stage="prepare_mounts", keys=["k"], client=self, boot=self.stage("boot", stages))
+        self.spec = {"capability": CAPABILITY}
+        self.reported = False
+        self.kwargs = {
+            "prepare": self.stage("prepare", stages),
+            "start_ssh": self.stage("ssh", stages),
+            "supervise": self.stage("supervise", stages),
+            "power_off": self.stage("power_off", stages),
+            "hold": lambda: self.order.append("hold"),
+            "console": lambda event, **fields: self.events.append((event, fields)),
+        }
+        self.broken_report = stages.get("report")
+
+    def stage(self, name, stages):
+        def call(*args):
+            self.order.append(name)
+            if name in stages:
+                raise stages[name]
+
+        return call
+
+    def report(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
+        self.reports.append((status, code, stderr))
+        if self.broken_report is not None:
+            raise self.broken_report
+        return True
+
+    def run(self):
+        return init.lifecycle(self.runtime, **self.kwargs)
+
+
+def test_a_clean_shutdown_powers_off_and_a_power_off_that_returns_is_held_not_exited():
+    life = Life()
+    assert life.run() == 1
+    assert life.order == ["boot", "prepare", "ssh", "supervise", "power_off", "hold"] and life.reports == []
+    assert life.events == [("failed", {"stage": "power_off", "code": "power_off_failed"})]
+    life = Life(power_off=OSError(1, "EPERM"))
+    assert life.run() == 1 and life.order[-2:] == ["power_off", "hold"] and life.reports == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "error", "expected", "reported"),
+    [
+        ("boot", boot_error("layer_digest_mismatch"), "layer_digest_mismatch", "guest_execution_failed"),
+        ("boot", boot_error("command_timeout"), "command_timeout", "guest_setup_timeout"),
+        # An image whose OCI user does not exist: found when the supervisor is prepared.
+        ("prepare", ValueError("invalid_runtime_identity"), "invalid_runtime_identity", "guest_execution_failed"),
+        ("prepare", ValueError("text with " + CAPABILITY), "guest_execution_failed", "guest_execution_failed"),
+        ("ssh", RuntimeError("x"), "guest_execution_failed", "guest_execution_failed"),
+        ("supervise", MemoryError(), "guest_execution_failed", "guest_execution_failed"),
+        ("supervise", SystemExit(3), "guest_execution_failed", "guest_execution_failed"),
+        ("supervise", KeyboardInterrupt(), "guest_execution_failed", "guest_execution_failed"),
+    ],
+)
+def test_a_failure_at_any_stage_is_printed_reported_once_and_held(stage, error, expected, reported):
+    life = Life(**{stage: error})
+    assert life.run() == 1
+    assert life.order[-1] == "hold" and "power_off" not in life.order
+    assert life.order[: life.order.index("hold")][-1] == stage  # Nothing after the failed stage ran.
+    ((event, fields),) = life.events
+    assert event == "failed" and fields["code"] == expected and CAPABILITY not in str(fields)
+    ((status, code_, stderr),) = life.reports
+    assert (status, code_) == ("error", reported) and stderr.endswith(": " + expected) and CAPABILITY not in stderr
+
+
+def test_a_sealed_result_or_a_spent_capability_is_not_reported_again_and_a_failing_report_still_holds():
+    life = Life(supervise=RuntimeError("after ready"))
+    life.reported = True
+    assert life.run() == 1 and life.reports == [] and life.order[-1] == "hold"
+    life = Life(supervise=RuntimeError("after reboot"))
+    life.spec = {"capability": ""}
+    assert life.run() == 1 and life.reports == [] and life.order[-1] == "hold"
+    life = Life(boot=boot_error("mount_failed"), report=OSError("network gone"))
+    assert life.run() == 1 and life.order[-1] == "hold"
+    assert [fields["code"] for _, fields in life.events] == ["mount_failed", "report_failed"]
+    life = Life(boot=boot_error("metadata_unavailable"))
+    life.runtime.client = None
+    assert life.run() == 1 and life.order == ["boot", "hold"]
