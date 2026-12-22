@@ -53,6 +53,11 @@ CARRIER_VIEW = RESERVED_ROOT + "/carrier"
 NEWROOT = "/newroot"
 METADATA_HOST = "169.254.169.254"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+NET_SYSFS = "/sys/class/net"
+DHCP_SCRIPT = "/run/udhcpc-script"
+DHCP_RESOLV = "/run/resolv.conf"
+# The initramfs' own resolver file: the C library reads it when the Hub's host name is resolved.
+RESOLVER = "/etc/resolv.conf"
 MAX_USER_DATA = 65536
 MAX_LAYERS = 128
 MAX_OUTPUT = 8192
@@ -600,10 +605,10 @@ class Runtime:
     # 2. One NIC, DHCP; the resolver file is copied into the composed root later.
     def network(self) -> None:
         self.stage = "network_interface"
-        interfaces = sorted(p.name for p in Path("/sys/class/net").iterdir() if p.name != "lo")
+        interfaces = sorted(p.name for p in Path(NET_SYSFS).iterdir() if p.name != "lo")
         if len(interfaces) != 1 or not precedent._SAFE_NAME.fullmatch(interfaces[0]):
             fail("network_interface")
-        script = "/run/udhcpc-script"
+        script = DHCP_SCRIPT
         Path(script).write_text(precedent.dhcp_script())
         os.chmod(script, 0o700)
         self.run(["/bin/busybox", "ip", "link", "set", "lo", "up"])
@@ -614,7 +619,11 @@ class Runtime:
             + ["-i", interfaces[0], "-s", script],
             timeout=25,
         )
-        self.resolv = precedent.read_regular("/run/resolv.conf", maximum=65536)
+        self.resolv = precedent.read_regular(DHCP_RESOLV, maximum=65536)
+        # udhcpc's callback writes under /run only. Without this copy the Hub's host name is looked
+        # up with no name server and every instance with a named origin fails `origin_unresolved`.
+        os.makedirs(os.path.dirname(RESOLVER), mode=0o755, exist_ok=True)
+        write_private(RESOLVER, self.resolv, 0o644)
 
     # 3. The state partition holds layers, the upper, host keys and the retained spec.
     def _mount_state(self, device: str) -> None:

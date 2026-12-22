@@ -520,6 +520,45 @@ def test_reboot_with_a_restart_policy_keeps_only_the_restart_status_client(runti
     assert bound[0]["restart"] == restart and bound[0]["capability"] == ""
 
 
+def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_resolved(
+    runtime, tmp_path, monkeypatch
+):
+    """Review P1-2: glibc reads /etc/resolv.conf; udhcpc's callback only writes /run/resolv.conf."""
+    (tmp_path / "net/lo").mkdir(parents=True)
+    (tmp_path / "net/eth0").mkdir()
+    monkeypatch.setattr(init, "NET_SYSFS", str(tmp_path / "net"))
+    monkeypatch.setattr(init, "DHCP_SCRIPT", str(tmp_path / "udhcpc-script"))
+    monkeypatch.setattr(init, "DHCP_RESOLV", str(tmp_path / "run-resolv.conf"))
+    monkeypatch.setattr(init, "RESOLVER", str(tmp_path / "etc/resolv.conf"))
+    run = runtime.kernel.run
+
+    def helper(argv, timeout=30, data=None):
+        if "udhcpc" in argv:
+            assert argv[argv.index("-i") + 1] == "eth0" and argv[argv.index("-s") + 1] == init.DHCP_SCRIPT
+            (tmp_path / "run-resolv.conf").write_bytes(b"nameserver 192.0.2.53\n")
+        return run(argv, timeout, data)
+
+    runtime.run = helper
+    seen = []
+
+    class Client:
+        def __init__(self, bound):
+            # What the real client does here: resolve the Hub's host name with the C library.
+            host, _ = init.validate_origin(bound["origin"])
+            seen.append((host, open(init.RESOLVER, "rb").read()))
+
+    runtime.client_factory = Client
+    runtime.network()
+    assert runtime.resolv == b"nameserver 192.0.2.53\n"
+    assert stat.S_IMODE(os.stat(init.RESOLVER).st_mode) == 0o644
+    runtime.state()
+    runtime.identify()
+    assert seen == [("hub.example.test", b"nameserver 192.0.2.53\n")]
+    # More than one NIC is refused before DHCP.
+    (tmp_path / "net/eth1").mkdir()
+    assert code(runtime.network) == "network_interface"
+
+
 def test_an_incomplete_first_boot_is_held_instead_of_reused(runtime):
     (runtime.reserved / "state/layers").mkdir()
     assert code(runtime.state) == "first_boot_state_not_empty"
