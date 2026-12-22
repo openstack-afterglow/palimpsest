@@ -279,7 +279,10 @@ class Supervisor:
             ready = False
             while self.clock.time() < deadline and self._alive(self.main) and not self.stopping:
                 if self._probe(deadline):
-                    ready = True
+                    # The probe ran for a while: the workload may have exited, a stop may have been
+                    # requested and the deadline may have passed. Ready means none of those.
+                    self._step(0)
+                    ready = self._alive(self.main) and not self.stopping and self.clock.time() < deadline
                     break
                 self._idle(self.probe_interval)
             if self.stopping:
@@ -291,7 +294,6 @@ class Supervisor:
                     "error", "guest_execution_failed", exit_status=None if status is None else exit_code(status)
                 )
                 return False
-            self._step(0)
             self.retain()
             self._report("ready")
             return True

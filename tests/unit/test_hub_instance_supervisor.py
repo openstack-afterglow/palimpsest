@@ -186,6 +186,37 @@ def test_a_service_that_exits_before_it_is_ready_is_an_error(tmp_path, handlers)
     assert "retain" not in value.events
 
 
+def test_a_probe_that_succeeds_after_the_workload_exited_is_not_ready(tmp_path, handlers):
+    """Review P1-4: the probe can pass on what a dead workload left behind."""
+    value, client = make(tmp_path, "touch ready; exit 0", readiness=["/bin/sh", "-c", "sleep 0.3; test -e ready"])
+    assert value.run() == "idle"
+    assert [(r["status"], r["code"], r["exit_code"]) for r in client.reports] == [
+        ("error", "guest_execution_failed", 0)
+    ]
+    assert "retain" not in value.events
+
+
+def test_a_probe_that_succeeds_after_the_bootstrap_deadline_is_not_ready(tmp_path, handlers):
+    value, client = make(tmp_path, "exec sleep 30", readiness=["/bin/sh", "-c", "sleep 0.6"], ttl=0.3)
+    assert value.run() == "idle"
+    assert [(r["status"], r["code"]) for r in client.reports] == [("error", "guest_execution_failed")]
+    assert "retain" not in value.events and wait_gone(value.main)
+
+
+def test_a_stop_request_during_a_passing_probe_reports_nothing(tmp_path, handlers):
+    value, client = make(tmp_path, "exec sleep 30", readiness=["/bin/sh", "-c", "exit 0"])
+    probe = value._probe
+
+    def stopped_meanwhile(deadline):
+        result = probe(deadline)
+        value.request_stop()
+        return result
+
+    value._probe = stopped_meanwhile
+    assert value.run() == "shutdown"
+    assert client.reports == [] and "retain" not in value.events and wait_gone(value.main)
+
+
 def test_a_probe_that_hangs_is_killed_and_counts_as_not_ready(tmp_path, handlers):
     value, client = make(tmp_path, "sleep 30", readiness=["/bin/sh", "-c", "sleep 30"], ttl=0.6, probe_timeout=0.1)
     started = time.time()
