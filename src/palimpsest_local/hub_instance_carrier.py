@@ -7,7 +7,8 @@ instance. This module is the portable half of its builder:
    the static SSH server, the CA bundle) and a pin manifest that names every file of that tree with
    size, SHA-256 and mode;
 2. it refuses a tree with any path the manifest does not pin, any pinned path that is absent or
-   different, any missing required tool, and any private-key or per-run-seed material;
+   different, any missing required tool, credential-like path names, and files carrying a
+   private-key marker (a backstop scan, not proof that no credential is present);
 3. it adds `/init` and the guest modules from this source tree, writes a deterministic initramfs
    with the reviewed `nova_boot_carrier` archive writer, and returns the carrier manifest.
 
@@ -137,6 +138,11 @@ def validate_pins(pins) -> dict:
 
 
 def _refuse_secret(path: Path, relative: str) -> None:
+    """A backstop, not a proof: it catches PEM/OpenSSH private-key markers in the first 4 MiB.
+
+    That the carrier holds no credential follows from its inputs (public distribution packages
+    named in the lock, and this repository's guest modules), not from this scan.
+    """
     with archive._open_source(path) as stream:
         head = stream.read(MAX_SCAN)
     if any(marker in head for marker in _SECRET_MARKERS):
@@ -172,21 +178,21 @@ def stage(tree: Path, pins: dict, root: Path, sources: Path | None = None) -> di
     validate_pins(pins)
     verify_tree(tree, pins)
     sources = sources if sources is not None else Path(__file__).resolve().parent
-    root.mkdir(mode=0o755)
+    root.mkdir()
     for path in sorted(tree.rglob("*")):
         relative = path.relative_to(tree)
         target = root / relative
         if path.is_symlink():
             target.symlink_to(os.readlink(path))
         elif path.is_dir():
-            target.mkdir(mode=0o755)
+            target.mkdir()
         else:
             shutil.copyfile(path, target, follow_symlinks=False)
             os.chmod(target, pins["files"][relative.as_posix()]["mode"])
     # The copy is verified again: what is archived is what was pinned.
     verify_tree(root, pins)
     for name in ("bootstrap", "dev", "proc", "sys", "run", "newroot", guest.RESERVED_NAME):
-        (root / name).mkdir(mode=0o755)
+        (root / name).mkdir()
     modules = {}
     for name in GUEST_MODULES:
         target = root / "bootstrap" / name
@@ -195,6 +201,11 @@ def stage(tree: Path, pins: dict, root: Path, sources: Path | None = None) -> di
         modules[name] = archive.file_identity(target)
     (root / "init").write_text(INIT)
     os.chmod(root / "init", 0o755)
+    # Directory modes are fixed here, not inherited from the builder's umask: the archive is the
+    # same wherever it is built.
+    for path in (root, *root.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            os.chmod(path, 0o755)
     return modules
 
 

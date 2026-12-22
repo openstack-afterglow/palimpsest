@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 from copy import deepcopy
@@ -75,6 +76,22 @@ def test_initramfs_is_deterministic_and_holds_only_pinned_inputs_and_the_guest_m
     assert (tmp_path / "work1/init").read_text() == carrier.INIT and os.access(tmp_path / "work1/init", os.X_OK)
     with pytest.raises(FileExistsError):
         carrier.build_initramfs(tree, pins, tmp_path / "work1", tmp_path / "c.img")
+
+
+def test_the_archive_does_not_depend_on_the_builders_umask(tmp_path):
+    """Review P2-3: directory modes came from the umask (0755 under 022, 0700 under 077)."""
+    tree, pins = make_tree(tmp_path)
+    images = []
+    for mask in (0o022, 0o077, 0o002):
+        previous = os.umask(mask)
+        try:
+            carrier.build_initramfs(tree, pins, tmp_path / f"work{mask}", tmp_path / f"{mask}.img")
+        finally:
+            os.umask(previous)
+        images.append((tmp_path / f"{mask}.img").read_bytes())
+        modes = {stat.S_IMODE(p.stat().st_mode) for p in (tmp_path / f"work{mask}").rglob("*") if p.is_dir()}
+        assert modes == {0o755}
+    assert images[0] == images[1] == images[2]
 
 
 def test_staged_guest_modules_import_each_other_the_way_init_runs_them(tmp_path):
