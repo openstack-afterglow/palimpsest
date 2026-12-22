@@ -340,23 +340,85 @@ def test_hub_name_is_resolved_once_and_tls_still_verifies_that_name():
 # --- root assembly with injected kernel effects ---------------------------------------------------
 
 
-def test_identity_files_are_written_in_the_root_and_image_symlinks_are_refused(tmp_path):
+def test_identity_files_are_written_in_the_root_and_a_symlink_is_replaced_never_followed(tmp_path):
     root = tmp_path / "root"
     root.mkdir()
     init.write_identity_files(str(root), "web-1", b"nameserver 192.0.2.53\n")
     assert (root / "etc/resolv.conf").read_bytes() == b"nameserver 192.0.2.53\n"
     assert (root / "etc/hostname").read_text() == "web-1\n" and "127.0.1.1 web-1" in (root / "etc/hosts").read_text()
+    assert stat.S_IMODE((root / "etc/resolv.conf").stat().st_mode) == 0o644
+    # An image link is replaced by a regular file; its target outside the root is not written.
     outside = tmp_path / "outside"
     outside.write_text("keep")
     (root / "etc/hosts").unlink()
     (root / "etc/hosts").symlink_to(outside)
-    assert code(init.write_identity_files, str(root), "web-1", b"") == "unsafe_runtime_network_file"
-    assert outside.read_text() == "keep"
+    init.write_identity_files(str(root), "web-1", b"")
+    assert outside.read_text() == "keep" and not (root / "etc/hosts").is_symlink()
+    assert "127.0.1.1 web-1" in (root / "etc/hosts").read_text()
+    assert sorted(os.listdir(root / "etc")) == ["hostname", "hosts", "resolv.conf"]  # No temporary file is left.
     linked = tmp_path / "linked"
     linked.mkdir()
     (linked / "etc").symlink_to(tmp_path)
     assert code(init.write_identity_files, str(linked), "web-1", b"") == "unsafe_runtime_network_directory"
     assert code(init.write_identity_files, str(root), "web-1", b"x" * 65537) == "runtime_network_file_limit"
+    # A name that cannot be replaced by a file (a non-empty directory) is refused on a first boot.
+    (root / "etc/hostname").unlink()
+    (root / "etc/hostname").mkdir()
+    (root / "etc/hostname/x").write_text("x")
+    assert code(init.write_identity_files, str(root), "web-1", b"") == "unsafe_runtime_network_file"
+    assert not [name for name in os.listdir(root / "etc") if "palimpsest" in name]
+
+
+def test_a_reboot_replaces_a_resolver_link_made_in_the_retained_root_and_never_stops_for_it(tmp_path):
+    """Review N2: installing systemd-resolved in the instance must not stop its second boot."""
+    root, notes = tmp_path / "root", []
+
+    def warn(event, **fields):
+        notes.append((event, fields))
+
+    (root / "etc").mkdir(parents=True)
+    # What systemd-resolved's package leaves: an absolute link that dangles before the root switch...
+    (root / "etc/resolv.conf").symlink_to("/run/systemd/resolve/stub-resolv.conf")
+    # ...and links that would leave the composed root if they were followed.
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (root / "etc/hosts").symlink_to("../../outside")
+    (root / "etc/hostname").symlink_to(outside)
+    init.write_identity_files(str(root), "web-1", b"nameserver 192.0.2.53\n", resuming=True, warn=warn)
+    assert notes == [] and outside.read_text() == "keep"
+    for name in ("resolv.conf", "hosts", "hostname"):
+        assert not (root / "etc" / name).is_symlink() and (root / "etc" / name).is_file()
+    assert (root / "etc/resolv.conf").read_bytes() == b"nameserver 192.0.2.53\n"
+    assert sorted(os.listdir(tmp_path)) == ["outside", "root"]  # Nothing was created next to the root.
+    # What cannot be replaced is reported and skipped; the other files are still written.
+    (root / "etc/resolv.conf").unlink()
+    (root / "etc/resolv.conf").mkdir()
+    (root / "etc/resolv.conf/x").write_text("x")
+    (root / "etc/hosts").write_text("stale")
+    init.write_identity_files(str(root), "web-2", b"", resuming=True, warn=warn)
+    assert notes == [("identity-files", {"written": 0, "code": "unsafe_runtime_network_file", "name": "resolv.conf"})]
+    assert "127.0.1.1 web-2" in (root / "etc/hosts").read_text() and (root / "etc/hostname").read_text() == "web-2\n"
+    # Even `/etc` itself turned into a link: warn, write nothing through it, continue.
+    notes.clear()
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    (moved / "etc").symlink_to(tmp_path / "elsewhere")
+    init.write_identity_files(str(moved), "web-1", b"", resuming=True, warn=warn)
+    assert notes == [("identity-files", {"written": 0, "code": "unsafe_runtime_network_directory"})]
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_compose_tells_the_identity_files_whether_this_is_a_reboot(assembled, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        init, "write_identity_files", lambda root, hostname, resolv, resuming=False: seen.append(resuming)
+    )
+    settle(assembled)
+    again = assembled.again()
+    again.state()
+    again.identify()
+    again.compose(again.layers())
+    assert seen == [True]
 
 
 def test_partition_is_resolved_from_sysfs_only(tmp_path):

@@ -20,7 +20,7 @@ Hub admission was tested with a test database and fake provider. The local boot 
 
 The carrier runs four stdlib-only files from `/bootstrap`:
 
-- `hub_instance_root.py` is `/init`'s program (`python3 -I -B`). Order: pseudo-filesystems and modules; mount the `PAL-STATE` ext4 partition at `/.palimpsest/state`; one NIC with DHCP; read Nova metadata and, on first boot only, grow the partition to the end of the boot volume; accept the user data only if `meta.palimpsest_instance_id` equals the document's instance; download each layer with the bootstrap capability to the state partition and verify size and SHA-256 (again on every boot); loop-mount read-only; refuse a layer that contains `.palimpsest`; compose OverlayFS with `upper`/`work` on the state partition; write `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` in the upper; move `/.palimpsest` into the new root and call the reviewed `nova_ceph_boot.switch_actual_root`. Mount, file-verification and root-switch helpers are imported from `nova_ceph_boot` unchanged.
+- `hub_instance_root.py` is `/init`'s program (`python3 -I -B`). Order: pseudo-filesystems and modules; mount the `PAL-STATE` ext4 partition at `/.palimpsest/state`; one NIC with DHCP; read Nova metadata and, on first boot only, grow the partition to the end of the boot volume; accept the user data only if `meta.palimpsest_instance_id` equals the document's instance; download each layer with the bootstrap capability to the state partition and verify size and SHA-256 (again on every boot); loop-mount read-only; refuse a layer that contains `.palimpsest`; compose OverlayFS with `upper`/`work` on the state partition; write `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` in the upper (each as a new file renamed over the name, so a symbolic link there is replaced and never followed; a first boot refuses what it cannot write, a reboot prints `identity-files written=0` and continues); move `/.palimpsest` into the new root and call the reviewed `nova_ceph_boot.switch_actual_root`. Mount, file-verification and root-switch helpers are imported from `nova_ceph_boot` unchanged.
 - **Transient network.** DHCP without a lease and metadata answers other than 200 (or no answer) are retried with a delay doubling from 1 s to 15 s. A first boot waits 600 s while the bootstrap expiry is unknown and until `expires_at` once the user data was read; a reboot of an assembled instance retries without a bound. The console gets `retry stage=… attempt=…` at attempts 1, 2, 4, …. The power button is not read during these waits.
 - **Reboot.** `state/boot.json` records verified assembly before the root switch without the bootstrap capability. `state/result.json` records the exact first result as pending before the guest sends it, then acknowledged on success. A reboot re-verifies retained layers and reuses the upper without growth or download. A pending result can be replayed byte for byte with the same unexpired capability; an acknowledged error is held, not redecided.
 - `hub_instance_supervisor.py` runs as PID 1: resolves the OCI identity, working directory and environment in the image, probes readiness, checks that the workload is still alive after a successful probe, sends result/restart reports, applies `unless-stopped`, reaps orphans and handles ACPI shutdown. Setup failures use the Hub's existing error vocabulary; the console names the precise failure.
@@ -4870,9 +4870,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "af6da3a28d46b8d2a93dd62c695188983ba5b05c70272b8e499a941b01d4d989",
-  "reviewed_at": "2026-12-22T18:33:26Z",
-  "summary": "Review N1: OCI-root PID 1 retries DHCP and Nova metadata with bounded backoff; state partition is mounted before the network."
+  "source_sha256": "5c3833938a5042b2014bb8cdd7c4aa51edfd5f81a4c1ec5a15107306a3b75d66",
+  "reviewed_at": "2026-12-22T18:34:50Z",
+  "summary": "Review N2: OCI-root identity files are replaced by rename and a symbolic link is never followed; a reboot warns instead of holding."
 }
 ```
 <!-- architecture-review:end -->

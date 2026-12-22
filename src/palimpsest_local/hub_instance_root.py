@@ -632,30 +632,69 @@ class ResultLedger:
             self._write("acknowledged", current["status"], current["body"])
 
 
-def write_identity_files(root: str, hostname: str, resolv: bytes) -> None:
+def replace_file_at(directory: int, name: str, data: bytes, mode: int = 0o644) -> None:
+    """Put a new regular file at `name` in an open directory without opening what is there now.
+
+    The bytes go to a new file in the same directory, which is then renamed over `name`. A rename
+    replaces a symbolic link itself and never resolves it, so nothing is written to its target.
+    """
+    temporary = f".{name}.palimpsest-new"
+    try:
+        os.unlink(temporary, dir_fd=directory)  # Left by a boot that was cut between the two steps.
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except OSError:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError:
+            pass
+        raise
+
+
+def write_identity_files(root: str, hostname: str, resolv: bytes, *, resuming: bool = False, warn=None) -> None:
     """`/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, in the upper layer only.
 
-    An image symlink is refused rather than followed: before the root switch its absolute target
-    would resolve against the initramfs.
+    A symbolic link at one of these names is replaced, never followed: before the root switch its
+    absolute target would resolve against the initramfs, and a relative one could leave the
+    composed root. That link can come from the image or, on a reboot, from what was installed in
+    the retained root since (systemd-resolved links `/etc/resolv.conf` to its stub file).
+
+    A first boot refuses what it cannot write. A reboot reports it through `warn` and continues
+    with the files it has: the instance was already serving with them.
     """
     if len(resolv) > 65536:
         fail("runtime_network_file_limit")
+    warn = warn if warn is not None else console
     etc = os.path.join(root, "etc")
-    if os.path.islink(etc):
-        fail("unsafe_runtime_network_directory")
-    os.makedirs(etc, mode=0o755, exist_ok=True)
-    directory = os.open(etc, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.path.islink(etc):
+            raise OSError("symbolic link")
+        os.makedirs(etc, mode=0o755, exist_ok=True)
+        directory = os.open(etc, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        if not resuming:
+            fail("unsafe_runtime_network_directory")
+        warn("identity-files", written=0, code="unsafe_runtime_network_directory")
+        return
     try:
         hosts = f"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {hostname}\n".encode()
         for name, data in (("resolv.conf", resolv), ("hosts", hosts), ("hostname", (hostname + "\n").encode())):
             try:
-                fd = os.open(
-                    name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=directory
-                )
+                replace_file_at(directory, name, data)
             except OSError:
-                fail("unsafe_runtime_network_file")
-            with os.fdopen(fd, "wb") as output:
-                output.write(data)
+                if not resuming:
+                    fail("unsafe_runtime_network_file")
+                warn("identity-files", written=0, code="unsafe_runtime_network_file", name=name)
     finally:
         os.close(directory)
 
@@ -991,7 +1030,7 @@ class Runtime:
         precedent._mkdir(NEWROOT)
         self.syscalls.mount("overlay", NEWROOT, "overlay", 0, options)
         precedent._mount_entry(NEWROOT, "overlay")
-        write_identity_files(NEWROOT, self.hostname, self.resolv)
+        write_identity_files(NEWROOT, self.hostname, self.resolv, resuming=self.resuming)
         root = os.stat(NEWROOT)
         return root.st_dev, root.st_ino
 

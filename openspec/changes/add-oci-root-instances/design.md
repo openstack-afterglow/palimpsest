@@ -44,7 +44,7 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 
 **Internal files.** Tools and state live under one reserved directory. An image that already contains that path is rejected before any allocation, not silently hidden.
 
-**DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only.
+**DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only. Each is a new file renamed over the name: a symbolic link there (from the image, or made later in the retained root, as systemd-resolved does) is replaced and never followed. A reboot that cannot write one of them warns on the console and continues.
 
 **Reboot.** Nova reboot must return to the same upper. The retained spec excludes the bootstrap capability. Layers are re-verified from disk. A pending first result is the exception: replay the same body using the metadata capability while it remains valid, without fetching the layers again or deciding a new result.
 
