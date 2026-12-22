@@ -1,10 +1,10 @@
-"""Initramfs staging for the generic Hub `oci-root` carrier. INCOMPLETE: it builds no bootable disk.
+"""Initramfs staging for the generic Hub `oci-root` carrier.
 
 The carrier is generic and credential-free: one image per kernel version, reused by every
 instance. This module is the portable half of its builder:
 
 1. it takes a prepared runtime tree (kernel modules, Python, BusyBox, the partition and ext4 tools,
-   the static SSH server, the CA bundle) and a pin manifest that names every file of that tree with
+   the SSH server, the CA bundle) and a pin manifest that names every file of that tree with
    size, SHA-256 and mode;
 2. it refuses a tree with any path the manifest does not pin, any pinned path that is absent or
    different, any missing required tool, credential-like path names, and files carrying a
@@ -12,9 +12,10 @@ instance. This module is the portable half of its builder:
 3. it adds `/init` and the guest modules from this source tree, writes a deterministic initramfs
    with the reviewed `nova_boot_carrier` archive writer, and returns the carrier manifest.
 
-Not here, because each needs a root Linux worker: preparing the runtime tree from pinned packages,
-the partitioned disk with the kernel, GRUB and the `PAL-STATE` filesystem, and any boot. The
-selection of the pinned inputs is an owner decision. Nothing built by this module has booted.
+The Linux half is `hub_instance_carrier_build`: it prepares the runtime tree from digest-pinned
+Ubuntu packages and writes the partitioned disk with the kernel, GRUB and the `PAL-STATE`
+filesystem. A carrier built this way has booted only in local QEMU emulation; none is qualified
+for a cloud, and which inputs a qualified carrier pins remains an owner decision.
 """
 
 from __future__ import annotations
