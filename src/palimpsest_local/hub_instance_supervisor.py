@@ -1,0 +1,382 @@
+"""Workload supervision for the Hub `oci-root` carrier's PID 1. NOT qualified: never run as PID 1.
+
+After `hub_instance_root` switched the actual root, this loop starts the image's command as a
+child in that root, runs the readiness probe, seals the one result report, applies the restart
+policy and reaps every child until the instance is shut down. It mirrors the `oci-chroot` guest
+runner (`instance_bootstrap.render_runner`) so that the same image and request behave alike in both
+modes: the same result bodies, the same restart delays (2 s doubling to 60 s, reset after 300 s of
+uptime) and the same user and group resolution against the image's own account files.
+
+Differences that follow from being PID 1 rather than a systemd service: there is no time bound
+after readiness, orphans are reaped here, and a finished one-shot command leaves the VM running.
+
+The loop is unit-tested with real child processes as an ordinary process. Signal delivery to a real
+PID 1, ACPI shutdown and power-off are unproven until a carrier boots. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import os
+import selectors
+import signal
+import time
+
+MAX_CAPTURE = 8192
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def runtime_identity(user: str, passwd: str | None, group: str | None) -> tuple[int, int]:
+    """Numeric uid and gid of an OCI `user`, resolved against the image only.
+
+    Same rules as the `oci-chroot` runner: an unmatched numeric uid keeps gid 0 unless a group is
+    given; a matched uid takes the account's primary group. Supplementary groups are dropped.
+    """
+    name, _, group_name = (user or "0").partition(":")
+    match = None
+    for line in (passwd or "").splitlines():
+        entry = line.split(":")
+        if (
+            len(line) <= 8192
+            and len(entry) >= 4
+            and (entry[0] == name or (name.isdigit() and entry[2].isdigit() and int(entry[2]) == int(name)))
+        ):
+            match = entry
+            break
+    uid = int(name) if name.isdigit() else int(match[2]) if match and match[2].isdigit() else None
+    gid = int(match[3]) if match and match[3].isdigit() else 0
+    if group_name:
+        if group_name.isdigit():
+            gid = int(group_name)
+        else:
+            found = next(
+                (
+                    line.split(":")
+                    for line in (group or "").splitlines()
+                    if line.split(":", 1)[0] == group_name and len(line) <= 8192
+                ),
+                None,
+            )
+            gid = int(found[2]) if found and len(found) >= 3 and found[2].isdigit() else None
+    if uid is None or gid is None or not 0 <= uid < 2**32 or not 0 <= gid < 2**32:
+        raise ValueError("invalid_runtime_identity")
+    return uid, gid
+
+
+def environment(runtime: dict) -> dict[str, str]:
+    result = {"PATH": DEFAULT_PATH, "HOME": "/"}
+    for entry in runtime.get("env", []):
+        key, value = entry.split("=", 1)
+        result[key] = value
+    return result
+
+
+def exit_code(status: int) -> int:
+    """A wait status as the Hub's bounded exit code; a signal is negative, as in the runner."""
+    if os.WIFSIGNALED(status):
+        return max(-255, -os.WTERMSIG(status))
+    return min(255, os.WEXITSTATUS(status))
+
+
+def power_off() -> None:  # pragma: no cover - only meaningful as PID 1 of a VM
+    import ctypes
+
+    os.sync()
+    ctypes.CDLL(None, use_errno=True).reboot(0x4321FEDC)
+
+
+class Supervisor:
+    restart_base = 2.0
+    restart_cap = 60.0
+    restart_reset = 300.0
+    probe_timeout = 10.0
+    probe_interval = 1.0
+    drain_seconds = 2.0
+    term_grace = 10.0
+    tick = 0.2
+
+    def __init__(
+        self,
+        spec: dict,
+        *,
+        client,
+        env: dict[str, str],
+        cwd: str = "/",
+        identity: tuple[int, int] | None = None,
+        resuming: bool = False,
+        retain=lambda: None,
+        console=lambda event, **fields: None,
+        sink=lambda channel, data: None,
+        clock=time,
+        reap_all: bool | None = None,
+    ):
+        self.spec = spec
+        self.client = client
+        self.env = env
+        self.cwd = cwd
+        self.identity = identity
+        self.resuming = resuming
+        self.retain = retain
+        self.console = console
+        self.sink = sink
+        self.clock = clock
+        # Only a real PID 1 inherits orphans; an ordinary process must not reap foreign children.
+        self.reap_all = os.getpid() == 1 if reap_all is None else reap_all
+        self.stopping = False
+        self.selector = selectors.DefaultSelector()
+        self.captures = {"stdout": bytearray(), "stderr": bytearray()}
+        self.statuses: dict[int, int] = {}
+        self.live: set[int] = set()
+        self.main: int | None = None
+        self.restarts = 0
+
+    @classmethod
+    def for_runtime(cls, runtime, *, console):  # pragma: no cover - needs the switched root
+        def read(path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as stream:
+                    return stream.read(1024 * 1024)
+            except OSError:
+                return None
+
+        spec = runtime.spec
+        stream = os.open("/dev/console", os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
+        return cls(
+            spec,
+            client=runtime.client,
+            env=environment(spec["runtime"]),
+            cwd=spec["runtime"].get("working_dir") or "/",
+            identity=runtime_identity(spec["runtime"].get("user") or "0", read("/etc/passwd"), read("/etc/group")),
+            resuming=runtime.resuming,
+            retain=runtime.retain,
+            console=console,
+            sink=lambda channel, data: os.write(stream, data),
+        )
+
+    # --- processes ----------------------------------------------------------------------------
+
+    def _spawn(self, argv: list[str], *, capture: bool) -> int:
+        pipes = [os.pipe(), os.pipe()] if capture else []
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                null = os.open(os.devnull, os.O_RDWR)
+                os.dup2(null, 0)
+                os.dup2(pipes[0][1] if capture else null, 1)
+                os.dup2(pipes[1][1] if capture else null, 2)
+                os.closerange(3, 4096)
+                for number in (signal.SIGTERM, signal.SIGINT, signal.SIGPIPE, signal.SIGCHLD):
+                    signal.signal(number, signal.SIG_DFL)
+                if self.identity is not None:
+                    os.setgroups([])
+                    os.setgid(self.identity[1])
+                    os.setuid(self.identity[0])
+                os.chdir(self.cwd)
+                os.execvpe(argv[0], argv, self.env)
+            except BaseException:
+                pass
+            os._exit(127)
+        self.live.add(pid)
+        for (reader, writer), channel in zip(pipes, ("stdout", "stderr"), strict=False):
+            os.close(writer)
+            os.set_blocking(reader, False)
+            self.selector.register(reader, selectors.EVENT_READ, channel)
+        return pid
+
+    def _reap(self) -> None:
+        for target in [-1] if self.reap_all else list(self.live):
+            while True:
+                try:
+                    pid, status = os.waitpid(target, os.WNOHANG)
+                except ChildProcessError:
+                    if target != -1:
+                        self.live.discard(target)
+                    break
+                if pid == 0:
+                    break
+                if pid in self.live:
+                    self.live.discard(pid)
+                    self.statuses[pid] = status
+                if target != -1:
+                    break
+
+    def _pump(self, timeout: float) -> None:
+        """Forward workload output to the console; keep only the first bytes for the report."""
+        if not self.selector.get_map():
+            self.clock.sleep(timeout)
+            return
+        for key, _ in self.selector.select(timeout):
+            try:
+                chunk = os.read(key.fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.selector.unregister(key.fd)
+                os.close(key.fd)
+                continue
+            capture = self.captures[key.data]
+            capture.extend(chunk[: MAX_CAPTURE - len(capture)])
+            try:
+                self.sink(key.data, chunk)
+            except OSError:
+                pass
+
+    def _step(self, timeout: float | None = None) -> None:
+        self._pump(self.tick if timeout is None else timeout)
+        self._reap()
+
+    def _alive(self, pid: int | None) -> bool:
+        return pid is not None and pid in self.live
+
+    def _kill_group(self, pid: int, number: int) -> None:
+        try:
+            os.killpg(pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def _close_outputs(self) -> None:
+        for key in list(self.selector.get_map().values()):
+            self.selector.unregister(key.fd)
+            os.close(key.fd)
+
+    def _idle(self, seconds: float) -> None:
+        until = self.clock.time() + seconds
+        while not self.stopping and self.clock.time() < until:
+            self._step(min(self.tick, max(0.0, until - self.clock.time())))
+
+    def _text(self, channel: str) -> str:
+        return bytes(self.captures[channel]).decode("utf-8", "replace")
+
+    def _report(self, status: str, code=None, *, exit_status=None) -> None:
+        delivered = self.client.report(
+            status, code, exit_code=exit_status, stdout=self._text("stdout"), stderr=self._text("stderr")
+        )
+        self.console("result", status=status, code=code or "-", delivered=int(bool(delivered)))
+
+    # --- phases -------------------------------------------------------------------------------
+
+    def _probe(self, deadline: float) -> bool:
+        pid = self._spawn(self.spec["readiness_argv"], capture=False)
+        until = min(self.clock.time() + self.probe_timeout, max(self.clock.time() + 1, deadline))
+        while self._alive(pid) and self.clock.time() < until and not self.stopping:
+            self._step(0.05)
+        if self._alive(pid):
+            self._kill_group(pid, signal.SIGKILL)
+            while self._alive(pid):
+                self._step(0.05)
+            return False
+        return self.statuses.pop(pid, 1) == 0
+
+    def _first_result(self) -> bool:
+        """Readiness or one-shot completion, reported once. False ends supervision of the command."""
+        deadline = self.spec["expires_at"]
+        if self.spec["readiness_argv"]:
+            ready = False
+            while self.clock.time() < deadline and self._alive(self.main) and not self.stopping:
+                if self._probe(deadline):
+                    ready = True
+                    break
+                self._idle(self.probe_interval)
+            if self.stopping:
+                return False
+            if not ready:
+                status = self.statuses.get(self.main)
+                self._stop_main()
+                self._report(
+                    "error", "guest_execution_failed", exit_status=None if status is None else exit_code(status)
+                )
+                return False
+            self._step(0)
+            self.retain()
+            self._report("ready")
+            return True
+        while self._alive(self.main) and self.clock.time() < deadline and not self.stopping:
+            self._step()
+        if self.stopping:
+            return False
+        if self._alive(self.main):
+            self._stop_main()
+            self._report("error", "guest_execution_failed")
+            return False
+        until = self.clock.time() + self.drain_seconds
+        while self.selector.get_map() and self.clock.time() < until:
+            self._step(0.05)
+        code = exit_code(self.statuses[self.main])
+        if code == 0:
+            self.retain()
+            self._report("ready", exit_status=0)
+        else:
+            self._report("error", "command_failed", exit_status=code)
+        return False
+
+    def _stop_main(self) -> None:
+        if self.main is None:
+            return
+        if self._alive(self.main):
+            self._kill_group(self.main, signal.SIGTERM)
+            until = self.clock.time() + self.term_grace
+            while self._alive(self.main) and self.clock.time() < until:
+                self._step(0.05)
+        # Also after a clean exit: no leftover children of the command's session.
+        self._kill_group(self.main, signal.SIGKILL)
+        while self._alive(self.main):
+            self._step(0.05)
+        self._close_outputs()
+
+    def _serve(self) -> None:
+        """After readiness: restart an exited command while the policy says so, until shutdown."""
+        restarting = (self.spec.get("restart") or {}).get("policy") == "unless-stopped"
+        delay = self.restart_base
+        started = self.clock.time()
+        while not self.stopping:
+            if self._alive(self.main):
+                self._step()
+                continue
+            if not restarting:
+                self.console("command-exited", code=exit_code(self.statuses.get(self.main, 0)))
+                break
+            until = self.clock.time() + self.drain_seconds
+            while self.selector.get_map() and self.clock.time() < until:
+                self._step(0.05)
+            self._kill_group(self.main, signal.SIGKILL)
+            self._close_outputs()
+            code = exit_code(self.statuses.pop(self.main, 127 << 8))
+            self.restarts += 1
+            if self.clock.time() - started >= self.restart_reset:
+                delay = self.restart_base
+            waited = self.clock.time()
+            self.client.report_restart(self.restarts, code, "backoff")
+            self._idle(max(0.0, delay - (self.clock.time() - waited)))
+            delay = min(delay * 2, self.restart_cap)
+            if self.stopping:
+                break
+            # Output of a restarted command still reaches the console; the sealed report is not reopened.
+            self.main = self._spawn(self.spec["command"], capture=True)
+            started = self.clock.time()
+            self.client.report_restart(self.restarts, code, "running")
+
+    def request_stop(self, *_) -> None:
+        self.stopping = True
+
+    def run(self) -> str:
+        """Returns "shutdown" after a stop request. A real PID 1 never returns for any other reason."""
+        for name in ("SIGTERM", "SIGINT", "SIGPWR"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), self.request_stop)
+        self.console("command-start", resume=int(self.resuming))
+        self.main = self._spawn(self.spec["command"], capture=True)
+        # A rebooted instance keeps its sealed first result: it restores and serves, without a report.
+        if self.resuming or self._first_result():
+            self._serve()
+        while not self.stopping:
+            # Nothing left to supervise: stay PID 1, keep reaping and forwarding, until shutdown.
+            self._step()
+            if not self.reap_all and not self.live and not self.selector.get_map():
+                return "idle"
+        self.console("shutdown")
+        self._stop_main()
+        if self.reap_all:
+            self._reap()
+        return "shutdown"
