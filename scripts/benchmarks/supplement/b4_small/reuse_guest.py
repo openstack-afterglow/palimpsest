@@ -19,7 +19,7 @@ torch.set_num_threads(1)
 x = torch.from_numpy(numpy.fromfile(sys.argv[1] + "/weights.bin", dtype=numpy.uint8))
 m = x[:1024 * 1024].reshape(1024, 1024).to(torch.float64)
 print(json.dumps({"torch": torch.__version__, "numpy": numpy.__version__, "bytes": x.numel(),
-                  "sum": int(x.sum(dtype=torch.int64)), "matmul": int((m @ torch.ones(1024, 1, dtype=torch.float64)).sum())}))
+                  "sum": sum(int(c.sum(dtype=torch.int64)) for c in x.split(2**20)), "matmul": int((m @ torch.ones(1024, 1, dtype=torch.float64)).sum())}))
 """
 
 
