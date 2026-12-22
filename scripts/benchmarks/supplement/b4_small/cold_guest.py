@@ -167,7 +167,10 @@ def main():
         result.update(ok=False, error=type(error).__name__, line=line, detail=str(error)[:200])
         if isinstance(error, subprocess.CalledProcessError):
             result.update(tool=error.cmd[0], detail=(error.output or "")[-450:])
-    console("B1RESULT " + base64.b64encode(zlib.compress(json.dumps(result).encode())).decode())
+    line = "B1RESULT " + base64.b64encode(zlib.compress(json.dumps(result).encode())).decode()
+    for _ in range(3):  # the serial console can drop characters; the reader takes the first intact copy
+        console(line)
+        time.sleep(2)
 
 
 if __name__ == "__main__":

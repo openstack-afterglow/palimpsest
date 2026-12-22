@@ -6,9 +6,10 @@ Arms: layer        fresh builder VM: pip install -> squashfs layer -> snapshot -
       docker-pull  no build: N plain VMs install Docker, each pulls the same image from Docker Hub -> compute
 "Empty cache" = new builder/consumer VMs, new volumes, new image, no pip/Docker cache. Shared Ceph OSD caches, the
 Ubuntu base image already in Glance and upstream CDNs are NOT flushed (shared production cluster).
-Usage: cold.py plan|run OUT REPS CONSUMERS HOURS [ARM,ARM...]
+Usage: cold.py plan|run OUT REPS CONSUMERS HOURS [ARM,ARM...] [START_REP]
 """
 import base64
+import binascii
 import contextlib
 import json
 import os
@@ -35,8 +36,8 @@ PACKAGES = {"build-layer": ["python3-venv", "squashfs-tools"], "build-golden": [
             "build-docker-layer": ["skopeo", "umoci", "squashfs-tools"], "docker-pull": ["docker.io"]}
 
 
-def plan(reps, arms):
-    return [{"rep": r, "arm": a} for r in range(reps) for a in arms[r % len(arms):] + arms[:r % len(arms)]]
+def plan(reps, arms, start=0):
+    return [{"rep": r, "arm": a} for r in range(start, reps) for a in arms[r % len(arms):] + arms[:r % len(arms)]]
 
 
 def valid(proof, arm):
@@ -60,9 +61,14 @@ class Cold(rounds.Rounds):
     def result(self, server, cfg, seconds):
         limit = self.monotonic() + self.deadline(seconds)
         while self.monotonic() < limit:
-            match = b4.SENTINEL.search(self.cloud.console(server))
-            if match:
-                row = json.loads(zlib.decompress(base64.b64decode(match[1], validate=True)))
+            row = None
+            for match in b4.SENTINEL.finditer(self.cloud.console(server)):
+                try:
+                    row = json.loads(zlib.decompress(base64.b64decode(match[1], validate=True)))
+                    break
+                except (binascii.Error, zlib.error, ValueError):
+                    continue  # damaged or half-printed copy
+            if row:
                 if row["nonce"] != cfg["nonce"] or row["arm"] != cfg["arm"]:
                     raise RuntimeError("nonce mismatch")
                 if not row["ok"]:
@@ -150,7 +156,13 @@ class Cold(rounds.Rounds):
         except Exception as error:
             failed = f"{type(error).__name__}: {error}"[:500]
         self.rec("arm_result", id=key, **spec, ok=len(done), requested=self.consumers, failed=failed, **mark)
-        self.tidy(key, art, failed)
+        try:
+            self.tidy(key, art, failed)
+        except Exception as error:  # the measurement is already recorded; a stuck delete must not end the campaign
+            self.leaks = getattr(self, "leaks", 0) + 1
+            self.rec("leaked", id=key, error=f"{type(error).__name__}: {error}"[:300], volumes=self.cloud.owned_volumes(key))
+            if self.leaks >= 3:
+                raise b4.Stop("cleanup failed after three arms") from error
         return failed
 
     def tidy(self, key, art, failed):
@@ -257,7 +269,7 @@ class Cloud(rounds.Cloud):
 def main(argv):
     mode, out, reps, consumers, hours = argv[0], ROOT / argv[1], int(argv[2]), int(argv[3]), float(argv[4])
     arms = tuple(argv[5].split(",")) if len(argv) > 5 else ARMS
-    specs = plan(reps, arms)
+    specs = plan(reps, arms, int(argv[6]) if len(argv) > 6 else 0)
     if set(arms) - set(ARMS) or not 1 <= consumers <= b4.HARD_VM_LIMIT:
         raise SystemExit("bad arms or consumer count")
     now = time.time()

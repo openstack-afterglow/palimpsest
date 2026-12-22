@@ -120,3 +120,18 @@ def test_failures_are_recorded_kept_and_a_dead_arm_is_skipped(tmp_path):
 
 def test_no_arm_starts_without_time_to_finish(tmp_path):
     assert go(tmp_path, end=4000)[1] == "window_end"
+
+
+def test_resume_keeps_the_original_order_and_a_stuck_delete_does_not_stop(tmp_path, monkeypatch):
+    assert cold.plan(10, cold.ARMS, 4) == cold.plan(10, cold.ARMS)[16:]
+    original = Fake.delete_volume
+
+    def stuck(self, vid):
+        if self.v[vid].startswith("c0-layer-0") if isinstance(self.v[vid], str) else "c0-layer-0" in str(self.v[vid]):
+            raise TimeoutError("absence not verified")
+        original(self, vid)
+
+    monkeypatch.setattr(Fake, "delete_volume", stuck)
+    _, status, rows = go(tmp_path)
+    assert status == "complete" and sum(r["event"] == "arm_result" for r in rows) == 16
+    assert [r["id"] for r in rows if r["event"] == "leaked"] == ["c0-layer"]
