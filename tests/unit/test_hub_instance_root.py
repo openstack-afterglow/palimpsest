@@ -542,6 +542,69 @@ def test_reboot_with_a_restart_policy_keeps_only_the_restart_status_client(runti
     assert bound[0]["restart"] == restart and bound[0]["capability"] == ""
 
 
+def test_prepare_mounts_terminals_and_shared_memory_under_dev_and_a_read_only_carrier_view(runtime, monkeypatch):
+    made = []
+    monkeypatch.setattr(precedent, "_mkdir", made.append)
+    monkeypatch.setattr(precedent, "_mount_entry", lambda path, filesystem=None, ro=False: {"fstype": "rootfs"})
+    runtime.prepare()
+    mounts = [call for call in runtime.kernel.calls if call[0] == "mount"]
+    kinds = [(call[2], call[3]) for call in mounts if call[3]]
+    assert kinds[:6] == [
+        ("/proc", "proc"),
+        ("/sys", "sysfs"),
+        ("/dev", "devtmpfs"),
+        ("/dev/pts", "devpts"),  # Without it an interactive SSH session gets no terminal.
+        ("/dev/shm", "tmpfs"),
+        ("/run", "tmpfs"),
+    ]
+    assert made.index("/dev") < made.index("/dev/pts")
+    view = [call for call in mounts if call[2] == init.CARRIER_VIEW]
+    assert view[0][4] == precedent.MS_BIND and view[1][4] & precedent.MS_RDONLY
+    assert [call[1][1] for call in runtime.kernel.calls if call[0] == "run"] == list(init.MODULES)
+
+
+def test_the_state_partition_is_awaited_for_a_bounded_time_but_an_ambiguous_label_is_not(runtime, monkeypatch):
+    attempts, slept = [], []
+    now = [NOW]
+
+    def later(label, filesystem):
+        attempts.append(label)
+        if len(attempts) < 3:
+            precedent.fail("label_not_exclusive")
+        return "/dev/sda2"
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    runtime.clock = SimpleNamespace(time=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(precedent, "_unique_label", later)
+    runtime.state()
+    assert runtime.device == "/dev/sda2" and len(attempts) == 3 and slept == [0.5, 0.5]
+    monkeypatch.setattr(precedent, "_unique_label", lambda label, filesystem: precedent.fail("label_filesystem"))
+    assert code(runtime.state) == "label_filesystem"
+    monkeypatch.setattr(precedent, "_unique_label", lambda label, filesystem: precedent.fail("label_not_exclusive"))
+    started = now[0]
+    assert code(runtime.state) == "label_not_exclusive" and init.STATE_WAIT <= now[0] - started <= init.STATE_WAIT + 1
+
+
+def test_quiesce_remounts_the_root_and_the_state_read_only_and_survives_a_refusal(runtime, monkeypatch):
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    monkeypatch.setattr(os, "sync", lambda: lines.append(("sync", {})))
+    runtime.quiesce()
+    flags = precedent.MS_REMOUNT | precedent.MS_RDONLY
+    assert runtime.kernel.calls == [
+        ("mount", None, "/", None, flags, None),
+        ("mount", None, init.STATE, None, flags, None),
+    ]
+    assert lines == [("sync", {}), ("sync", {}), ("state", {"readonly": 1})]
+    runtime.kernel.mount = lambda *args, **kwargs: precedent.fail("mount_failed")
+    lines.clear()
+    runtime.quiesce()
+    assert lines[-1] == ("state", {"readonly": 0})
+
+
 def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_resolved(
     runtime, tmp_path, monkeypatch
 ):
@@ -798,11 +861,9 @@ def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_swi
         precedent, "switch_actual_root", lambda syscalls, newroot, expected: order.append(("switch", newroot, expected))
     )
     os.makedirs(init.NEWROOT)
-    before = list(__import__("sys").path)
-    try:
-        runtime.switch((7, 9))
-    finally:
-        __import__("sys").path[:] = before
+    # Recorded, not run: it rewrites the import system of the whole interpreter (tested in a child).
+    monkeypatch.setattr(init, "relocate_imports", lambda prefix: order.append(("relocate", prefix)))
+    runtime.switch((7, 9))
     move = runtime.kernel.calls[-1]
     assert move == (
         "mount",
@@ -812,11 +873,71 @@ def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_swi
         precedent.MS_MOVE,
         None,
     )
-    assert order == [("switch", init.NEWROOT, (7, 9))]
+    assert order == [("switch", init.NEWROOT, (7, 9)), ("relocate", init.CARRIER_VIEW)]
     # An image path at that name that is not a plain directory is never mounted over.
     os.rmdir(os.path.join(init.NEWROOT, ".palimpsest"))
     os.symlink("/etc", os.path.join(init.NEWROOT, ".palimpsest"))
     assert code(runtime.switch, (7, 9)) == "reserved_path_present"
+
+
+RELOCATION = """
+import importlib, os, sys
+from palimpsest_local import hub_instance_root as init
+view = sys.argv[1]
+# Before the switch the package was imported from /palfake/lib; that path is gone from the root.
+sys.path.insert(0, view + "/palfake/lib")
+import palpkg.inner
+sys.path[0] = "/palfake/lib"
+for name in ("palpkg", "palpkg.inner"):
+    sys.modules[name].__path__[:] = [e.removeprefix(view) for e in sys.modules[name].__path__]
+importlib.invalidate_caches()
+sys.path_importer_cache.clear()
+try:
+    importlib.import_module("palpkg.late")
+    raise SystemExit("found without relocation")
+except ModuleNotFoundError:
+    pass
+init.relocate_imports(view)
+init.relocate_imports(view)  # Idempotent.
+assert sys.path[0] == view + "/palfake/lib", sys.path[0]
+assert sys.modules["palpkg"].__path__ == [view + "/palfake/lib/palpkg"]
+assert importlib.import_module("palpkg.late").VALUE == 1
+assert importlib.import_module("palpkg.inner.later").VALUE == 2
+assert importlib.import_module("palflat").VALUE == 3
+# The case from the guest: a codec of the already imported `encodings` package, loaded late.
+assert "x".encode("cp1140") and "encodings.cp1140" in sys.modules
+assert sys.modules["encodings"].__path__[0].startswith(view + "/")
+print("relocated")
+"""
+
+
+def test_already_imported_packages_find_their_submodules_at_the_new_location(tmp_path):
+    """Found in the first carrier boot: after the switch `encodings.ascii` could not be imported.
+
+    Run in a child interpreter, because the relocation rewrites every loaded package. The view is a
+    directory through which the whole real root stays reachable, as the carrier view is.
+    """
+    view = tmp_path / "view"
+    view.mkdir()
+    for name in os.listdir("/"):
+        (view / name).symlink_to("/" + name)
+    package = view / "palfake/lib/palpkg"
+    (package / "inner").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "inner/__init__.py").write_text("")
+    (package / "late.py").write_text("VALUE = 1\n")
+    (package / "inner/later.py").write_text("VALUE = 2\n")
+    (view / "palfake/lib/palflat.py").write_text("VALUE = 3\n")
+    source = os.path.dirname(os.path.dirname(os.path.abspath(init.__file__)))
+    done = subprocess.run(
+        [__import__("sys").executable, "-B", "-c", RELOCATION, str(view)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={"PYTHONPATH": source, "PATH": os.environ.get("PATH", "")},
+    )
+    assert done.returncode == 0 and done.stdout.strip() == "relocated", done.stderr[-2000:]
 
 
 def test_only_a_linux_root_pid_1_runs_and_failures_expose_fixed_codes_only(monkeypatch, capsys):
@@ -843,7 +964,13 @@ class Life:
 
     def __init__(self, **stages):
         self.events, self.reports, self.order = [], [], []
-        self.runtime = SimpleNamespace(stage="prepare_mounts", keys=["k"], client=self, boot=self.stage("boot", stages))
+        self.runtime = SimpleNamespace(
+            stage="prepare_mounts",
+            keys=["k"],
+            client=self,
+            boot=self.stage("boot", stages),
+            quiesce=self.stage("quiesce", stages),
+        )
         self.spec = {"capability": CAPABILITY}
         self.reported = False
         self.kwargs = {
@@ -877,7 +1004,8 @@ class Life:
 def test_a_clean_shutdown_powers_off_and_a_power_off_that_returns_is_held_not_exited():
     life = Life()
     assert life.run() == 1
-    assert life.order == ["boot", "prepare", "ssh", "supervise", "power_off", "hold"] and life.reports == []
+    assert life.order == ["boot", "prepare", "ssh", "supervise", "quiesce", "power_off", "hold"]
+    assert life.reports == []
     assert life.events == [("failed", {"stage": "power_off", "code": "power_off_failed"})]
     life = Life(power_off=OSError(1, "EPERM"))
     assert life.run() == 1 and life.order[-2:] == ["power_off", "hold"] and life.reports == []
@@ -895,6 +1023,7 @@ def test_a_clean_shutdown_powers_off_and_a_power_off_that_returns_is_held_not_ex
         ("supervise", MemoryError(), "guest_execution_failed", "guest_execution_failed"),
         ("supervise", SystemExit(3), "guest_execution_failed", "guest_execution_failed"),
         ("supervise", KeyboardInterrupt(), "guest_execution_failed", "guest_execution_failed"),
+        ("supervise", ValueError("result_undelivered"), "result_undelivered", "guest_execution_failed"),
     ],
 )
 def test_a_failure_at_any_stage_is_printed_reported_once_and_held(stage, error, expected, reported):
@@ -904,6 +1033,11 @@ def test_a_failure_at_any_stage_is_printed_reported_once_and_held(stage, error, 
     assert life.order[: life.order.index("hold")][-1] == stage  # Nothing after the failed stage ran.
     ((event, fields),) = life.events
     assert event == "failed" and fields["code"] == expected and CAPABILITY not in str(fields)
+    if isinstance(error, precedent.BootError):
+        assert set(fields) == {"stage", "code"}
+    else:
+        # Bounded origin of an unexpected exception: its class and file:line, never its message.
+        assert fields["error"] == type(error).__name__ and fields["at"].startswith("test_hub_instance_root.py:")
     ((status, code_, stderr),) = life.reports
     assert (status, code_) == ("error", reported) and stderr.endswith(": " + expected) and CAPABILITY not in stderr
 

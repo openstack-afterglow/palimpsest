@@ -367,6 +367,59 @@ def test_a_reboot_with_a_pending_ready_result_serves_and_replays_without_decidin
     assert client.reports == [] and len(client.replays) == 1 and value.undelivered is False
 
 
+def event(kind, key, value):
+    return supervision.INPUT_EVENT.pack(0, 0, kind, key, value)
+
+
+def test_the_acpi_power_button_is_found_by_name_and_only_a_power_key_press_counts(tmp_path):
+    for name, label in (("event0", "Power Button"), ("event1", "AT Translated Set 2 keyboard"), ("mouse0", "x")):
+        (tmp_path / "sys" / name / "device").mkdir(parents=True)
+        (tmp_path / "sys" / name / "device/name").write_text(label + "\n")
+    (tmp_path / "dev").mkdir()
+    (tmp_path / "dev/event0").write_bytes(b"")
+    (tmp_path / "dev/event1").write_bytes(b"")
+    opened = supervision.power_buttons(str(tmp_path / "sys"), str(tmp_path / "dev"))
+    assert len(opened) == 1 and os.readlink(f"/dev/fd/{opened[0]}") if sys.platform == "linux" else len(opened) == 1
+    os.close(opened[0])
+    assert supervision.power_buttons(str(tmp_path / "missing")) == []
+    assert supervision.power_pressed(event(1, 116, 1)) is True
+    assert supervision.power_pressed(event(0, 0, 0) + event(1, 116, 1)) is True
+    assert supervision.power_pressed(event(1, 116, 0)) is False  # Release.
+    assert supervision.power_pressed(event(1, 30, 1)) is False  # Another key.
+    assert supervision.power_pressed(event(1, 116, 1)[:-1]) is False  # A short read.
+
+
+def test_a_power_button_press_stops_the_service_like_a_stop_signal(tmp_path, handlers):
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    value, client = make(tmp_path, "touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"])
+    value.selector.register(reader, supervision.selectors.EVENT_READ, supervision.POWER)
+    client.on_report = lambda: os.write(writer, event(4, 4, 1) + event(1, 116, 1) + event(0, 0, 0))
+    assert value.run() == "shutdown"
+    assert "power-button" in value.events and value.events.index("power-button") < value.events.index("shutdown")
+    assert wait_gone(value.main)
+    os.close(writer)
+
+
+def test_a_one_shot_command_still_ends_idle_while_the_power_button_is_watched(tmp_path, handlers):
+    reader, writer = os.pipe()
+    value, client = make(tmp_path, "echo done")
+    value.selector.register(reader, supervision.selectors.EVENT_READ, supervision.POWER)
+    started = time.time()
+    assert value.run() == "idle" and client.reports[0]["stdout"] == "done\n"
+    assert time.time() - started < 5  # The watched descriptor is not mistaken for command output.
+    os.close(writer)
+
+
+def test_only_a_real_pid_1_signals_every_process_at_shutdown(tmp_path, handlers, monkeypatch):
+    value, _ = make(tmp_path, "true")
+    value.reap_all = True
+    killed = []
+    monkeypatch.setattr(os, "kill", lambda pid, number: killed.append((pid, number)))
+    value._terminate_everything()
+    assert killed == []  # This test process is not PID 1.
+
+
 @pytest.mark.parametrize(
     ("user", "expected"),
     [

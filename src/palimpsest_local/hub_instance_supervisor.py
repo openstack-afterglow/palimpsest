@@ -19,9 +19,48 @@ from __future__ import annotations
 import os
 import selectors
 import signal
+import struct
 import time
 
 MAX_CAPTURE = 8192
+POWER = "power"
+# struct input_event on 64-bit Linux: two 64-bit time fields, type, code, value.
+INPUT_EVENT = struct.Struct("<qqHHi")
+EV_KEY, KEY_POWER = 1, 116
+
+
+def power_pressed(data: bytes) -> bool:
+    """Whether a read from an input event device contains a power-key press."""
+    for offset in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
+        _, _, kind, code, value = INPUT_EVENT.unpack_from(data, offset)
+        if kind == EV_KEY and code == KEY_POWER and value == 1:
+            return True
+    return False
+
+
+def power_buttons(sysfs: str = "/sys/class/input", devices: str = "/dev/input") -> list[int]:
+    """Open the ACPI power button's event devices.
+
+    Nova's stop and soft reboot press the virtual power button. Without an init system nothing
+    listens for it, so PID 1 reads the key itself.
+    """
+    found = []
+    try:
+        names = sorted(name for name in os.listdir(sysfs) if name.startswith("event"))
+    except OSError:
+        return found
+    for name in names:
+        try:
+            with open(os.path.join(sysfs, name, "device/name"), encoding="ascii", errors="replace") as stream:
+                label = stream.read(256).strip()
+            if label != "Power Button":
+                continue
+            found.append(os.open(os.path.join(devices, name), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC))
+        except OSError:
+            continue
+    return found
+
+
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -115,6 +154,7 @@ class Supervisor:
         sink=lambda channel, data: None,
         clock=time,
         reap_all: bool | None = None,
+        power: tuple[int, ...] | list[int] = (),
     ):
         self.spec = spec
         self.client = client
@@ -137,6 +177,8 @@ class Supervisor:
         self.restarts = 0
         # A ready result that the Hub has not acknowledged yet; replayed until the capability expires.
         self.undelivered = undelivered
+        for descriptor in power:
+            self.selector.register(descriptor, selectors.EVENT_READ, POWER)
         self._redeliver_at = 0.0
         self._redeliver_delay = 0.0
 
@@ -151,6 +193,8 @@ class Supervisor:
 
         spec = runtime.spec
         stream = os.open("/dev/console", os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
+        power = power_buttons()
+        console("power-button", sources=len(power))
         return cls(
             spec,
             client=runtime.client,
@@ -162,6 +206,7 @@ class Supervisor:
             undelivered=runtime.undelivered,
             console=console,
             sink=lambda channel, data: os.write(stream, data),
+            power=power,
         )
 
     # --- processes ----------------------------------------------------------------------------
@@ -234,6 +279,14 @@ class Supervisor:
                 continue
             except OSError:
                 chunk = b""
+            if key.data == POWER:
+                if not chunk:
+                    self.selector.unregister(key.fd)
+                    os.close(key.fd)
+                elif power_pressed(chunk) and not self.stopping:
+                    self.console("power-button", pressed=1)
+                    self.request_stop()
+                continue
             if not chunk:
                 self.selector.unregister(key.fd)
                 os.close(key.fd)
@@ -274,10 +327,31 @@ class Supervisor:
             return False
         return True
 
+    def _outputs(self) -> list:
+        return [key for key in self.selector.get_map().values() if key.data != POWER]
+
     def _close_outputs(self) -> None:
-        for key in list(self.selector.get_map().values()):
+        for key in self._outputs():
             self.selector.unregister(key.fd)
             os.close(key.fd)
+
+    def _terminate_everything(self) -> None:
+        """PID 1 only, at shutdown: SSH sessions, the server and orphans, so the disk can be closed."""
+        if os.getpid() != 1 or not self.reap_all:
+            return
+        for number, grace in ((signal.SIGTERM, self.term_grace), (signal.SIGKILL, self.kill_grace)):
+            try:
+                os.kill(-1, number)
+            except ProcessLookupError:
+                return
+            until = self.clock.time() + grace
+            while self.clock.time() < until:
+                try:
+                    if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                        self.clock.sleep(0.05)
+                except ChildProcessError:
+                    return
+        self.console("stop-unsettled", phase="everything", pid=-1)
 
     def _idle(self, seconds: float) -> None:
         until = self.clock.time() + seconds
@@ -361,7 +435,7 @@ class Supervisor:
             self._report("error", "guest_execution_failed")
             return False
         until = self.clock.time() + self.drain_seconds
-        while self.selector.get_map() and self.clock.time() < until:
+        while self._outputs() and self.clock.time() < until:
             self._step(0.05)
         code = exit_code(self.statuses[self.main])
         if code == 0:
@@ -398,7 +472,7 @@ class Supervisor:
                 self.console("command-exited", code=exit_code(self.statuses.get(self.main, 0)))
                 break
             until = self.clock.time() + self.drain_seconds
-            while self.selector.get_map() and self.clock.time() < until:
+            while self._outputs() and self.clock.time() < until:
                 self._step(0.05)
             self._kill_group(self.main, signal.SIGKILL)
             self._close_outputs()
@@ -434,10 +508,11 @@ class Supervisor:
             # Nothing left to supervise: stay PID 1, keep reaping and forwarding, until shutdown.
             self._redeliver()
             self._step()
-            if not self.reap_all and not self.live and not self.selector.get_map():
+            if not self.reap_all and not self.live and not self._outputs():
                 return "idle"
         self.console("shutdown")
         self._stop_main()
+        self._terminate_everything()
         if self.reap_all:
             self._reap()
         return "shutdown"

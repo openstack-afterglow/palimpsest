@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib
 import json
 import os
 import re
@@ -64,6 +65,7 @@ MAX_LAYERS = 128
 MAX_OUTPUT = 8192
 MAX_RESULT_BODY = 70000
 CAPACITY_MARGIN = 256 * 1024**2
+STATE_WAIT = 30.0
 MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
 KEY_TYPES = (
     "ssh-ed25519",
@@ -647,6 +649,28 @@ def partition_of(device: str, sysfs: str = "/sys/class/block") -> tuple[str, int
     return "/dev/" + disk, number
 
 
+def relocate_imports(prefix: str) -> None:
+    """Point this interpreter's import system at the initramfs' new location.
+
+    After the root switch the standard library is reachable only below the carrier view. Changing
+    `sys.path` is not enough: a package that is already imported (`encodings`, `json`, `http`)
+    finds its further submodules through its own `__path__`. Found in the first carrier boot,
+    where opening a file with `encoding="ascii"` raised LookupError after the switch.
+    """
+
+    def moved(entries):
+        return [prefix + e if e.startswith("/") and not e.startswith(prefix + "/") else e for e in entries]
+
+    sys.path[:] = moved(sys.path)
+    for module in list(sys.modules.values()):
+        spec = getattr(module, "__spec__", None)
+        for holder in (getattr(module, "__path__", None), getattr(spec, "submodule_search_locations", None)):
+            if isinstance(holder, list):
+                holder[:] = moved(holder)
+    sys.path_importer_cache.clear()
+    importlib.invalidate_caches()
+
+
 class Runtime:
     """The boot sequence up to the actual root. Every kernel effect goes through `syscalls`/`run`."""
 
@@ -678,6 +702,9 @@ class Runtime:
             ("/proc", "proc", flags, None),
             ("/sys", "sysfs", flags, None),
             ("/dev", "devtmpfs", precedent.MS_NOSUID, "mode=0755"),
+            # Terminals for SSH sessions and POSIX shared memory; both move with /dev at the switch.
+            ("/dev/pts", "devpts", precedent.MS_NOSUID | precedent.MS_NOEXEC, "gid=5,mode=0620,ptmxmode=0666"),
+            ("/dev/shm", "tmpfs", flags, "mode=1777"),
             ("/run", "tmpfs", flags, "mode=0755"),
             (RESERVED_ROOT, "tmpfs", flags, "mode=0700"),
         ):
@@ -713,6 +740,7 @@ class Runtime:
             timeout=25,
         )
         self.resolv = precedent.read_regular(DHCP_RESOLV, maximum=65536)
+        console("network", interface=interfaces[0], nameservers=self.resolv.count(b"nameserver "))
         # udhcpc's callback writes under /run only. Without this copy the Hub's host name is looked
         # up with no name server and every instance with a named origin fails `origin_unresolved`.
         os.makedirs(os.path.dirname(RESOLVER), mode=0o755, exist_ok=True)
@@ -729,13 +757,25 @@ class Runtime:
         Nothing is changed here: what to do with leftovers is decided after `identify()`.
         """
         self.stage = "state_partition"
-        self.device = precedent._unique_label(STATE_LABEL, "ext4")
+        self.device = self._state_device()
         precedent._mkdir(STATE)
         self._mount_state(self.device)
         self.ledger = ResultLedger(STATE + "/result.json")
         self.result = self.ledger.load()
         self.resuming = os.path.lexists(STATE + "/boot.json")
         self.partial = not self.resuming and bool(set(os.listdir(STATE)) - {"lost+found", "result.json"})
+
+    def _state_device(self) -> str:
+        """The one `PAL-STATE` partition. A SCSI disk can appear after its driver module returned."""
+        until = self.clock.time() + STATE_WAIT
+        while True:
+            try:
+                return precedent._unique_label(STATE_LABEL, "ext4")
+            except BootError as error:
+                # Only "no such device yet" is worth waiting for; two devices or a wrong type is not.
+                if error.code not in ("label_not_exclusive", "command_failed") or self.clock.time() >= until:
+                    raise
+            self.clock.sleep(0.5)
 
     def grow(self) -> None:
         """First boot only, after the instance is identified: empty the partition and grow it.
@@ -760,6 +800,8 @@ class Runtime:
         self.run(["/sbin/e2fsck", "-f", "-p", self.device], timeout=600, accept=(0, 1))
         self.run(["/sbin/resize2fs", self.device], timeout=600)
         self._mount_state(self.device)
+        size = os.statvfs(STATE)
+        console("state", device=self.device, grown=1, bytes=size.f_blocks * size.f_frsize)
 
     def _client(self, spec: dict):
         client = self.client_factory(spec)
@@ -850,6 +892,8 @@ class Runtime:
                 self.client.download(layer, path, spec["expires_at"])
             # Also after a download: the bytes that get mounted are the bytes on disk.
             precedent.verify_file(path, layer["digest"], layer["size_bytes"])
+            source = "retained" if self.resuming else "hub"
+            console("layer", index=index, digest=layer["digest"], bytes=layer["size_bytes"], source=source, verified=1)
             target = f"{RESERVED_ROOT}/lower/{index}"
             precedent._mkdir(target)
             loop = self.run(["/sbin/losetup", "--find", "--show", "--read-only", "--", path]).strip()
@@ -894,7 +938,24 @@ class Runtime:
         self.syscalls.mount(RESERVED_ROOT, target, flags=precedent.MS_MOVE)
         precedent.switch_actual_root(self.syscalls, NEWROOT, identity)
         # Later imports and helper executions resolve through the read-only carrier view.
-        sys.path[:] = [CARRIER_VIEW + entry if entry.startswith("/") else entry for entry in sys.path]
+        relocate_imports(CARRIER_VIEW)
+
+    def quiesce(self) -> None:
+        """Before power-off, with every other process gone: flush and stop writing to the disk.
+
+        The composed root and then the state partition are remounted read-only so that the next
+        boot finds a cleanly closed ext4. Best effort: the result is a console line, and a refusal
+        (something still holds a file open for writing) leaves the journal to recover it.
+        """
+        os.sync()
+        clean = 1
+        for target in ("/", STATE):
+            try:
+                self.syscalls.mount(None, target, flags=precedent.MS_REMOUNT | precedent.MS_RDONLY)
+            except BootError:
+                clean = 0
+        os.sync()
+        console("state", readonly=clean)
 
     def retain(self) -> None:
         """The verified assembly: what a reboot needs, without the bootstrap capability."""
@@ -915,6 +976,7 @@ class Runtime:
             # image runs: from here a reboot reuses the layers and the upper.
             self.retain()
         self.switch(identity)
+        console("root", fstype="overlay", lowers=len(self.spec["layers"]), resume=int(self.resuming))
         self.stage = "running"
 
 
@@ -929,6 +991,23 @@ def failure_code(error: BaseException) -> str:
     if type(error) is ValueError and str(error) in _VALUE_CODES:
         return str(error)
     return "guest_execution_failed"
+
+
+def failure_origin(error: BaseException) -> dict:
+    """Where an unexpected exception came from: its class and the innermost file and line.
+
+    Names and numbers from this program only. The exception's message is never printed: it can
+    carry input text.
+    """
+    if isinstance(error, BootError):
+        return {}
+    frame = error.__traceback__
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    where = "-"
+    if frame is not None:
+        where = os.path.basename(frame.tb_frame.f_code.co_filename)[:64] + ":" + str(frame.tb_lineno)
+    return {"error": type(error).__name__[:64], "at": where}
 
 
 def lifecycle(runtime, *, prepare, start_ssh, supervise, power_off, hold, console=console) -> int:
@@ -947,13 +1026,16 @@ def lifecycle(runtime, *, prepare, start_ssh, supervise, power_off, hold, consol
         start_ssh(runtime)
         runtime.stage = "supervise"
         supervise(supervisor)
+        runtime.stage = "quiesce"
+        runtime.quiesce()
         runtime.stage = "power_off"
         power_off()
-        code = "power_off_failed"  # It returned.
+        code, origin = "power_off_failed", {}  # It returned.
     except BaseException as error:
         code = "power_off_failed" if runtime.stage == "power_off" else failure_code(error)
+        origin = failure_origin(error)
     try:
-        console("failed", stage=runtime.stage, code=code)
+        console("failed", stage=runtime.stage, code=code, **origin)
         client = runtime.client
         if (
             runtime.stage != "power_off"
