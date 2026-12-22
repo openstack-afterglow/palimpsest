@@ -127,6 +127,24 @@ the rotation with a writable and with a full volume ran in TCG; the `revoked_key
 branch, the cut points of a rotation, S2, S3 and S4 are unit-tested only. Author-reviewed, no
 independent signoff yet. Nothing was run on Nova or under KVM: 2.6 and section 3 stay open.
 
+### Fourth review, `0bda88c..869deb1` (2026-12-23): open P3 items
+
+No P1 or P2. A supervised, disposable CPU canary and a merge with the feature off are not blocked.
+The code and the qualified disk of `869deb1` stay frozen for the canary; these are fixed after it,
+together with what the canary finds, and before users can select `oci-root`:
+
+- [ ] N1 terminate a command's process group before the command is collected (`waitid`, `WNOWAIT`),
+      once; today the group number is signalled after collection
+- [ ] N2 (regression) a full volume and an `authorized_keys` over 1 MiB refuse SSH although no key
+      was withdrawn
+- [ ] N3 (decision) one certificate error ends a first boot; accept it or allow a few retries
+- [ ] N4 (regression) a truncated DNS answer is discarded; retry over TCP or document
+- [ ] N5 (decision) a Nova key line the user edited is no longer recognised as the Nova key
+- [ ] N6 record the home directory with the key record
+- [ ] N7 a FIFO at `authorized_keys.tmp` in the image blocks PID 1; unlink, then `O_EXCL`
+- [ ] N8 one failed read of the key file or record must not discard the user's keys
+- [ ] one unexplained single unit-test failure; suspected 0.35 s upper bound in the power-key test
+
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image
 - [ ] 3.2 Run the acceptance list for one image in both modes

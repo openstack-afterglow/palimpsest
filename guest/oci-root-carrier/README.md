@@ -172,4 +172,6 @@ would be exact but changes the guest-facing API; it was not chosen.
   alternative, adding a key that the record does not name, is how a withdrawn key used to survive.
 - **Leftover children of a command that exited**: PID 1 sends one SIGKILL to the command's process
   group after the command itself was collected. If that group is already empty its number can have
-  been reused by an unrelated group (an SSH session); the window is one fork wide and is not closed.
+  been reused by an unrelated group (an SSH session); the window
+  lasts from collecting the command until its remaining output is drained (about 3 s), or until
+  shutdown when the workload is not restarted, and is not closed.
