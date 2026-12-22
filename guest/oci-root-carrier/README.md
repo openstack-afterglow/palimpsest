@@ -30,7 +30,13 @@ The harness uses disposable Alpine and Ubuntu layers and local metadata, DHCP/DN
 stand-ins. Its boot containers run with no Docker network. It serializes local runs and performs
 one full-emulation x86_64 QEMU boot at a time (`-accel tcg`, guest machine `pc`). A suite writes
 `summary.json` and, in each case directory, a check-by-check `summary.json`, serial logs and
-stand-in service records. Use `--cases name[,name...]` to select a subset. This is not KVM, does
+stand-in service records. Use `--cases name[,name...]` to select a subset. Besides the image,
+failure and lost-report cases there are `slow-metadata` (DHCP answers after 40 s, metadata says 503
+for 25 s), `unresponsive-hub` (every PUT gets a reply that never ends), `lost-report-expired` (the
+stored result is replayed after the capability expired; it waits about four minutes for that),
+`nginx-stdout` (the official nginx image, which logs to `/dev/stdout`) and `stdout-as-user` (the
+same names opened by a command that runs as `nobody`). A reboot is judged by its own part of the
+DHCP, DNS and metadata logs. This is not KVM, does
 not exercise real Nova/Cinder, and is not a performance benchmark.
 
 With an existing harness image, `--fixtures <path>` skips registry fixture preparation. For each

@@ -28,7 +28,7 @@ The carrier runs four stdlib-only files from `/bootstrap`:
 - `hub_instance_ssh.py` runs key-only Dropbear under `/.palimpsest/carrier/pal/bin`. The builder sets its and `dropbearkey`'s ELF interpreter and transitive library path to the read-only carrier view, for direct exec and per-connection re-exec. The image gets no library environment overrides or carrier libraries in its OS paths. Logins use the image's root account and listed shell (no fallback). On the first boot root's `authorized_keys` becomes exactly the Nova keys; `state/ssh/nova_keys` records those lines, and a reboot replaces only them, so lines the user added stay. `/etc/passwd`, `/etc/group`, `/etc/shells` and `authorized_keys` are read with a non-blocking open, only when regular, up to 1 MiB; the instance host key is retained and its public key is printed. SSH unavailability does not by itself fail the workload.
 - `hub_instance_carrier.py` stages verified files and the deterministic initramfs. `hub_instance_carrier_build.py` assembles a BIOS/MBR raw disk from Ubuntu 24.04 pins: GRUB, `PAL-BOOT` ext2, and growable `PAL-STATE` ext4. Boot file inode times are normalized even when `mke2fs -d` copies source `ctime`. The host script writes `disk.raw.sha256` and `source.json` (commit, `clean`, lock digest) beside the output; the working tree is checked before and after the build.
 
-Local evidence and its limits are in the [handoff](docs/development-handoff.md). QEMU TCG exercises the real Linux carrier, but emulated virtio is not Nova virtio qualification, and the stand-ins do not qualify Nova metadata/config, KVM, GPU, or performance.
+The TCG harness (`scripts/run_oci_root_carrier_tcg.py`, `scripts/oci_root_carrier_tcg_driver.py`) has 16 cases; its stand-ins can delay DHCP, answer metadata with 503, drop or never finish a Hub reply, and acknowledge only an identical replay after the capability expired. Local evidence and its limits are in the [handoff](docs/development-handoff.md). QEMU TCG exercises the real Linux carrier, but emulated virtio is not Nova virtio qualification, and the stand-ins do not qualify Nova metadata/config, KVM, GPU, or performance.
 
 ## M5.5 stored layer composition
 
@@ -4871,9 +4871,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "eb479b714b76d4451c2bbb6e62c4d26f7fbb1a2044d525d5ea0328578f725d93",
-  "reviewed_at": "2026-12-22T19:05:52Z",
-  "summary": "Docs: API contract states that the oci-root carrier booted in local TCG only, not on Nova or KVM."
+  "source_sha256": "62773bb70135980ebeb04a0d9698e79cd05dddeb4f7ee879c788ebdcde2d5704",
+  "reviewed_at": "2026-12-22T19:25:56Z",
+  "summary": "TCG harness: per-boot DHCP/DNS/metadata evidence and cases for slow metadata, an unresponsive Hub, a replay after expiry and /dev/stdout images."
 }
 ```
 <!-- architecture-review:end -->

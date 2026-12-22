@@ -76,6 +76,9 @@ IMAGES = {
         "base": "alpine:3.20",
         "extra": "RUN sed -i 's#^root:\\(.*\\):/bin/[a-z]*$#root:\\1:/bin/nope#' /etc/passwd\n",
     },
+    # The official image as it is: its own entrypoint and command, logs linked to /dev/stdout and
+    # /dev/stderr. Only the two marker layers are added.
+    "nginx": {"base": "nginx:1.27-alpine", "extra": "", "own_command": True},
 }
 FAILURE = {"scenario": "failure", "image": "alpine", "os_id": "alpine"}
 CASES = {
@@ -149,7 +152,63 @@ CASES = {
         "os_id": "alpine",
         "expect_reason": "image_has_no_usable_shell",
     },
+    # Review N1: no DHCP answer for the first 40 s (longer than one udhcpc run) and a metadata
+    # service that answers 503 for 25 s after its first request.
+    "slow-metadata": {
+        "scenario": "slow-network",
+        "image": "alpine",
+        "os_id": "alpine",
+        "dhcp_delay_seconds": 40,
+        "metadata_503_seconds": 25,
+    },
+    # Review N5: the Hub serves the layers, then accepts every PUT and never answers.
+    "unresponsive-hub": {
+        "scenario": "silent-hub",
+        "image": "alpine",
+        "os_id": "alpine",
+        "restart": True,
+        "stall_puts": True,
+    },
+    # Review N6: the Hub stored the result, its 204 was lost, the next attempt comes after the expiry.
+    "lost-report-expired": {
+        "scenario": "lost-report",
+        "image": "alpine",
+        "os_id": "alpine",
+        "mode": "reboot",
+        "expires_in": 240,
+        "wait_for_expiry": True,
+    },
+    # Review N3: the official nginx image logs through /dev/stdout and /dev/stderr.
+    "nginx-stdout": {
+        "scenario": "dev-stdout",
+        "image": "nginx",
+        "os_id": "alpine",
+        "readiness": ["/bin/sh", "-c", "wget -q -O /dev/null http://127.0.0.1/"],
+        "probe": "wget -q -O - http://127.0.0.1/ | grep -i '<title>'; wget -q -O /dev/null http://127.0.0.1/from-the-harness || true; sleep 2",
+        "probe_expect": "Welcome to nginx",
+        "expect_log": ["GET /from-the-harness HTTP/1.1", "start worker process"],
+    },
+    # ...and a command that runs as another user opens the same names (it must own its pipes).
+    "stdout-as-user": {
+        "scenario": "dev-stdout",
+        "image": "alpine",
+        "os_id": "alpine",
+        "user": "nobody",
+        "command": [
+            "/bin/sh",
+            "-c",
+            "echo to-stdout-as-$(id -u) > /dev/stdout; echo to-stderr > /dev/stderr; "
+            "ls /dev/fd/ > /dev/null && echo fd-listed; echo piped | cat /dev/stdin; "
+            "touch /tmp/ready; exec sleep 100000",
+        ],
+        "readiness": ["/bin/sh", "-c", "test -e /tmp/ready"],
+        "probe": "true",
+        "probe_expect": "",
+        "expect_log": ["to-stdout-as-65534", "to-stderr", "fd-listed", "piped"],
+    },
 }
+# Settings that shape the guest's input on the host and are not the driver's business.
+HOST_ONLY = ("image", "origin", "restart", "corrupt_index", "command", "readiness", "user", "expires_in")
 
 
 def docker(*arguments: str, capture: bool = False, data: bytes | None = None, check: bool = True) -> str:
@@ -204,10 +263,11 @@ def prepare_image(args, name: str, target: Path) -> dict:
         docker("buildx", "imagetools", "inspect", definition["base"], "--format", "{{json .Manifest}}", capture=True)
     )["digest"]
     base = definition["base"].split(":")[0] + "@" + base_digest
+    own = "" if definition.get("own_command") else 'WORKDIR /srv/app\nCMD ["/bin/sh", "/srv/app/workload.sh"]\n'
     (context / "Dockerfile").write_text(
         f"FROM {base}\nCOPY layer2-marker /srv/app/layer2-marker\n"
         f"COPY layer3-marker workload.sh /srv/app/\n{definition['extra']}"
-        'ENV PAL_TEST=1\nWORKDIR /srv/app\nCMD ["/bin/sh", "/srv/app/workload.sh"]\n'
+        f"ENV PAL_TEST=1\n{own}"
     )
     tag = f"pal-ocir-test-{name}:{uuid.uuid4().hex}"
     docker("build", "-q", "--platform", "linux/amd64", "--provenance=false", "-t", tag, str(context))
@@ -333,7 +393,7 @@ def prepare_case(name: str, settings: dict, image: dict, images: Path, case: Pat
         "instance_id": instance,
         "origin": settings.get("origin", f"https://{HUB_NAME}:8443"),
         "capability": secrets.token_urlsafe(32),
-        "expires_at": int(time.time()) + 3600,
+        "expires_at": int(time.time()) + settings.get("expires_in", 3600),
         "layers": layers,
         "mode": "oci-chroot",
         "runtime": {
@@ -364,6 +424,12 @@ def prepare_case(name: str, settings: dict, image: dict, images: Path, case: Pat
             "-ec",
             "test -s /run/early-pid; p=$(cat /run/early-pid); touch /run/probe-started; while kill -0 $p 2>/dev/null; do sleep .1; done; touch /run/probe-succeeded",
         ]
+    if "command" in settings:
+        guest["command"] = list(settings["command"])
+    if "readiness" in settings:
+        guest["readiness_argv"] = list(settings["readiness"])
+    if "user" in settings:
+        guest["runtime"]["user"] = settings["user"]
     spec = {
         "name": "tcg-" + name,
         "oci_root": {"contract": instance_oci_root.CARRIER_CONTRACT, "reserved_root": instance_oci_root.RESERVED_ROOT},
@@ -380,9 +446,7 @@ def prepare_case(name: str, settings: dict, image: dict, images: Path, case: Pat
         "public_keys": {"tcg-run": public_key + " throwaway@tcg-run"},
     }
     (case / "meta_data.json").write_text(json.dumps(meta))
-    driver = {
-        key: value for key, value in settings.items() if key not in ("image", "origin", "restart", "corrupt_index")
-    }
+    driver = {key: value for key, value in settings.items() if key not in HOST_ONLY}
     if "corrupt_index" in settings:
         driver["corrupt_layer"] = layers[settings["corrupt_index"]]["digest"]
     driver["image"] = {key: image[key] for key in ("name", "base", "base_digest", "layers")}

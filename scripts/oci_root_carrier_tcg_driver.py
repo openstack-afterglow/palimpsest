@@ -6,9 +6,12 @@ Started by `scripts/run_oci_root_carrier_tcg.py` inside a container that has NET
 
 * a bridge with a tap device; dnsmasq hands out one address, a router, a name server and the
   classless route to 169.254.169.254 (DHCP option 121, as Neutron does);
-* a stand-in Nova metadata service on 169.254.169.254:80 (user data and meta_data.json);
+* a stand-in Nova metadata service on 169.254.169.254:80 (user data and meta_data.json), which can
+  answer 503 for a while; dnsmasq can be started late;
 * a stand-in Hub on HTTPS with a certificate of the run's throwaway CA, serving the layer, result
-  and restart-status routes of the instance-bootstrap API and logging every request;
+  and restart-status routes of the instance-bootstrap API and logging every request. It can drop
+  the reply to a stored result, hold every PUT unanswered, and after the capability's expiry it
+  acknowledges only an identical replay of the stored result, as the Hub does for oci-root;
 * QEMU x86_64 in full emulation (TCG, no KVM), serial console to a file, QMP for power button.
 
 Each scenario records what was observed on the console, over SSH and in the Hub log into
@@ -18,6 +21,7 @@ Each scenario records what was observed on the console, over SSH and in the Hub 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.server
 import json
@@ -70,7 +74,8 @@ class Evidence:
         return ok
 
 
-def network(evidence: Evidence, names: dict[str, str]) -> subprocess.Popen:
+def network(evidence: Evidence, names: dict[str, str]) -> list[str]:
+    """Build the bridge and return the dnsmasq command; `Services` decides when DHCP starts answering."""
     for argv in (
         ("ip", "link", "add", "br0", "type", "bridge"),
         ("ip", "addr", "add", GATEWAY + "/24", "dev", "br0"),
@@ -91,10 +96,13 @@ def network(evidence: Evidence, names: dict[str, str]) -> subprocess.Popen:
     argv += [f"--dhcp-option=121,{METADATA}/32,{GATEWAY}", "--log-dhcp", "--log-queries"]
     argv += [f"--log-facility={evidence.directory / 'dnsmasq.log'}"]
     argv += [f"--address=/{name}/{address}" for name, address in names.items()]
-    return subprocess.Popen(argv)
+    return argv
 
 
-def serve_metadata(evidence: Evidence, case: Path) -> None:
+def serve_metadata(evidence: Evidence, case: Path, unavailable_seconds: float = 0) -> None:
+    """`unavailable_seconds`: answer 503 for that long, counted from the first request (review N1)."""
+    first: list[float] = []
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -102,11 +110,13 @@ def serve_metadata(evidence: Evidence, case: Path) -> None:
         def do_GET(self):
             files = {"/openstack/latest/user_data": "user_data", "/openstack/latest/meta_data.json": "meta_data.json"}
             name = files.get(self.path)
+            first.append(time.time())
+            status = 200 if name else 404
+            if time.time() - first[0] < unavailable_seconds:
+                name, status = None, 503
             body = (case / name).read_bytes() if name else b""
-            evidence.log(
-                "metadata.jsonl", {"path": self.path, "status": 200 if name else 404, "from": self.client_address[0]}
-            )
-            self.send_response(200 if name else 404)
+            evidence.log("metadata.jsonl", {"path": self.path, "status": status, "from": self.client_address[0]})
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -130,6 +140,9 @@ class Hub:
         self.refuse_results = int(settings.get("refuse_results", 0))
         self.drop_result_ack = settings.get("mode") == "reboot"
         self.corrupt = settings.get("corrupt_layer")
+        # Review N5: accept every PUT and never finish answering it, until `release` is set.
+        self.stall_puts = bool(settings.get("stall_puts"))
+        self.release = threading.Event()
 
     def start(self) -> None:
         hub = self
@@ -167,9 +180,35 @@ class Hub:
 
             def do_PUT(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if hub.stall_puts and not hub.release.is_set():
+                    # Status -1 denotes a request that was read and is deliberately never answered in full.
+                    hub.evidence.log(
+                        "hub.jsonl",
+                        {"method": "PUT", "path": self.path, "status": -1, "note": body.decode("utf-8", "replace")},
+                    )
+                    # Not silence but a reply that never ends: a byte every few seconds keeps each
+                    # socket operation of the client within its own timeout, so only a deadline
+                    # for the whole call can end it.
+                    try:
+                        self.wfile.write(b"HTTP/1.1 204 ")
+                        self.wfile.flush()
+                        while not hub.release.wait(5):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
                 if self.path == hub.base + "/result":
-                    if self.bearer() != hub.spec["capability"] or time.time() >= hub.spec["expires_at"]:
-                        return self.answer(404, note="capability not found or expired")
+                    if self.bearer() != hub.spec["capability"]:
+                        return self.answer(404, note="capability not found")
+                    if time.time() >= hub.spec["expires_at"]:
+                        # As the Hub does for an oci-root row (review N6): after the expiry only an
+                        # identical replay of the stored result is acknowledged, and nothing changes.
+                        if hub.result is not None and hub.result == body:
+                            note = "identical replay after expiry " + body.decode("utf-8", "replace")
+                            return self.answer(204, note=note)
+                        return self.answer(404, note="capability expired")
                     if hub.refuse_results > 0:
                         hub.refuse_results -= 1
                         return self.answer(503, note="stand-in outage: " + body.decode("utf-8", "replace"))
@@ -206,6 +245,22 @@ class Hub:
         return [r for r in self.evidence.records("hub.jsonl") if r["method"] == "GET"]
 
 
+class Dhcp:
+    """dnsmasq, started at once or later: a port whose DHCP answers late is one of the cases."""
+
+    def __init__(self, argv: list[str]):
+        self.argv = argv
+        self.process: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        if self.process is None:
+            self.process = subprocess.Popen(self.argv)
+
+    def kill(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+
+
 class Machine:
     """One QEMU process per boot of the same disk."""
 
@@ -215,12 +270,19 @@ class Machine:
         self.process: subprocess.Popen | None = None
         self.console = Path()
         self.started = 0.0
+        # Where this boot's part of the shared service logs begins: a later boot must be judged by
+        # what it did itself, not by what an earlier boot of the same case left in the logs.
+        self.lease_offset = 0
+        self.metadata_offset = 0
 
     def boot(self) -> None:
         if self.process is not None and self.process.poll() is None:
             raise RuntimeError("previous QEMU still running")
         self.boots += 1
         self.console = self.evidence.directory / f"console-boot{self.boots}.log"
+        lease = self.evidence.directory / "dnsmasq.log"
+        self.lease_offset = lease.stat().st_size if lease.exists() else 0
+        self.metadata_offset = len(self.evidence.records("metadata.jsonl"))
         qmp = "/tmp/qmp.sock"
         if os.path.exists(qmp):
             os.unlink(qmp)
@@ -254,6 +316,16 @@ class Machine:
 
     def text(self) -> str:
         return self.console.read_text(errors="replace") if self.console.exists() else ""
+
+    def lease_log(self) -> str:
+        """dnsmasq's DHCP and DNS log since this boot started."""
+        path = self.evidence.directory / "dnsmasq.log"
+        return path.read_bytes()[self.lease_offset :].decode(errors="replace") if path.exists() else ""
+
+    def metadata_paths(self, status: int = 200) -> list[str]:
+        """Metadata paths answered with `status` since this boot started."""
+        records = self.evidence.records("metadata.jsonl")[self.metadata_offset :]
+        return [record["path"] for record in records if record["status"] == status]
 
     def lines(self, event: str) -> list[str]:
         return [line.strip() for line in self.text().splitlines() if line.startswith("palimpsest-init: " + event)]
@@ -338,6 +410,27 @@ class Guest:
         return done
 
 
+# A running workload can create a new zombie between any two instructions. Track one deliberately
+# orphaned process through adoption and exit instead of sampling that race.
+ORPHAN = r"""set -eu
+for n in $(seq 1 30); do [ "$(cat /srv/app/orphans 2>/dev/null || echo 0)" -ge 3 ] && break; sleep 1; done
+[ "$(cat /srv/app/orphans)" -ge 3 ]
+p=$(sh -c 'sleep 8 </dev/null >/dev/null 2>&1 & echo $!')
+parent=$(awk '/^PPid:/ {print $2}' "/proc/$p/status")
+printf 'orphan pid=%s parent=%s\n' "$p" "$parent"
+[ "$parent" = 1 ]
+for n in $(seq 1 15); do
+  if [ ! -e "/proc/$p" ]; then echo 'adopted orphan reaped'; exit 0; fi
+  sleep 1
+done
+cat "/proc/$p/status" 2>/dev/null || :
+exit 1"""
+# A well-formed public key with a constant payload: "a key the user added". No private key exists.
+USER_KEY = (
+    "ssh-ed25519 "
+    + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"u" * 32).decode()
+    + " added@by-the-user"
+)
 READY = r"^palimpsest-init: result status=ready code=- delivered=1"
 FAILED = r"^palimpsest-init: failed stage=(\S+) code=(\S+)"
 
@@ -354,22 +447,44 @@ def boot_ready(evidence: Evidence, machine: Machine, label: str, seconds: float 
     )
 
 
-def inspect_root(evidence: Evidence, machine: Machine, guest: Guest, label: str, os_id: str) -> None:
-    """Console and SSH evidence that the composed image is the root of PID 1, the workload and SSH."""
+def inspect_root(
+    evidence: Evidence,
+    machine: Machine,
+    guest: Guest,
+    label: str,
+    os_id: str,
+    *,
+    metadata: tuple[str, ...] = ("user_data", "meta_data.json"),
+    resolves_hub: bool = True,
+    layers: int = 2,
+    workload: str | None = "workload: pid",
+) -> None:
+    """Console and SSH evidence that the composed image is the root of PID 1, the workload and SSH.
+
+    DHCP, DNS and metadata are judged by this boot's own part of the service logs. A reboot whose
+    result is acknowledged reads only `meta_data.json`, and it resolves the Hub's name only when
+    it still has a call to make (the restart-status report); the caller says which applies.
+    """
     text = machine.text()
-    lease = (evidence.directory / "dnsmasq.log").read_text(errors="replace")
+    lease = machine.lease_log()
     evidence.check(
-        f"{label}: DHCP lease with classless route to metadata",
+        f"{label}: DHCP lease with classless route to metadata, in this boot",
         f"DHCPACK(br0) {GUEST}" in lease and "classless-static-route" in lease,
         re.findall(r".*DHCPACK.*", lease)[-1:],
     )
     evidence.check(f"{label}: console shows network up", bool(machine.lines("network")), machine.lines("network"))
+    served = machine.metadata_paths()
     evidence.check(
-        f"{label}: metadata served user data and meta_data",
-        {r["path"] for r in evidence.records("metadata.jsonl") if r["status"] == 200}
-        >= {"/openstack/latest/user_data", "/openstack/latest/meta_data.json"},
+        f"{label}: metadata served {' and '.join(metadata)} in this boot",
+        {path.rsplit("/", 1)[1] for path in served} == set(metadata),
+        served,
     )
-    evidence.check(f"{label}: Hub name resolved through DHCP name server", "query[A] hub.palimpsest.test" in lease, "")
+    if resolves_hub:
+        evidence.check(
+            f"{label}: Hub name resolved through the DHCP name server, in this boot",
+            "query[A] hub.palimpsest.test" in lease,
+            "",
+        )
     fingerprint = guest.pin(machine)
     evidence.check(
         f"{label}: console printed SSH availability and host key",
@@ -457,9 +572,33 @@ printf 'complete root=%s\n' "$own"
     )
     evidence.check(
         f"{label}: digest verification lines for every layer",
-        len(machine.lines("layer")) >= 2 and all("verified=1" in line for line in machine.lines("layer")),
+        len(machine.lines("layer")) >= layers and all("verified=1" in line for line in machine.lines("layer")),
         machine.lines("layer"),
     )
+    done = guest.run(
+        "hostname; stat -c '%a %U %n' /.palimpsest/state/log /.palimpsest/state/log/workload.log; "
+        "ls -l /dev/fd /dev/stdin /dev/stdout /dev/stderr; wc -c < /.palimpsest/state/log/workload.log; "
+        "ulimit -n; ulimit -Hn; echo ---; tail -c 2000 /.palimpsest/state/log/workload.log"
+    )
+    name = (machine.lines("instance") or [""])[0]
+    evidence.check(
+        f"{label}: kernel host name, standard-stream links and open-file limits",
+        done.returncode == 0
+        and done.stdout.split("\n", 1)[0] == evidence.facts.get("hostname")
+        and all(f"/dev/{link} -> /proc/self/fd" in done.stdout for link in ("fd", "stdin", "stdout", "stderr"))
+        and "\n65536\n1048576\n---" in done.stdout,
+        done.stdout[:900] + done.stderr + name,
+    )
+    if workload is not None:
+        evidence.check(
+            f"{label}: workload output is in the private log on the state partition, not on the console",
+            "700 root /.palimpsest/state/log" in done.stdout
+            and "600 root /.palimpsest/state/log/workload.log" in done.stdout
+            and workload in done.stdout.split("---", 1)[-1]
+            and workload not in text
+            and bool(machine.lines("workload-log path=/.palimpsest/state/log/workload.log")),
+            done.stdout[-600:],
+        )
     evidence.check(
         f"{label}: no kernel panic or Python traceback on the console",
         "Kernel panic" not in text and "Traceback" not in text,
@@ -566,18 +705,7 @@ def scenario_lifecycle(
 
     # A running workload can create a new zombie between any two instructions. Track one
     # deliberately orphaned process through adoption and exit instead of sampling that race.
-    done = guest.run(r"""set -eu
-[ "$(cat /srv/app/orphans)" -ge 3 ]
-p=$(sh -c 'sleep 8 </dev/null >/dev/null 2>&1 & echo $!')
-parent=$(awk '/^PPid:/ {print $2}' "/proc/$p/status")
-printf 'orphan pid=%s parent=%s\n' "$p" "$parent"
-[ "$parent" = 1 ]
-for n in $(seq 1 15); do
-  if [ ! -e "/proc/$p" ]; then echo 'adopted orphan reaped'; exit 0; fi
-  sleep 1
-done
-cat "/proc/$p/status" 2>/dev/null || :
-exit 1""")
+    done = guest.run(ORPHAN)
     evidence.check(
         "boot1: PID 1 adopts and reaps a tracked orphan within the deadline",
         done.returncode == 0 and "adopted orphan reaped" in done.stdout,
@@ -603,6 +731,17 @@ exit 1""")
     evidence.check("boot1: the sealed result was not reopened by the restart", len(hub.puts("/result")) == 1, "")
 
     guest.run("echo kept-across-reboot > /root/persist; echo kept > /srv/app/persist; sync")
+    # What a user does to a retained root: add a key of their own, and install a resolver that
+    # replaces /etc/resolv.conf with a link to a file under /run (as systemd-resolved does).
+    changed = guest.run(
+        f"echo '{USER_KEY}' >> /root/.ssh/authorized_keys && "
+        "ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf && readlink /etc/resolv.conf; sync"
+    )
+    evidence.check(
+        "boot1: user added a key and linked /etc/resolv.conf away",
+        changed.returncode == 0 and "stub-resolv.conf" in changed.stdout,
+        changed.stdout + changed.stderr,
+    )
     key_before = guest.run("sha256sum < /.palimpsest/state/ssh/host_ed25519").stdout.split()[:1]
     size_before = guest.run("df -k /.palimpsest/state | tail -1").stdout.split()[1:2]
     # ACPI power button, as Nova stop does.
@@ -669,8 +808,28 @@ exit 1""")
         bool(key_before) and key_after == key_before and bool(size_before) and size_after == size_before,
         f"{size_before} {size_after}",
     )
-    inspect_root(evidence, machine, guest, "boot2", os_id)
+    # An acknowledged reboot reads only meta_data.json; this case has a restart policy, so it still
+    # resolves the Hub's name for the restart-status report.
+    inspect_root(evidence, machine, guest, "boot2", os_id, metadata=("meta_data.json",))
     measure(evidence, guest, "boot2")
+    done = guest.run(
+        "test ! -L /etc/resolv.conf && test -f /etc/resolv.conf && cat /etc/resolv.conf; "
+        "cat /root/.ssh/authorized_keys; ls /run/systemd 2>&1 | head -2"
+    )
+    evidence.check(
+        "boot2: the linked /etc/resolv.conf was replaced by a file, nothing was written through the link",
+        f"nameserver {GATEWAY}" in done.stdout
+        and "No such file" in done.stdout
+        and not machine.lines("failed")
+        and not machine.lines("identity-files"),
+        done.stdout + done.stderr,
+    )
+    key = (case / "ssh/id_ed25519.pub").read_text().split()[1]
+    evidence.check(
+        "boot2: the key the user added is still authorized next to the Nova key",
+        USER_KEY in done.stdout and key in done.stdout and done.stdout.count("ssh-ed25519 ") == 2,
+        done.stdout[:600],
+    )
 
     # A hard reset (no shutdown at all), then a third boot: the journal recovers and the state holds.
     guest.run("echo before-reset > /root/before-reset; sync")
@@ -810,6 +969,17 @@ def scenario_failure(evidence: Evidence, case: Path, hub: Hub, machine: Machine,
     )
     if again != "ready":
         evidence.check("boot2: no layer was fetched again", len(hub.gets()) == before, "")
+        # A held PID 1 still obeys the power button, so a Nova stop does not run into its timeout.
+        time.sleep(3)
+        pressed = time.time()
+        machine.qmp("system_powerdown")
+        off = machine.exited(60)
+        evidence.facts["boot2_seconds_power_button_to_off_while_held"] = round(time.time() - pressed, 1)
+        evidence.check(
+            "boot2: the held guest powers off when the power button is pressed",
+            off and bool(machine.lines("power-button pressed=1 held=1")),
+            machine.text()[-400:],
+        )
     machine.kill()
 
 
@@ -843,6 +1013,12 @@ def scenario_lost_report(
     else:
         machine.kill()  # Power loss with the result still pending.
         hub.drop_result_ack = False
+        if settings.get("wait_for_expiry"):
+            # Review N6: the Hub holds the result; the guest's next attempt comes after the expiry.
+            remaining = hub.spec["expires_at"] + 3 - time.time()
+            evidence.check("boot1: the result was decided and stored before the capability expired", remaining > 0)
+            time.sleep(max(0.0, remaining))
+            evidence.facts["boot2_started_seconds_after_expiry"] = round(time.time() - hub.spec["expires_at"], 1)
         before = len(hub.gets())
         machine.boot()
         found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
@@ -866,10 +1042,19 @@ def scenario_lost_report(
     prior = [r["note"] for r in puts if r["status"] == (0 if mode == "reboot" else 503)]
     prefix = "sealed " if mode == "reboot" else "stand-in outage: "
     replay_prefix = "identical replay " if mode == "reboot" else "sealed "
+    if settings.get("wait_for_expiry"):
+        replay_prefix = "identical replay after expiry "
+        evidence.check(
+            "boot2: after the expiry the guest serves; nothing failed and nothing was stopped",
+            not machine.lines("failed") and bool(machine.lines("command-start resume=1")),
+            machine.lines("failed"),
+        )
+    # While serving, the first attempt is one request and later ones follow with a growing delay;
+    # the power cut of the reboot case comes soon after the first.
     evidence.check(
         "the Hub acknowledged the byte-identical pending result",
         len(acknowledged) == 1
-        and len(prior) >= 3
+        and len(prior) >= (1 if mode == "reboot" else 3)
         and prior[0].startswith(prefix)
         and acknowledged[0] == replay_prefix + prior[0][len(prefix) :],
         puts,
@@ -944,6 +1129,195 @@ def scenario_early_exit(
     evidence.check("boot1: held guest powers off", machine.exited(180) and bool(machine.lines("state readonly=1")))
 
 
+def scenario_slow_network(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review N1: DHCP that answers late and metadata that says 503 at first must not hold the guest."""
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: dhcp interface=\S+ bounded=1", 300)
+    evidence.check("boot1: PID 1 started DHCP with a bounded wait (first boot)", bool(found), machine.text()[-300:])
+    time.sleep(settings["dhcp_delay_seconds"])  # Longer than one udhcpc run without an offer.
+    machine.dhcp.start()
+    found = machine.wait(READY + "|" + FAILED, 900)
+    evidence.check(
+        "boot1: guest reported ready after the network came late",
+        bool(found) and "status=ready" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    retries = machine.lines("retry")
+    evidence.check(
+        "boot1: DHCP was retried after a run without a lease",
+        any("stage=network_dhcp" in line for line in retries) and f"DHCPACK(br0) {GUEST}" in machine.lease_log(),
+        retries,
+    )
+    refused, served = machine.metadata_paths(503), machine.metadata_paths()
+    evidence.check(
+        "boot1: metadata answered 503 several times, was retried, then served both documents",
+        len(refused) >= 3
+        and any("stage=metadata" in line and "code=metadata_status" in line for line in retries)
+        and {path.rsplit("/", 1)[1] for path in served} == {"user_data", "meta_data.json"},
+        f"503={len(refused)} 200={served} {retries}",
+    )
+    evidence.check("boot1: nothing failed and nothing was held", not machine.lines("failed"), machine.lines("failed"))
+    machine.wait(r"^palimpsest-init: ssh available=\d", 60)
+    guest.pin(machine)
+    done = guest.run("cat /etc/resolv.conf; cat /srv/app/heartbeat")
+    evidence.check(
+        "boot1: SSH works and the resolver came from the late lease",
+        done.returncode == 0 and f"nameserver {GATEWAY}" in done.stdout,
+        done.stdout + done.stderr,
+    )
+    machine.qmp("system_powerdown")
+    evidence.check("boot1: power button powers off", machine.exited(180), machine.text()[-300:])
+    machine.kill()
+
+
+def scenario_silent_hub(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review N5: a Hub that accepts requests and never answers must not stop what PID 1 does."""
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=0|" + FAILED, 900)
+    evidence.check(
+        "boot1: workload started",
+        bool(found) and "command-start" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    until = time.time() + 120
+    while time.time() < until and not [r for r in hub.puts("/result") if r["status"] == -1]:
+        time.sleep(1)
+    held = [r for r in hub.puts("/result") if r["status"] == -1]
+    evidence.check("boot1: the Hub holds the ready result without answering", bool(held), hub.puts("/result"))
+    arrived = time.time()
+    machine.wait(r"^palimpsest-init: ssh available=\d", 60)
+    guest.pin(machine)
+    # Everything below happens while at least one Hub call of PID 1 is hanging.
+    done = guest.run(ORPHAN)
+    evidence.check(
+        "boot1: PID 1 adopts and reaps a tracked orphan while the Hub call hangs",
+        done.returncode == 0 and "adopted orphan reaped" in done.stdout,
+        done.stdout + done.stderr,
+    )
+    done = guest.run(
+        "p=$(cat /srv/app/pid); kill -9 $p; echo killed $p; sleep 12; n=$(cat /srv/app/pid); echo now $n; kill -0 $n && echo alive"
+    )
+    words = done.stdout.split()
+    evidence.check(
+        "boot1: the killed command is restarted within 12 s while the Hub is silent",
+        "alive" in words and len(words) >= 4 and words[1] != words[3],
+        done.stdout + done.stderr,
+    )
+    evidence.check(
+        "boot1: the restart-status report is held by the Hub too",
+        any(r["status"] == -1 for r in hub.puts("/restart-status")),
+        hub.puts("/restart-status"),
+    )
+    found = machine.wait(r"^palimpsest-init: hub-call timeout=1 seconds=30", max(5.0, arrived + 75 - time.time()))
+    evidence.check(
+        "boot1: the hanging call is ended at its 30 s deadline and the result stays undelivered",
+        bool(found) and bool(machine.lines("result status=ready code=- delivered=0")),
+        machine.lines("hub-call") + machine.lines("result"),
+    )
+    done = guest.run(
+        "a=$(cat /srv/app/heartbeat); sleep 5; b=$(cat /srv/app/heartbeat); echo $a $b; "
+        "grep -c 'workload: pid' /.palimpsest/state/log/workload.log; cat /.palimpsest/state/result.json"
+    )
+    words = done.stdout.split()
+    evidence.check(
+        "boot1: the workload keeps running, its output keeps reaching the log, the result is pending",
+        len(words) >= 3 and words[0] != words[1] and int(words[2]) >= 2 and '"state":"pending"' in done.stdout,
+        done.stdout[:400] + done.stderr,
+    )
+    evidence.check(
+        "boot1: no request was answered so far",
+        all(r["status"] == -1 for r in hub.puts("/result") + hub.puts("/restart-status")),
+        "",
+    )
+    pressed = time.time()
+    machine.qmp("system_powerdown")
+    off = machine.exited(25)
+    took = round(time.time() - pressed, 1)
+    evidence.facts["boot1_seconds_power_button_to_off_with_silent_hub"] = took
+    evidence.check(
+        "boot1: the power button powers the guest off within 25 s although Hub calls hang",
+        off
+        and bool(machine.lines("power-button pressed=1"))
+        and bool(machine.lines("shutdown"))
+        and bool(machine.lines("state readonly=1")),
+        f"{took}s " + machine.text()[-400:],
+    )
+    machine.kill()
+    # The Hub answers again: the pending result of the first boot is delivered, byte for byte.
+    hub.stall_puts = False
+    hub.release.set()
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
+    evidence.check(
+        "boot2: resumes with the pending result", bool(found) and "resume=1" in found[0], machine.text()[-400:]
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 120)
+    guest.pin(machine)
+    done = guest.run("cat /.palimpsest/state/result.json")
+    delivered = [r["note"] for r in hub.puts("/result") if r["status"] == 204]
+    evidence.check(
+        "boot2: the identical result is acknowledged once the Hub answers",
+        '"state":"acknowledged"' in done.stdout and delivered == ["sealed " + held[0]["note"]],
+        done.stdout[:300] + str(delivered)[:300],
+    )
+    machine.qmp("system_powerdown")
+    evidence.check("boot2: power button powers off", machine.exited(180), machine.text()[-300:])
+    machine.kill()
+
+
+def scenario_dev_stdout(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review N3: a workload that writes to /dev/stdout and /dev/stderr, as root's image or as a user."""
+    if not boot_ready(evidence, machine, "boot1"):
+        return
+    machine.wait(r"^palimpsest-init: ssh available=\d", 60)
+    fingerprint = guest.pin(machine)
+    evidence.check("boot1: SSH is available", bool(fingerprint) and bool(machine.lines("ssh available=1")))
+    done = guest.run(settings["probe"])
+    evidence.check(
+        "boot1: image-specific probe over SSH",
+        done.returncode == 0 and settings["probe_expect"] in done.stdout,
+        done.stdout[-400:] + done.stderr[-300:],
+    )
+    done = guest.run(
+        "ls -l /dev/fd /dev/stdin /dev/stdout /dev/stderr; echo ---; cat /.palimpsest/state/log/workload.log | tail -c 8000"
+    )
+    links, _, log = done.stdout.partition("---")
+    evidence.check(
+        "boot1: /dev has fd, stdin, stdout and stderr links into /proc/self/fd",
+        all(f"/dev/{name} -> /proc/self/fd" in links for name in ("fd", "stdin", "stdout", "stderr")),
+        links,
+    )
+    missing = [text for text in settings["expect_log"] if text not in log]
+    evidence.check(
+        "boot1: what the workload wrote through /dev/stdout and /dev/stderr is in the workload log",
+        not missing,
+        f"missing={missing} log={log[-1500:]}",
+    )
+    text = machine.text()
+    evidence.check(
+        "boot1: none of it is on the console, and nothing failed",
+        not [item for item in settings["expect_log"] if item in text] and not machine.lines("failed"),
+        "",
+    )
+    result = [r for r in hub.puts("/result") if r["status"] == 204]
+    evidence.check(
+        "boot1: Hub sealed one ready result", len(result) == 1 and '"status":"ready"' in result[0]["note"], result
+    )
+    machine.qmp("system_powerdown")
+    evidence.check(
+        "boot1: ACPI power button powers the guest off",
+        machine.exited(180) and bool(machine.lines("state readonly=1")),
+        machine.text()[-300:],
+    )
+    machine.kill()
+
+
 SCENARIOS = {
     "lifecycle": scenario_lifecycle,
     "ready-only": scenario_ready_only,
@@ -951,6 +1325,9 @@ SCENARIOS = {
     "lost-report": scenario_lost_report,
     "no-ssh": scenario_no_ssh,
     "early-exit": scenario_early_exit,
+    "slow-network": scenario_slow_network,
+    "silent-hub": scenario_silent_hub,
+    "dev-stdout": scenario_dev_stdout,
 }
 
 
@@ -971,12 +1348,18 @@ def main() -> int:
     evidence.facts["qemu"] = sh("qemu-system-x86_64", "--version").stdout.splitlines()[0]
     evidence.facts["accelerator"] = "tcg (full emulation on " + os.uname().machine + "; no KVM)"
     evidence.facts["kvm_device_present"] = os.path.exists("/dev/kvm")
+    evidence.facts["hostname"] = (
+        json.loads((args.case / "meta_data.json").read_text())["hostname"].split(".")[0].lower()
+    )
     names = {"hub.palimpsest.test": GATEWAY, **settings.get("names", {})}
-    dnsmasq = network(evidence, names)
-    serve_metadata(evidence, args.case)
+    dnsmasq = Dhcp(network(evidence, names))
+    if not settings.get("dhcp_delay_seconds"):
+        dnsmasq.start()
+    serve_metadata(evidence, args.case, settings.get("metadata_503_seconds", 0))
     hub = Hub(evidence, args.case, settings)
     hub.start()
     machine = Machine(evidence, disk, settings.get("bus", "virtio-blk"), settings.get("memory_mib", 1024))
+    machine.dhcp = dnsmasq
     guest = Guest(evidence, args.case)
     try:
         SCENARIOS[settings["scenario"]](evidence, args.case, hub, machine, guest, settings)
