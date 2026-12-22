@@ -5,6 +5,7 @@
 `POST /v1/instances` takes `runtime_mode`: `oci-chroot` (default) or `oci-root`. It is separate from `spec["mode"]`, which stays layer provenance (`oci-chroot` / `application`) and keeps every existing comparison. `services/instance_oci_root.py` owns the new rules; `services/instances.py` calls it at five points and is otherwise unchanged.
 
 - **Absent means `oci-chroot`.** The default is removed from the request before it is digested or stored, so an `oci-chroot` request has the same request digest, the same `spec_json`, the same Cinder/Nova arguments and the same user data as before, and a stored row is never rewritten on read. `tests/test_oci_chroot_compat.py` compares all of that with values recorded from `origin/dev` `33bff17` (`hub/tests/golden/`). Additive response fields: `runtime_mode` on an instance, `runtime_modes` on `/v1/instance-options`.
+- **Client opt-in.** `palimpsest instance create --runtime-mode oci-root` selects the carrier route. The CLI and `HubClient.create_instance(runtime_mode=...)` omit the field by default; the Hub remains authoritative for allowed images and combinations.
 - **Carrier configuration.** `PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS` maps a Glance image UUID to `architecture`, `os_type`, `os_hash_algo`, `os_hash_value` and `contract` (`palimpsest.instance.oci-root.carrier.v1`); at most 16; a carrier may not also be a base, GPU or cluster profile image. Default empty. No Kolla variable renders it yet.
 - **Refusals, all before the first quota read, admission lock or allocation.** No carrier configured, or `image_id` is not a configured carrier: 422 (the message says nothing was allocated and nothing was substituted). `gpu_profile`, `cluster_profile`/`cluster_server_id`, `lifecycle=dev` or `volumes` with `oci-root`: 422 from the request model and again in the service. An `oci-chroot` request that names a carrier image: 422.
 - **Refusals under the admission mutex, still before allocation.** `application` layers; an image without proof that it is free of the reserved `/.palimpsest` directory; a boot volume smaller than layers + `writable_gib` + 1 GiB; a carrier whose live Glance hash differs from the pin (through the existing `provider_inputs` check).
@@ -4868,9 +4869,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "0a5c172e4f772ea6c839d3a4953236fd3cb9bba91a243507d6756d61363bec93",
-  "reviewed_at": "2026-12-22T18:13:14Z",
-  "summary": "Local source review: OCI-root Dropbear and keygen use the carrier ELF runtime for exec/re-exec; normalize boot inode ctime and align Hub result-ledger fixture. Unit/TCG verified; no independent or cloud review."
+  "source_sha256": "bfb19f63519055f1d1e921670d9e23799c80b79dfec2c2ceb308a20faeb85a76",
+  "reviewed_at": "2026-12-22T18:13:15Z",
+  "summary": "Local source review: expose explicit instance runtime mode in CLI/client; omit by default and retain OCI-chroot wire and Hub golden contracts; no provider change."
 }
 ```
 <!-- architecture-review:end -->
