@@ -533,6 +533,7 @@ def runtime(tmp_path, monkeypatch):
         fetch=metadata(),
         client=Client,
         clock=SimpleNamespace(time=lambda: NOW, sleep=lambda seconds: None),
+        set_hostname=lambda name: kernel.calls.append(("sethostname", name)),
     )
     value.kernel, value.downloads, value.reserved = kernel, downloads, reserved
     return value
@@ -1130,7 +1131,16 @@ def test_boot_retains_the_assembly_only_on_a_first_boot_and_before_switching(run
         monkeypatch.setattr(runtime, name, lambda *args, name=name: order.append(name) or (1, 2))
     runtime.spec = spec()
     monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    runtime.hostname = "web-1"
     runtime.boot()
+    # The kernel's host name is set once the metadata named it (P3): `hostname` must not print "(none)".
+    assert ("sethostname", "web-1") in runtime.kernel.calls
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    runtime.set_hostname = lambda name: (_ for _ in ()).throw(PermissionError(1, "denied"))
+    runtime.name_host()  # A refusal is a console line, not a failed boot.
+    assert lines == [("hostname", {"set": 0})]
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
     # The state is read before the network: whether this is a reboot decides how long DHCP waits (N1).
     assert order == ["prepare", "state", "network", "identify", "grow", "layers", "compose", "retain", "switch"]
     order.clear()

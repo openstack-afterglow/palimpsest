@@ -825,8 +825,11 @@ def relocate_imports(prefix: str) -> None:
 class Runtime:
     """The boot sequence up to the actual root. Every kernel effect goes through `syscalls`/`run`."""
 
-    def __init__(self, *, syscalls=None, run=None, fetch=metadata_fetch, client=HubClient, clock=time):
+    def __init__(
+        self, *, syscalls=None, run=None, fetch=metadata_fetch, client=HubClient, clock=time, set_hostname=None
+    ):
         self.syscalls = syscalls if syscalls is not None else precedent.Syscalls()
+        self.set_hostname = set_hostname if set_hostname is not None else getattr(socket, "sethostname", None)
         self.run = run if run is not None else run_tool
         self.fetch = fetch
         self.client_factory = client
@@ -1055,6 +1058,16 @@ class Runtime:
             if outcome == REFUSED and self.clock.time() >= observed["expires_at"]:
                 fail("result_undelivered")
 
+    def name_host(self) -> None:
+        """The kernel's host name, as `/etc/hostname` says. Without it `hostname` prints `(none)`.
+
+        The name was validated as one DNS label. A refusal is a console line, not a failed boot.
+        """
+        try:
+            self.set_hostname(self.hostname)
+        except (OSError, TypeError):
+            console("hostname", set=0)
+
     def _layer_path(self, index: int) -> str:
         return f"{STATE}/layers/{index}.squashfs"
 
@@ -1152,6 +1165,7 @@ class Runtime:
         self.state()
         self.network()
         self.identify()
+        self.name_host()
         console("instance", id=self.spec["instance_id"], resume=int(self.resuming), layers=len(self.spec["layers"]))
         if not self.resuming:
             self.grow()
