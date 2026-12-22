@@ -144,12 +144,13 @@ def console(event: str, **fields) -> None:
         print(text, file=sys.stderr, flush=True)
 
 
-def retrying(call, *, clock, until, transient, announce=lambda attempt, code: None):
+def retrying(call, *, clock, until, transient, announce=lambda attempt, code: None, wait=None):
     """Repeat `call` while it fails with one of the `transient` codes; any other failure is raised.
 
     `until()` is the time after which the last failure is raised, or None to keep trying. It is
     asked again after every failure because the bound can become known while waiting. `announce`
-    is called for attempts 1, 2, 4, 8, ... so that a long wait leaves a bounded trace.
+    is called for attempts 1, 2, 4, 8, ... so that a long wait leaves a bounded trace. `wait`
+    replaces the clock's sleep between attempts: PID 1 passes one that also reads the power button.
     """
     delay, attempt = RETRY_FIRST, 0
     while True:
@@ -162,7 +163,7 @@ def retrying(call, *, clock, until, transient, announce=lambda attempt, code: No
             attempt += 1
             if attempt & (attempt - 1) == 0:
                 announce(attempt, error.code)
-        clock.sleep(delay)
+        (wait if wait is not None else clock.sleep)(delay)
         delay = min(delay * 2, RETRY_CAP)
 
 
@@ -979,7 +980,16 @@ class Runtime:
     """The boot sequence up to the actual root. Every kernel effect goes through `syscalls`/`run`."""
 
     def __init__(
-        self, *, syscalls=None, run=None, fetch=metadata_fetch, client=HubClient, clock=time, set_hostname=None
+        self,
+        *,
+        syscalls=None,
+        run=None,
+        fetch=metadata_fetch,
+        client=HubClient,
+        clock=time,
+        set_hostname=None,
+        watch=None,
+        power_off=None,
     ):
         self.syscalls = syscalls if syscalls is not None else precedent.Syscalls()
         self.set_hostname = set_hostname if set_hostname is not None else getattr(socket, "sethostname", None)
@@ -987,6 +997,9 @@ class Runtime:
         self.fetch = fetch
         self.client_factory = client
         self.clock = clock
+        # `hub_instance_supervisor.PowerWatch` and `power_off`; without them waits only sleep.
+        self.watch = watch
+        self.power_off = power_off
         self.stage = "prepare_mounts"
         self.spec = None
         self.client = None
@@ -1040,7 +1053,32 @@ class Runtime:
             until=lambda: self.patience,
             transient=transient,
             announce=lambda attempt, code: console("retry", stage=stage, attempt=attempt, code=code),
+            wait=self._wait,
         )
+
+    def _wait(self, seconds: float) -> None:
+        """Between retries: sleep, and obey the power button. A reboot retries without a bound,
+        so without this a Nova stop during a metadata outage would run into its timeout."""
+        if self.watch is None or self.power_off is None:
+            self.clock.sleep(seconds)
+        elif self.watch.wait(seconds):
+            self._power_button()
+
+    def _power_button(self) -> None:
+        """Pressed while booting: close the disk and power off. Nothing of the image runs yet.
+
+        A first boot that is cut here starts over at the next boot, as after any reset before
+        its assembly. If the power-off does not happen PID 1 holds (stage `power_off`), where no
+        error result is sent: nothing failed.
+        """
+        console("power-button", pressed=1, stage=self.stage)
+        self.stage = "power_off"
+        try:
+            self.quiesce()
+        except Exception:
+            pass
+        self.power_off()
+        fail("power_off_failed")
 
     def _metadata(self, path: str, maximum: int = MAX_USER_DATA) -> bytes:
         """Nova metadata with retries: a 503 or a refused connection is common right after boot."""
@@ -1110,7 +1148,7 @@ class Runtime:
                 # Only "no such device yet" is worth waiting for; two devices or a wrong type is not.
                 if error.code not in ("label_not_exclusive", "command_failed") or self.clock.time() >= until:
                     raise
-            self.clock.sleep(0.5)
+            self._wait(0.5)
 
     def grow(self) -> None:
         """First boot only, after the instance is identified: empty the partition and grow it.
@@ -1489,7 +1527,7 @@ def start() -> tuple:
         import hub_instance_supervisor as supervisor
     limit = raise_file_limit()
     console("limits", nofile="-" if limit is None else f"{limit[0]}:{limit[1]}")
-    return Runtime(), ssh, supervisor
+    return Runtime(watch=supervisor.PowerWatch(), power_off=supervisor.power_off), ssh, supervisor
 
 
 def main() -> int:

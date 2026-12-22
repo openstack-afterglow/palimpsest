@@ -1168,6 +1168,74 @@ def test_dhcp_is_retried_for_a_bounded_time_on_a_first_boot_and_without_a_bound_
     assert len(attempts) == 301 and runtime.patience is None
 
 
+# --- the power button while the boot sequence waits (review R3) -----------------------------------
+
+
+class Watch:
+    """`PowerWatch` double: the key is pressed during wait number `press`."""
+
+    def __init__(self, press):
+        self.press, self.waits = press, []
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        return len(self.waits) == self.press
+
+
+def test_a_power_button_press_during_an_unbounded_metadata_outage_powers_off(assembled, monkeypatch):
+    """A reboot retries without a bound and only slept: Nova's stop ran into its timeout."""
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    monkeypatch.setattr(os, "sync", lambda: None)
+    settle(assembled)
+    again = assembled.again(fetch=flaky({"meta_data.json": 10**6}))
+    off = []
+    again.watch, again.power_off = Watch(4), lambda: off.append(len(assembled.kernel.calls))
+    assembled.kernel.calls.clear()
+    again.state()
+    again.patience = None  # What network() sets on a reboot.
+    assert code(again.identify) == "power_off_failed"  # Only because this power-off returns.
+    assert again.watch.waits == [1.0, 2.0, 4.0, 8.0] and len(again.fetch.calls) == 4  # Not one request more.
+    assert ("power-button", {"pressed": 1, "stage": "metadata"}) in lines and again.stage == "power_off"
+    remounts = [call[2] for call in assembled.kernel.calls if call[0] == "mount" and call[4] & precedent.MS_RDONLY]
+    assert remounts == ["/", init.STATE] and off == [len(assembled.kernel.calls)]  # Closed, then off.
+    # PID 1 then holds without an error result: nothing failed, and a first boot must stay repeatable.
+    life = Life(boot=boot_error("power_off_failed"))
+    life.runtime.boot = lambda: (
+        setattr(life.runtime, "stage", "power_off"),
+        life.stage("boot", {"boot": boot_error("power_off_failed")})(),
+    )
+    assert life.run() == 1 and life.reports == [] and life.order[-1] == "hold"
+    # A quiesce that fails does not keep the machine on.
+    broken = assembled.again(fetch=flaky({"meta_data.json": 10**6}))
+    broken.watch, broken.power_off = Watch(1), lambda: off.append("off")
+    broken.quiesce = lambda: (_ for _ in ()).throw(RuntimeError("remount"))
+    broken.state()
+    assert code(broken.identify) == "power_off_failed" and off[-1] == "off"
+
+
+def test_every_retried_wait_of_the_boot_sequence_reads_the_power_button(runtime, monkeypatch):
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    monkeypatch.setattr(os, "sync", lambda: None)
+    runtime.client_factory = Hub
+    runtime.power_off = lambda: None
+    # Metadata on a first boot, then the Hub's name.
+    runtime.watch = Watch(2)
+    runtime.fetch = flaky({"user_data": 10**6})
+    runtime.state()
+    runtime.patience = NOW + 600
+    assert code(runtime.identify) == "power_off_failed" and len(runtime.watch.waits) == 2
+    runtime.watch, runtime.fetch, Hub.unresolved = Watch(3), metadata(), 10**6
+    assert code(runtime.identify) == "power_off_failed" and len(runtime.watch.waits) == 3
+    Hub.unresolved = 0
+    # Without a watch (unit tests, tools) the clock sleeps as before.
+    runtime.watch = None
+    runtime.clock = clock = Ticking()
+    runtime.fetch = flaky({"user_data": 2})
+    runtime.identify()
+    assert clock.sleeps == [1.0, 2.0]
+
+
 # --- durable first-boot states (review P1-5) ------------------------------------------------------
 #
 # absent -> assembled (boot.json) -> result pending (result.json) -> result acknowledged
@@ -1608,13 +1676,18 @@ def test_the_guarded_life_gets_a_hold_that_obeys_the_power_button(monkeypatch):
     monkeypatch.setattr(precedent, "_runtime_identity", lambda: ("linux", 0, 1))
     monkeypatch.setattr(init, "console", lambda *args, **fields: None)
     monkeypatch.setattr(init, "raise_file_limit", lambda: None)
-    monkeypatch.setattr(init, "Runtime", lambda: SimpleNamespace(quiesce="quiesce of this runtime"))
+    made = {}
+    monkeypatch.setattr(
+        init, "Runtime", lambda **parts: made.update(parts) or SimpleNamespace(quiesce="quiesce of this runtime")
+    )
     seen = {}
     monkeypatch.setattr(init, "lifecycle", lambda runtime, **parts: seen.update(parts, runtime=runtime) or 1)
     monkeypatch.setattr(supervision, "hold", lambda **arguments: seen.update(held=arguments))
     assert init.main() == 1
     seen["hold"]()
     assert seen["held"]["quiesce"] == "quiesce of this runtime" and seen["power_off"] is supervision.power_off
+    # The boot sequence gets the same power-off and a watch on the power button (review R3).
+    assert isinstance(made["watch"], supervision.PowerWatch) and made["power_off"] is supervision.power_off
 
 
 def test_the_open_file_limit_is_raised_and_never_lowered():

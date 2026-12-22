@@ -22,6 +22,7 @@ PID 1, ACPI shutdown and power-off are exercised by the local TCG harness only. 
 from __future__ import annotations
 
 import os
+import select
 import selectors
 import signal
 import stat
@@ -68,6 +69,56 @@ def power_buttons(sysfs: str = "/sys/class/input", devices: str = "/dev/input") 
         except OSError:
             continue
     return found
+
+
+class PowerWatch:
+    """The power button while PID 1 is still booting and waits for the network.
+
+    The boot sequence retries DHCP, metadata, the Hub's name and layers, on a reboot without a
+    bound. A plain sleep there ignores Nova's stop until its timeout. `wait` sleeps the same
+    time and returns True as soon as the power key is pressed. The devices are opened at the
+    first wait that finds them (`/sys` and `/dev` exist only after the first boot stage) and
+    are handed to the supervisor by `release`, so a press that is queued on them is not lost.
+    """
+
+    def __init__(self, *, buttons=power_buttons):
+        self.buttons = buttons
+        self.descriptors: list[int] = []
+
+    def wait(self, seconds: float) -> bool:
+        if not self.descriptors:
+            self.descriptors = list(self.buttons())
+        until = time.monotonic() + seconds
+        while True:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not self.descriptors:
+                time.sleep(remaining)
+                return False
+            try:
+                readable = select.select(self.descriptors, [], [], remaining)[0]
+            except (OSError, ValueError):
+                readable = list(self.descriptors)  # A descriptor went bad: find it by reading.
+            for descriptor in readable:
+                try:
+                    chunk = os.read(descriptor, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    self.descriptors.remove(descriptor)
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
+                elif power_pressed(chunk):
+                    return True
+
+    def release(self) -> list[int]:
+        found, self.descriptors = self.descriptors, []
+        return found
 
 
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -392,7 +443,9 @@ class Supervisor:
         """
 
         spec = runtime.spec
-        power = power_buttons()
+        watch = getattr(runtime, "watch", None)
+        # The devices the boot sequence already listened on, with whatever is queued on them.
+        power = (watch.release() if watch is not None else []) or power_buttons()
         console("power-button", sources=len(power))
         console("workload-log", path=log, bytes=LOG_BYTES, rotated=1)
         return cls(

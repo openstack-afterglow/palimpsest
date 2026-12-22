@@ -1005,3 +1005,61 @@ def test_supervision_that_ends_with_an_exception_leaves_no_workload_behind(tmp_p
     with pytest.raises(type(error)):
         value.run()
     assert probes and wait_gone(value.main)
+
+
+# --- the power button before the supervision loop exists (review R3) ------------------------------
+
+
+def test_a_wait_of_the_boot_sequence_ends_at_once_when_the_power_key_is_pressed(tmp_path):
+    reader, presser = press_after(0.4)
+    opened = []
+    watch = supervision.PowerWatch(buttons=lambda: opened.append(1) or [reader])
+    started = time.time()
+    assert watch.wait(0.1) is False and 0.1 <= time.time() - started < 0.35  # Nothing pressed: a sleep.
+    assert watch.wait(30.0) is True and time.time() - started < 5.0  # Not the 30 seconds.
+    presser.wait(10)
+    assert opened == [1]  # Opened once and kept.
+    # Other keys and the end of a device are not a press; without a device the wait is a sleep.
+    other, writer = os.pipe()
+    os.set_blocking(other, False)
+    os.write(writer, event(1, 30, 1))
+    quiet = supervision.PowerWatch(buttons=lambda: [other])
+    assert quiet.wait(0.1) is False
+    os.close(writer)
+    assert quiet.wait(0.1) is False and quiet.descriptors == []
+    none = supervision.PowerWatch(buttons=lambda: [])
+    started = time.time()
+    assert none.wait(0.1) is False and time.time() - started >= 0.1
+    # The supervisor takes the same devices over, so a press queued on them still counts.
+    assert watch.release() == [reader] and watch.descriptors == []
+    os.close(reader)
+
+
+def test_the_supervisor_takes_over_the_power_devices_the_boot_sequence_listened_on(tmp_path, monkeypatch, handlers):
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    watch = supervision.PowerWatch(buttons=lambda: [reader])
+    assert watch.wait(0.01) is False
+    os.write(writer, event(1, 116, 1))  # Pressed after the last boot wait, before the loop started.
+    monkeypatch.setattr(supervision, "power_buttons", lambda: pytest.fail("the devices were opened a second time"))
+    runtime = SimpleNamespace(
+        spec={
+            "instance_id": "12345678-1234-4234-8234-123456789abc",
+            "command": ["/bin/sh", "-c", "exec sleep 30"],
+            "readiness_argv": ["/bin/sh", "-c", "exit 0"],
+            "expires_at": time.time() + 30,
+            "runtime": {"env": [], "working_dir": str(tmp_path), "user": str(os.getuid())},
+        },
+        client=Client(),
+        result_settled=True,
+        undelivered=False,
+        watch=watch,
+    )
+    lines = []
+    value = supervision.Supervisor.for_runtime(
+        runtime, console=lambda name, **fields: lines.append((name, fields)), log=str(tmp_path / "log/workload.log")
+    )
+    value.identity, value.reap_all, value.inline_calls = None, False, True
+    assert watch.descriptors == [] and ("power-button", {"sources": 1}) in lines
+    assert value.run() == "shutdown" and ("power-button", {"pressed": 1}) in lines
+    os.close(writer)
