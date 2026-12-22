@@ -1,4 +1,4 @@
-"""Workload supervision for the Hub `oci-root` carrier's PID 1. NOT qualified: never run as PID 1.
+"""Workload supervision for the Hub `oci-root` carrier's PID 1. Exercised in local TCG, not on Nova.
 
 After `hub_instance_root` switched the actual root, this loop starts the image's command as a
 child in that root, runs the readiness probe, seals the one result report, applies the restart
@@ -10,8 +10,11 @@ uptime) and the same user and group resolution against the image's own account f
 Differences that follow from being PID 1 rather than a systemd service: there is no time bound
 after readiness, orphans are reaped here, and a finished one-shot command leaves the VM running.
 
+Calls to the Hub never run in the loop: each is a child process with a total deadline, so a Hub
+that stops answering cannot delay the power button, output, reaping or a restart.
+
 The loop is unit-tested with real child processes as an ordinary process. Signal delivery to a real
-PID 1, ACPI shutdown and power-off are unproven until a carrier boots. Stdlib only.
+PID 1, ACPI shutdown and power-off are exercised by the local TCG harness only. Stdlib only.
 """
 
 from __future__ import annotations
@@ -133,8 +136,10 @@ class Supervisor:
     probe_timeout = 10.0
     probe_interval = 1.0
     drain_seconds = 2.0
-    redeliver_base = 5.0
+    redeliver_base = 2.0
     redeliver_cap = 60.0
+    # Total time one Hub call may take, whatever the Hub does: connect, TLS, request and reply.
+    call_deadline = 30.0
     term_grace = 10.0
     kill_grace = 10.0
     tick = 0.2
@@ -155,6 +160,7 @@ class Supervisor:
         clock=time,
         reap_all: bool | None = None,
         power: tuple[int, ...] | list[int] = (),
+        inline_calls: bool = False,
     ):
         self.spec = spec
         self.client = client
@@ -181,6 +187,15 @@ class Supervisor:
             self.selector.register(descriptor, selectors.EVENT_READ, POWER)
         self._redeliver_at = 0.0
         self._redeliver_delay = 0.0
+        # Hub calls run in child processes (see `_offload`). `inline_calls` runs them in the loop
+        # instead; it exists for tests of the loop's own decisions and is never set by the carrier.
+        self.inline_calls = inline_calls
+        self._body: bytes | None = None  # The sealed result of this boot; None: ask the ledger.
+        self._result = ("ready", None)  # What `undelivered` refers to, for the console line.
+        self._first_attempt = False  # The next delivery outcome is this boot's first.
+        self._delivery: dict | None = None  # The result delivery in flight.
+        self._restart_call: dict | None = None  # The restart-status report in flight.
+        self._restart_next: tuple | None = None  # The newest restart-status not sent yet.
 
     @classmethod
     def for_runtime(cls, runtime, *, console):  # pragma: no cover - needs the switched root
@@ -306,6 +321,79 @@ class Supervisor:
     def _step(self, timeout: float | None = None) -> None:
         self._pump(self.tick if timeout is None else timeout)
         self._reap()
+        self._restart_tick()
+
+    # --- Hub calls ----------------------------------------------------------------------------
+    #
+    # A Hub that accepts a connection and then says nothing would otherwise stop everything PID 1
+    # does for as long as the socket timeouts add up: the power button, workload output, reaping
+    # and restarts. Every call from the loop therefore runs in a child process that only talks to
+    # the network; the loop looks at it between steps and kills it at `call_deadline`. The child
+    # is an ordinary child of PID 1, so the same `_reap` collects it and nothing is left behind.
+
+    def _offload(self, call) -> dict:
+        """Start `call` (returns truthy on success) outside the loop. See `_finished`."""
+        if self.inline_calls:
+            return {"pid": None, "ok": bool(call())}
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                for name in ("SIGTERM", "SIGINT", "SIGPWR"):
+                    if hasattr(signal, name):
+                        signal.signal(getattr(signal, name), signal.SIG_DFL)
+                # Should the parent be unable to kill it: the default action of SIGALRM ends it.
+                signal.alarm(int(self.call_deadline) + 5)
+                status = 0 if call() else 1
+            except BaseException:
+                status = 1
+            os._exit(status)
+        self.live.add(pid)
+        return {"pid": pid, "until": self.clock.time() + self.call_deadline, "killed": False}
+
+    def _finished(self, task: dict) -> bool | None:
+        """None while the call runs; then whether it succeeded. Past the deadline it is killed."""
+        pid = task["pid"]
+        if pid is None:
+            return task["ok"]
+        if pid in self.live:
+            if not task["killed"] and self.clock.time() >= task["until"]:
+                task["killed"] = True
+                self.console("hub-call", timeout=1, seconds=int(self.call_deadline))
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            return None
+        return self.statuses.pop(pid, 1 << 8) == 0
+
+    def _cancel_calls(self) -> None:
+        """At shutdown: a pending result stays pending on the state partition for the next boot."""
+        tasks = (self._delivery, self._restart_call)
+        # Cleared first: waiting for the kill steps the loop, which must not start the next call.
+        self._delivery = self._restart_call = self._restart_next = None
+        for task in tasks:
+            if task is not None and task["pid"] is not None and task["pid"] in self.live:
+                try:
+                    os.kill(task["pid"], signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                self._settle(task["pid"], "hub-call")
+                self.statuses.pop(task["pid"], None)
+
+    def _restart_report(self, restarts: int, code: int, state: str) -> None:
+        """Observation only, newest wins: one report in flight, and only the latest one waits."""
+        self._restart_next = (restarts, code, state)
+        self._restart_tick()
+
+    def _restart_tick(self) -> None:
+        if self._restart_call is not None:
+            if self._finished(self._restart_call) is None:
+                return
+            self._restart_call = None
+        if self._restart_next is not None:
+            arguments, self._restart_next = self._restart_next, None
+            self._restart_call = self._offload(lambda: self.client.report_restart(*arguments) or True)
 
     def _alive(self, pid: int | None) -> bool:
         return pid is not None and pid in self.live
@@ -361,35 +449,59 @@ class Supervisor:
     def _idle(self, seconds: float) -> None:
         until = self.clock.time() + seconds
         while not self.stopping and self.clock.time() < until:
+            self._redeliver()
             self._step(min(self.tick, max(0.0, until - self.clock.time())))
 
     def _text(self, channel: str) -> str:
         return bytes(self.captures[channel]).decode("utf-8", "replace")
 
     def _report(self, status: str, code=None, *, exit_status=None) -> None:
-        delivered = self.client.report(
+        """Seal the first result durably, then hand its delivery to `_redeliver`."""
+        self._body = self.client.seal(
             status, code, exit_code=exit_status, stdout=self._text("stdout"), stderr=self._text("stderr")
         )
-        self.console("result", status=status, code=code or "-", delivered=int(bool(delivered)))
-        if status == "ready" and not delivered:
-            self.undelivered = True
+        self._result = (status, code)
+        self.undelivered, self._first_attempt = True, True
+        self._redeliver_at = self._redeliver_delay = 0.0
+        self._redeliver()
 
     def _redeliver(self) -> None:
-        """Replay the pending ready result with a doubling delay; give up only at the expiry.
+        """Deliver the pending result without blocking: start a call, or look at the one in flight.
 
-        The Hub fails an instance whose result has not arrived when the bootstrap capability
-        expires. From then on this guest must not keep serving a workload the Hub calls failed:
-        the workload is stopped and PID 1 holds with `result_undelivered`.
+        A failed attempt is repeated with a doubling delay until the bootstrap capability expires.
+        The Hub fails an instance whose result has not arrived by then. From then on this guest
+        must not keep serving a workload the Hub calls failed: the workload is stopped and PID 1
+        holds with `result_undelivered`. An undelivered error result is simply left pending.
         """
-        if not self.undelivered or self.clock.time() < self._redeliver_at:
+        if not self.undelivered:
             return
-        if self.clock.time() >= self.spec["expires_at"]:
-            self._stop_main()
-            raise ValueError("result_undelivered")
-        if self.client.replay():
+        status, code = self._result
+        if self._delivery is None:
+            if self.clock.time() < self._redeliver_at:
+                return
+            if not self._first_attempt and self.clock.time() >= self.spec["expires_at"]:
+                self.undelivered = False
+                if status != "ready":
+                    return
+                self._stop_main()
+                raise ValueError("result_undelivered")
+            body = self._body if self._body is not None else self.client.pending()
+            if body is None:  # Nothing is pending any more.
+                self.undelivered = False
+                return
+            self._delivery = self._offload(lambda: self.client.send(body))
+        delivered = self._finished(self._delivery)
+        if delivered is None:
+            return
+        self._delivery = None
+        first, self._first_attempt = self._first_attempt, False
+        if delivered:
+            self.client.settle()
             self.undelivered = False
-            self.console("result", status="ready", code="-", delivered=1, replayed=1)
+            self.console("result", status=status, code=code or "-", delivered=1, **({} if first else {"replayed": 1}))
             return
+        if first:
+            self.console("result", status=status, code=code or "-", delivered=0)
         self._redeliver_delay = min(max(self._redeliver_delay * 2, self.redeliver_base), self.redeliver_cap)
         self._redeliver_at = self.clock.time() + self._redeliver_delay
 
@@ -486,7 +598,7 @@ class Supervisor:
             if self.clock.time() - started >= self.restart_reset:
                 delay = self.restart_base
             waited = self.clock.time()
-            self.client.report_restart(self.restarts, code, "backoff")
+            self._restart_report(self.restarts, code, "backoff")
             self._idle(max(0.0, delay - (self.clock.time() - waited)))
             delay = min(delay * 2, self.restart_cap)
             if self.stopping:
@@ -494,7 +606,7 @@ class Supervisor:
             # Output of a restarted command still reaches the console; the sealed report is not reopened.
             self.main = self._spawn(self.spec["command"], capture=True)
             started = self.clock.time()
-            self.client.report_restart(self.restarts, code, "running")
+            self._restart_report(self.restarts, code, "running")
 
     def request_stop(self, *_) -> None:
         self.stopping = True
@@ -516,6 +628,7 @@ class Supervisor:
             if not self.reap_all and not self.live and not self._outputs():
                 return "idle"
         self.console("shutdown")
+        self._cancel_calls()
         self._stop_main()
         self._terminate_everything()
         if self.reap_all:

@@ -294,6 +294,26 @@ def test_result_report_matches_the_runner_body_and_retries_the_identical_bytes(h
     assert len(body) <= 70000 and json.loads(body)["error_code"] == "command_failed"
 
 
+def test_sealing_sending_and_settling_are_separate_so_that_sending_can_run_outside_pid_1(hub, tmp_path, monkeypatch):
+    """Review N5: the supervisor seals in its loop, sends in a child and settles in its loop."""
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
+    path = tmp_path / "result.json"
+    value = client(hub)
+    value.ledger = init.ResultLedger(str(path))
+    assert value.pending() is None
+    body = value.seal("ready", stdout="listening")
+    assert value.reported and hub.puts == []  # Durable and decided, and nothing was sent yet.
+    assert value.pending() == body and json.loads(path.read_text())["state"] == "pending"
+    recorded = path.read_bytes()
+    hub.status = [500, 204]
+    assert value.send(body) is False and value.send(body) is True  # One request per call by default.
+    assert [item[2] for item in hub.puts] == [body, body]
+    assert path.read_bytes() == recorded  # Sending never touches the state partition.
+    value.settle()
+    assert json.loads(path.read_text())["state"] == "acknowledged" and value.pending() is None
+    assert code(value.seal, "ready", stdout="something else") == "result_already_decided"
+
+
 def test_restart_status_uses_its_own_capability_and_never_raises(hub):
     restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
     client(hub, restart=restart).report_restart(2, -9, "backoff")
@@ -873,6 +893,7 @@ class Hub:
 
     download = None
     result_body = init.HubClient.result_body
+    seal = init.HubClient.seal
     report = init.HubClient.report
     replay = init.HubClient.replay
 

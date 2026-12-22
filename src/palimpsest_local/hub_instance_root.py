@@ -508,8 +508,8 @@ class HubClient:
             body = serialize()
         return body
 
-    def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
-        """Decide the one first result, record it as pending, then deliver it.
+    def seal(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bytes:
+        """Decide the one first result and record it as pending. Returns the exact body to send.
 
         The record is durable before the first byte is sent, so that a lost reply or a power loss
         leaves a pending result that the next boot replays instead of an instance that never
@@ -526,7 +526,42 @@ class HubClient:
                     raise
         elif status != "error":
             fail("result_state_unavailable")
-        return self.deliver(body)
+        return body
+
+    def send(self, body: bytes, attempts: int = 1) -> bool:
+        """Network only: PUT the identical body; 204 is the only acknowledgement.
+
+        Nothing on the state partition is touched, so the supervisor can run this in a child
+        process and kill it at a deadline. Execution is never retried, only these bytes.
+        """
+        for attempt in range(attempts):
+            try:
+                if self._put("/result", body, self.spec["capability"]) == 204:
+                    return True
+            except (OSError, http.client.HTTPException):
+                pass
+            if attempt + 1 == attempts or self.clock.time() + 2 >= self.spec["expires_at"]:
+                break
+            self.clock.sleep(1)
+        return False
+
+    def settle(self) -> None:
+        """The Hub acknowledged the pending result."""
+        if self.ledger is not None:
+            self.ledger.acknowledge()
+
+    def pending(self) -> bytes | None:
+        """The body that is still to be acknowledged, as recorded; None when there is none."""
+        record = self.ledger.load() if self.ledger is not None else None
+        return record["body"].encode() if record is not None and record["state"] == "pending" else None
+
+    def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
+        """Seal and deliver in the calling process. Blocks for up to three bounded attempts.
+
+        Used where nothing else needs PID 1 (a failed boot that then holds). The supervisor's
+        loop uses `seal`, `send` and `settle` separately so that a silent Hub cannot stop it.
+        """
+        return self.deliver(self.seal(status, code, exit_code=exit_code, stdout=stdout, stderr=stderr))
 
     def replay(self) -> bool:
         """Send the pending result again, byte for byte. True when the Hub acknowledged it."""
@@ -539,22 +574,13 @@ class HubClient:
         return self.deliver(record["body"].encode(), attempts=1)
 
     def deliver(self, body: bytes, attempts: int = 3) -> bool:
-        """The identical body is retried; execution never is. 204 is the only acknowledgement."""
-        for attempt in range(attempts):
-            try:
-                if self._put("/result", body, self.spec["capability"]) == 204:
-                    if self.ledger is not None:
-                        self.ledger.acknowledge()
-                    return True
-            except (OSError, http.client.HTTPException):
-                pass
-            if attempt + 1 == attempts or self.clock.time() + 2 >= self.spec["expires_at"]:
-                break
-            self.clock.sleep(1)
+        if self.send(body, attempts):
+            self.settle()
+            return True
         return False
 
     def report_restart(self, restarts: int, last_exit_code: int, state: str) -> None:
-        """Observation only: restarting never depends on the Hub being reachable."""
+        """Observation only: restarting never depends on the Hub being reachable. Network only."""
         restart = self.spec.get("restart")
         if restart is None:
             return

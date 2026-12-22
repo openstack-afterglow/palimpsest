@@ -17,26 +17,39 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process s
 
 
 class Client:
+    """The Hub client as the loop uses it: `seal` in the loop, `send` and `report_restart` offloaded."""
+
     def __init__(self):
         self.reports = []
         self.restarts = []
+        self.sends = []
+        self.settled = 0
         self.on_report = lambda: None
         self.on_replay = lambda: None
         self.delivered = True
-        self.replays = []
         self.on_restart = lambda: None
 
-    def report(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
+    def seal(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
         self.reports.append(
             {"status": status, "code": code, "exit_code": exit_code, "stdout": stdout, "stderr": stderr}
         )
-        self.on_report()
+        return b"sealed body"
+
+    def send(self, body, attempts=1):
+        self.sends.append((time.time(), body))
+        (self.on_report if self.reports and len(self.sends) == 1 else self.on_replay)()
         return self.delivered
 
-    def replay(self):
-        self.replays.append(time.time())
-        self.on_replay()
-        return self.delivered
+    def settle(self):
+        self.settled += 1
+
+    def pending(self):
+        return b"pending body"
+
+    @property
+    def replays(self):
+        """Send times after this boot's own first attempt."""
+        return [at for at, _ in self.sends[1 if self.reports else 0 :]]
 
     def report_restart(self, restarts, last_exit_code, state):
         self.restarts.append((restarts, last_exit_code, state, time.time()))
@@ -51,8 +64,22 @@ def handlers():
         signal.signal(number, handler)
 
 
-def make(tmp_path, command, *, readiness=(), restart=False, resuming=False, undelivered=False, ttl=30.0, **settings):
-    client = Client()
+def make(
+    tmp_path,
+    command,
+    *,
+    readiness=(),
+    restart=False,
+    resuming=False,
+    undelivered=False,
+    ttl=30.0,
+    client=None,
+    power=(),
+    **settings,
+):
+    """`client=None`: the loop's decisions, with Hub calls run in the loop so that hooks see them."""
+    inline = client is None
+    client = client or Client()
     events = []
     spec = {
         "instance_id": "12345678-1234-4234-8234-123456789abc",
@@ -73,6 +100,8 @@ def make(tmp_path, command, *, readiness=(), restart=False, resuming=False, unde
         console=lambda event, **fields: events.append(event),
         sink=lambda channel, data: forwarded[channel].extend(data),
         reap_all=False,
+        power=power,
+        inline_calls=inline,
     )
     value.tick = 0.02
     value.probe_interval = 0.05
@@ -365,6 +394,156 @@ def test_a_reboot_with_a_pending_ready_result_serves_and_replays_without_decidin
     client.on_replay = value.request_stop
     assert value.run() == "shutdown"
     assert client.reports == [] and len(client.replays) == 1 and value.undelivered is False
+    assert client.sends[0][1] == b"pending body" and client.settled == 1  # The recorded bytes, then the ledger.
+
+
+# --- a Hub that does not answer (review N5) -------------------------------------------------------
+
+
+class SilentHub:
+    """A client whose network calls really block, as in a child process they do no harm.
+
+    Calls run in forked children, so what they did is read back from files, not from this object.
+    """
+
+    def __init__(self, directory, *, block=("send", "restart"), answer_after=None):
+        self.directory, self.block, self.answer_after = directory, block, answer_after
+        self.reports = []
+        self.settled = 0
+
+    def seal(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
+        self.reports.append(status)
+        return b"sealed body"
+
+    def _called(self, kind):
+        with open(self.directory / (kind + ".calls"), "a") as stream:
+            stream.write(f"{os.getpid()}\n")
+        return len((self.directory / (kind + ".calls")).read_text().split())
+
+    def send(self, body, attempts=1):
+        count = self._called("send")
+        if self.answer_after is not None and count > self.answer_after:
+            return True
+        if "send" in self.block:
+            time.sleep(120)
+        return False
+
+    def settle(self):
+        self.settled += 1
+
+    def pending(self):
+        return b"pending body"
+
+    def report_restart(self, restarts, last_exit_code, state):
+        self._called("restart")
+        if "restart" in self.block:
+            time.sleep(120)
+
+    def pids(self, kind):
+        path = self.directory / (kind + ".calls")
+        return [int(item) for item in path.read_text().split()] if path.exists() else []
+
+
+def press_after(seconds):
+    """A stand-in power button: one key press arrives on its descriptor after `seconds`."""
+    import subprocess
+
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    script = "import os, sys, time; time.sleep(float(sys.argv[1])); os.write(1, bytes.fromhex(sys.argv[2]))"
+    presser = subprocess.Popen([sys.executable, "-c", script, str(seconds), event(1, 116, 1).hex()], stdout=writer)
+    os.close(writer)
+    return reader, presser
+
+
+def test_a_hub_that_never_answers_does_not_delay_the_power_button_output_reaping_or_restarts(tmp_path, handlers):
+    """A blocked result report used to stop the loop for 30 s and more; a blocked restart report too."""
+    client = SilentHub(tmp_path)
+    reader, presser = press_after(2.0)
+    value, _ = make(
+        tmp_path,
+        "echo run >> runs; touch ready; (sleep 0.2; echo orphaned) & echo before-exit; sleep 0.4; exit 7",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        restart=True,
+        client=client,
+        power=[reader],
+        restart_base=0.1,
+        restart_cap=0.2,
+        call_deadline=60.0,
+    )
+    started = time.time()
+    assert value.run() == "shutdown"
+    took = time.time() - started
+    presser.wait(10)
+    # The button was pressed at 2 s and handled at once, although every Hub call was still blocked.
+    assert 2.0 <= took < 8.0, took
+    assert client.reports == ["ready"] and client.settled == 0 and value.undelivered is True
+    # Meanwhile the command exited and was restarted several times, and its output kept arriving.
+    assert (tmp_path / "runs").read_text().count("run") >= 3 and value.restarts >= 2
+    assert bytes(value.forwarded["stdout"]).count(b"before-exit") >= 3
+    # One blocked result delivery and one blocked restart report at a time, never a pile of them.
+    assert len(client.pids("send")) == 1 and len(client.pids("restart")) == 1
+    # Shutdown killed and reaped the blocked calls: no zombie and no survivor.
+    for pid in client.pids("send") + client.pids("restart"):
+        assert pid not in value.live and wait_gone(pid)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+    assert "power-button" in value.events and value.events.index("power-button") < value.events.index("shutdown")
+
+
+def test_a_hub_call_is_killed_at_its_total_deadline_and_the_result_is_delivered_by_a_later_attempt(tmp_path, handlers):
+    client = SilentHub(tmp_path, answer_after=2)  # Two attempts hang; the third is acknowledged.
+    value, _ = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        client=client,
+        call_deadline=0.3,
+        redeliver_base=0.05,
+    )
+    console = value.console
+
+    def stop_once_delivered(name, **fields):
+        console(name, **fields)
+        value.lines.append((name, fields))
+        if name == "result" and fields.get("delivered") == 1:
+            value.request_stop()
+
+    value.lines = []
+    value.console = stop_once_delivered
+    started = time.time()
+    assert value.run() == "shutdown"
+    assert time.time() - started < 10
+    results = [fields for name, fields in value.lines if name == "result"]
+    assert results == [
+        {"status": "ready", "code": "-", "delivered": 0},
+        {"status": "ready", "code": "-", "delivered": 1, "replayed": 1},
+    ]
+    assert [fields for name, fields in value.lines if name == "hub-call"] == [{"timeout": 1, "seconds": 0}] * 2
+    assert client.settled == 1 and value.undelivered is False  # The ledger is written by the loop itself.
+    pids = client.pids("send")
+    assert len(pids) == 3 and len(set(pids)) == 3 and os.getpid() not in pids  # Each attempt was a child.
+    for pid in pids:
+        assert pid not in value.live and wait_gone(pid)
+    assert not value.statuses or set(value.statuses) == {value.main}  # No status of a call is left over.
+
+
+def test_restart_status_is_sent_one_at_a_time_and_only_the_newest_waits(tmp_path, handlers):
+    client = Client()
+    value, _ = make(tmp_path, "exec sleep 30")
+    value.client = client
+    held = []
+    value._offload = lambda call: held.append(call) or {"pid": None, "ok": None}  # A call that stays in flight.
+    value._restart_report(1, 7, "backoff")
+    value._restart_report(1, 7, "running")
+    value._restart_report(2, 7, "backoff")
+    assert len(held) == 1 and value._restart_next == (2, 7, "backoff")  # "running" of round 1 was superseded.
+    value._restart_call["ok"] = True
+    value._restart_tick()
+    assert len(held) == 2 and value._restart_next is None
+    for call in held:
+        call()
+    assert [item[:3] for item in client.restarts] == [(1, 7, "backoff"), (2, 7, "backoff")]
 
 
 def event(kind, key, value):
