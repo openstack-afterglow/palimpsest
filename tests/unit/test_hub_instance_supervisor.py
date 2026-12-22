@@ -1218,3 +1218,73 @@ def test_the_supervisor_tells_the_client_how_each_hub_call_ended(tmp_path, handl
     client.report_restart = lambda *arguments: client.restarts.append(arguments) or False
     assert value.run() == "shutdown" and told[:2] == ["unanswered", "unanswered"]
     assert len(client.restarts) == len(told)
+
+
+def test_abandoning_signals_no_process_group_whose_leader_was_already_collected(tmp_path, handlers, monkeypatch):
+    """Review S4: after the orderly stop had reaped the command, its number was signalled once more
+    as a process group. A pid that was collected can be given to any new process."""
+
+    def broken():
+        raise RuntimeError("loop defect")
+
+    def abandoned(prepare):
+        value, _ = make(tmp_path, "exec sleep 30", readiness=["/bin/sh", "-c", "exit 0"])
+        value._serve = broken
+        signals, state = [], {"watch": False}
+        killpg, kill = os.killpg, os.kill
+
+        def spy(real, name):
+            def call(pid, number):
+                if state["watch"]:
+                    signals.append((name, pid, pid in value.live))
+                return real(pid, number)
+
+            return call
+
+        monkeypatch.setattr(supervision.os, "killpg", spy(killpg, "killpg"))
+        monkeypatch.setattr(supervision.os, "kill", spy(kill, "kill"))
+        prepare(value, state)
+        with pytest.raises(RuntimeError):
+            value.run()
+        monkeypatch.setattr(supervision.os, "killpg", killpg)
+        monkeypatch.setattr(supervision.os, "kill", kill)
+        assert wait_gone(value.main) and value.main not in value.live and value.events[-1] == "command-stopped"
+        return value, signals
+
+    # The orderly stop finished: nothing is signalled after it.
+    def after_the_stop(value, state):
+        stop = value._stop_main
+
+        def stopped():
+            stop()
+            state["watch"] = True
+
+        value._stop_main = stopped
+
+    value, signals = abandoned(after_the_stop)
+    assert signals == []
+
+    # The orderly stop broke off after it had collected the command: the number is not ours any more.
+    def breaks_after_reaping(value, state):
+        stop = value._stop_main
+
+        def stopped():
+            stop()
+            state["watch"] = True
+            raise RuntimeError("closing the outputs failed")
+
+        value._stop_main = stopped
+
+    value, signals = abandoned(breaks_after_reaping)
+    assert signals == []
+
+    # It broke off before: the command is still an uncollected child and is killed directly.
+    def breaks_at_once(value, state):
+        def stopped():
+            state["watch"] = True
+            raise RuntimeError("the loop is broken too")
+
+        value._stop_main = stopped
+
+    value, signals = abandoned(breaks_at_once)
+    assert signals == [("killpg", value.main, True), ("kill", value.main, True)]

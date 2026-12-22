@@ -985,29 +985,39 @@ class Supervisor:
         PID 1 goes on to hold, where nothing reads the workload's output pipes, probes it,
         restarts it or reports about it. A command left running there would look alive and block
         on a full pipe sooner or later. So it is terminated for certain: the orderly stop first,
-        and whatever that could not do is done with SIGKILL directly, without the loop.
+        and, if that broke off, SIGKILL directly and without the loop, as long as the command
+        is still this process's uncollected child.
         """
         main = self.main
-        for step in (self._cancel_calls, self._stop_main):
-            try:
-                step()
-            except BaseException:
-                pass
+        try:
+            self._cancel_calls()
+        except BaseException:
+            pass
+        try:
+            self._stop_main()
+            stopped = True  # It ran to its end: the session was killed and the command collected.
+        except BaseException:
+            stopped = False
         if main is not None:
-            for kill in (os.killpg, os.kill) if main in self.live else (os.killpg,):
-                try:
-                    kill(main, signal.SIGKILL)
-                except OSError:
-                    pass
-            until = time.monotonic() + self.kill_grace
-            while main in self.live and time.monotonic() < until:  # Reaped here, not by the loop.
-                try:
-                    if os.waitpid(main, os.WNOHANG)[0] == main:
+            # The fallback, only when the orderly stop broke off and only while the command has
+            # not been collected: its pid, which is also its group's, cannot have been given to
+            # another process yet. Once it was reaped the number means nothing that is ours, and
+            # a signal to it could reach a stranger's group.
+            if not stopped and main in self.live:
+                for kill in (os.killpg, os.kill):
+                    try:
+                        kill(main, signal.SIGKILL)
+                    except OSError:
+                        pass
+                until = time.monotonic() + self.kill_grace
+                while main in self.live and time.monotonic() < until:  # Reaped here, not by the loop.
+                    try:
+                        if os.waitpid(main, os.WNOHANG)[0] == main:
+                            self.live.discard(main)
+                        else:
+                            time.sleep(0.02)
+                    except OSError:
                         self.live.discard(main)
-                    else:
-                        time.sleep(0.02)
-                except OSError:
-                    self.live.discard(main)
             try:
                 self._close_outputs()
             except BaseException:
