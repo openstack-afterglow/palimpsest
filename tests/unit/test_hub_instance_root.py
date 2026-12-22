@@ -1,0 +1,579 @@
+"""Offline checks of the Hub oci-root carrier's PID 1: validators, the Hub client against a local
+HTTP server, and the boot sequence with injected syscalls. Nothing here mounts, boots or switches a
+root; kernel behaviour stays unproven.
+"""
+
+import base64
+import hashlib
+import http.client
+import http.server
+import json
+import os
+import shutil
+import stat
+import subprocess
+import threading
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from palimpsest_local import hub_instance_root as init
+from palimpsest_local import nova_ceph_boot as precedent
+
+INSTANCE = "12345678-1234-4234-8234-123456789abc"
+CAPABILITY = "bootstrap-capability-" + "x" * 24
+NOW = 1_900_000_000
+LAYER_A = b"hsqs" + b"A" * 5000
+LAYER_B = b"hsqs" + b"B" * 300
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def spec(**changes):
+    return {
+        "instance_id": INSTANCE,
+        "origin": "https://hub.example.test",
+        "capability": CAPABILITY,
+        "expires_at": NOW + 3600,
+        "layers": [
+            {"digest": digest(LAYER_A), "size_bytes": len(LAYER_A)},
+            {"digest": digest(LAYER_B), "size_bytes": len(LAYER_B)},
+        ],
+        "mode": "oci-chroot",
+        "runtime_mode": "oci-root",
+        "runtime": {"entrypoint": ["/app"], "cmd": [], "env": ["A=b"], "working_dir": "/srv", "user": "1000"},
+        "writable_bytes": 1024**3,
+        "command": ["/app", "serve"],
+        "readiness_argv": ["/app", "ready"],
+        "ca_certificates": [],
+        "name": "web-1",
+        **changes,
+    }
+
+
+def document(**changes):
+    return {
+        "schema": init.BOOTSTRAP_SCHEMA,
+        "contract": init.CARRIER_CONTRACT,
+        "reserved_root": "/.palimpsest",
+        "spec": spec(),
+        **changes,
+    }
+
+
+def code(call, *args, **kwargs):
+    with pytest.raises(precedent.BootError) as error:
+        call(*args, **kwargs)
+    return error.value.code
+
+
+def public_key(kind="ssh-ed25519", payload=b"k" * 32):
+    blob = len(kind).to_bytes(4, "big") + kind.encode() + len(payload).to_bytes(4, "big") + payload
+    return kind + " " + base64.b64encode(blob).decode()
+
+
+# --- contract -------------------------------------------------------------------------------------
+
+
+def test_bootstrap_document_is_accepted_and_retained_copy_drops_the_capability():
+    accepted = init.validate_bootstrap(document(), now=NOW)
+    assert accepted["instance_id"] == INSTANCE
+    restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
+    with_restart = init.validate_bootstrap(document(spec=spec(restart=restart)), now=NOW)
+    retained = init.retained_spec(with_restart)
+    assert "capability" not in retained and "expires_at" not in retained and retained["restart"] == restart
+    assert init.validate_spec(retained, retained=True) == retained
+    assert CAPABILITY not in json.dumps(retained)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (lambda d: d.update(schema="palimpsest.instance.oci-root.bootstrap.v2"), "bootstrap_contract"),
+        (lambda d: d.update(contract="other"), "bootstrap_contract"),
+        (lambda d: d.update(reserved_root="/opt"), "bootstrap_reserved_root"),
+        (lambda d: d.update(extra=1), "bootstrap_fields"),
+        (lambda d: d["spec"].update(expires_at=NOW), "bootstrap_expired"),
+        (lambda d: d["spec"].update(gpu={"device_count": 1}), "spec_fields"),
+        (lambda d: d["spec"].update(cluster={"role": "server"}), "spec_fields"),
+        (lambda d: d["spec"].update(session_report={"capability": "x"}), "spec_fields"),
+        (lambda d: d["spec"].pop("readiness_argv"), "spec_fields"),
+        (lambda d: d["spec"].update(mode="application"), "spec_mode"),
+        (lambda d: d["spec"].update(runtime_mode="oci-chroot"), "spec_mode"),
+        (lambda d: d["spec"].update(instance_id=INSTANCE.upper()), "instance_uuid"),
+        (lambda d: d["spec"].update(origin="http://hub.example.test"), "origin"),
+        (lambda d: d["spec"].update(origin="https://user@hub.example.test"), "origin"),
+        (lambda d: d["spec"].update(origin="https://hub.example.test/v1"), "origin"),
+        (lambda d: d["spec"].update(origin="https://hub.example.test/"), "origin"),
+        (lambda d: d["spec"].update(capability="short"), "spec_capability"),
+        (lambda d: d["spec"].update(capability="a b" * 20), "spec_capability"),
+        (lambda d: d["spec"].update(layers=[]), "layers"),
+        (lambda d: d["spec"]["layers"][0].update(digest="sha256:XYZ"), "digest"),
+        (lambda d: d["spec"]["layers"][0].update(size_bytes=0), "layer_size"),
+        (lambda d: d["spec"]["layers"][0].update(path="/etc"), "layer_fields"),
+        (lambda d: d["spec"].update(writable_bytes=1), "invalid_writable_capacity"),
+        (lambda d: d["spec"].update(writable_bytes=1.5 * 1024**3), "invalid_writable_capacity"),
+        (lambda d: d["spec"].update(command=[]), "spec_command"),
+        (lambda d: d["spec"].update(command=[""]), "spec_command"),
+        (lambda d: d["spec"].update(command=["a\x00b"]), "spec_command"),
+        (lambda d: d["spec"].update(readiness_argv="/bin/true"), "spec_readiness"),
+        (lambda d: d["spec"]["runtime"].update(env=["no-equals"]), "runtime_env"),
+        (lambda d: d["spec"]["runtime"].pop("user"), "runtime_fields"),
+        (lambda d: d["spec"].update(ca_certificates=["not a certificate"]), "ca_certificates"),
+        (lambda d: d["spec"].update(restart={"policy": "always", "capability": "z" * 40}), "spec_restart"),
+        (lambda d: d["spec"].update(name="bad name"), "spec_name"),
+    ],
+)
+def test_bootstrap_document_is_refused_rather_than_partly_used(change, expected):
+    changed = deepcopy(document())
+    change(changed)
+    assert code(init.validate_bootstrap, changed, now=NOW) == expected
+
+
+def test_only_bare_public_keys_of_known_types_become_authorized_keys():
+    key = public_key()
+    assert init.authorized_keys(None) == []
+    assert init.authorized_keys({"laptop": key + " me@laptop\n", "again": key}) == [key]
+    for bad in (
+        'command="/bin/sh" ' + key,
+        "ssh-dss " + key.split()[1],
+        "ssh-rsa " + key.split()[1],  # declared type differs from the type inside the blob
+        "ssh-ed25519 not-base64!",
+        key + "\nssh-ed25519 " + key.split()[1],
+        "ssh-ed25519",
+        5,
+    ):
+        assert code(init.authorized_keys, {"k": bad}) == "ssh_public_key"
+    assert code(init.authorized_keys, [key]) == "ssh_public_keys"
+    assert code(init.authorized_keys, {str(i): key for i in range(17)}) == "ssh_public_keys"
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="needs OpenSSH ssh-keygen for the comparison")
+def test_fingerprint_equals_the_one_openssh_prints(tmp_path):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / "key")], check=True, timeout=30)
+    line = init.authorized_keys({"k": (tmp_path / "key.pub").read_text()})[0]
+    shown = subprocess.run(
+        ["ssh-keygen", "-l", "-E", "sha256", "-f", str(tmp_path / "key.pub")],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.split()[1]
+    assert init.key_fingerprint(line) == shown
+
+
+def metadata(meta=None, user_data=None):
+    meta = {
+        "uuid": "99999999-9999-4999-8999-999999999999",
+        "hostname": "Web-1.novalocal",
+        "meta": {"palimpsest_instance_id": INSTANCE},
+        "public_keys": {"laptop": public_key()},
+        **(meta or {}),
+    }
+
+    def fetch(path, maximum=65536):
+        if path.endswith("user_data"):
+            return json.dumps(user_data if user_data is not None else document()).encode()
+        assert path == "/openstack/latest/meta_data.json"
+        return json.dumps(meta).encode()
+
+    return fetch
+
+
+def test_metadata_binds_the_user_data_to_the_hubs_instance_marker():
+    observed = init.read_metadata(metadata(), now=NOW)
+    assert observed["spec"]["instance_id"] == INSTANCE and observed["hostname"] == "web-1"
+    assert observed["authorized_keys"] == [public_key()]
+    assert init.read_metadata(metadata({"hostname": "bad_host!"}), now=NOW)["hostname"] == "palimpsest-12345678"
+    assert init.read_metadata(metadata({"public_keys": None}), now=NOW)["authorized_keys"] == []
+    other = {"meta": {"palimpsest_instance_id": "12345678-1234-4234-8234-123456789abd"}}
+    assert code(init.read_metadata, metadata(other), now=NOW) == "metadata_identity"
+    assert code(init.read_metadata, metadata({"meta": {}}), now=NOW) == "metadata_identity"
+    cloud_config = init.read_metadata
+    assert code(cloud_config, lambda path, maximum=0: b"#cloud-config\n{}", now=NOW) == "json_invalid"
+
+
+# --- Hub client -----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def hub():
+    """A local HTTP stand-in for the three instance-bootstrap guest routes."""
+    state = SimpleNamespace(layers={digest(LAYER_A): LAYER_A, digest(LAYER_B): LAYER_B}, puts=[], status=204)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            prefix = f"/v1/instance-bootstrap/{INSTANCE}/layers/"
+            body = state.layers.get(self.path.removeprefix(prefix))
+            if self.headers["Authorization"] != "Bearer " + CAPABILITY or body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            state.puts.append((self.path, self.headers["Authorization"], body))
+            status = state.status.pop(0) if isinstance(state.status, list) else state.status
+            self.send_response(status)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    state.connect = lambda timeout: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def client(hub, clock=None, **changes):
+    clock = clock or SimpleNamespace(time=lambda: NOW, sleep=lambda seconds: None)
+    return init.HubClient(spec(**changes), connect=hub.connect, clock=clock)
+
+
+def test_layer_download_keeps_only_bytes_with_the_bound_size_and_digest(hub, tmp_path):
+    layer = spec()["layers"][0]
+    target = tmp_path / "0.squashfs"
+    client(hub).download(layer, str(target), NOW + 60)
+    assert target.read_bytes() == LAYER_A and stat.S_IMODE(target.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        client(hub).download(layer, str(target), NOW + 60)  # Never overwrite a retained layer.
+    assert target.read_bytes() == LAYER_A
+    cases = {
+        "other bytes of the same length": (b"X" * len(LAYER_A), "layer_digest_mismatch"),
+        "longer": (LAYER_A + b"!", "layer_download_failed"),
+        "shorter": (LAYER_A[:-1], "layer_download_failed"),
+    }
+    for name, (served, expected) in cases.items():
+        hub.layers[layer["digest"]] = served
+        partial = tmp_path / (name + ".squashfs")
+        assert code(client(hub).download, layer, str(partial), NOW + 60) == expected, name
+        assert not partial.exists(), name
+    hub.layers[layer["digest"]] = LAYER_A
+    late = tmp_path / "late.squashfs"
+    assert code(client(hub).download, layer, str(late), NOW) == "layer_download_failed"
+    assert code(client(hub, capability="w" * 40).download, layer, str(late), NOW + 60) == "layer_download_failed"
+    assert not late.exists()
+
+
+def test_result_report_matches_the_runner_body_and_retries_the_identical_bytes(hub):
+    hub.status = [500, 204]
+    noisy = "out " + CAPABILITY + " end"
+    assert client(hub).report("ready", exit_code=0, stdout=noisy, stderr="") is True
+    assert [path for path, _, _ in hub.puts] == [f"/v1/instance-bootstrap/{INSTANCE}/result"] * 2
+    assert hub.puts[0] == hub.puts[1] and hub.puts[0][1] == "Bearer " + CAPABILITY
+    assert json.loads(hub.puts[0][2]) == {
+        "instance_id": INSTANCE,
+        "status": "ready",
+        "exit_code": 0,
+        "stdout": "out [redacted bootstrap capability] end",
+        "stderr": "",
+        "error_code": None,
+    }
+    hub.puts.clear()
+    hub.status = 409
+    assert client(hub).report("error", "command_failed", exit_code=3) is False and len(hub.puts) == 3
+    # Control characters expand sixfold in JSON; the body still fits the Hub's 70000-byte bound.
+    body = client(hub).result_body("error", "command_failed", 1, "\x01" * 8192, "\x02" * 8192)
+    assert len(body) <= 70000 and json.loads(body)["error_code"] == "command_failed"
+
+
+def test_restart_status_uses_its_own_capability_and_never_raises(hub):
+    restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
+    client(hub, restart=restart).report_restart(2, -9, "backoff")
+    path, authorization, body = hub.puts[0]
+    assert path.endswith("/restart-status") and authorization == "Bearer " + restart["capability"]
+    assert json.loads(body) == {"instance_id": INSTANCE, "restarts": 2, "last_exit_code": -9, "state": "backoff"}
+    client(hub).report_restart(1, 1, "running")
+    assert len(hub.puts) == 1  # No restart capability, no call.
+
+    def refused(timeout):
+        raise ConnectionRefusedError
+
+    init.HubClient(spec(restart=restart), connect=refused).report_restart(1, 1, "backoff")
+
+
+def test_hub_name_is_resolved_once_and_tls_still_verifies_that_name():
+    seen = []
+
+    def resolver(host, port, type=0):
+        seen.append((host, port))
+        return [(2, 1, 6, "", ("192.0.2.10", port)), (2, 1, 6, "", ("192.0.2.10", port))]
+
+    assert init.resolve_origin("hub.example.test", 443, resolver) == [(2, ("192.0.2.10", 443))]
+
+    def unresolved(host, port, type=0):
+        raise OSError("no resolver in this image")
+
+    assert code(init.resolve_origin, "hub.example.test", 443, unresolved) == "origin_unresolved"
+    context = SimpleNamespace(wrapped=None)
+    context.wrap_socket = lambda raw, server_hostname: setattr(context, "wrapped", server_hostname) or raw
+    listener = __import__("socket").create_server(("127.0.0.1", 0))
+    try:
+        connection = init.PinnedHTTPSConnection.__new__(init.PinnedHTTPSConnection)
+        http.client.HTTPConnection.__init__(connection, "hub.example.test", 443, timeout=2)
+        connection.pinned_addresses = [(2, ("127.0.0.1", 1)), (2, listener.getsockname())]
+        connection.pinned_context = context
+        connection.connect()
+        assert context.wrapped == "hub.example.test"
+        connection.close()
+    finally:
+        listener.close()
+
+
+# --- root assembly with injected kernel effects ---------------------------------------------------
+
+
+def test_identity_files_are_written_in_the_root_and_image_symlinks_are_refused(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    init.write_identity_files(str(root), "web-1", b"nameserver 192.0.2.53\n")
+    assert (root / "etc/resolv.conf").read_bytes() == b"nameserver 192.0.2.53\n"
+    assert (root / "etc/hostname").read_text() == "web-1\n" and "127.0.1.1 web-1" in (root / "etc/hosts").read_text()
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (root / "etc/hosts").unlink()
+    (root / "etc/hosts").symlink_to(outside)
+    assert code(init.write_identity_files, str(root), "web-1", b"") == "unsafe_runtime_network_file"
+    assert outside.read_text() == "keep"
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "etc").symlink_to(tmp_path)
+    assert code(init.write_identity_files, str(linked), "web-1", b"") == "unsafe_runtime_network_directory"
+    assert code(init.write_identity_files, str(root), "web-1", b"x" * 65537) == "runtime_network_file_limit"
+
+
+def test_partition_is_resolved_from_sysfs_only(tmp_path):
+    sysfs = tmp_path / "class/block"
+    devices = tmp_path / "devices/virtio0/block/vda"
+    (devices / "vda2").mkdir(parents=True)
+    (devices / "vda2/partition").write_text("2\n")
+    sysfs.mkdir(parents=True)
+    (sysfs / "vda").symlink_to(devices)
+    (sysfs / "vda2").symlink_to(devices / "vda2")
+    assert init.partition_of("/dev/vda2", str(sysfs)) == ("/dev/vda", 2)
+    assert code(init.partition_of, "/dev/vda", str(sysfs)) == "state_partition"  # A whole disk.
+    assert code(init.partition_of, "/dev/../x", str(sysfs)) == "state_partition"
+
+
+class Kernel:
+    """Records what PID 1 would ask of the kernel and of the carrier's helpers."""
+
+    def __init__(self):
+        self.calls = []
+        self.loops = 0
+        self.plant = None
+
+    def mount(self, source, target, filesystem=None, flags=0, data=None):
+        self.calls.append(("mount", source, target, filesystem, flags, data))
+        if filesystem == "squashfs" and self.plant is not None:
+            os.makedirs(os.path.join(target, self.plant))
+
+    def run(self, argv, timeout=30, data=None):
+        self.calls.append(("run", tuple(argv), data))
+        if argv[0] == "/sbin/losetup":
+            self.loops += 1
+            return f"/dev/loop{self.loops}\n"
+        return ""
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    reserved = tmp_path / ".palimpsest"
+    (reserved / "state").mkdir(parents=True)
+    monkeypatch.setattr(init, "RESERVED_ROOT", str(reserved))
+    monkeypatch.setattr(init, "STATE", str(reserved / "state"))
+    monkeypatch.setattr(init, "NEWROOT", str(tmp_path / "newroot"))
+    monkeypatch.setattr(precedent, "_mount_entry", lambda path, filesystem=None, ro=False: {"fstype": filesystem})
+    monkeypatch.setattr(precedent, "_unique_label", lambda label, filesystem: "/dev/vda2")
+    monkeypatch.setattr(init, "partition_of", lambda device: ("/dev/vda", 2))
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
+    kernel = Kernel()
+    downloads = []
+
+    class Client:
+        def __init__(self, bound):
+            self.spec = bound
+
+        def download(self, layer, target, deadline):
+            downloads.append((layer["digest"], target, deadline))
+            with open(target, "xb") as output:
+                output.write({digest(LAYER_A): LAYER_A, digest(LAYER_B): LAYER_B}[layer["digest"]])
+
+    value = init.Runtime(
+        syscalls=kernel,
+        run=kernel.run,
+        fetch=metadata(),
+        client=Client,
+        clock=SimpleNamespace(time=lambda: NOW, sleep=lambda seconds: None),
+    )
+    value.kernel, value.downloads, value.reserved = kernel, downloads, reserved
+    return value
+
+
+def test_first_boot_grows_the_state_partition_once_then_downloads_verifies_and_composes(runtime, tmp_path):
+    runtime.state()
+    assert runtime.resuming is False
+    assert [call[1] for call in runtime.kernel.calls if call[0] == "run"] == [
+        ("/bin/busybox", "umount", init.STATE),
+        ("/sbin/sfdisk", "--quiet", "-N", "2", "/dev/vda"),
+        ("/sbin/e2fsck", "-f", "-p", "/dev/vda2"),
+        ("/sbin/resize2fs", "/dev/vda2"),
+    ]
+    grow = next(call for call in runtime.kernel.calls if call[0] == "run" and call[1][0] == "/sbin/sfdisk")
+    assert grow[2] == b", +\n"  # Keep the start, take the rest of the disk.
+    # The partition is grown while unmounted and mounted again afterwards.
+    kinds = [call[0] if call[0] == "mount" else call[1][0] for call in runtime.kernel.calls]
+    assert kinds == ["mount", "/bin/busybox", "/sbin/sfdisk", "/sbin/e2fsck", "/sbin/resize2fs", "mount"]
+    runtime.identify()
+    assert runtime.spec["instance_id"] == INSTANCE and runtime.keys == [public_key()]
+    mounts = runtime.layers()
+    assert [item[0] for item in runtime.downloads] == [digest(LAYER_A), digest(LAYER_B)]
+    assert all(item[2] == NOW + 3600 for item in runtime.downloads)
+    assert mounts == [f"{init.RESERVED_ROOT}/lower/0", f"{init.RESERVED_ROOT}/lower/1"]
+    squash = [call for call in runtime.kernel.calls if call[0] == "mount" and call[3] == "squashfs"]
+    assert [call[1] for call in squash] == ["/dev/loop1", "/dev/loop2"]
+    assert all(call[4] & precedent.MS_RDONLY for call in squash)
+    runtime.resolv = b"nameserver 192.0.2.53\n"
+    identity = runtime.compose(mounts)
+    overlay = next(call for call in runtime.kernel.calls if call[0] == "mount" and call[3] == "overlay")
+    # OverlayFS wants the topmost layer first: the last OCI layer.
+    assert overlay[5] == (f"lowerdir={mounts[1]}:{mounts[0]},upperdir={init.STATE}/upper,workdir={init.STATE}/work")
+    assert identity == (os.stat(init.NEWROOT).st_dev, os.stat(init.NEWROOT).st_ino)
+    assert (tmp_path / "newroot/etc/hostname").read_text() == "web-1\n"
+    runtime.retain()
+    retained = json.loads((runtime.reserved / "state/boot.json").read_text())
+    assert retained["hostname"] == "web-1" and "capability" not in retained["spec"]
+    assert CAPABILITY not in (runtime.reserved / "state/boot.json").read_text()
+    assert stat.S_IMODE((runtime.reserved / "state/boot.json").stat().st_mode) == 0o600
+
+
+def test_reboot_reuses_layers_and_upper_without_download_growth_or_capability(runtime, tmp_path):
+    runtime.state()
+    runtime.identify()
+    runtime.compose(runtime.layers())
+    runtime.retain()
+    (runtime.reserved / "state/upper/written-by-workload").write_text("kept")
+    again = init.Runtime(
+        syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(user_data={"spent": True}), client=None
+    )
+    runtime.kernel.calls.clear()
+    runtime.downloads.clear()
+    again.state()
+    assert again.resuming is True and not [call for call in runtime.kernel.calls if call[0] == "run"]
+    again.identify()
+    assert again.client is None and "capability" not in again.spec and again.hostname == "web-1"
+    mounts = again.layers()
+    assert runtime.downloads == [] and len(mounts) == 2
+    again.compose(mounts)
+    assert (runtime.reserved / "state/upper/written-by-workload").read_text() == "kept"
+    # A changed retained layer is never mounted.
+    with open(runtime.reserved / "state/layers/1.squashfs", "r+b") as layer:
+        layer.write(b"XXXX")
+    third = init.Runtime(syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=None)
+    third.state()
+    third.identify()
+    runtime.kernel.calls.clear()
+    assert code(third.layers) == "file_hash"
+    assert [call[2] for call in runtime.kernel.calls if call[3:4] == ("squashfs",)] == [f"{init.RESERVED_ROOT}/lower/0"]
+
+
+def test_reboot_refuses_another_instances_state_and_a_missing_upper(runtime):
+    runtime.state()
+    runtime.identify()
+    runtime.compose(runtime.layers())
+    runtime.retain()
+    other = {"meta": {"palimpsest_instance_id": "12345678-1234-4234-8234-123456789abd"}}
+    moved = init.Runtime(syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(other), client=None)
+    moved.state()
+    assert code(moved.identify) == "resume_identity_mismatch"
+    again = init.Runtime(syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=None)
+    again.state()
+    again.identify()
+    os.rmdir(runtime.reserved / "state/work/")
+    assert code(again.compose, again.layers()) == "resume_writable_layer_missing"
+
+
+def test_reboot_with_a_restart_policy_keeps_only_the_restart_status_client(runtime):
+    restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
+    runtime.fetch = metadata(user_data=document(spec=spec(restart=restart)))
+    runtime.state()
+    runtime.identify()
+    runtime.compose(runtime.layers())
+    runtime.retain()
+    bound = []
+    again = init.Runtime(
+        syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=lambda value: bound.append(value)
+    )
+    again.state()
+    again.identify()
+    assert bound[0]["restart"] == restart and bound[0]["capability"] == ""
+
+
+def test_an_incomplete_first_boot_is_held_instead_of_reused(runtime):
+    (runtime.reserved / "state/layers").mkdir()
+    assert code(runtime.state) == "first_boot_state_not_empty"
+    assert not [call for call in runtime.kernel.calls if call[0] == "run"]
+
+
+def test_a_layer_that_contains_the_reserved_directory_is_refused_before_the_overlay(runtime):
+    runtime.state()
+    runtime.identify()
+    runtime.kernel.plant = ".palimpsest"
+    assert code(runtime.layers) == "reserved_path_present"
+    assert not [call for call in runtime.kernel.calls if call[3:4] == ("overlay",)]
+
+
+def test_first_boot_checks_capacity_for_layers_and_writable_space_before_downloading(runtime, monkeypatch):
+    runtime.state()
+    runtime.identify()
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_bavail=1, f_frsize=4096))
+    assert code(runtime.layers) == "guest_disk_capacity_insufficient"
+    assert runtime.downloads == []
+
+
+def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_switch(runtime, monkeypatch, tmp_path):
+    order = []
+    monkeypatch.setattr(
+        precedent, "switch_actual_root", lambda syscalls, newroot, expected: order.append(("switch", newroot, expected))
+    )
+    os.makedirs(init.NEWROOT)
+    before = list(__import__("sys").path)
+    try:
+        runtime.switch((7, 9))
+    finally:
+        __import__("sys").path[:] = before
+    move = runtime.kernel.calls[-1]
+    assert move == (
+        "mount",
+        init.RESERVED_ROOT,
+        os.path.join(init.NEWROOT, ".palimpsest"),
+        None,
+        precedent.MS_MOVE,
+        None,
+    )
+    assert order == [("switch", init.NEWROOT, (7, 9))]
+    # An image path at that name that is not a plain directory is never mounted over.
+    os.rmdir(os.path.join(init.NEWROOT, ".palimpsest"))
+    os.symlink("/etc", os.path.join(init.NEWROOT, ".palimpsest"))
+    assert code(runtime.switch, (7, 9)) == "reserved_path_present"
+
+
+def test_only_a_linux_root_pid_1_runs_and_failures_expose_fixed_codes_only(monkeypatch, capsys):
+    monkeypatch.setattr(precedent, "_runtime_identity", lambda: ("linux", 0, 4242))
+    assert init.main() == 1 and "PID 1 required" in capsys.readouterr().err
+    assert init.failure_code(ValueError("secret " + CAPABILITY)) == "guest_execution_failed"
+    try:
+        precedent.fail("layer_digest_mismatch")
+    except precedent.BootError as error:
+        assert init.failure_code(error) == "layer_digest_mismatch"

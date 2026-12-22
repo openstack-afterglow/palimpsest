@@ -1,0 +1,784 @@
+"""PID 1 of the generic Hub `oci-root` carrier. NOT qualified: it has never booted.
+
+A Hub instance created with `runtime_mode="oci-root"` boots a credential-free carrier image. This
+initramfs program reads the instance's own Nova metadata, downloads each published SquashFS layer
+from the Hub with the single-use bootstrap capability, verifies size and SHA-256, composes
+OverlayFS with the upper on the boot volume and makes that overlay the actual root. It then hands
+over to `hub_instance_supervisor`, which stays PID 1.
+
+Differences from `nova_ceph_boot` (the reviewed precedent whose mount, root-switch and file
+verification helpers are reused unchanged): no per-run seed, no credentials in the image, no CephFS,
+no time bound on the workload, and a retained state partition so that a reboot returns to the same
+upper. There is never a fallback to the `oci-chroot` runner: a failure is reported and held.
+
+Only the pure functions and the injected-syscall sequence are unit-tested. Kernel behaviour (DHCP,
+SquashFS, OverlayFS, MS_MOVE, the partition growth) is unproven until a carrier boots.
+
+All imports are stdlib; the file runs from `/bootstrap` next to its two sibling modules.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+try:  # Package import in tests and tools; flat files in the carrier's /bootstrap.
+    from . import nova_ceph_boot as precedent
+except ImportError:  # pragma: no cover - exercised only inside a carrier
+    import nova_ceph_boot as precedent
+
+BOOTSTRAP_SCHEMA = "palimpsest.instance.oci-root.bootstrap.v1"
+CARRIER_CONTRACT = "palimpsest.instance.oci-root.carrier.v1"
+# The one directory of the composed root that belongs to the carrier. The Hub admits only images
+# whose layers were converted under the policy that refuses this tree; `assemble` checks again.
+RESERVED_NAME = ".palimpsest"
+RESERVED_ROOT = "/" + RESERVED_NAME
+STATE_LABEL = "PAL-STATE"
+STATE = RESERVED_ROOT + "/state"
+# Read-only bind of the initramfs, so that the carrier's static tools and Python library stay
+# reachable under the reserved directory after the root switch.
+CARRIER_VIEW = RESERVED_ROOT + "/carrier"
+NEWROOT = "/newroot"
+METADATA_HOST = "169.254.169.254"
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+MAX_USER_DATA = 65536
+MAX_LAYERS = 128
+MAX_OUTPUT = 8192
+MAX_RESULT_BODY = 70000
+CAPACITY_MARGIN = 256 * 1024**2
+MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
+KEY_TYPES = (
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
+_CAPABILITY = re.compile(r"[A-Za-z0-9_-]{32,128}\Z")
+_HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+SPEC_REQUIRED = frozenset(
+    {
+        "instance_id",
+        "origin",
+        "capability",
+        "expires_at",
+        "layers",
+        "mode",
+        "runtime_mode",
+        "runtime",
+        "writable_bytes",
+        "command",
+        "readiness_argv",
+        "ca_certificates",
+        "name",
+    }
+)
+SPEC_OPTIONAL = frozenset({"restart"})
+# Retained for a reboot: everything except the spent single-use capability and its expiry.
+RETAINED_KEYS = (SPEC_REQUIRED | SPEC_OPTIONAL) - {"capability", "expires_at"}
+
+fail = precedent.fail
+BootError = precedent.BootError
+
+
+def console(event: str, **fields) -> None:
+    """One bounded line per event. Values are fixed codes or validated identifiers, never secrets."""
+    text = "palimpsest-init: " + event
+    for key, value in fields.items():
+        text += f" {key}={str(value)[:256]}"
+    try:
+        with open("/dev/console", "w", encoding="utf-8", errors="replace") as stream:
+            stream.write(text.replace("\n", " ") + "\n")
+    except OSError:
+        print(text, file=sys.stderr, flush=True)
+
+
+def _argv(value, code: str, *, required: bool) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or len(value) > 128
+        or any(not isinstance(item, str) or "\x00" in item or len(item.encode()) > 4096 for item in value)
+        or sum(len(item.encode()) for item in value) > 16384
+        or (required and not value)
+        or (value and not value[0])
+    ):
+        fail(code)
+    return value
+
+
+def validate_origin(origin) -> tuple[str, int]:
+    """The Hub's canonical HTTPS origin: host and port only."""
+    precedent._text(origin, "origin", 512)
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port or 443
+    except ValueError:
+        fail("origin")
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or "@" in parsed.netloc
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or origin != origin.strip()
+        or origin.endswith("/")
+    ):
+        fail("origin")
+    return parsed.hostname, port
+
+
+def validate_spec(spec, *, retained: bool = False) -> dict:
+    """The guest input of one instance. `retained` is the copy kept for a reboot (no capability)."""
+    required = SPEC_REQUIRED - ({"capability", "expires_at"} if retained else set())
+    if not isinstance(spec, dict) or not required <= spec.keys() or set(spec) - required - SPEC_OPTIONAL:
+        # `gpu`, `cluster` and `session_report` are refused by the Hub for this mode; a carrier that
+        # received them must not silently ignore them.
+        fail("spec_fields")
+    precedent._uuid(spec["instance_id"])
+    validate_origin(spec["origin"])
+    if spec["mode"] != "oci-chroot" or spec["runtime_mode"] != "oci-root":
+        fail("spec_mode")
+    if not isinstance(spec["name"], str) or not _NAME.fullmatch(spec["name"]):
+        fail("spec_name")
+    layers = spec["layers"]
+    if not isinstance(layers, list) or not 1 <= len(layers) <= MAX_LAYERS:
+        fail("layers")
+    for layer in layers:
+        if not isinstance(layer, dict) or set(layer) != {"digest", "size_bytes"}:
+            fail("layer_fields")
+        precedent._digest(layer["digest"])
+        if type(layer["size_bytes"]) is not int or not 0 < layer["size_bytes"] < 2**63:
+            fail("layer_size")
+    writable = spec["writable_bytes"]
+    if type(writable) is not int or not 1024**3 <= writable <= 4096 * 1024**3:
+        fail("invalid_writable_capacity")
+    _argv(spec["command"], "spec_command", required=True)
+    _argv(spec["readiness_argv"], "spec_readiness", required=False)
+    runtime = spec["runtime"]
+    if not isinstance(runtime, dict) or set(runtime) != {"entrypoint", "cmd", "env", "working_dir", "user"}:
+        fail("runtime_fields")
+    # The Hub already resolved entrypoint/cmd into `command`; only env, cwd and user are used here.
+    precedent.runtime_vector(runtime, spec["command"])
+    certificates = spec["ca_certificates"]
+    if (
+        not isinstance(certificates, list)
+        or len(certificates) > 4
+        or any(
+            not isinstance(item, str) or len(item) > 65536 or "-----BEGIN CERTIFICATE-----" not in item
+            for item in certificates
+        )
+    ):
+        fail("ca_certificates")
+    restart = spec.get("restart")
+    if restart is not None and (
+        not isinstance(restart, dict)
+        or set(restart) != {"policy", "capability"}
+        or restart["policy"] != "unless-stopped"
+        or not isinstance(restart["capability"], str)
+        or not _CAPABILITY.fullmatch(restart["capability"])
+    ):
+        fail("spec_restart")
+    if not retained:
+        if not isinstance(spec["capability"], str) or not _CAPABILITY.fullmatch(spec["capability"]):
+            fail("spec_capability")
+        if type(spec["expires_at"]) is not int or spec["expires_at"] <= 0:
+            fail("spec_expiry")
+    return spec
+
+
+def validate_bootstrap(document, *, now: float | None = None) -> dict:
+    """Nova user data as rendered by the Hub's `instance_oci_root.render_user_data`."""
+    if not isinstance(document, dict) or set(document) != {"schema", "contract", "reserved_root", "spec"}:
+        fail("bootstrap_fields")
+    if document["schema"] != BOOTSTRAP_SCHEMA or document["contract"] != CARRIER_CONTRACT:
+        fail("bootstrap_contract")
+    if document["reserved_root"] != "/" + RESERVED_NAME:
+        fail("bootstrap_reserved_root")
+    spec = validate_spec(document["spec"])
+    if spec["expires_at"] <= (time.time() if now is None else now):
+        fail("bootstrap_expired")
+    return spec
+
+
+def retained_spec(spec: dict) -> dict:
+    return {key: spec[key] for key in sorted(RETAINED_KEYS) if key in spec}
+
+
+# --- Nova metadata --------------------------------------------------------------------------------
+
+
+def metadata_fetch(path: str, maximum: int = MAX_USER_DATA) -> bytes:
+    connection = http.client.HTTPConnection(METADATA_HOST, timeout=5)
+    try:
+        connection.request("GET", path, headers={"Connection": "close"})
+        response = connection.getresponse()
+        if response.status != 200:
+            fail("metadata_status")
+        content = response.read(maximum + 1)
+        if len(content) > maximum:
+            fail("metadata_size")
+        return content
+    except (OSError, http.client.HTTPException):
+        fail("metadata_unavailable")
+    finally:
+        connection.close()
+
+
+def authorized_keys(public_keys) -> list[str]:
+    """Nova key pair public keys as bare `type base64` lines: no options, no comments."""
+    import base64
+
+    if public_keys is None:
+        return []
+    if not isinstance(public_keys, dict) or len(public_keys) > 16:
+        fail("ssh_public_keys")
+    lines = []
+    for value in public_keys.values():
+        if not isinstance(value, str) or len(value) > 8192 or any(c in value for c in "\x00\r"):
+            fail("ssh_public_key")
+        parts = value.strip().split()
+        if len(parts) < 2 or parts[0] not in KEY_TYPES or "\n" in value.strip():
+            fail("ssh_public_key")
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+        except ValueError:
+            fail("ssh_public_key")
+        declared = len(parts[0]).to_bytes(4, "big") + parts[0].encode()
+        if not blob.startswith(declared) or len(blob) <= len(declared):
+            fail("ssh_public_key")
+        line = parts[0] + " " + parts[1]
+        if line not in lines:
+            lines.append(line)
+    return lines
+
+
+def key_fingerprint(line: str) -> str:
+    """OpenSSH's `SHA256:` fingerprint of a `type base64` public key line."""
+    import base64
+
+    blob = base64.b64decode(line.split()[1], validate=True)
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def read_metadata(fetch=metadata_fetch, *, now: float | None = None) -> dict:
+    """This instance's spec, SSH keys and hostname. The metadata UUID must be the spec's instance."""
+    spec = validate_bootstrap(precedent.strict_json(fetch("/openstack/latest/user_data")), now=now)
+    meta = precedent.strict_json(fetch("/openstack/latest/meta_data.json"))
+    if (meta.get("meta") or {}).get("palimpsest_instance_id") != spec["instance_id"]:
+        # Nova's own server UUID is not the Hub instance id; the Hub's marker in server metadata is.
+        fail("metadata_identity")
+    hostname = str(meta.get("hostname") or meta.get("name") or "").split(".")[0].lower()
+    if not _HOSTNAME.fullmatch(hostname):
+        hostname = "palimpsest-" + spec["instance_id"][:8]
+    return {"spec": spec, "authorized_keys": authorized_keys(meta.get("public_keys")), "hostname": hostname}
+
+
+# --- Hub client -----------------------------------------------------------------------------------
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS to addresses resolved once, verified against the Hub's host name.
+
+    After the root switch the resolver libraries and `/etc` belong to the image, which may have
+    none. The name is therefore resolved in the initramfs and only the addresses are used later.
+    """
+
+    def __init__(self, host, port, addresses, *, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self.pinned_addresses = addresses
+        self.pinned_context = context
+
+    def connect(self):
+        failure = OSError("no pinned address")
+        for family, address in self.pinned_addresses:
+            raw = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                raw.settimeout(self.timeout)
+                raw.connect(address)
+            except OSError as error:
+                raw.close()
+                failure = error
+                continue
+            self.sock = self.pinned_context.wrap_socket(raw, server_hostname=self.host)
+            return
+        raise failure
+
+
+def resolve_origin(host: str, port: int, resolver=socket.getaddrinfo) -> list[tuple]:
+    try:
+        found = resolver(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        fail("origin_unresolved")
+    addresses = list(dict.fromkeys((item[0], item[4]) for item in found))[:8]
+    if not addresses:
+        fail("origin_unresolved")
+    return addresses
+
+
+def tls_context(spec: dict, bundle: str = CA_BUNDLE) -> ssl.SSLContext:
+    """The carrier's public CA bundle plus the operator's instance CAs. Verification is never off."""
+    context = ssl.create_default_context(cafile=bundle)
+    for certificate in spec["ca_certificates"]:
+        context.load_verify_locations(cadata=certificate)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+class HubClient:
+    """The three guest calls of the instance-bootstrap API. `connect` is injected in tests."""
+
+    def __init__(self, spec: dict, *, connect=None, clock=time):
+        self.spec = spec
+        self.clock = clock
+        host, port = validate_origin(spec["origin"])
+        if connect is None:
+            context = tls_context(spec)
+            addresses = resolve_origin(host, port)
+
+            def connect(timeout):
+                return PinnedHTTPSConnection(host, port, addresses, timeout=timeout, context=context)
+
+        self.connect = connect
+        self.base = "/v1/instance-bootstrap/" + spec["instance_id"]
+
+    def download(self, layer: dict, target: str, deadline: float) -> None:
+        """Stream one layer to an exclusively created file; keep it only when size and digest match."""
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        kept = False
+        connection = self.connect(30)
+        try:
+            connection.request(
+                "GET",
+                self.base + "/layers/" + layer["digest"],
+                headers={"Authorization": "Bearer " + self.spec["capability"], "Connection": "close"},
+            )
+            response = connection.getresponse()
+            declared = response.getheader("Content-Length")
+            if response.status != 200 or (declared is not None and declared != str(layer["size_bytes"])):
+                fail("layer_download_failed")
+            digest = hashlib.sha256()
+            count = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > layer["size_bytes"] or self.clock.time() >= deadline:
+                    fail("layer_download_failed")
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view) :]
+            if count != layer["size_bytes"] or "sha256:" + digest.hexdigest() != layer["digest"]:
+                fail("layer_digest_mismatch")
+            os.fsync(fd)
+            kept = True
+        except (OSError, http.client.HTTPException):
+            fail("layer_download_failed")
+        finally:
+            connection.close()
+            os.close(fd)
+            if not kept:
+                os.unlink(target)
+
+    def _put(self, path: str, body: bytes, token: str) -> int:
+        connection = self.connect(15)
+        try:
+            connection.request(
+                "PUT",
+                self.base + path,
+                body=body,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "Content-Type": "application/json",
+                    "Connection": "close",
+                },
+            )
+            response = connection.getresponse()
+            response.read(1024)
+            return response.status
+        finally:
+            connection.close()
+
+    def result_body(self, status: str, code, exit_code, stdout: str, stderr: str) -> bytes:
+        token = self.spec["capability"]
+        data = {
+            "instance_id": self.spec["instance_id"],
+            "status": status,
+            "exit_code": exit_code,
+            "stdout": stdout[:MAX_OUTPUT].replace(token, "[redacted bootstrap capability]")[:MAX_OUTPUT],
+            "stderr": stderr[:MAX_OUTPUT].replace(token, "[redacted bootstrap capability]")[:MAX_OUTPUT],
+            "error_code": code,
+        }
+
+        def serialize():
+            return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+        body = serialize()
+        if len(body) > MAX_RESULT_BODY:
+            # JSON escapes can expand a capture beyond the Hub's byte bound: trim only that channel.
+            channel = max(("stdout", "stderr"), key=lambda name: len(json.dumps(data[name]).encode()))
+            output = data[channel]
+            low, high = 0, len(output)
+            while low < high:
+                middle = (low + high + 1) // 2
+                data[channel] = output[:middle]
+                if len(serialize()) <= MAX_RESULT_BODY:
+                    low = middle
+                else:
+                    high = middle - 1
+            data[channel] = output[:low]
+            body = serialize()
+        return body
+
+    def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
+        """Deliver the one sealed result. The identical body is retried; execution never is."""
+        body = self.result_body(status, code, exit_code, stdout, stderr)
+        for _ in range(3):
+            try:
+                if self._put("/result", body, self.spec["capability"]) == 204:
+                    return True
+            except (OSError, http.client.HTTPException):
+                pass
+            if self.clock.time() + 2 >= self.spec["expires_at"]:
+                break
+            self.clock.sleep(1)
+        return False
+
+    def report_restart(self, restarts: int, last_exit_code: int, state: str) -> None:
+        """Observation only: restarting never depends on the Hub being reachable."""
+        restart = self.spec.get("restart")
+        if restart is None:
+            return
+        body = json.dumps(
+            {
+                "instance_id": self.spec["instance_id"],
+                "restarts": restarts,
+                "last_exit_code": last_exit_code,
+                "state": state,
+            },
+            separators=(",", ":"),
+        ).encode()
+        try:
+            self._put("/restart-status", body, restart["capability"])
+        except (OSError, http.client.HTTPException):
+            pass
+
+
+# --- Root assembly --------------------------------------------------------------------------------
+
+
+def write_private(path: str, data: bytes, mode: int = 0o600) -> None:
+    temporary = path + ".tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, path)
+
+
+def write_identity_files(root: str, hostname: str, resolv: bytes) -> None:
+    """`/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, in the upper layer only.
+
+    An image symlink is refused rather than followed: before the root switch its absolute target
+    would resolve against the initramfs.
+    """
+    if len(resolv) > 65536:
+        fail("runtime_network_file_limit")
+    etc = os.path.join(root, "etc")
+    if os.path.islink(etc):
+        fail("unsafe_runtime_network_directory")
+    os.makedirs(etc, mode=0o755, exist_ok=True)
+    directory = os.open(etc, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        hosts = f"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 {hostname}\n".encode()
+        for name, data in (("resolv.conf", resolv), ("hosts", hosts), ("hostname", (hostname + "\n").encode())):
+            try:
+                fd = os.open(
+                    name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=directory
+                )
+            except OSError:
+                fail("unsafe_runtime_network_file")
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+    finally:
+        os.close(directory)
+
+
+def run_tool(argv: list[str], *, timeout: float = 30, data: bytes | None = None) -> str:
+    """A carrier helper with bounded time and output; its stderr never reaches the console."""
+    try:
+        done = subprocess.run(
+            argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired:
+        fail("command_timeout")
+    except OSError:
+        fail("command_failed")
+    if done.returncode != 0 or len(done.stdout) > precedent.MAX_JSON:
+        fail("command_failed")
+    return done.stdout.decode("utf-8", errors="replace")
+
+
+def partition_of(device: str, sysfs: str = "/sys/class/block") -> tuple[str, int]:
+    """The whole disk and partition number of a partition device, from sysfs only."""
+    name = os.path.basename(device)
+    if not precedent._SAFE_NAME.fullmatch(name):
+        fail("state_partition")
+    try:
+        number = int(Path(sysfs, name, "partition").read_text().strip())
+        disk = os.path.basename(os.path.dirname(os.path.realpath(os.path.join(sysfs, name))))
+    except (OSError, ValueError):
+        fail("state_partition")
+    if number < 1 or not precedent._SAFE_NAME.fullmatch(disk) or not os.path.isdir(os.path.join(sysfs, disk)):
+        fail("state_partition")
+    return "/dev/" + disk, number
+
+
+class Runtime:
+    """The boot sequence up to the actual root. Every kernel effect goes through `syscalls`/`run`."""
+
+    def __init__(self, *, syscalls=None, run=None, fetch=metadata_fetch, client=HubClient, clock=time):
+        self.syscalls = syscalls if syscalls is not None else precedent.Syscalls()
+        self.run = run if run is not None else run_tool
+        self.fetch = fetch
+        self.client_factory = client
+        self.clock = clock
+        self.stage = "prepare_mounts"
+        self.spec = None
+        self.client = None
+        self.keys: list[str] = []
+        self.hostname = ""
+        self.resuming = False
+        self.resolv = b""
+
+    # 1. Pseudo-filesystems, private propagation, kernel modules.
+    def prepare(self) -> None:
+        flags = precedent.MS_NOSUID | precedent.MS_NODEV
+        for target, filesystem, mount_flags, options in (
+            ("/proc", "proc", flags, None),
+            ("/sys", "sysfs", flags, None),
+            ("/dev", "devtmpfs", precedent.MS_NOSUID, "mode=0755"),
+            ("/run", "tmpfs", flags, "mode=0755"),
+            (RESERVED_ROOT, "tmpfs", flags, "mode=0700"),
+        ):
+            precedent._mkdir(target)
+            self.syscalls.mount(filesystem, target, filesystem, mount_flags, options)
+        self.syscalls.mount(None, "/", flags=precedent.MS_PRIVATE | precedent.MS_REC)
+        if precedent._mount_entry("/")["fstype"] not in {"rootfs", "ramfs", "tmpfs"}:
+            fail("initramfs_required")
+        precedent._mkdir(CARRIER_VIEW)
+        self.syscalls.mount("/", CARRIER_VIEW, flags=precedent.MS_BIND)
+        self.syscalls.mount(
+            None, CARRIER_VIEW, flags=precedent.MS_REMOUNT | precedent.MS_BIND | precedent.MS_RDONLY | flags
+        )
+        self.stage = "prepare_modules"
+        for module in MODULES:
+            self.run(["/sbin/modprobe", module])
+
+    # 2. One NIC, DHCP; the resolver file is copied into the composed root later.
+    def network(self) -> None:
+        self.stage = "network_interface"
+        interfaces = sorted(p.name for p in Path("/sys/class/net").iterdir() if p.name != "lo")
+        if len(interfaces) != 1 or not precedent._SAFE_NAME.fullmatch(interfaces[0]):
+            fail("network_interface")
+        script = "/run/udhcpc-script"
+        Path(script).write_text(precedent.dhcp_script())
+        os.chmod(script, 0o700)
+        self.run(["/bin/busybox", "ip", "link", "set", "lo", "up"])
+        self.run(["/bin/busybox", "ip", "link", "set", interfaces[0], "up"])
+        self.stage = "network_dhcp"
+        self.run(
+            ["/bin/busybox", "udhcpc", "-n", "-q", "-t", "5", "-T", "3", "-O", "121", "-O", "249"]
+            + ["-i", interfaces[0], "-s", script],
+            timeout=25,
+        )
+        self.resolv = precedent.read_regular("/run/resolv.conf", maximum=65536)
+
+    # 3. The state partition holds layers, the upper, host keys and the retained spec.
+    def _mount_state(self, device: str) -> None:
+        self.syscalls.mount(device, STATE, "ext4", precedent.MS_NOSUID | precedent.MS_NODEV, "errors=remount-ro")
+        precedent._mount_entry(STATE, "ext4")
+
+    def state(self) -> None:
+        self.stage = "state_partition"
+        device = precedent._unique_label(STATE_LABEL, "ext4")
+        precedent._mkdir(STATE)
+        self._mount_state(device)
+        self.resuming = os.path.lexists(STATE + "/boot.json")
+        if self.resuming:
+            return
+        if set(os.listdir(STATE)) - {"lost+found"}:
+            # A first boot that did not complete. Its partial state is evidence, not a base to reuse.
+            fail("first_boot_state_not_empty")
+        # The builder ships a minimal last partition; the boot volume is larger. Grow it exactly
+        # once, while nothing on the disk is mounted, and never on a reboot.
+        self.stage = "state_grow"
+        disk, number = partition_of(device)
+        self.run(["/bin/busybox", "umount", STATE])
+        self.run(["/sbin/sfdisk", "--quiet", "-N", str(number), disk], data=b", +\n", timeout=60)
+        self.run(["/sbin/e2fsck", "-f", "-p", device], timeout=600)
+        self.run(["/sbin/resize2fs", device], timeout=600)
+        self._mount_state(device)
+
+    # 4. Which instance this is: Nova metadata on first boot, the retained copy on a reboot.
+    def identify(self) -> None:
+        self.stage = "metadata"
+        if not self.resuming:
+            observed = read_metadata(self.fetch, now=self.clock.time())
+            self.spec, self.keys, self.hostname = observed["spec"], observed["authorized_keys"], observed["hostname"]
+            self.client = self.client_factory(self.spec)
+            return
+        retained = precedent.strict_json(precedent.read_regular(STATE + "/boot.json", private=True))
+        self.spec = validate_spec(retained.get("spec"), retained=True)
+        meta = precedent.strict_json(self.fetch("/openstack/latest/meta_data.json"))
+        if (meta.get("meta") or {}).get("palimpsest_instance_id") != self.spec["instance_id"]:
+            fail("resume_identity_mismatch")
+        self.keys = authorized_keys(meta.get("public_keys"))
+        self.hostname = retained.get("hostname")
+        if not isinstance(self.hostname, str) or not _HOSTNAME.fullmatch(self.hostname):
+            fail("resume_state_invalid")
+        if self.spec.get("restart") is not None:
+            # Only the restart-status observation outlives the spent bootstrap capability.
+            self.client = self.client_factory({**self.spec, "capability": "", "expires_at": 0})
+
+    def _layer_path(self, index: int) -> str:
+        return f"{STATE}/layers/{index}.squashfs"
+
+    # 5. Layers: downloaded once, verified on every boot, mounted read-only.
+    def layers(self) -> list[str]:
+        self.stage = "layers"
+        spec = self.spec
+        if self.resuming:
+            if os.path.islink(STATE + "/layers") or not os.path.isdir(STATE + "/layers"):
+                fail("resume_state_invalid")
+        else:
+            available = os.statvfs(STATE)
+            needed = sum(layer["size_bytes"] for layer in spec["layers"]) + spec["writable_bytes"] + CAPACITY_MARGIN
+            if available.f_bavail * available.f_frsize < needed:
+                fail("guest_disk_capacity_insufficient")
+            os.mkdir(STATE + "/layers", 0o700)
+        mounts = []
+        for index, layer in enumerate(spec["layers"]):
+            path = self._layer_path(index)
+            if not self.resuming:
+                self.client.download(layer, path, spec["expires_at"])
+            # Also after a download: the bytes that get mounted are the bytes on disk.
+            precedent.verify_file(path, layer["digest"], layer["size_bytes"])
+            target = f"{RESERVED_ROOT}/lower/{index}"
+            precedent._mkdir(target)
+            loop = self.run(["/sbin/losetup", "--find", "--show", "--read-only", "--", path]).strip()
+            if not re.fullmatch(r"/dev/loop[0-9]+", loop):
+                fail("loop_device")
+            flags = precedent.MS_RDONLY | precedent.MS_NOSUID | precedent.MS_NODEV
+            self.syscalls.mount(loop, target, "squashfs", flags)
+            precedent._mount_entry(target, "squashfs", ro=True)
+            if os.path.lexists(os.path.join(target, RESERVED_NAME)):
+                # Admission should have refused this image. Never hide an image's own files.
+                fail("reserved_path_present")
+            mounts.append(target)
+        return mounts
+
+    # 6. OverlayFS with the upper on the state partition; a reboot reuses it, never recreates it.
+    def compose(self, mounts: list[str]) -> tuple[int, int]:
+        self.stage = "overlay"
+        for name in ("upper", "work"):
+            path = f"{STATE}/{name}"
+            if self.resuming:
+                if os.path.islink(path) or not os.path.isdir(path):
+                    fail("resume_writable_layer_missing")
+            else:
+                os.mkdir(path, 0o755)
+        options = f"lowerdir={precedent.overlay_lowers(mounts)},upperdir={STATE}/upper,workdir={STATE}/work"
+        if len(options.encode()) >= 4096:
+            fail("overlay_option_limit")
+        precedent._mkdir(NEWROOT)
+        self.syscalls.mount("overlay", NEWROOT, "overlay", 0, options)
+        precedent._mount_entry(NEWROOT, "overlay")
+        write_identity_files(NEWROOT, self.hostname, self.resolv)
+        root = os.stat(NEWROOT)
+        return root.st_dev, root.st_ino
+
+    # 7. The carrier's directory moves into the composed root, then the root itself is switched.
+    def switch(self, identity: tuple[int, int]) -> None:
+        self.stage = "switch_root"
+        target = os.path.join(NEWROOT, RESERVED_NAME)
+        if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
+            fail("reserved_path_present")
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        self.syscalls.mount(RESERVED_ROOT, target, flags=precedent.MS_MOVE)
+        precedent.switch_actual_root(self.syscalls, NEWROOT, identity)
+        # Later imports and helper executions resolve through the read-only carrier view.
+        sys.path[:] = [CARRIER_VIEW + entry if entry.startswith("/") else entry for entry in sys.path]
+
+    def retain(self) -> None:
+        """Before the first ready report: what a reboot needs, without the spent capability."""
+        document = {"spec": retained_spec(self.spec), "hostname": self.hostname}
+        write_private(STATE + "/boot.json", precedent.canonical(document))
+
+    def boot(self) -> None:
+        self.prepare()
+        self.network()
+        self.state()
+        self.identify()
+        console("instance", id=self.spec["instance_id"], resume=int(self.resuming), layers=len(self.spec["layers"]))
+        identity = self.compose(self.layers())
+        self.switch(identity)
+        self.stage = "running"
+
+
+def failure_code(error: BaseException) -> str:
+    """A fixed internal code, never arbitrary exception text."""
+    return error.code if isinstance(error, BootError) else "guest_execution_failed"
+
+
+def main() -> int:
+    if precedent._runtime_identity() != ("linux", 0, 1):
+        print("palimpsest oci-root init refused: Linux root initramfs PID 1 required", file=sys.stderr)
+        return 1
+    try:
+        from . import hub_instance_ssh as ssh
+        from . import hub_instance_supervisor as supervisor
+    except ImportError:  # pragma: no cover - flat files in the carrier
+        import hub_instance_ssh as ssh
+        import hub_instance_supervisor as supervisor
+
+    runtime = Runtime()
+    try:
+        runtime.boot()
+    except BaseException as error:
+        code = failure_code(error)
+        console("failed", stage=runtime.stage, code=code)
+        if runtime.client is not None:
+            # The Hub's result vocabulary is closed; the precise code stays on the console.
+            reported = "guest_setup_timeout" if code == "command_timeout" else "guest_execution_failed"
+            runtime.client.report("error", reported, stderr="oci-root init failed at " + runtime.stage + ": " + code)
+        precedent.retain_pid1()
+        return 1
+    ssh.start(runtime.keys, console=console)
+    supervisor.Supervisor.for_runtime(runtime, console=console).run()
+    supervisor.power_off()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

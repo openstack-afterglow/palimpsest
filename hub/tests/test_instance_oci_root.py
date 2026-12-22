@@ -471,3 +471,70 @@ def test_instance_options_list_carriers_apart_from_base_images():
     offered = instance_options.choices(provider, actor(), configured)
     assert [item["id"] for item in offered["images"]] == ["usable"]
     assert [item["id"] for item in offered["runtime_modes"]["oci-root"]["carrier_images"]] == ["carrier"]
+
+
+class CapturedConnection:
+    """Stands in for the guest's HTTPS connection and keeps what PID 1 would send."""
+
+    sent: list = []
+
+    def __init__(self, timeout):
+        pass
+
+    def request(self, method, path, body=None, headers=None):
+        self.sent.append((method, path, body, headers))
+
+    def getresponse(self):
+        return SimpleNamespace(status=204, read=lambda size: b"")
+
+    def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_hub_user_data_and_guest_reports_satisfy_the_carrier_pid_1_contract(instance_hub, monkeypatch):
+    """Both sides of the contract in one process: what the Hub renders is what the guest module accepts,
+    and what the guest module sends is what the Hub accepts. No carrier and no network are involved."""
+    from palimpsest_local import hub_instance_root as guest
+    from palimpsest_local import nova_ceph_boot as precedent
+
+    assert (guest.BOOTSTRAP_SCHEMA, guest.CARRIER_CONTRACT, guest.RESERVED_ROOT) == (
+        oci_root.BOOTSTRAP_SCHEMA,
+        oci_root.CARRIER_CONTRACT,
+        oci_root.RESERVED_ROOT,
+    )
+    h = instance_hub
+    h.settings.palimpsest_hub_instance_ca_certificates = (
+        "-----BEGIN CERTIFICATE-----\nMIIBfixture\n-----END CERTIFICATE-----\n",
+    )
+    body = await oci_root_body(h, monkeypatch, readiness_argv=["/app/check"], key_name="laptop")
+    item = (await create_and_advance(h, json=body)).json()
+    raw = base64.b64decode(h.provider.creates[0]["user_data"])
+    now = h.clock.now.timestamp()
+    spec = guest.validate_bootstrap(precedent.strict_json(raw), now=now)
+    assert spec["instance_id"] == item["id"] and len(spec["ca_certificates"]) == 1
+    # The marker PID 1 compares with the user data is the one the Hub puts into Nova server metadata.
+    assert h.provider.creates[0]["metadata"]["palimpsest_instance_id"] == spec["instance_id"]
+    retained = guest.retained_spec(spec)
+    assert guest.validate_spec(retained, retained=True) and spec["capability"] not in json.dumps(retained)
+    CapturedConnection.sent = []
+    clock = SimpleNamespace(time=lambda: now, sleep=lambda seconds: None)
+    client = guest.HubClient(spec, connect=CapturedConnection, clock=clock)
+    assert client.report("ready", stdout="listening " + spec["capability"]) is True
+    client.report_restart(1, -9, "backoff")
+    (_, result_path, result_body, result_headers), (_, restart_path, restart_body, restart_headers) = (
+        CapturedConnection.sent
+    )
+    accepted = await h.client.put(result_path, content=result_body, headers=result_headers)
+    assert accepted.status_code == 204, accepted.text
+    shown = (await h.client.get("/v1/instances/" + item["id"])).json()
+    assert shown["status"] == "ready" and shown["result"]["stdout"] == "listening [redacted bootstrap capability]"
+    restarted = await h.client.put(restart_path, content=restart_body, headers=restart_headers)
+    assert restarted.status_code == 204, restarted.text
+    restart = (await h.client.get("/v1/instances/" + item["id"])).json()["restart"]
+    assert (restart["restarts"], restart["last_exit_code"], restart["state"]) == (1, -9, "backoff")
+    # A setup failure uses the Hub's closed error vocabulary; the precise code stays on the console.
+    failed = guest.HubClient(spec, connect=CapturedConnection, clock=clock).result_body(
+        "error", "guest_execution_failed", None, "", "oci-root init failed at layers: layer_digest_mismatch"
+    )
+    assert instances.InstanceResult.model_validate_json(failed).error_code == "guest_execution_failed"
