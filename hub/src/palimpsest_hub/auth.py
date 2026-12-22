@@ -285,6 +285,12 @@ def _is_system_admin(user_id: str) -> bool:
         raise HTTPException(status_code=503, detail="Keystone system authority is unavailable") from None
 
 
+def is_read_only_grant(role_ids) -> bool:
+    """Match only the operator-designated ID in the Keystone-validated subject."""
+    role_id = get_settings().palimpsest_hub_read_only_role_id
+    return role_id is not None and role_id in role_ids
+
+
 def validate_token(token: str, project_id: str = "") -> dict[str, Any]:
     client = _get_reader_ks_client()
     try:
@@ -318,6 +324,7 @@ def validate_token(token: str, project_id: str = "") -> dict[str, Any]:
         # Scope exchange is a standard human method, not proof that the original
         # subject's explicit delegation/binding/access-rule restrictions vanished.
         delegated = any(marker in access for marker in _REDUCED_TOKEN_MARKERS)
+        role_ids = [role["id"] for role in access.get("roles", [])]
         return {
             "token": token,
             "auth_ref": auth_ref,
@@ -330,7 +337,8 @@ def validate_token(token: str, project_id: str = "") -> dict[str, Any]:
             "user_domain_id": (access.get("user") or {}).get("domain", {}).get("id", ""),
             "expires_at": access.expires.isoformat(),
             "roles": list(access.role_names or []),
-            "role_ids": [role["id"] for role in access.get("roles", [])],
+            "role_ids": role_ids,
+            "read_only_grant": is_read_only_grant(role_ids),
             "system_scope": bool(access.get("system")),
             "domain_scope": bool(access.get("domain")),
             "auth_methods": methods,
@@ -525,6 +533,7 @@ def _package_member_actions(
         token_roles,
         token_info["project_id"],
         token_info["user_id"],
+        read_only=bool(token_info.get("read_only_grant")),
     )
     if owner["user_id"] != token_info["user_id"] or owner["project_id"] != token_info["project_id"]:
         raise HTTPException(status_code=403, detail="Package owner does not match original token identity")
@@ -566,6 +575,9 @@ def _package_admin_context(token_info: dict[str, Any]) -> dict[str, Any]:
             status_code=403, detail="An explicit logical target is required for an unscoped administrator"
         )
     target = validate_keystone_id(selected_target)
+    read_only = bool(token_info.get("read_only_grant"))
+    if read_only and target != token_info["project_id"]:
+        raise HTTPException(status_code=403, detail="Read-only grant requires the original project")
     client = _get_reader_ks_client()
     if not _is_system_admin(user_id):
         raise HTTPException(status_code=403, detail="Current system administrator assignment is required")
@@ -654,7 +666,7 @@ def _package_admin_context(token_info: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail="Administrator or target project is unavailable") from None
     except Exception:
         raise HTTPException(status_code=503, detail="Keystone administrative validation is unavailable") from None
-    actions = allowed_actions({"admin"}, target, user_id, system_admin=True)
+    actions = allowed_actions({"admin"}, target, user_id, system_admin=True, read_only=read_only)
     return {
         **token_info,
         "is_package_system_admin": True,

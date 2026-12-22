@@ -336,7 +336,11 @@ def keystone_http(monkeypatch: pytest.MonkeyPatch):
                 self.send_json(401, {"error": {"message": "Read-only validator required"}})
                 return
             if parsed.path == "/v3/auth/tokens":
-                if self.headers.get("X-Subject-Token") == ORIGINAL_SUBJECT and not state.get("subject_revoked"):
+                if self.headers.get("X-Subject-Token") == "synthetic-read-only-subject" and "read_only_roles" in state:
+                    data = token_data()
+                    data["roles"] = [{"id": "role-" + name, "name": name} for name in state["read_only_roles"]]
+                    self.send_json(200, {"token": data}, "synthetic-read-only-subject")
+                elif self.headers.get("X-Subject-Token") == ORIGINAL_SUBJECT and not state.get("subject_revoked"):
                     self.send_json(200, {"token": token_data()}, ORIGINAL_SUBJECT)
                 else:
                     self.send_json(401, {"error": {"message": "Invalid subject"}})
@@ -705,11 +709,11 @@ async def test_standard_native_role_defaults_need_no_implication_edges(keystone_
     keystone_http["token_roles"] = keystone_http["project_roles"] = [role]
     original = validate_token(ORIGINAL_SUBJECT)
     member = await get_package_member_info(original)
-    expected = set(READ_ACTIONS)
+    expected = READ_ACTIONS | {"keys:revoke_own"}
     if role != "reader":
-        expected.update(WRITE_ACTIONS)
+        expected |= WRITE_ACTIONS
     if role in {"manager", "admin"}:
-        expected.update(MANAGE_ACTIONS)
+        expected |= MANAGE_ACTIONS
     assert member["package_actions"] == expected
     assert member["can_write"] is (role != "reader")
     assert member["token"] == ORIGINAL_SUBJECT and member["user_id"] == FEDERATED_OWNER
@@ -826,8 +830,9 @@ async def native_http(keystone_http, tmp_path, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from palimpsest_hub.api import builds, catalog, hub, image_admin, packages
+    from palimpsest_hub.api import image_keys as image_key_api
     from palimpsest_hub.models import Base
-    from palimpsest_hub.services import image_exports, package_registry
+    from palimpsest_hub.services import image_exports, image_keys, package_registry
     from palimpsest_hub.services.hub_store import LocalPathBlobStore
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'http-smoke.sqlite'}")
@@ -838,11 +843,19 @@ async def native_http(keystone_http, tmp_path, monkeypatch):
     for module in (hub, image_exports, package_registry):
         monkeypatch.setattr(module, "get_session_factory", lambda: factory)
         monkeypatch.setattr(module, "get_blob_store", lambda: store)
+    monkeypatch.setattr(image_keys, "get_session_factory", lambda: factory)
     app = FastAPI()
     from palimpsest_hub.api import policy as policy_api
 
     app.include_router(policy_api.router, prefix="/v1")
-    for router in (packages.router, hub.router, builds.router, catalog.router, image_admin.router):
+    for router in (
+        packages.router,
+        hub.router,
+        builds.router,
+        catalog.router,
+        image_admin.router,
+        image_key_api.router,
+    ):
         app.include_router(router, prefix="/v1")
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -2541,14 +2554,15 @@ async def test_native_personal_member_gets_only_project_actions_and_policy_deny_
     h = native_http
     token = {"X-Auth-Token": ORIGINAL_SUBJECT}
     h.identity["token_roles"] = h.identity["project_roles"] = ["member"]
+    expected = READ_ACTIONS | WRITE_ACTIONS | {"keys:revoke_own"}
     ordinary = await h.client.get("/v1/policy/capabilities", headers=token)
-    assert ordinary.status_code == 200 and set(ordinary.json()["actions"]) == READ_ACTIONS | WRITE_ACTIONS
+    assert ordinary.status_code == 200 and set(ordinary.json()["actions"]) == expected
     _configure_personal_identity(h.identity)
     projection = await h.client.get("/v1/policy/capabilities", headers=token)
     assert projection.status_code == 200, projection.text
-    assert set(projection.json()["actions"]) == READ_ACTIONS | WRITE_ACTIONS
+    assert set(projection.json()["actions"]) == expected
     owner = validate_package_owner(FEDERATED_OWNER, PROJECT_A)
-    assert owner["package_actions"] == READ_ACTIONS | WRITE_ACTIONS
+    assert owner["package_actions"] == expected
     policy_file = tmp_path / "personal-policy.yaml"
     policy_file.write_text(json.dumps({"packages:write": "!", "system:manage": "@", "packages:delete": "!"}))
     monkeypatch.setenv("OSLO_POLICY_POLICY_FILE", str(policy_file))
@@ -3476,3 +3490,98 @@ async def test_quota_override_routes_require_current_project_human_system_admin(
         )
         expected = 200 if identity == "admin" else 401 if identity in ("system", "domain") else 403
         assert response.status_code == expected, response.text
+
+
+READ_ONLY_ACTIONS = {
+    "packages:inventory",
+    "packages:read",
+    "cache:read",
+    "images:migration_read",
+    "images:composition_read",
+    "keys:list",
+}
+
+
+def configure_read_only_grant(h, monkeypatch, role):
+    h.identity["directory"].append({"id": "role-explicit-read-only", "name": "explicit-read-only", "domain_id": None})
+    h.identity["read_only_roles"] = [role, "explicit-read-only"]
+    monkeypatch.setenv("PALIMPSEST_HUB_READ_ONLY_ROLE_ID", "role-explicit-read-only")
+    get_settings.cache_clear()
+    return {"X-Auth-Token": "synthetic-read-only-subject"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["reader", "member", "manager"])
+async def test_explicit_read_only_grant_cannot_mutate_even_under_allow_policy(native_http, tmp_path, monkeypatch, role):
+    h = native_http
+    h.identity["token_roles"] = h.identity["project_roles"] = [role]
+    path = tmp_path / "allow.yaml"
+    path.write_text(json.dumps(dict.fromkeys(ACTIONS, "@")))
+    monkeypatch.setenv("OSLO_POLICY_POLICY_FILE", str(path))
+    limited = configure_read_only_grant(h, monkeypatch, role)
+    full = {"X-Auth-Token": ORIGINAL_SUBJECT}
+    projection = await h.client.get("/v1/policy/capabilities", headers=limited)
+    assert projection.status_code == 200
+    assert set(projection.json()["actions"]) == READ_ONLY_ACTIONS
+    assert (await h.client.get("/v1/layers", headers=limited)).status_code == 200
+    assert (await h.client.post("/v1/uploads", headers=limited, json={})).status_code == 403
+    assert (await h.client.get("/v1/layers", headers={**limited, "X-Project-Id": PROJECT_B})).status_code == 403
+    projection = await h.client.get("/v1/policy/capabilities", headers=full)
+    assert projection.status_code == 200
+    actions = set(projection.json()["actions"])
+    assert READ_ONLY_ACTIONS | {"keys:revoke_own"} <= actions
+    assert ("packages:write" in actions) == (role != "reader")
+    assert ("packages:delete" in actions) == (role == "manager")
+    assert "system:manage" not in actions
+    assert (await h.client.post("/v1/uploads", headers=full, json={})).status_code == (403 if role == "reader" else 200)
+
+
+@pytest.mark.asyncio
+async def test_explicit_read_only_grant_does_not_replace_full_reader_emergency_revoke(native_http, monkeypatch):
+    h = native_http
+    limited = configure_read_only_grant(h, monkeypatch, "reader")
+    full = {"X-Auth-Token": ORIGINAL_SUBJECT}
+    namespace = default_project_namespace(PROJECT_A)
+    base = f"/v1/projects/{namespace}"
+    assert (await h.client.put(f"/v1/projects/{PROJECT_A}/namespace", headers=full, json={})).status_code == 201
+    package = await h.client.post(
+        base + "/keys",
+        headers=full,
+        json={"name": "package", "scope": {"packages": ["test"]}, "actions": ["packages:read"]},
+    )
+    image = await h.client.post("/v1/image-keys", headers=full, json={"name": "image", "actions": ["images:read"]})
+    assert package.status_code == image.status_code == 201, (package.status_code, image.status_code)
+    h.identity["token_roles"] = h.identity["project_roles"] = ["reader"]
+    for collection, key_id in (
+        (base + "/keys", package.json()["key"]["key_id"]),
+        ("/v1/image-keys", image.json()["key"]["key_id"]),
+    ):
+        assert (await h.client.delete(f"{collection}/{key_id}", headers=limited)).status_code == 403
+        listed = await h.client.get(collection, headers=limited)
+        assert listed.status_code == 200
+        assert [(item["key_id"], item["revoked_at"]) for item in listed.json()["items"]] == [(key_id, None)]
+        assert (await h.client.delete(f"{collection}/{key_id}", headers=full)).status_code == 204
+        listed = await h.client.get(collection, headers=limited)
+        assert listed.status_code == 200 and listed.json()["items"][0]["revoked_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_explicit_read_only_admin_projection_cannot_borrow_system_actions(native_http, monkeypatch):
+    h = native_http
+    h.identity["system_roles"] = ["admin"]
+    limited = configure_read_only_grant(h, monkeypatch, "manager")
+    full = {"X-Auth-Token": ORIGINAL_SUBJECT}
+    projection = await h.client.get("/v1/policy/capabilities", headers=limited)
+    assert projection.status_code == 200
+    assert set(projection.json()["actions"]) == READ_ONLY_ACTIONS
+    assert (await h.client.post("/v1/uploads", headers=limited, json={})).status_code == 403
+    foreign = {**limited, "X-Target-Project-Id": PROJECT_B}
+    assert (await h.client.get("/v1/policy/capabilities", headers=foreign)).status_code == 403
+    assert (await h.client.get("/v1/admin/catalog/layers", headers=limited)).status_code == 403
+    assert (await h.client.get("/v1/admin/catalog/layers", headers=full)).status_code == 200
+    quota = f"/v1/admin/image-quota/overrides/user/{FEDERATED_OWNER}/private/history"
+    assert (await h.client.get(quota, headers=limited)).status_code == 403
+    assert (await h.client.get(quota, headers=full)).status_code == 200
+    projection = await h.client.get("/v1/policy/capabilities", headers=full)
+    assert projection.status_code == 200
+    assert {"system:manage", "packages:write", "keys:revoke_own"} <= set(projection.json()["actions"])

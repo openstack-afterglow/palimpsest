@@ -31,7 +31,7 @@ _CHECKS = {
     "keys:issue": _WRITE,
     "keys:list": _READ,
     "keys:revoke": _WRITE,
-    "keys:revoke_own": _READ,
+    "keys:revoke_own": _READ,  # Emergency self-revocation keeps its reader role floor.
     "system:manage": "role:admin",
     "packages:delete": _MANAGE,
     "packages:manage": _MANAGE,
@@ -48,9 +48,10 @@ READ_ACTIONS = frozenset(
         "images:composition_read",
         "cache:read",
         "keys:list",
-        "keys:revoke_own",
     }
 )
+# A mutation intentionally available to full human readers, not a read action.
+SELF_REVOCATION_ACTIONS = frozenset({"keys:revoke_own"})
 WRITE_ACTIONS = frozenset(
     {
         "packages:write",
@@ -174,20 +175,24 @@ def get_enforcer():
     return _enforcer(settings.oslo_policy_policy_file, tuple(settings.oslo_policy_policy_dirs))
 
 
-def allowed_actions(roles, project_id: str, user_id: str = "", *, system_admin: bool = False) -> frozenset[str]:
+def allowed_actions(
+    roles, project_id: str, user_id: str = "", *, system_admin: bool = False, read_only: bool = False
+) -> frozenset[str]:
     """Evaluate exact current native roles; personal metadata is not an authority fallback."""
     if not project_id:
         return frozenset()
     roles = frozenset(roles)
     ceiling = set()
     if roles & PROJECT_READ_ROLES:
-        ceiling.update(READ_ACTIONS)
+        ceiling.update(READ_ACTIONS | SELF_REVOCATION_ACTIONS)
     if roles & PROJECT_WRITE_ROLES:
         ceiling.update(WRITE_ACTIONS)
     if roles & PROJECT_MANAGE_ROLES:
         ceiling.update(MANAGE_ACTIONS)
     if system_admin:
         ceiling.update(SYSTEM_ACTIONS)
+    if read_only:
+        ceiling.intersection_update(READ_ACTIONS)
     actions = tuple(action for action in ACTIONS if action in ceiling)
     creds = {
         "roles": list(roles),

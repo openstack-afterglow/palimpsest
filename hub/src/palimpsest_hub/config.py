@@ -262,6 +262,8 @@ class Settings(DatabaseSettings):
     redis_sentinel_password: SecretStr = SecretStr("")
     oslo_policy_policy_file: str = "/etc/palimpsest/policy.yaml"
     oslo_policy_policy_dirs: tuple[str, ...] = ()
+    # Exact ID of an opt-in Keystone role marking the presented grant, not the user.
+    palimpsest_hub_read_only_role_id: str | None = None
 
     palimpsest_hub_local_path: str
     palimpsest_hub_max_blob_bytes: int = Field(default=107374182400, ge=1)
@@ -531,6 +533,11 @@ class Settings(DatabaseSettings):
         if secret and (not 32 <= len(secret) <= 4096 or any(not 33 <= ord(char) <= 126 for char in secret)):
             raise ValueError("worker key must be 32..4096 printable non-whitespace ASCII characters")
         return value
+
+    @field_validator("palimpsest_hub_read_only_role_id")
+    @classmethod
+    def canonical_read_only_role_id(cls, value: str | None) -> str | None:
+        return validate_keystone_id(value) if value is not None else None
 
     @field_validator("palimpsest_hub_package_forbidden_project_ids", "palimpsest_hub_package_forbidden_user_ids")
     @classmethod

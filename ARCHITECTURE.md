@@ -439,6 +439,27 @@ is off. The8GiB sparse-tar node remains skipped by the file-size cap, nonroot
 Kolla policy-readability remains untested and the system-site-enabled hub-venv
 is not a qualified locked install. No live IAM/provider/deployment/release claim.
 
+### Explicit read-only Hub grant (opt-in)
+
+The ordinary role tiers above are unchanged. `keys:revoke_own` is a mutation
+with a separate exact-owner emergency exception for ordinary full human tokens,
+not a read action. An explicit read-only grant intersects the existing policy
+ceiling with inventory/content, cache, image migration/composition reads and
+own-key listing. It cannot revoke package or image keys, authorize ordinary
+writes, or acquire manager or `system:manage` actions, even under allow-all
+operator YAML. An independently validated full token for the same subject still
+uses the normal role, policy and ownership checks.
+
+`PALIMPSEST_HUB_READ_ONLY_ROLE_ID` optionally names the exact issuer-designated
+Keystone role ID. Hub checks only validated token claims, not HTTP headers,
+role names, or the user's current membership as a marker. The role itself
+confers no access. The ordinary token/current-owner intersection and prior
+restrictions on delegated/bound tokens and bearer keys are unchanged. A marked
+human system admin gets only the read subset of its normal Hub action projection
+in its scoped project; no foreign target or global catalog access is allowed.
+The setting defaults to unset, and no issuer workflow is installed by this
+change. See [grant prerequisites](docs/project-package-registry.md#explicit-read-only-hub-grants).
+
 ## Historical project-role authorization — 2026-11-03 superseded source snapshot
 
 Hub project authority now uses fresh exact native core member/manager/admin for
@@ -4828,9 +4849,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "47c0683d9602a540be95be66194a8579171ba579078244e499bbd5e4514f09be",
-  "reviewed_at": "2026-12-20T17:47:23Z",
-  "summary": "Reviewed build-worker claim timeout classification (build_worker.py ResponseWaitDeadline/INFO settled-empty rule, ineligible-failure WARNING, 202-vs-empty contradiction warning; tests in test_build_worker.py and test_image_executor.py); independent review of 5778947..6ac536b READY, no P0/P1, open P2 macOS-only _terminate flake and P3 deadline-guard test gap recorded in the handoff. Merged onto dev 5673eb5. Unit-tested, not live-verified."
+  "source_sha256": "799fc1cc1a57245032de40500accc1e3b1ea1b7e136973713a9470d6d6cb90f8",
+  "reviewed_at": "2026-12-22T11:25:12Z",
+  "summary": "Reviewed Hub exact-role-ID opt-in read-only ceiling, emergency self-revocation separation and admin/catalog fences against dev 33bff17. Focused role/policy, catalog, package and image-key tests passed locally with synthetic Keystone; live issuer and independent review pending."
 }
 ```
 <!-- architecture-review:end -->
