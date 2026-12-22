@@ -6,7 +6,7 @@ log() { echo "$(date '+%F %T') $*" >> cold_chain.log; }
 log "waiting for rounds10"
 until [ -f rounds10/state.json ]; do sleep 20; done
 sleep 60
-log "start cold-pilot"; "$PY" -u cold.py run cold-pilot 1 4 6 > cold-pilot.out 2>&1; log "end cold-pilot rc=$?"
+log "start cold-pilot"; "$PY" -u cold.py run cold-pilot 1 4 6 layer,golden,docker-layer > cold-pilot.out 2>&1; log "end cold-pilot rc=$?"
 ARMS=$("$PY" - <<'P'
 import json
 R=[json.loads(l) for l in open('cold-pilot/ledger.jsonl')]

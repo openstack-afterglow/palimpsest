@@ -56,7 +56,8 @@
    - `layer`: 설치 → 레이어 빌드 → 배포 → 연산
    - `golden`: 설치 → 골든 이미지 빌드 → Glance 업로드 → 배포 → 연산
    - `docker-layer`: Docker Hub 레이어 다운로드 → 레이어 변환 → 배포 → 연산
-   - `docker-pull`: 일반 VM 배포 → VM마다 Docker 설치·`docker pull` → 연산
+
+   실행기에는 VM마다 `docker pull` 하는 비교 경로도 있으나, 소유자 결정(2026-12-22)에 따라 이번 실행에서는 돌리지 않는다.
 
 `cold.py`의 빈 캐시는 새 VM·새 볼륨·pip/Docker 캐시 없음을 뜻한다. 공유 Ceph의 OSD 캐시, Glance에 있는 Ubuntu
 기본 이미지, 외부 CDN 캐시는 비우지 않는다. Docker 경로의 공식 PyTorch 이미지는 CUDA를 포함해 압축 3.75 GB로,
