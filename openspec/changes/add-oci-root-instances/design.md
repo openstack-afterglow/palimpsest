@@ -1,6 +1,6 @@
 # Design: OCI-root instances next to oci-chroot
 
-Status: draft, 2026-12-22. Nothing here is implemented or live-qualified.
+Status: CPU admission and carrier implemented and exercised in local QEMU TCG. No KVM, Nova, GPU, or performance qualification.
 
 ## Two tracks, one front door
 
@@ -25,7 +25,7 @@ Both modes share image jobs, published layers, quota, instance rows, readiness/r
 3. It validates the spec, downloads each layer from the Hub with the single-use capability and checks size and SHA-256. Bytes go to the boot volume.
 4. It mounts SquashFS layers read-only and composes OverlayFS with the upper on the boot volume.
 5. It moves the pseudo-filesystems and switches the actual root (`switch_actual_root` in `nova_ceph_boot.py` is the reviewed precedent).
-6. It starts SSH, then the workload, runs the readiness probe and reports.
+6. It validates the workload identity, starts SSH and the workload, and checks liveness after the readiness probe before reporting. Assembly, pending result, and acknowledged result are separate durable states.
 7. It stays as PID 1: reaps children, forwards output to the console, applies the restart policy, handles ACPI shutdown.
 
 Failure before step 6 reports `error` through the existing result endpoint and prints a bounded reason on the console. It never falls back to `oci-chroot`.
@@ -36,17 +36,17 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 
 **PID 1 language.** Reuse the tested Python in the initramfs for the first phase, because the assembly, supervision and evidence code already exists. Measure its memory against the 15.4 MiB of `runner.py`. The freestanding C init in `guest/stage1` is a local KVM design with a no-NIC contract, so it is not a drop-in replacement.
 
-**SSH.** Images usually have no SSH server. The carrier supplies a static server from an internal path and PID 1 starts it inside the new root.
+**SSH.** The carrier supplies Ubuntu's dynamically linked Dropbear and `dropbearkey` under the reserved view. At build time their ELF interpreters and transitive RPATH are set to the carrier runtime, so that both direct exec and Dropbear's per-connection `fexecve` use it. No `LD_LIBRARY_PATH` or carrier system library is injected into the image environment. In the earlier build, the explicit loader command reached the listener only; the child used the image interpreter (Ubuntu: missing `libtomcrypt.so.1`; Alpine: interpreter absent, `fexecve` returned ENOENT and Dropbear used the fork fallback).
 - Key: the Nova key pair only. No passwords.
 - User: the image's root, because arbitrary images have no `ubuntu` account. An explicit image user can be allowed later.
-- Shell: the image's own. For images without a shell the carrier's BusyBox is offered at an internal path, clearly labelled as not part of the image.
+- Shell: the image's own executable, listed root shell. Without a root account or suitable shell, SSH is disabled with a console reason; the workload can still run. No carrier-shell fallback.
 - Host keys: generated at first boot, kept in instance state, printed on the console so clients can pin them.
 
 **Internal files.** Tools and state live under one reserved directory. An image that already contains that path is rejected before any allocation, not silently hidden.
 
 **DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only.
 
-**Reboot.** Nova reboot must return to the same upper. The single-use capability is spent by then, so the validated spec and layer bytes are retained on the boot volume and re-verified, as `oci-chroot` dev instances do.
+**Reboot.** Nova reboot must return to the same upper. The retained spec excludes the bootstrap capability. Layers are re-verified from disk. A pending first result is the exception: replay the same body using the metadata capability while it remains valid, without fetching the layers again or deciding a new result.
 
 ## GPU
 
@@ -71,7 +71,7 @@ GPU stays out of phase 1. Until phase 3 is qualified, `gpu_profile` with `oci-ro
 
 ## Acceptance
 
-For the same published image, launched in both modes:
+The local TCG harness verifies parts of 1, 2 and 4 against a local metadata/HTTPS stand-in. Offline Hub golden tests verify 3. The cloud comparison below is still required for the same published image launched in both modes:
 
 1. `oci-root`: `/` is OverlayFS and has the same identity as `/proc/1/root`; `/etc/os-release` is the image's.
 2. SSH lands in that root; a file written over SSH is visible to the workload and the reverse.

@@ -492,7 +492,7 @@ class CapturedConnection:
 
 
 @pytest.mark.asyncio
-async def test_hub_user_data_and_guest_reports_satisfy_the_carrier_pid_1_contract(instance_hub, monkeypatch):
+async def test_hub_user_data_and_guest_reports_satisfy_the_carrier_pid_1_contract(instance_hub, monkeypatch, tmp_path):
     """Both sides of the contract in one process: what the Hub renders is what the guest module accepts,
     and what the guest module sends is what the Hub accepts. No carrier and no network are involved."""
     from palimpsest_local import hub_instance_root as guest
@@ -520,7 +520,19 @@ async def test_hub_user_data_and_guest_reports_satisfy_the_carrier_pid_1_contrac
     CapturedConnection.sent = []
     clock = SimpleNamespace(time=lambda: now, sleep=lambda seconds: None)
     client = guest.HubClient(spec, connect=CapturedConnection, clock=clock)
+    result_file = tmp_path / "result.json"
+
+    def read_guest_owned_result(path, *, private, maximum):
+        # The real reader requires UID 0; this API contract runs unprivileged on the host.
+        assert path == str(result_file) and private
+        data = result_file.read_bytes()
+        assert len(data) <= maximum
+        return data
+
+    monkeypatch.setattr(precedent, "read_regular", read_guest_owned_result)
+    client.ledger = guest.ResultLedger(str(result_file))
     assert client.report("ready", stdout="listening " + spec["capability"]) is True
+    assert client.ledger.load()["state"] == "acknowledged"
     client.report_restart(1, -9, "backoff")
     (_, result_path, result_body, result_headers), (_, restart_path, restart_body, restart_headers) = (
         CapturedConnection.sent

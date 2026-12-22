@@ -4,8 +4,9 @@ Images usually ship no SSH server, so the carrier supplies one and PID 1 starts 
 switch. A login therefore lands in the same `/` the workload runs in.
 
 The server is the pinned Ubuntu Dropbear 2022.83. It is dynamically linked, so it is started
-through the carrier's own loader and library directory under the reserved carrier view; nothing of
-it depends on the image's libraries. What that binary does decided the rules below:
+directly with an ELF interpreter and library path set at build time under the reserved carrier
+view. This also applies when Dropbear re-execs itself, without passing a loader environment to the
+image's shell or commands. What that binary does decided the rules below:
 
 * Key: only the Nova key pair's public keys, from the instance's own metadata. Never a password
   (`-s`). This Dropbear has no option for a key directory, so the keys are written to
@@ -41,18 +42,11 @@ SERVER = TOOLS + "/dropbear"
 KEYGEN = TOOLS + "/dropbearkey"
 # The static BusyBox that stays usable in any image; PID 1 uses it, SSH sessions do not.
 BUSYBOX = TOOLS + "/busybox"
-LOADER = root.CARRIER_VIEW + "/lib64/ld-linux-x86-64.so.2"
-LIBRARIES = root.CARRIER_VIEW + "/usr/lib/x86_64-linux-gnu"
 DIRECTORY = root.STATE + "/ssh"
 HOST_KEY = DIRECTORY + "/host_ed25519"
 PORT = 22
 # What getusershell(3) offers when the image has no /etc/shells.
 DEFAULT_SHELLS = ("/bin/sh", "/bin/csh")
-
-
-def tool(path: str) -> list[str]:
-    """A carrier binary run with the carrier's loader and libraries, whatever the image contains."""
-    return [LOADER, "--library-path", LIBRARIES, path]
 
 
 def root_account(passwd: str | None) -> list[str] | None:
@@ -86,7 +80,7 @@ def plan(
     home = account[5] or "/"
     if not home.startswith("/") or any(part in ("..", ".") for part in home.split("/")) or "\x00" in home:
         return {"available": False, "reason": "image_root_home_invalid"}
-    argv = tool(SERVER) + ["-F", "-E", "-s", "-m", "-p", str(PORT), "-r", HOST_KEY]
+    argv = [SERVER, "-F", "-E", "-s", "-m", "-p", str(PORT), "-r", HOST_KEY]
     return {"available": True, "argv": argv, "shell": "image", "path": shell, "home": home}
 
 
@@ -173,11 +167,11 @@ def start(keys: list[str], *, console, run=None, spawn=None, read=None, check=No
         os.chmod(DIRECTORY, 0o700)
         install_keys(chosen["home"], keys, prefix=prefix)
         if not os.path.lexists(HOST_KEY):
-            run(tool(KEYGEN) + ["-t", "ed25519", "-f", HOST_KEY], timeout=60)
+            run([KEYGEN, "-t", "ed25519", "-f", HOST_KEY], timeout=60)
         if os.path.islink(HOST_KEY) or os.stat(HOST_KEY).st_mode & 0o077:
             console("ssh", available=0, reason="host_key_unsafe")
             return None
-        public = public_host_key(run(tool(KEYGEN) + ["-y", "-f", HOST_KEY]))
+        public = public_host_key(run([KEYGEN, "-y", "-f", HOST_KEY]))
         if public is None:
             console("ssh", available=0, reason="host_key_unreadable")
             return None

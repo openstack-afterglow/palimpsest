@@ -1,6 +1,6 @@
 # Palimpsest Architecture
 
-## OCI-root Hub instances, phase 1 — 2026-12-22 source (admission only; not stamped, not live)
+## OCI-root Hub instances, phase 1 — local build and QEMU TCG (not cloud-qualified)
 
 `POST /v1/instances` takes `runtime_mode`: `oci-chroot` (default) or `oci-root`. It is separate from `spec["mode"]`, which stays layer provenance (`oci-chroot` / `application`) and keeps every existing comparison. `services/instance_oci_root.py` owns the new rules; `services/instances.py` calls it at five points and is otherwise unchanged.
 
@@ -13,19 +13,19 @@
 - **Guest input.** Nova `user_data` for `oci-root` is one JSON document (`schema` `palimpsest.instance.oci-root.bootstrap.v1`, `contract`, `reserved_root`, `spec`) with the same capability, layer list, runtime, command, readiness, CA and restart fields as the runner spec. It contains no cloud-config and no code. The layer, result and restart-status endpoints are unchanged.
 - **Rollback hazard.** A Hub older than this change ignores `runtime_mode`; if it advanced a stored `oci-root` row it would send cloud-config to a carrier. Delete `oci-root` rows before downgrading.
 
-Tested with real SQL and the fake provider only. No carrier image exists in any cloud, and no guest has consumed this user data through the API.
+Hub admission was tested with a test database and fake provider. The local boot harness renders Hub user data and serves it from a metadata stand-in; no carrier has been qualified through Nova.
 
-### Guest side of the carrier — 2026-12-23 source (unit-tested only; never booted)
+### Guest side of the carrier
 
-Four stdlib-only files in `src/palimpsest_local` are meant to run flat from the carrier's `/bootstrap`:
+The carrier runs four stdlib-only files from `/bootstrap`:
 
 - `hub_instance_root.py` is `/init`'s program (`python3 -I -B`). Order: pseudo-filesystems and modules; one NIC with DHCP; mount the `PAL-STATE` ext4 partition at `/.palimpsest/state` and, on first boot only, grow it to the end of the boot volume; read Nova metadata and accept the user data only if `meta.palimpsest_instance_id` equals the document's instance; download each layer with the bootstrap capability to the state partition and verify size and SHA-256 (again on every boot); loop-mount read-only; refuse a layer that contains `.palimpsest`; compose OverlayFS with `upper`/`work` on the state partition; write `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` in the upper; move `/.palimpsest` into the new root and call the reviewed `nova_ceph_boot.switch_actual_root`. Mount, file-verification and root-switch helpers are imported from `nova_ceph_boot` unchanged.
-- **Reboot.** Before the first `ready` report the validated spec without the capability is written to `state/boot.json`. Its presence selects resume: no download, no growth, same upper; another instance's marker, a changed layer or a missing upper stops the boot. A first boot that finds a non-empty state partition stops too.
-- `hub_instance_supervisor.py` stays PID 1: starts the command with the OCI user, environment and working directory resolved against the image, runs the readiness probe, sends the same result and restart-status bodies as the `oci-chroot` runner, applies `unless-stopped` with the same delays, reaps orphans. Setup failures report `guest_execution_failed` or `guest_setup_timeout` (the Hub's vocabulary is closed); the precise code is printed on the console only.
-- `hub_instance_ssh.py` plans a static Dropbear under `/.palimpsest/carrier/pal/bin`: Nova key pair keys only, no passwords, the image's root shell or the carrier's labelled BusyBox, host key kept on the state partition and printed on the console. SSH failure does not fail the instance.
-- `hub_instance_carrier.py` is the portable half of the builder: a prepared runtime tree must equal a pin manifest exactly and contain no private key or seed; it adds `/init` and the four files and writes a deterministic initramfs. It does not build a disk.
+- **Reboot.** `state/boot.json` records verified assembly before the root switch without the bootstrap capability. `state/result.json` records the exact first result as pending before the guest sends it, then acknowledged on success. A reboot re-verifies retained layers and reuses the upper without growth or download. A pending result can be replayed byte for byte with the same unexpired capability; an acknowledged error is held, not redecided.
+- `hub_instance_supervisor.py` runs as PID 1: resolves the OCI identity, working directory and environment in the image, probes readiness, checks that the workload is still alive after a successful probe, sends result/restart reports, applies `unless-stopped`, reaps orphans and handles ACPI shutdown. Setup failures use the Hub's existing error vocabulary; the console names the precise failure.
+- `hub_instance_ssh.py` runs key-only Dropbear under `/.palimpsest/carrier/pal/bin`. The builder sets its and `dropbearkey`'s ELF interpreter and transitive library path to the read-only carrier view, for direct exec and per-connection re-exec. The image gets no library environment overrides or carrier libraries in its OS paths. Logins use the image's root account and listed shell (no fallback); the instance host key is retained and its public key is printed. SSH unavailability does not by itself fail the workload.
+- `hub_instance_carrier.py` stages verified files and the deterministic initramfs. `hub_instance_carrier_build.py` assembles a BIOS/MBR raw disk from Ubuntu 24.04 pins: GRUB, `PAL-BOOT` ext2, and growable `PAL-STATE` ext4. Boot file inode times are normalized even when `mke2fs -d` copies source `ctime`.
 
-What is proven is limited to pure functions, a local HTTP server, injected syscalls and real child processes on macOS. No kernel behaviour, no SSH server, no carrier image and no boot.
+Local evidence and its limits are in the [handoff](docs/development-handoff.md). QEMU TCG exercises the real Linux carrier, but emulated virtio is not Nova virtio qualification, and the stand-ins do not qualify Nova metadata/config, KVM, GPU, or performance.
 
 ## M5.5 stored layer composition
 
@@ -3207,9 +3207,8 @@ uv run python scripts/test_lanes.py run gate2
 `services/instances.py`, `services/instance_options.py`, new
 `services/instance_oci_root.py`): additive opt-in `oci-root` admission next to the
 unchanged `oci-chroot` default, described in "OCI-root Hub instances, phase 1".
-Self-reviewed by the implementing agent only; no independent review, so the review
-marker below is deliberately NOT re-stamped and the working guard reports a stale
-snapshot. Unit-tested against a fake provider, not live-verified.
+Initially unit-tested against a fake provider. See the phase 1 section above and the
+handoff for subsequent TCG evidence and review limits; not cloud-qualified.
 
 2026-12-19 local worker diagnostic proposal: distinguish a verified empty
 claim settlement from an assigned or unresolved attempt. No change to lease,
@@ -4869,9 +4868,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "47c0683d9602a540be95be66194a8579171ba579078244e499bbd5e4514f09be",
-  "reviewed_at": "2026-12-20T17:47:23Z",
-  "summary": "Reviewed build-worker claim timeout classification (build_worker.py ResponseWaitDeadline/INFO settled-empty rule, ineligible-failure WARNING, 202-vs-empty contradiction warning; tests in test_build_worker.py and test_image_executor.py); independent review of 5778947..6ac536b READY, no P0/P1, open P2 macOS-only _terminate flake and P3 deadline-guard test gap recorded in the handoff. Merged onto dev 5673eb5. Unit-tested, not live-verified."
+  "source_sha256": "0a5c172e4f772ea6c839d3a4953236fd3cb9bba91a243507d6756d61363bec93",
+  "reviewed_at": "2026-12-22T18:13:14Z",
+  "summary": "Local source review: OCI-root Dropbear and keygen use the carrier ELF runtime for exec/re-exec; normalize boot inode ctime and align Hub result-ledger fixture. Unit/TCG verified; no independent or cloud review."
 }
 ```
 <!-- architecture-review:end -->

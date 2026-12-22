@@ -1,4 +1,4 @@
-"""PID 1 of the generic Hub `oci-root` carrier. NOT qualified: it has never booted.
+"""PID 1 of the generic Hub `oci-root` carrier. Locally exercised in QEMU TCG, not KVM or Nova.
 
 A Hub instance created with `runtime_mode="oci-root"` boots a credential-free carrier image. This
 initramfs program reads the instance's own Nova metadata, downloads each published SquashFS layer
@@ -11,8 +11,8 @@ verification helpers are reused unchanged): no per-run seed, no credentials in t
 no time bound on the workload, and a retained state partition so that a reboot returns to the same
 upper. There is never a fallback to the `oci-chroot` runner: a failure is reported and held.
 
-Only the pure functions and the injected-syscall sequence are unit-tested. Kernel behaviour (DHCP,
-SquashFS, OverlayFS, MS_MOVE, the partition growth) is unproven until a carrier boots.
+Unit tests exercise pure functions and injected syscalls. The local TCG harness exercises DHCP,
+SquashFS, OverlayFS, MS_MOVE and partition growth with the pinned kernel, not Nova hardware/config.
 
 All imports are stdlib; the file runs from `/bootstrap` next to its two sibling modules.
 """

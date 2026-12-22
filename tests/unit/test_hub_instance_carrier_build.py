@@ -125,6 +125,25 @@ def test_elf_dependencies_are_read_from_the_file_itself(tmp_path):
     assert build.elf_needed(tmp_path / "script") is None
 
 
+def test_ssh_elf_relocation_applies_to_both_direct_exec_and_fexecve(tmp_path):
+    ran = []
+    build.relocate_ssh_tools(tmp_path, ran.append)
+    prefix = "/.palimpsest/carrier/usr/lib/x86_64-linux-gnu"
+    assert ran == [
+        [
+            "patchelf",
+            "--set-interpreter",
+            prefix + "/ld-linux-x86-64.so.2",
+            "--force-rpath",
+            "--set-rpath",
+            prefix,
+            "--no-default-lib",
+            str(tmp_path / "pal/bin" / binary),
+        ]
+        for binary in ("dropbear", "dropbearkey")
+    ]
+
+
 def test_the_library_closure_comes_only_from_the_pinned_packages_and_a_missing_library_fails(tmp_path):
     packages, tree = tmp_path / "packages", tmp_path / "tree"
     libraries = packages / build.MULTIARCH

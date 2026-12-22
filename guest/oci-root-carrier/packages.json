@@ -3,7 +3,7 @@
  "snapshot": "20261220T000000Z",
  "kernel_release": "6.8.0-147-generic",
  "builder": [
-  "python3.12-minimal", "libpython3.12-stdlib", "kmod", "fdisk", "grub-common", "grub-pc-bin"
+  "python3.12-minimal", "libpython3.12-stdlib", "kmod", "fdisk", "grub-common", "grub-pc-bin", "patchelf"
  ],
  "runtime": [
   "linux-image-6.8.0-147-generic", "linux-modules-6.8.0-147-generic",

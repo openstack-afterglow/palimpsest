@@ -39,14 +39,9 @@ def test_image_shell_is_used_when_it_is_executable_and_listed_and_logins_are_key
     chosen = ssh.plan([KEY], ROOT + "/bin/bash\n", "# shells\n/bin/sh\n/bin/bash\n", lambda path: path == "/bin/bash")
     assert chosen["shell"] == "image" and chosen["path"] == "/bin/bash" and chosen["home"] == "/root"
     argv = chosen["argv"]
-    # The dynamically linked server runs through the carrier's own loader and libraries.
-    assert argv[:4] == [
-        "/.palimpsest/carrier/lib64/ld-linux-x86-64.so.2",
-        "--library-path",
-        "/.palimpsest/carrier/usr/lib/x86_64-linux-gnu",
-        "/.palimpsest/carrier/pal/bin/dropbear",
-    ]
-    options = argv[4:]
+    # Kernel ELF execution is the same at listener startup and during connection re-exec.
+    assert argv[0] == "/.palimpsest/carrier/pal/bin/dropbear"
+    options = argv[1:]
     # Only options the pinned Dropbear 2022.83 has: -s (key-only logins), no -D (key directory),
     # no forced command, no -B.
     assert [item for item in options if item.startswith("-")] == ["-F", "-E", "-s", "-m", "-p", "-r"]
@@ -180,8 +175,8 @@ def test_start_writes_only_nova_keys_generates_the_host_key_once_and_prints_it(c
     assert ssh.start([KEY], run=run, check=lambda pid: None, **common) == 4321
     assert (tmp_path / "image/root/.ssh/authorized_keys").read_text() == KEY + "\n"
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-    assert [call[3].rsplit("/", 1)[1] for call in calls] == ["dropbearkey", "dropbearkey"]
-    assert [call[4:6] for call in calls] == [["-t", "ed25519"], ["-y", "-f"]]
+    assert [call[0].rsplit("/", 1)[1] for call in calls] == ["dropbearkey", "dropbearkey"]
+    assert [call[1:3] for call in calls] == [["-t", "ed25519"], ["-y", "-f"]]
     host = public_key(b"h" * 32)
     assert lines[-1] == ("ssh-host-key", {"fingerprint": init.key_fingerprint(host), "key": host})
     assert lines[-2] == ("ssh", {"available": 1, "user": "root", "port": 22, "shell": "/bin/sh"})
@@ -189,7 +184,7 @@ def test_start_writes_only_nova_keys_generates_the_host_key_once_and_prints_it(c
     # A reboot keeps the host key that clients pinned.
     calls.clear()
     assert ssh.start([KEY], run=run, check=lambda pid: None, **common) == 4321
-    assert [call[4:6] for call in calls] == [["-y", "-f"]]
+    assert [call[1:3] for call in calls] == [["-y", "-f"]]
     # A host key that others could read is not used.
     os.chmod(directory / "host_ed25519", 0o644)
     assert ssh.start([KEY], run=run, check=lambda pid: None, **common) is None

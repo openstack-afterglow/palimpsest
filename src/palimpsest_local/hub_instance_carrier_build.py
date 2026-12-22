@@ -330,6 +330,24 @@ def tree_pins(tree: Path, release: str) -> dict:
     return pins
 
 
+def relocate_ssh_tools(tree: Path, run=archive.command) -> None:
+    """Make normal exec and Dropbear's per-connection fexecve use the same carrier runtime."""
+    for name in ("dropbear", "dropbearkey"):
+        run(
+            [
+                "patchelf",
+                "--set-interpreter",
+                f"{guest.CARRIER_VIEW}/{LOADER}",
+                # RPATH (not RUNPATH) also covers transitive DT_NEEDED dependencies.
+                "--force-rpath",
+                "--set-rpath",
+                f"{guest.CARRIER_VIEW}/{MULTIARCH}",
+                "--no-default-lib",
+                str(tree / "pal/bin" / name),
+            ]
+        )
+
+
 def build_tree(packages: Path, tree: Path, release: str, run=archive.command) -> dict:
     tree.mkdir(mode=0o755)
     for target, source in EXECUTABLES.items():
@@ -338,6 +356,7 @@ def build_tree(packages: Path, tree: Path, release: str, run=archive.command) ->
     add_python(packages, tree)
     modules = add_modules(packages, tree, release, run)
     libraries = add_libraries(packages, tree)
+    relocate_ssh_tools(tree, run)
     bundle = tree / guest.CA_BUNDLE.lstrip("/")
     bundle.parent.mkdir(parents=True, exist_ok=True)
     bundle.write_bytes(ca_bundle(packages))
@@ -419,6 +438,28 @@ def make_filesystem(target: Path, kind: str, label: str, uuid: str, size: int, e
         raise CarrierError("mke2fs failed: " + done.stderr[-2048:].decode("utf-8", "replace"))
 
 
+def normalize_boot_ctimes(filesystem: Path, paths: tuple[str, ...], epoch: int) -> None:
+    # mke2fs -d copies each source inode's ctime, which utime cannot set. debugfs in the
+    # digest-pinned builder can set it after population; re-read because some debugfs command
+    # failures still return zero.
+    env = {**archive.SAFE_ENV, "E2FSPROGS_FAKE_TIME": str(epoch)}
+    for path in paths:
+        subprocess.run(
+            ["debugfs", "-w", "-R", f"set_inode_field /{path} ctime @{epoch}", str(filesystem)],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        stat = subprocess.run(
+            ["debugfs", "-R", f"stat /{path}", str(filesystem)],
+            check=True,
+            capture_output=True,
+            env=env,
+        ).stdout
+        if not re.search(rb"(?m)^\s*ctime: 0x" + f"{epoch:08x}".encode() + rb":00000000\b", stat):
+            raise CarrierError("cannot normalize boot filesystem ctime: " + path)
+
+
 def build_disk(work: Path, kernel: Path, initramfs: Path, manifest: dict, disk: Path, epoch: int) -> dict:
     """Partitioned raw disk: GRUB, the boot filesystem and a minimal `PAL-STATE` that PID 1 grows."""
     run = archive.command
@@ -431,6 +472,7 @@ def build_disk(work: Path, kernel: Path, initramfs: Path, manifest: dict, disk: 
     for path in (boot, *boot.iterdir()):
         os.utime(path, (epoch, epoch))
     make_filesystem(work / "boot.img", "ext2", BOOT_LABEL, BOOT_UUID, BOOT_BYTES, epoch, boot)
+    normalize_boot_ctimes(work / "boot.img", ("carrier-manifest.json", "initrd.img", "vmlinuz"), epoch)
     make_filesystem(work / "state.img", "ext4", guest.STATE_LABEL, STATE_UUID, STATE_BYTES, epoch, None)
     (work / "grub.cfg").write_text(grub_configuration())
     run(

@@ -168,6 +168,13 @@
    "url": "https://snapshot.ubuntu.com/ubuntu/20261220T000000Z/pool/main/n/netbase/netbase_6.4_all.deb"
   },
   {
+   "file": "patchelf_0.18.0-1.1build1_amd64.deb",
+   "role": "builder",
+   "sha256": "962a43e33cd56061522554898557a038ccbb8aa4e1e0f421b2d6f6adf1f80c60",
+   "size": 106300,
+   "url": "https://snapshot.ubuntu.com/ubuntu/20261220T000000Z/pool/universe/p/patchelf/patchelf_0.18.0-1.1build1_amd64.deb"
+  },
+  {
    "file": "python-apt-common_2.7.7ubuntu5.3_all.deb",
    "role": "builder",
    "sha256": "ee46d9a2cfb887c4e3b017137711c84d7a336e388e55c6af1870ad93d57eb373",
