@@ -32,6 +32,42 @@ passed; see `~/.cache/palimpsest-oci-root/evidence/{final1,final2}/summary.json`
   first result is replayed byte for byte after a hard cut without downloading layers again.
 - 2.6 remains open. No KVM, real Nova metadata/config or virtio, GPU, or performance qualification.
 
+### Review follow-up of `73792e9` (2026-12-23, local only)
+
+An independent review found no blocker for a supervised canary and listed what must be fixed before
+`oci-root` is enabled for users. Each fix is its own commit with a regression test that failed
+before it (`~/.cache/palimpsest-oci-root/evidence/n-review/regression-before-fix.log`):
+
+- [x] N1 `a1a522e` DHCP and metadata retried with a 1 s to 15 s doubling delay: first boot 600 s
+      while the expiry is unknown, then until `expires_at`; a reboot retries without a bound
+- [x] N2 `da5441c` `resolv.conf`, `hosts`, `hostname` written by temp file and rename; a link in the
+      retained root is replaced, never followed; a reboot warns and continues
+- [x] N3 `928f8ba` `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`; output pipes are owned by
+      the workload user (TCG cases `nginx-stdout`, `stdout-as-user`)
+- [x] N4 `3355f61` Hub admission: layers + writable + 256 MiB must fit in `boot_gib` minus 4 % minus
+      256 MiB; tested for 2 to 64 GiB against the guest's own sum and measured ext4 free blocks
+- [x] N5 `6707fc3` Hub calls run in a child of PID 1 with a 30 s total deadline
+- [x] N6 `aed34f0` Hub answers 204 to an identical replay of the stored `oci-root` result after the
+      expiry (same token, same body, row not deleted); `oci-chroot` and `hub/tests/golden` unchanged
+- [x] N7 `f1629bd` workload output goes to `/.palimpsest/state/log/workload.log` (16 MiB, one
+      rotation); the console gets carrier lines only; documented in `guest/oci-root-carrier/README.md`
+- [x] P3 `4b64f69` `sethostname()`; `b13061c` only Nova keys are managed in `authorized_keys`, image
+      files are read non-blocking and only when regular; `2e78f3a` a recorded one-shot command is not
+      rerun, power button while holding, imports and `Runtime()` inside the guard, `RLIMIT_NOFILE`
+      65536/1048576; `31cc841` builder writes `source.json` and `disk.raw.sha256`; `ac1a775` contract
+      wording; `40d99d2` harness judges each boot by its own DHCP/DNS/metadata lines and adds
+      `slow-metadata`, `unresponsive-hub`, `lost-report-expired`, `nginx-stdout`, `stdout-as-user`
+- Not changed: "remove the capability from `boot.json`". The bootstrap capability was never written
+  there (`RETAINED_KEYS`, asserted by unit test and by TCG); the separate restart-status capability
+  exists only with `unless-stopped`, where every later restart report needs it.
+
+Ran at `40d99d2` (clean tree): 218 `hub_instance_*` unit tests passed; Hub `test_instance_oci_root`,
+`test_oci_chroot_compat`, `test_instances` 360 passed, 17 skipped; Ruff check and format, lane
+manifest, working and staged architecture guard passed. Two fresh carrier builds are byte-identical
+(`disk.raw` SHA-256 `796d3c2b939be9fd8558c9771ce6fbc1cb8d07184967f7bf8298898816d9c106`). The
+TCG suite on that disk passed 16/16 cases, 197/197 checks, 25 boots
+(`evidence/n-review/final/summary.json`). Still TCG and stand-ins only: 2.6 and section 3 stay open.
+
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image
 - [ ] 3.2 Run the acceptance list for one image in both modes

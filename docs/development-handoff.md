@@ -24,6 +24,52 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-23 OCI-root review follow-up of `73792e9` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of `73792e9`
+  found no blocker for a supervised canary and listed N1 to N7 (P2) and smaller P3 items to fix
+  before `oci-root` is enabled for users. No push, PR, merge, deployment, OpenStack/Glance call or
+  remote SSH. The work was interrupted twice (run time limit, AgentOS restart) and resumed from the
+  commits and evidence on disk; all counts below were re-read or re-run after the last resume.
+- Commits, one finding each, with a regression test that failed before the fix
+  (`~/.cache/palimpsest-oci-root/evidence/n-review/regression-before-fix.log`): N1 `a1a522e`
+  DHCP/metadata retry, N2 `da5441c` identity files by rename, N3 `928f8ba` `/dev` stream links,
+  N4 `3355f61` Hub admission equals the guest's capacity sum, N5 `6707fc3` Hub calls in a child of
+  PID 1 with a 30 s total deadline, N6 `aed34f0` identical result replay acknowledged after the
+  expiry (`oci-root` rows only), N7 `f1629bd` workload output in a bounded log on the state disk;
+  P3 `4b64f69`, `b13061c`, `2e78f3a`, `31cc841`, `ac1a775`; harness `40d99d2`. Per-item detail is in
+  [tasks.md](../openspec/changes/add-oci-root-instances/tasks.md) and the commit messages.
+- Behaviour to know: workload output is no longer in the Nova console. Read
+  `/.palimpsest/state/log/workload.log` (and `.1`, 16 MiB each) over SSH; there is no switch back.
+  A first boot waits up to 600 s for DHCP/metadata, then until `expires_at`; a reboot never gives up.
+  A recorded one-shot command is not run again on a reboot without a restart policy. The guest stops
+  a ready workload with `result_undelivered` only when the Hub refuses a replay after the expiry.
+- Not changed, with reason: the bootstrap capability was already absent from `boot.json`; the
+  restart-status capability stays because each later restart report needs it. N3's pipe ownership
+  for a non-root user has no unit test (needs root) and is covered only by TCG `stdout-as-user`.
+- Verified at `40d99d2`, clean tree: `tests/unit/test_hub_instance_*.py` **218 passed**; Hub
+  `test_instance_oci_root`, `test_oci_chroot_compat`, `test_instances` **360 passed, 17 skipped**;
+  `git diff 73792e9 -- hub/tests/golden` is empty; Ruff check/format (794 files), lane manifest and
+  working/staged architecture guard passed. The unit tests need `PYTHONPATH=src` with the Hub venv.
+- Carrier: two fresh builds from `40d99d2` (`source.json` says clean) are byte-identical in every
+  output file: `~/.cache/palimpsest-oci-root/out/n-final-a` and `n-final-b`, `disk.raw` SHA-256
+  `796d3c2b939be9fd8558c9771ce6fbc1cb8d07184967f7bf8298898816d9c106`, 235929600 bytes. The
+  credential scan of raw disk and 636 initramfs paths found nothing (a backstop, not a guarantee).
+- TCG on `n-final-a/disk.raw`: **16/16 cases, 197/197 checks, 25 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/n-review/final`. Checks per case: `alpine-lifecycle` 60,
+  `ubuntu-ready` 21, `alpine-scsi` 20, `unresponsive-hub` 12, `lost-report-expired` 9, `bad-user` 8,
+  `corrupt-layer` 8, `hub-refused` 8, `hub-unresolvable` 8, `nginx-stdout` 8, `stdout-as-user` 8,
+  `lost-report-reboot` 7, `slow-metadata` 7, `lost-report-same-boot` 6, `no-shell` 4, `early-exit` 3.
+- Unsuccessful and partial runs are kept beside it: `smoke1` (earlier disk, 1 failed check in
+  `lost-report-reboot`), `dev2` (2 failed checks in `unresponsive-hub`; its disk has the final digest,
+  so the fix was in the harness; `dev3` reran that case 12/12), and two final runs cut off by the run
+  time limit with no failed check (`final-interrupted-by-timeout*`).
+- Still unproven: everything on Nova and under KVM (task 2.6 and section 3): real metadata proxy
+  503s and late ports, `resize2fs` free space on Ceph-backed volumes against the 4 % rule, Hub
+  behind its real proxy for N5/N6, console content on Nova, log growth over days, GPU, performance.
+  The N4 free-block table was measured with the carrier's `mke2fs`/`resize2fs` locally for 2 to
+  64 GiB; larger volumes rely on the formula. Enabling the mode for users needs separate approval.
+
 ## 2026-12-23 OCI-root Hub instances, phase 1 (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`, based on dev `33bff17`, resumed at
