@@ -66,6 +66,15 @@ MAX_OUTPUT = 8192
 MAX_RESULT_BODY = 70000
 CAPACITY_MARGIN = 256 * 1024**2
 STATE_WAIT = 30.0
+# Transient failures of the network around a booting guest (no DHCP answer yet, the metadata
+# proxy answering 503) are retried with a doubling delay instead of being held forever.
+RETRY_FIRST = 1.0
+RETRY_CAP = 15.0
+# A first boot is worth waiting for only while its bootstrap capability is valid. Until the user
+# data has been read that expiry is unknown, so this fixed bound applies. A reboot has no expiry.
+UNKNOWN_EXPIRY_WAIT = 600.0
+METADATA_TRANSIENT = frozenset({"metadata_status", "metadata_unavailable"})
+DHCP_TRANSIENT = frozenset({"command_failed", "command_timeout"})
 MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
 KEY_TYPES = (
     "ssh-ed25519",
@@ -114,6 +123,28 @@ def console(event: str, **fields) -> None:
             stream.write(text.replace("\n", " ") + "\n")
     except OSError:
         print(text, file=sys.stderr, flush=True)
+
+
+def retrying(call, *, clock, until, transient, announce=lambda attempt, code: None):
+    """Repeat `call` while it fails with one of the `transient` codes; any other failure is raised.
+
+    `until()` is the time after which the last failure is raised, or None to keep trying. It is
+    asked again after every failure because the bound can become known while waiting. `announce`
+    is called for attempts 1, 2, 4, 8, ... so that a long wait leaves a bounded trace.
+    """
+    delay, attempt = RETRY_FIRST, 0
+    while True:
+        try:
+            return call()
+        except BootError as error:
+            limit = until()
+            if error.code not in transient or (limit is not None and clock.time() + delay >= limit):
+                raise
+            attempt += 1
+            if attempt & (attempt - 1) == 0:
+                announce(attempt, error.code)
+        clock.sleep(delay)
+        delay = min(delay * 2, RETRY_CAP)
 
 
 def _argv(value, code: str, *, required: bool) -> list[str]:
@@ -211,8 +242,12 @@ def validate_spec(spec, *, retained: bool = False) -> dict:
     return spec
 
 
-def validate_bootstrap(document, *, now: float | None = None) -> dict:
-    """Nova user data as rendered by the Hub's `instance_oci_root.render_user_data`."""
+def validate_bootstrap(document, *, now=None) -> dict:
+    """Nova user data as rendered by the Hub's `instance_oci_root.render_user_data`.
+
+    `now` is a time or a callable returning one: the expiry is compared when the document is
+    validated, which can be long after a retried metadata request was first sent.
+    """
     if not isinstance(document, dict) or set(document) != {"schema", "contract", "reserved_root", "spec"}:
         fail("bootstrap_fields")
     if document["schema"] != BOOTSTRAP_SCHEMA or document["contract"] != CARRIER_CONTRACT:
@@ -220,7 +255,7 @@ def validate_bootstrap(document, *, now: float | None = None) -> dict:
     if document["reserved_root"] != "/" + RESERVED_NAME:
         fail("bootstrap_reserved_root")
     spec = validate_spec(document["spec"])
-    if spec["expires_at"] <= (time.time() if now is None else now):
+    if spec["expires_at"] <= (time.time() if now is None else now() if callable(now) else now):
         fail("bootstrap_expired")
     return spec
 
@@ -233,6 +268,7 @@ def retained_spec(spec: dict) -> dict:
 
 
 def metadata_fetch(path: str, maximum: int = MAX_USER_DATA) -> bytes:
+    """One request. `metadata_status` and `metadata_unavailable` are transient: see `retrying`."""
     connection = http.client.HTTPConnection(METADATA_HOST, timeout=5)
     try:
         connection.request("GET", path, headers={"Connection": "close"})
@@ -285,9 +321,14 @@ def key_fingerprint(line: str) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
-def read_metadata(fetch=metadata_fetch, *, now: float | None = None) -> dict:
-    """This instance's spec, SSH keys and hostname. The metadata UUID must be the spec's instance."""
+def read_metadata(fetch=metadata_fetch, *, now=None, known=lambda spec: None) -> dict:
+    """This instance's spec, SSH keys and hostname. The metadata UUID must be the spec's instance.
+
+    `known` is told the validated spec before the second request, so that a caller that retries
+    can bound the rest of its wait by the spec's expiry.
+    """
     spec = validate_bootstrap(precedent.strict_json(fetch("/openstack/latest/user_data")), now=now)
+    known(spec)
     meta = precedent.strict_json(fetch("/openstack/latest/meta_data.json"))
     if (meta.get("meta") or {}).get("palimpsest_instance_id") != spec["instance_id"]:
         # Nova's own server UUID is not the Hub instance id; the Hub's marker in server metadata is.
@@ -694,6 +735,8 @@ class Runtime:
         self.result_settled = False  # A ready result was decided: the supervisor must not decide again.
         self.undelivered = False  # ...but the Hub has not acknowledged it yet.
         self.device = None
+        # Until when a first boot keeps retrying DHCP and metadata; None on a reboot: no bound.
+        self.patience: float | None = None
 
     # 1. Pseudo-filesystems, private propagation, kernel modules.
     def prepare(self) -> None:
@@ -722,8 +765,32 @@ class Runtime:
         for module in MODULES:
             self.run(["/sbin/modprobe", module])
 
-    # 2. One NIC, DHCP; the resolver file is copied into the composed root later.
+    def _retry(self, stage: str, call, transient):
+        return retrying(
+            call,
+            clock=self.clock,
+            until=lambda: self.patience,
+            transient=transient,
+            announce=lambda attempt, code: console("retry", stage=stage, attempt=attempt, code=code),
+        )
+
+    def _metadata(self, path: str, maximum: int = MAX_USER_DATA) -> bytes:
+        """Nova metadata with retries: a 503 or a refused connection is common right after boot."""
+        return self._retry("metadata", lambda: self.fetch(path, maximum), METADATA_TRANSIENT)
+
+    def _expiry_known(self, spec: dict) -> None:
+        if not self.resuming:
+            self.patience = spec["expires_at"]
+
+    # 3. One NIC, DHCP; the resolver file is copied into the composed root later.
     def network(self) -> None:
+        """Runs after `state()`: whether this is a first boot decides how long to wait.
+
+        A first boot retries DHCP for `UNKNOWN_EXPIRY_WAIT` and metadata until the bootstrap
+        expiry once the user data named it. A reboot of an assembled instance retries without a
+        bound: it has nothing to give up for, and its network can come back long after the guest.
+        """
+        self.patience = None if self.resuming else self.clock.time() + UNKNOWN_EXPIRY_WAIT
         self.stage = "network_interface"
         interfaces = sorted(p.name for p in Path(NET_SYSFS).iterdir() if p.name != "lo")
         if len(interfaces) != 1 or not precedent._SAFE_NAME.fullmatch(interfaces[0]):
@@ -734,11 +801,11 @@ class Runtime:
         self.run(["/bin/busybox", "ip", "link", "set", "lo", "up"])
         self.run(["/bin/busybox", "ip", "link", "set", interfaces[0], "up"])
         self.stage = "network_dhcp"
-        self.run(
-            ["/bin/busybox", "udhcpc", "-n", "-q", "-t", "5", "-T", "3", "-O", "121", "-O", "249"]
-            + ["-i", interfaces[0], "-s", script],
-            timeout=25,
-        )
+        console("dhcp", interface=interfaces[0], bounded=int(self.patience is not None))
+        argv = ["/bin/busybox", "udhcpc", "-n", "-q", "-t", "5", "-T", "3", "-O", "121", "-O", "249"]
+        argv += ["-i", interfaces[0], "-s", script]
+        # One run gives up after about 15 seconds without an offer; a port can be wired later.
+        self._retry("network_dhcp", lambda: self.run(argv, timeout=25), DHCP_TRANSIENT)
         self.resolv = precedent.read_regular(DHCP_RESOLV, maximum=65536)
         console("network", interface=interfaces[0], nameservers=self.resolv.count(b"nameserver "))
         # udhcpc's callback writes under /run only. Without this copy the Hub's host name is looked
@@ -746,7 +813,7 @@ class Runtime:
         os.makedirs(os.path.dirname(RESOLVER), mode=0o755, exist_ok=True)
         write_private(RESOLVER, self.resolv, 0o644)
 
-    # 3. The state partition holds layers, the upper, host keys and the retained spec.
+    # 2. The state partition holds layers, the upper, host keys and the retained spec.
     def _mount_state(self, device: str) -> None:
         self.syscalls.mount(device, STATE, "ext4", precedent.MS_NOSUID | precedent.MS_NODEV, "errors=remount-ro")
         precedent._mount_entry(STATE, "ext4")
@@ -825,24 +892,24 @@ class Runtime:
         so PID 1 holds with a console reason instead of serving a workload the Hub does not know.
         """
         self.stage = "metadata"
-        now = self.clock.time()
+        now = self.clock.time  # Asked when the user data is validated, after any retries.
         result = self.result
         if result is not None and result["status"] == "error":
             if result["state"] == "pending":
                 try:
-                    self.client = self._client(read_metadata(self.fetch, now=now)["spec"])
+                    self.client = self._client(read_metadata(self._metadata, now=now)["spec"])
                     self.client.replay()
                 except BootError:
                     pass
             fail("first_boot_failed")
         if not self.resuming:
-            observed = read_metadata(self.fetch, now=now)
+            observed = read_metadata(self._metadata, now=now, known=self._expiry_known)
             self.spec, self.keys, self.hostname = observed["spec"], observed["authorized_keys"], observed["hostname"]
             self.client = self._client(self.spec)
             return
         retained = precedent.strict_json(precedent.read_regular(STATE + "/boot.json", private=True))
         self.spec = validate_spec(retained.get("spec"), retained=True)
-        meta = precedent.strict_json(self.fetch("/openstack/latest/meta_data.json"))
+        meta = precedent.strict_json(self._metadata("/openstack/latest/meta_data.json"))
         if (meta.get("meta") or {}).get("palimpsest_instance_id") != self.spec["instance_id"]:
             fail("resume_identity_mismatch")
         self.keys = authorized_keys(meta.get("public_keys"))
@@ -857,7 +924,7 @@ class Runtime:
             return
         # The first result is undecided or unacknowledged: the capability is needed once more.
         try:
-            observed = read_metadata(self.fetch, now=now)["spec"]
+            observed = read_metadata(self._metadata, now=now)["spec"]
         except BootError:
             if result is None:
                 raise
@@ -964,8 +1031,8 @@ class Runtime:
 
     def boot(self) -> None:
         self.prepare()
-        self.network()
         self.state()
+        self.network()
         self.identify()
         console("instance", id=self.spec["instance_id"], resume=int(self.resuming), layers=len(self.spec["layers"]))
         if not self.resuming:

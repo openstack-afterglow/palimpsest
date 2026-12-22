@@ -21,7 +21,7 @@ Both modes share image jobs, published layers, quota, instance rows, readiness/r
 ## Boot sequence
 
 1. Nova boots the carrier volume. GRUB loads the pinned kernel and initramfs.
-2. PID 1 mounts pseudo-filesystems, brings up the NIC with DHCP, reads Nova metadata.
+2. PID 1 mounts pseudo-filesystems and the state partition, brings up the NIC with DHCP, reads Nova metadata. DHCP and metadata failures that can pass (no lease, 503, refused) are retried with bounded backoff: on a first boot until the bootstrap expiry (600 s while it is unknown), on a reboot without a bound.
 3. It validates the spec, downloads each layer from the Hub with the single-use capability and checks size and SHA-256. Bytes go to the boot volume.
 4. It mounts SquashFS layers read-only and composes OverlayFS with the upper on the boot volume.
 5. It moves the pseudo-filesystems and switches the actual root (`switch_actual_root` in `nova_ceph_boot.py` is the reviewed precedent).

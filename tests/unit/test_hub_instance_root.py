@@ -644,6 +644,139 @@ def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_
     assert code(runtime.network) == "network_interface"
 
 
+# --- transient network failures (review N1) -------------------------------------------------------
+
+
+class Ticking:
+    """A clock that only moves when PID 1 sleeps, so waits are counted instead of spent."""
+
+    def __init__(self, now=NOW):
+        self.now, self.sleeps = now, []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def flaky(failures, failure="metadata_status", fetch=None):
+    """Metadata that fails `failures[path suffix]` times with a transient code before answering."""
+    fetch = fetch or metadata()
+    remaining, calls = dict(failures), []
+
+    def answer(path, maximum=65536):
+        name = path.rsplit("/", 1)[1]
+        calls.append(name)
+        if remaining.get(name, 0) > 0:
+            remaining[name] -= 1
+            precedent.fail(failure)
+        return fetch(path, maximum)
+
+    answer.calls = calls
+    return answer
+
+
+@pytest.mark.parametrize("failure", ["metadata_status", "metadata_unavailable"])
+def test_a_first_boot_retries_transient_metadata_failures_with_a_bounded_doubling_delay(runtime, failure):
+    """Review N1: one 503 from the metadata proxy must not hold the instance forever."""
+    runtime.clock = Ticking()
+    runtime.fetch = flaky({"user_data": 6, "meta_data.json": 2}, failure)
+    runtime.state()
+    runtime.identify()
+    assert runtime.spec["instance_id"] == INSTANCE and runtime.keys == [public_key()]
+    assert runtime.fetch.calls == ["user_data"] * 7 + ["meta_data.json"] * 3
+    # 1, 2, 4, 8, then the cap; the second request starts over.
+    assert runtime.clock.sleeps == [1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 1.0, 2.0]
+
+
+def test_a_first_boot_gives_up_on_metadata_at_a_fixed_bound_then_at_the_expiry_once_known(runtime, monkeypatch):
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    # The expiry is unknown until the user data was read: the fixed bound applies.
+    runtime.clock = clock = Ticking()
+    runtime.fetch = flaky({"user_data": 10**6})
+    runtime.state()
+    runtime.patience = clock.now + init.UNKNOWN_EXPIRY_WAIT  # What network() sets on a first boot.
+    assert code(runtime.identify) == "metadata_status"
+    assert init.UNKNOWN_EXPIRY_WAIT - init.RETRY_CAP <= clock.now - NOW <= init.UNKNOWN_EXPIRY_WAIT
+    # The user data named the expiry (NOW + 3600): the wait for the second document ends there.
+    runtime.clock = clock = Ticking()
+    runtime.fetch = flaky({"meta_data.json": 10**6})
+    runtime.patience = clock.now + init.UNKNOWN_EXPIRY_WAIT
+    assert code(runtime.identify) == "metadata_status"
+    assert 3600 - init.RETRY_CAP <= clock.now - NOW <= 3600
+    # What is not transient is never retried.
+    runtime.clock = clock = Ticking()
+    runtime.fetch = flaky({"user_data": 10**6}, "metadata_size")
+    assert code(runtime.identify) == "metadata_size" and clock.sleeps == []
+
+
+def test_a_user_data_document_that_expires_while_metadata_is_retried_is_refused(runtime):
+    runtime.clock = Ticking(NOW + 3590)
+    runtime.fetch = flaky({"user_data": 5})  # 1 + 2 + 4 + 8 + 15 seconds pass before it answers.
+    runtime.state()
+    assert code(runtime.identify) == "bootstrap_expired"
+
+
+def test_a_reboot_keeps_retrying_metadata_without_a_bound(assembled, monkeypatch):
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    settle(assembled)
+    again = assembled.again(fetch=flaky({"meta_data.json": 500}))
+    again.clock = clock = Ticking()
+    again.state()
+    again.patience = None  # What network() sets on a reboot.
+    again.identify()
+    assert again.spec["instance_id"] == INSTANCE and clock.now - NOW > 2 * init.UNKNOWN_EXPIRY_WAIT
+    # A long wait leaves a bounded trace: attempts 1, 2, 4, ... 256.
+    assert [fields["attempt"] for event, fields in lines if event == "retry"] == [2**n for n in range(9)]
+
+
+def test_dhcp_is_retried_for_a_bounded_time_on_a_first_boot_and_without_a_bound_on_a_reboot(
+    runtime, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    (tmp_path / "net/lo").mkdir(parents=True)
+    (tmp_path / "net/eth0").mkdir()
+    monkeypatch.setattr(init, "NET_SYSFS", str(tmp_path / "net"))
+    monkeypatch.setattr(init, "DHCP_SCRIPT", str(tmp_path / "udhcpc-script"))
+    monkeypatch.setattr(init, "DHCP_RESOLV", str(tmp_path / "run-resolv.conf"))
+    monkeypatch.setattr(init, "RESOLVER", str(tmp_path / "etc/resolv.conf"))
+    attempts = []
+
+    def helper(failures, failure="command_failed"):
+        def run(argv, timeout=30, data=None, accept=(0,)):
+            if "udhcpc" not in argv:
+                return ""
+            attempts.append(runtime.clock.now)
+            if len(attempts) <= failures:
+                precedent.fail(failure)  # No lease: udhcpc -n exits 1, or the helper timed out.
+            (tmp_path / "run-resolv.conf").write_bytes(b"nameserver 192.0.2.53\n")
+            return ""
+
+        return run
+
+    runtime.clock = Ticking()
+    runtime.run = helper(4, "command_timeout")
+    runtime.network()
+    assert len(attempts) == 5 and runtime.resolv == b"nameserver 192.0.2.53\n"
+    assert runtime.patience == NOW + init.UNKNOWN_EXPIRY_WAIT
+    # A first boot stops at the fixed bound: the expiry is not known before there is a network.
+    attempts.clear()
+    runtime.clock = Ticking()
+    runtime.run = helper(10**6)
+    assert code(runtime.network) == "command_failed" and runtime.stage == "network_dhcp"
+    assert init.UNKNOWN_EXPIRY_WAIT - init.RETRY_CAP <= runtime.clock.now - NOW <= init.UNKNOWN_EXPIRY_WAIT
+    # A reboot has nothing to give up for.
+    attempts.clear()
+    runtime.clock = Ticking()
+    runtime.resuming = True
+    runtime.run = helper(300)
+    runtime.network()
+    assert len(attempts) == 301 and runtime.patience is None
+
+
 # --- durable first-boot states (review P1-5) ------------------------------------------------------
 #
 # absent -> assembled (boot.json) -> result pending (result.json) -> result acknowledged
@@ -832,11 +965,12 @@ def test_boot_retains_the_assembly_only_on_a_first_boot_and_before_switching(run
     runtime.spec = spec()
     monkeypatch.setattr(init, "console", lambda *args, **fields: None)
     runtime.boot()
-    assert order == ["prepare", "network", "state", "identify", "grow", "layers", "compose", "retain", "switch"]
+    # The state is read before the network: whether this is a reboot decides how long DHCP waits (N1).
+    assert order == ["prepare", "state", "network", "identify", "grow", "layers", "compose", "retain", "switch"]
     order.clear()
     runtime.resuming = True
     runtime.boot()
-    assert order == ["prepare", "network", "state", "identify", "layers", "compose", "switch"]
+    assert order == ["prepare", "state", "network", "identify", "layers", "compose", "switch"]
 
 
 def test_a_layer_that_contains_the_reserved_directory_is_refused_before_the_overlay(runtime):
