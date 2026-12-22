@@ -51,6 +51,7 @@ PORTABLE_FILES = {
         named_volumes retained_instances oci_volume_policy nova_build nova_metrics
         cloud_env cloud_layers cloud_layer_worker
         nova_bootstrap_service nova_boot_carrier nova_ceph_boot nova_cuda_probe nova_native_cloud native_worker_rotation
+        hub_instance_carrier hub_instance_carrier_build hub_instance_root hub_instance_ssh hub_instance_supervisor
         environment_benchmark benchmark_workflow benchmark_openstack benchmark_reporting
         benchmark_scenarios benchmark_scenario_cloud benchmark_scenario_peer benchmark_scenario_workloads
         benchmark_tensorflow_context
@@ -163,6 +164,8 @@ SPECIAL_FILES = {
             "git_context",
             "git_staging",
             "instance_options",
+            "instance_oci_root",
+            "oci_chroot_compat",
             "base_migrations",
             "devcontainer",
             "devcontainer_snapshot",
