@@ -1195,3 +1195,26 @@ def test_a_hub_call_that_cannot_be_forked_is_an_unanswered_attempt_not_the_end_o
     # Meanwhile the command was restarted: the loop went on, and dropped restart reports did not stop it.
     assert value.restarts >= 1 and (tmp_path / "runs").read_text().count("run") >= 2
     assert len(client.pids("send")) == 1
+
+
+def test_the_supervisor_tells_the_client_how_each_hub_call_ended(tmp_path, handlers):
+    """Review S3: calls run in children; only the loop can count the ones that got no answer."""
+    value, client = make(
+        tmp_path, "touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"], redeliver_base=0.05
+    )
+    told = []
+    client.observe = told.append
+    client.delivered = False
+    client.on_replay = lambda: setattr(client, "delivered", len(client.sends) >= 3)
+    value.console = lambda name, **fields: (
+        value.events.append(name),
+        name == "result" and fields.get("delivered") == 1 and value.request_stop(),
+    )
+    assert value.run() == "shutdown" and told == ["unanswered", "unanswered", "acknowledged"]
+    # A restart report that nothing answered is not repeated, and is counted.
+    value, client = make(tmp_path, "exit 3", restart=True, resuming=True, restart_base=0.05)
+    told = []
+    client.observe = lambda outcome: (told.append(outcome), len(told) >= 2 and value.request_stop())
+    client.report_restart = lambda *arguments: client.restarts.append(arguments) or False
+    assert value.run() == "shutdown" and told[:2] == ["unanswered", "unanswered"]
+    assert len(client.restarts) == len(told)

@@ -681,6 +681,13 @@ class Supervisor:
             return None
         return status_outcome(self.statuses.pop(pid, 1 << 8))
 
+    def _observe(self, outcome: str) -> None:
+        """Tell the client how a call ended. The call ran in a child, which cannot: a client that
+        keeps getting no answer looks the Hub's name up again (`HubClient.observe`)."""
+        observe = getattr(self.client, "observe", None)
+        if observe is not None:
+            observe(outcome)
+
     def _cancel_calls(self) -> None:
         """At shutdown: a pending result stays pending on the state partition for the next boot."""
         tasks = (self._delivery, self._restart_call)
@@ -702,12 +709,15 @@ class Supervisor:
 
     def _restart_tick(self) -> None:
         if self._restart_call is not None:
-            if self._finished(self._restart_call) is None:
+            outcome = self._finished(self._restart_call)
+            if outcome is None:
                 return
             self._restart_call = None
+            self._observe(outcome)
         if self._restart_next is not None:
             arguments, self._restart_next = self._restart_next, None
-            self._restart_call = self._offload(lambda: self.client.report_restart(*arguments) or True)
+            # False: nothing answered. The report is not repeated; the outcome is for `_observe`.
+            self._restart_call = self._offload(lambda: self.client.report_restart(*arguments) is not False)
 
     def _alive(self, pid: int | None) -> bool:
         return pid is not None and pid in self.live
@@ -795,6 +805,7 @@ class Supervisor:
         if outcome is None:
             return
         self._delivery = None
+        self._observe(outcome)
         first, self._first_attempt = self._first_attempt, False
         if outcome == ACKNOWLEDGED:
             # What the Hub said is kept here first; writing it down may have to wait for the disk.

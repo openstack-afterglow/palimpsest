@@ -102,6 +102,11 @@ LAYER_CODES = ("layer_download_unavailable", "layer_download_failed", "layer_dig
 # The whole download, whatever the Hub sends and however slowly, did not end by its deadline.
 LAYER_DEADLINE = "layer_download_deadline"
 DNS_PORT = 53
+DNS_ALIASES = 8  # CNAME records followed from the name that was asked.
+DNS_DATAGRAMS = 8  # Datagrams read for one query before it counts as unanswered.
+# Hub calls in a row without an answer after which the cached addresses of the Hub are given up
+# and its name is asked of the DHCP name servers again.
+RESOLVE_AFTER = 3
 MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
 KEY_TYPES = (
     "ssh-ed25519",
@@ -429,37 +434,87 @@ def _literal(host: str):
     return None
 
 
-def dns_answers(reply: bytes, ident: bytes, kind: int, size: int) -> list[bytes]:
-    """The address records of one type in a DNS reply to our query; nothing else is read."""
-    if len(reply) < 12 or reply[:2] != ident or not reply[2] & 0x80 or reply[3] & 0x0F:
+def _dns_name(message: bytes, offset: int) -> tuple[bytes, int] | None:
+    """The domain name at `offset`: lower-case labels joined by dots, and the offset after it.
+
+    None when it is malformed: a label beyond the message, a label type other than plain or
+    pointer, more than 255 bytes, or a compression pointer that does not point strictly before
+    the piece that holds it (so a chain of pointers always ends).
+    """
+    labels, after, floor, length = [], None, offset, 0
+    while offset < len(message):
+        size = message[offset]
+        if size & 0xC0 == 0xC0:
+            if offset + 1 >= len(message):
+                return None
+            target = (size & 0x3F) << 8 | message[offset + 1]
+            after = offset + 2 if after is None else after
+            if not 12 <= target < floor:
+                return None
+            offset = floor = target
+        elif size & 0xC0:
+            return None
+        elif size == 0:
+            return b".".join(labels), offset + 1 if after is None else after
+        else:
+            length += size + 1
+            if offset + 1 + size > len(message) or length > 254:
+                return None
+            labels.append(message[offset + 1 : offset + 1 + size].lower())
+            offset += 1 + size
+    return None
+
+
+def dns_answers(reply: bytes, ident: bytes, question: bytes, kind: int, size: int) -> list[bytes] | None:
+    """The addresses a DNS reply gives for our one question; nothing else is believed.
+
+    `question` is the name as it was sent (wire format), `kind` and `size` the record type and
+    its address length. None: this datagram does not answer that query (another transaction
+    id, not a response, another opcode, not exactly our name, type and class IN as its one
+    question); the caller goes on listening. Otherwise the reply is ours and is used as a whole
+    or not at all: a truncated reply (TC), an error code, and anything malformed in the answer
+    section (a name, a length beyond the datagram, an address of the wrong size, two targets
+    for one alias, an alias loop or more than `DNS_ALIASES` hops) give no address.
+
+    Of the answer records only class IN counts. CNAME records are followed from the name that
+    was asked, and an address is taken only from a record owned by the name that chain ends at.
+    """
+    if len(reply) < 12 or reply[:2] != ident:
+        return None
+    flags, questions, answers = struct.unpack(">HHH", reply[2:8])
+    asked, wanted = _dns_name(reply, 12), _dns_name(question, 0)
+    if not flags & 0x8000 or flags & 0x7800 or questions != 1 or asked is None or wanted is None:
+        return None
+    if asked[0] != wanted[0] or reply[asked[1] : asked[1] + 4] != struct.pack(">HH", kind, 1):
+        return None
+    if flags & 0x020F:  # TC: there is no TCP fallback here, and half an answer is not one. Or RCODE.
         return []
-    questions, answers = struct.unpack(">HH", reply[4:8])
-
-    def skip(offset: int) -> int:
-        while offset < len(reply):
-            length = reply[offset]
-            if length & 0xC0:
-                return offset + 2  # A pointer ends a name.
-            if length == 0:
-                return offset + 1
-            offset += 1 + length
-        return len(reply)
-
-    offset, found = 12, []
-    for _ in range(questions):
-        offset = skip(offset) + 4
+    offset, aliases, addresses = asked[1] + 4, {}, []
     for _ in range(answers):
-        offset = skip(offset)
-        if offset + 10 > len(reply):
-            break
-        kind_, _, _, length = struct.unpack(">HHIH", reply[offset : offset + 10])
-        offset += 10
-        if offset + length > len(reply):
-            break
-        if kind_ == kind and length == size:
-            found.append(reply[offset : offset + length])
-        offset += length
-    return found
+        owner = _dns_name(reply, offset)
+        if owner is None or owner[1] + 10 > len(reply):
+            return []
+        record, klass, _, length = struct.unpack(">HHIH", reply[owner[1] : owner[1] + 10])
+        data = owner[1] + 10
+        offset = data + length
+        if offset > len(reply):
+            return []
+        if klass != 1:
+            continue
+        if record == 5:
+            target = _dns_name(reply[:offset], data)
+            if target is None or target[1] != offset or aliases.setdefault(owner[0], target[0]) != target[0]:
+                return []
+        elif record == kind:
+            if length != size:
+                return []
+            addresses.append((owner[0], reply[data:offset]))
+    name, hops = wanted[0], 0
+    while name in aliases:
+        name, hops = aliases[name], hops + 1
+        if hops > DNS_ALIASES:
+            return []
+    return [raw for owner, raw in addresses if owner == name]
 
 
 def dns_lookup(host: str, port: int, servers: list[str], *, timeout: float = 3.0) -> list[tuple]:
@@ -470,6 +525,11 @@ def dns_lookup(host: str, port: int, servers: list[str], *, timeout: float = 3.0
     libraries into this process; the image may also have none. This asks the servers DHCP named
     and nothing of the image. It is a stub: no search list, no TCP for truncated replies, no
     `/etc/hosts`. Raises OSError when there is no address; callers treat that as no answer.
+
+    Each query waits `timeout` in total for its answer and reads at most `DNS_DATAGRAMS`
+    datagrams: one that does not answer this query (see `dns_answers`) is skipped, not taken
+    for the answer. The addresses are only where to connect; who answers there is decided by
+    the TLS verification of the Hub's name.
     """
     family = _literal(host)
     if family is not None:
@@ -491,13 +551,17 @@ def dns_lookup(host: str, port: int, servers: list[str], *, timeout: float = 3.0
             query = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question + struct.pack(">HH", kind, 1)
             try:
                 with socket.socket(server_family, socket.SOCK_DGRAM) as channel:
-                    channel.settimeout(timeout)
                     channel.connect((server, DNS_PORT))  # Only this server's replies are received.
                     channel.send(query)
-                    reply = channel.recv(4096)
+                    until, answers = time.monotonic() + timeout, None
+                    for _ in range(DNS_DATAGRAMS):
+                        channel.settimeout(max(0.001, until - time.monotonic()))
+                        answers = dns_answers(channel.recv(4096), ident, question, kind, size)
+                        if answers is not None or time.monotonic() >= until:
+                            break
             except OSError:
                 continue
-            for raw in dns_answers(reply, ident, kind, size):
+            for raw in answers or ():
                 found.append((family, (socket.inet_ntop(family, raw), port)))
         if found:
             break
@@ -527,6 +591,13 @@ class HubClient:
     `Runtime.identify`). A client that is still unresolved when it connects asks the DHCP name
     servers itself (`dns_lookup`), every time until one call succeeds in the process that keeps
     the client; that is how a reboot whose name service was down for a moment still reports.
+
+    Addresses do not stay right for ever: a Hub can move. `observe` is told the outcome of every
+    call by the process that keeps the client (calls themselves run in children that cannot
+    tell it more). After `RESOLVE_AFTER` unanswered calls in a row the cached addresses are
+    given up, and every later call asks the DHCP name servers first: one lookup per call,
+    within that call's deadline. If the lookup gives nothing the call uses the addresses it
+    had. The TLS verification of the Hub's name is the same for every address.
     """
 
     def __init__(self, spec: dict, *, connect=None, clock=time, resolver=socket.getaddrinfo):
@@ -543,13 +614,21 @@ class HubClient:
         self.host, self.port, self.resolver = host, port, resolver
         self.addresses: list[tuple] | None = None
         self.nameservers: list[str] = []  # From DHCP; set by the boot sequence.
+        self.unanswered = 0  # Calls in a row without an answer, as `observe` was told.
+        self.fallback: list[tuple] | None = None  # The addresses that were given up.
         if connect is None:
             context = tls_context(spec)
 
             def connect(timeout):
-                if self.addresses is None:
-                    self.addresses = dns_lookup(host, port, self.nameservers)
-                return PinnedHTTPSConnection(host, port, self.addresses, timeout=timeout, context=context)
+                addresses = self.addresses
+                if addresses is None:
+                    try:
+                        addresses = self.addresses = dns_lookup(host, port, self.nameservers)
+                    except OSError:
+                        if not self.fallback:
+                            raise
+                        addresses = self.fallback  # For this call; the next one asks again.
+                return PinnedHTTPSConnection(host, port, addresses, timeout=timeout, context=context)
 
         else:
             self.addresses = []  # An injected connection needs no name.
@@ -560,6 +639,15 @@ class HubClient:
         """Resolve the Hub's name with the C library. Only before the root switch."""
         if self.addresses is None:
             self.addresses = resolve_origin(self.host, self.port, self.resolver)
+
+    def observe(self, outcome: str) -> None:
+        """The outcome of one Hub call, told by the process that keeps this client."""
+        if outcome != UNANSWERED:
+            self.unanswered = 0
+            return
+        self.unanswered += 1
+        if self.unanswered >= RESOLVE_AFTER and self.addresses:
+            self.fallback, self.addresses, self.unanswered = self.addresses, None, 0
 
     def download(self, layer: dict, target: str, deadline: float) -> None:
         """Stream one layer to an exclusively created file; keep it only when size and digest match.
@@ -769,6 +857,7 @@ class HubClient:
         else:
             # Only the network part leaves this process; the ledger is written here, by PID 1.
             outcome = self.isolate(lambda: self.send(body, attempts))
+        self.observe(outcome)
         if outcome == ACKNOWLEDGED:
             try:
                 self.settle()
@@ -776,11 +865,14 @@ class HubClient:
                 self.unsettled = True
         return outcome
 
-    def report_restart(self, restarts: int, last_exit_code: int, state: str) -> None:
-        """Observation only: restarting never depends on the Hub being reachable. Network only."""
+    def report_restart(self, restarts: int, last_exit_code: int, state: str) -> bool | None:
+        """Observation only: restarting never depends on the Hub being reachable. Network only.
+
+        Never raises. False: nothing answered (the caller tells `observe`); None: nothing to send.
+        """
         restart = self.spec.get("restart")
         if restart is None:
-            return
+            return None
         body = json.dumps(
             {
                 "instance_id": self.spec["instance_id"],
@@ -791,9 +883,9 @@ class HubClient:
             separators=(",", ":"),
         ).encode()
         try:
-            self._put("/restart-status", body, restart["capability"])
+            return self._put("/restart-status", body, restart["capability"]) < 500
         except (OSError, http.client.HTTPException):
-            pass
+            return False
 
 
 def download_bounded(call, *, seconds: float, target: str, pressed=lambda seconds: False, reap: float = 10.0) -> bool:
@@ -1174,15 +1266,22 @@ class Runtime:
     def _download(self, layer: dict, path: str) -> None:
         """One attempt for one layer, until the capability expires at the latest."""
         deadline = self.spec["expires_at"]
-        if self.bound is None:
-            self.client.download(layer, path, deadline)
-        elif self.bound(
-            lambda: self.client.download(layer, path, deadline),
-            seconds=deadline - self.clock.time(),
-            target=path,
-            pressed=self._pressed,
-        ):
-            self._power_button()
+        observe = getattr(self.client, "observe", lambda outcome: None)
+        try:
+            if self.bound is None:
+                self.client.download(layer, path, deadline)
+            elif self.bound(
+                lambda: self.client.download(layer, path, deadline),
+                seconds=deadline - self.clock.time(),
+                target=path,
+                pressed=self._pressed,
+            ):
+                self._power_button()
+        except BootError as error:
+            if error.code in LAYER_TRANSIENT:
+                observe(UNANSWERED)  # Repeated: the Hub's name is looked up again (`HubClient.observe`).
+            raise
+        observe(ACKNOWLEDGED)
 
     def _power_button(self) -> None:
         """Pressed while booting: close the disk and power off. Nothing of the image runs yet.

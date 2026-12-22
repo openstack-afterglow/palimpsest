@@ -454,13 +454,12 @@ def test_the_stub_resolver_asks_the_dhcp_name_servers_and_nothing_of_the_image(m
     finally:
         channel.close()
     # Replies that are not ours, or cut short, yield nothing instead of an exception.
-    ident = b"\x12\x34"
-    assert (
-        init.dns_answers(b"", ident, 1, 4) == []
-        and init.dns_answers(ident + b"\x81\x80" + b"\x00" * 8, ident, 1, 4) == []
+    ident, name = b"\x12\x34", b"\x03hub\x00"
+    assert not init.dns_answers(b"", ident, name, 1, 4) and not init.dns_answers(
+        ident + b"\x81\x80" + b"\x00" * 8, ident, name, 1, 4
     )
-    assert init.dns_answers(b"\x00\x00\x81\x80\x00\x01\x00\x01" + b"\x00" * 4, ident, 1, 4) == []
-    assert init.dns_answers(ident + b"\x81\x80\x00\x00\x00\x05\x00\x00\x00\x00\x03abc", ident, 1, 4) == []
+    assert not init.dns_answers(b"\x00\x00\x81\x80\x00\x01\x00\x01" + b"\x00" * 4, ident, name, 1, 4)
+    assert not init.dns_answers(ident + b"\x81\x80\x00\x00\x00\x05\x00\x00\x00\x00\x03abc", ident, name, 1, 4)
 
 
 def test_a_client_is_created_without_the_name_and_looks_it_up_when_it_connects(monkeypatch):
@@ -1342,6 +1341,8 @@ class Hub:
     deliver = init.HubClient.deliver
     settle = init.HubClient.settle
     unsettled = False
+    observe = init.HubClient.observe
+    unanswered, addresses = 0, []
 
     def send(self, body, attempts=1):
         """`answers`: True (acknowledged), False (no answer) or an outcome of `HubClient.send`."""
@@ -2088,3 +2089,202 @@ def test_the_boot_sequence_downloads_layers_in_the_bounded_child_and_obeys_the_p
     assert not first.exists() and ("state", {"readonly": 1}) in lines
     with pytest.raises(ChildProcessError):
         os.waitpid(-1, os.WNOHANG)
+
+
+# --- the stub resolver believes only an answer to its own question (review S3) --------------------
+
+
+def wire(name):
+    return b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\x00"
+
+
+def record(owner, kind, data, klass=1):
+    """One resource record; `owner` and a CNAME's `data` are names or ready wire bytes."""
+    import struct
+
+    owner = wire(owner) if isinstance(owner, str) else owner
+    data = wire(data) if isinstance(data, str) else data
+    return owner + struct.pack(">HHIH", kind, klass, 60, len(data)) + data
+
+
+def dns_reply(records=(), *, ident=b"\x12\x34", name="hub.example.test", kind=1, klass=1, flags=0x8180, count=None):
+    import struct
+
+    header = ident + struct.pack(">HHHHH", flags, 1, len(records) if count is None else count, 0, 0)
+    return header + wire(name) + struct.pack(">HH", kind, klass) + b"".join(records)
+
+
+A, B, EVIL = bytes([192, 0, 2, 10]), bytes([192, 0, 2, 11]), bytes([203, 0, 113, 66])
+HUB = "hub.example.test"
+
+
+def answers(reply, **changes):
+    options = {"ident": b"\x12\x34", "question": wire(HUB), "kind": 1, "size": 4, **changes}
+    return init.dns_answers(reply, options["ident"], options["question"], options["kind"], options["size"])
+
+
+def test_a_dns_reply_is_used_only_when_it_answers_the_question_that_was_asked():
+    """The old source checked the id and the response bit, and took every A record of the answer
+    section: for any owner, of any class, from a truncated reply, up to where the bytes broke off."""
+    good = dns_reply([record(HUB, 1, A), record(b"\xc0\x0c", 1, B)])
+    assert answers(good) == [A, B]
+    assert answers(dns_reply([record("HUB.Example.TEST", 1, A)], name="Hub.EXAMPLE.test")) == [A]  # Case.
+    # Not an answer to this query: the caller goes on listening.
+    assert answers(good, ident=b"\x12\x35") is None
+    assert answers(dns_reply([record(HUB, 1, A)], flags=0x0100)) is None  # A query, not a response.
+    assert answers(dns_reply([record(HUB, 1, A)], flags=0xA980)) is None  # Another opcode.
+    assert answers(dns_reply([record("evil.example.test", 1, EVIL)], name="evil.example.test")) is None
+    assert answers(dns_reply([record(HUB, 28, A)], kind=28)) is None  # The AAAA question, asked for A.
+    assert answers(dns_reply([record(HUB, 1, A)], klass=3)) is None  # Class CHAOS.
+    assert answers(good[:20]) is None  # The question itself is cut.
+    two = bytearray(good)
+    two[5] = 2
+    assert answers(bytes(two)) is None  # Two questions.
+    # Ours, and nothing of it is used.
+    assert answers(dns_reply([record(HUB, 1, A)], flags=0x8380)) == []  # TC: truncated.
+    assert answers(dns_reply([record(HUB, 1, A)], flags=0x8182)) == []  # SERVFAIL with a record.
+    assert answers(dns_reply([record(HUB, 1, A)], count=2)) == []  # The second record is missing.
+    assert answers(dns_reply([record(HUB, 1, A)])[:-2]) == []  # The address is cut.
+    assert answers(dns_reply([record(HUB, 1, A), record(HUB, 1, A + B)])) == []  # An A record of 8 bytes.
+    assert answers(dns_reply([record(HUB, 1, A), record(b"\x45abc", 1, B)])) == []  # No such label type.
+    # Records that are well-formed and not for us are passed over.
+    assert answers(dns_reply([record("other.example.test", 1, EVIL), record(HUB, 1, A)])) == [A]
+    assert answers(dns_reply([record(HUB, 1, EVIL, klass=3), record(HUB, 1, A)])) == [A]
+    assert answers(dns_reply([record(HUB, 28, b"\x00" * 16), record(HUB, 1, A)])) == [A]
+    assert answers(dns_reply([record("other.example.test", 1, EVIL)])) == []
+
+
+def test_aliases_are_followed_from_the_name_that_was_asked_within_bounds():
+    chain = [record(HUB, 5, "edge.cdn.test"), record("edge.cdn.test", 5, "node.cdn.test")]
+    assert answers(dns_reply([*chain, record("node.cdn.test", 1, A), record("node.cdn.test", 1, B)])) == [A, B]
+    assert answers(dns_reply([record("node.cdn.test", 1, A), *reversed(chain)])) == [A]  # In any order.
+    # An address for a name the chain does not end at is not the Hub's: not the first name's, not a stranger's.
+    assert answers(dns_reply([*chain, record(HUB, 1, EVIL), record("x.cdn.test", 1, EVIL)])) == []
+    # An alias in another class, a loop, two targets and a chain that is too long give nothing.
+    assert answers(dns_reply([record(HUB, 5, "edge.cdn.test", klass=3), record("edge.cdn.test", 1, EVIL)])) == []
+    loop = [record(HUB, 5, "a.test"), record("a.test", 5, HUB), record(HUB, 1, EVIL), record("a.test", 1, EVIL)]
+    assert answers(dns_reply(loop)) == []
+    assert answers(dns_reply([record(HUB, 5, "a.test"), record(HUB, 5, "b.test"), record("b.test", 1, EVIL)])) == []
+    names = [HUB, *(f"n{index}.test" for index in range(init.DNS_ALIASES + 1))]
+    long = [record(names[index], 5, names[index + 1]) for index in range(len(names) - 1)]
+    assert answers(dns_reply([*long, record(names[-1], 1, EVIL)])) == []
+    assert answers(dns_reply([*long[:-1], record(names[-2], 1, A)])) == [A]  # Exactly the bound.
+    # An alias target that does not fill its record, or runs beyond it, is malformed.
+    assert answers(dns_reply([record(HUB, 5, wire("a.test") + b"\x00"), record("a.test", 1, EVIL)])) == []
+    assert answers(dns_reply([record(HUB, 5, b"\x01a\x04test"), record("a.test", 1, EVIL)])) == []
+
+
+def test_compression_pointers_must_point_backwards_and_names_are_bounded():
+    reply = dns_reply([record(b"\xc0\x0c", 1, A)])
+    owner = len(reply) - 16
+    assert answers(reply) == [A] and init._dns_name(reply, owner) == (HUB.encode(), owner + 2)
+    for target in (owner, owner + 2, len(reply) + 5, 0, 4):  # Itself, forwards, outside, into the header.
+        bent = reply[:owner] + bytes([0xC0 | target >> 8, target & 0xFF]) + reply[owner + 2 :]
+        assert init._dns_name(bent, owner) is None and answers(bent) == [], target
+    # Two pointers that point at each other end at once: each must go further back than the last.
+    assert init._dns_name(b"\x00" * 12 + b"\xc0\x0e\xc0\x0c", 14) is None
+    assert init._dns_name(b"\x00" * 12 + b"\x3fabc", 12) is None  # A label beyond the message.
+    assert init._dns_name(b"\x00" * 12 + (b"\x3f" + b"a" * 63) * 4 + b"\x00", 12) is None  # 257 bytes.
+    assert init._dns_name(b"\x00" * 12 + wire("a.b"), 12) == (b"a.b", 17)
+    assert init._dns_name(b"\x00" * 12 + b"\x01a", 12) is None  # No end.
+
+
+def test_a_datagram_that_is_not_the_answer_does_not_end_the_lookup(monkeypatch):
+    """The old source read one datagram: anything that arrived first was the answer, or the failure."""
+    import socket
+
+    channel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    channel.bind(("127.0.0.1", 0))
+    channel.settimeout(5)
+    forged = {"left": 0}
+
+    def serve():
+        while True:
+            try:
+                query, sender = channel.recvfrom(4096)
+            except OSError:
+                return
+            kind = query[-4:-2]
+            other = bytes([query[0] ^ 0xFF, query[1]])
+            # First: another transaction id, then the right id for another name. Then the answer.
+            channel.sendto(other + query[2:] + record(b"\xc0\x0c", 1, EVIL), sender)
+            evil = dns_reply([record(b"\xc0\x0c", 1, EVIL)], ident=query[:2], name="evil.example.test")
+            channel.sendto(evil, sender)
+            for _ in range(forged["left"]):
+                channel.sendto(evil, sender)
+            found = [record(b"\xc0\x0c", 1, A)] if kind == b"\x00\x01" else []
+            channel.sendto(dns_reply(found, ident=query[:2], kind=int.from_bytes(kind, "big")), sender)
+
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(init, "DNS_PORT", channel.getsockname()[1])
+    try:
+        assert init.dns_lookup(HUB, 443, ["127.0.0.1"], timeout=2) == [(2, ("192.0.2.10", 443))]
+        # Not without a bound: a server that sends only other answers is given up.
+        forged["left"] = init.DNS_DATAGRAMS
+        with pytest.raises(OSError):
+            init.dns_lookup(HUB, 443, ["127.0.0.1"], timeout=2)
+    finally:
+        channel.close()
+
+
+def test_the_hubs_name_is_looked_up_again_when_calls_keep_getting_no_answer(hub, runtime, tmp_path, monkeypatch):
+    """The old source kept the first addresses for the life of the instance."""
+    monkeypatch.setattr(init, "tls_context", lambda bound: "context")
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
+    old, new = [(2, ("192.0.2.10", 443))], [(2, ("192.0.2.20", 443))]
+    channel, asked = dns_server({"hub.example.test": ["192.0.2.20"]})
+    monkeypatch.setattr(init, "DNS_PORT", channel.getsockname()[1])
+    try:
+        value = init.HubClient(spec())
+        value.addresses, value.nameservers = list(old), ["127.0.0.1"]
+        # Two calls without an answer, an answer in between: the addresses stay.
+        for outcome in (init.UNANSWERED, init.UNANSWERED, init.REFUSED, init.UNANSWERED, init.UNANSWERED):
+            value.observe(outcome)
+        assert value.connect(1).pinned_addresses == old and asked == []
+        # The third in a row: the next call asks the DHCP name servers and connects where they say.
+        value.observe(init.UNANSWERED)
+        assert value.addresses is None and value.fallback == old and value.unanswered == 0
+        connection = value.connect(1)
+        assert connection.pinned_addresses == new and connection.host == "hub.example.test"
+        assert len(asked) == 2 and value.addresses == new  # Kept by the process that looked it up.
+        # In PID 1 the call runs in a child, so PID 1 itself keeps no address: every call asks once.
+        value.addresses = None
+        value.nameservers = []  # The name service is down: the call uses the addresses it had.
+        assert value.connect(1).pinned_addresses == old and value.addresses is None
+        value.fallback = None
+        with pytest.raises(OSError):
+            value.connect(1)
+    finally:
+        channel.close()
+    # Who tells it: a delivery, with or without a child, ...
+    told = []
+    value = client(hub)
+    value.ledger = init.ResultLedger(str(tmp_path / "result.json"))
+    value.observe = told.append
+    hub.status = [503, 204]
+    assert value.deliver(value.seal("ready"), attempts=1) == init.UNANSWERED
+    value.isolate = lambda call: call()
+    assert value.deliver(value.pending(), attempts=1) == init.ACKNOWLEDGED and told == ["unanswered", "acknowledged"]
+    # ... a restart report through its return value, ...
+    restart = {"policy": "unless-stopped", "capability": "restart-capability-" + "y" * 24}
+    hub.status = [204, 503]
+    assert client(hub, restart=restart).report_restart(1, 1, "running") is True
+    assert client(hub, restart=restart).report_restart(1, 1, "running") is False
+    assert client(hub).report_restart(1, 1, "running") is None
+    refused = init.HubClient(spec(restart=restart), connect=lambda timeout: (_ for _ in ()).throw(OSError()))
+    assert refused.report_restart(1, 1, "backoff") is False
+    # ... and every attempt at a layer.
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.patience = runtime.spec["expires_at"]
+    download, failures = runtime.client.download, ["layer_download_unavailable"] * 3
+    runtime.client.download = lambda *a: precedent.fail(failures.pop()) if failures else download(*a)
+    runtime.client.observe = told.append
+    runtime.clock = Ticking()
+    told.clear()
+    assert len(runtime.layers()) == 2 and told == ["unanswered"] * 3 + ["acknowledged"] * 2
+    runtime.client.download = lambda *a: precedent.fail("layer_digest_mismatch")
+    shutil.rmtree(runtime.reserved / "state/layers")
+    told.clear()
+    assert code(runtime.layers) == "layer_digest_mismatch" and told == []  # The Hub answered.
