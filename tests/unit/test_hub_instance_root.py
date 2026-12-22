@@ -2027,6 +2027,11 @@ def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_butt
         target.write_bytes(LAYER_A)
 
     assert init.download_bounded(kept, seconds=30, target=str(target)) is False and target.read_bytes() == LAYER_A
+    # Never over a layer that was kept: nothing is started and the file stays, as in `download`.
+    with pytest.raises(FileExistsError):
+        init.download_bounded(lambda: precedent.fail("layer_download_failed"), seconds=30, target=str(target))
+    assert target.read_bytes() == LAYER_A
+    target.unlink()
     # The child's own verdict comes back as its code, and nothing of the attempt is left.
     for failure in (*init.LAYER_CODES, "something_else"):
 
@@ -2035,8 +2040,11 @@ def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_butt
             precedent.fail(failure)
 
         expected = failure if failure in init.LAYER_CODES else "layer_download_failed"
-        assert code(init.download_bounded, failed, seconds=30, target=str(target)) == expected
-        assert not target.exists()
+        cpu = time.process_time()
+        assert (
+            code(init.download_bounded, lambda: time.sleep(0.5) or failed(), seconds=30, target=str(target)) == expected
+        )
+        assert not target.exists() and time.process_time() - cpu < 0.3  # Waiting sleeps; it does not spin.
 
     # A Hub that never finishes: killed at the deadline, final, collected.
     def endless():

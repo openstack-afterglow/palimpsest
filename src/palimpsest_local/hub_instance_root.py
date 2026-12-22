@@ -888,7 +888,7 @@ class HubClient:
             return False
 
 
-def download_bounded(call, *, seconds: float, target: str, pressed=lambda seconds: False, reap: float = 10.0) -> bool:
+def download_bounded(call, *, seconds: float, target: str, pressed=None, reap: float = 10.0) -> bool:
     """One layer download in a child of PID 1 with a total deadline. True: the power button.
 
     `HubClient.download` bounds single socket operations and looks at its deadline between
@@ -901,8 +901,14 @@ def download_bounded(call, *, seconds: float, target: str, pressed=lambda second
     Returns False when the child kept the layer; the caller verifies the file itself. Raises
     the child's own failure code, `LAYER_DEADLINE` at the deadline (final), and
     `layer_download_unavailable` when no child could be forked. When `pressed` says so the
-    child is killed and collected, `target` is removed and True is returned.
+    child is killed and collected, `target` is removed and True is returned. Without `pressed`
+    the waits only sleep.
+
+    `target` must not exist, as for `download`: what is removed after a failure is then only
+    what this attempt wrote, never a layer that was kept before.
     """
+    if os.path.lexists(target):
+        raise FileExistsError(target)
     try:
         pid = os.fork()
     except OSError:
@@ -935,6 +941,8 @@ def download_bounded(call, *, seconds: float, target: str, pressed=lambda second
             continue
         if time.monotonic() >= until:
             stopped = LAYER_DEADLINE
+        elif pressed is None:
+            time.sleep(0.05)
         elif pressed(0.05):
             stopped = "power"
         if stopped is not None:

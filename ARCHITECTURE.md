@@ -4871,9 +4871,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "c348bffe6eab72f998e11321bbee6447afbdaacfe82f2be0488369468b8dbbec",
-  "reviewed_at": "2026-12-22T21:59:23Z",
-  "summary": "TCG harness: 22 cases; Nova key rotation across a reboot, also with a full boot volume; no guest source change."
+  "source_sha256": "325c06f05286b20f8f3821d1801f9c00aa9365d9a7b0c16f6be853ebbc340e75",
+  "reviewed_at": "2026-12-22T22:07:07Z",
+  "summary": "Review S2 follow-up (author-reviewed, no independent signoff): download_bounded refuses an existing target and sleeps while it waits without a power watch."
 }
 ```
 <!-- architecture-review:end -->
