@@ -96,6 +96,37 @@ reproducible) passed the TCG suite once: 20/20 cases, 240/240 checks, 34 boots
 (`evidence/r-review/final/summary.json`). R6, R7 and a failing supervision loop are unit-tested
 only. Nothing was run on Nova or under KVM: 2.6 and section 3 stay open.
 
+### Third review follow-up, `0bda88c` (2026-12-23, local only)
+
+Each fix is its own commit with a regression test that failed before it
+(`~/.cache/palimpsest-oci-root/evidence/s-review/regression-before-fix.log`):
+
+- [x] S1 `a724c56` a Nova key that is no longer listed is removed from `authorized_keys` before
+      SSH starts, in place if no new file can be written, or SSH is not started
+      (`ssh available=0 reason=revoked_key_not_removed`) while the workload runs; the record grows
+      before and shrinks after the file is replaced, so any stop is finished by the next boot;
+      unchanged keys on a full volume still get SSH; the user's own lines stay
+- [x] S2 `d961e8e`, `a31f7aa` a certificate that does not verify is final
+      (`hub_certificate_invalid`); a layer download runs in a child that is killed at the expiry
+      (`layer_download_deadline`) and the power button is read meanwhile
+- [x] S3 `9e6d5ec` the DNS stub checks transaction id, question, owner and class, follows CNAME
+      within 8 hops, discards truncated or malformed replies; the Hub's name is looked up again
+      after three unanswered calls in a row
+- [x] S4 `f4346f0` `_abandon()` signals no pid or group that was already collected and skips the
+      forced kill when the orderly stop finished
+- [x] harness `18cec8b` cases `ssh-key-rotation` and `ssh-key-rotation-full-disk`; `a7d53b8` and
+      `869deb1` remove two races of the harness itself in `unresponsive-hub` (two full runs failed
+      there and are kept as `evidence/s-review/final-attempt{1,2}`)
+
+Ran at `869deb1` (clean tree): 657 passed, 18 skipped (`hub_instance_*`, `cli_contract`,
+`hub_contract`); Hub 363 passed, 17 skipped; Ruff, lane manifest and architecture guard passed. The
+carrier built twice from that commit (`disk.raw` SHA-256
+`b643a41c837bbc7d5ae5aa58cc600fe380bc426a4713d0377361d07b637dacea`, byte-identical) passed the TCG
+suite once: 22/22 cases, 272/272 checks, 39 boots (`evidence/s-review/final/summary.json`). Of S1 only
+the rotation with a writable and with a full volume ran in TCG; the `revoked_key_not_removed`
+branch, the cut points of a rotation, S2, S3 and S4 are unit-tested only. Author-reviewed, no
+independent signoff yet. Nothing was run on Nova or under KVM: 2.6 and section 3 stay open.
+
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image
 - [ ] 3.2 Run the acceptance list for one image in both modes

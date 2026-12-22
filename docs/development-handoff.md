@@ -24,6 +24,107 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-23 OCI-root third review follow-up, `0bda88c` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. A third independent review, of
+  `0bda88c`, listed S1 to S4 below. **Nothing here was run on Nova or under KVM**: unit tests and
+  local QEMU TCG with stand-in metadata, DHCP/DNS and Hub only. No push, PR, merge, deployment,
+  image upload, OpenStack or Hub call, or remote SSH. The fixes are reviewed by their author only;
+  there is no independent signoff of `0bda88c..869deb1` yet.
+- The implementing session was cancelled while the last TCG run was going; the run itself finished. The
+  counts below were then read from the evidence files, and the unit, Hub and Ruff checks were run again
+  at `869deb1`, by the coordinating session.
+- Commits, one finding each, each with a regression test that failed on the source before it
+  (`~/.cache/palimpsest-oci-root/evidence/s-review/regression-before-fix.log`; the S1 tests were run
+  once more against an export of `0bda88c`: 12 failed, 26 passed):
+  - S1 `a724c56` (P2, security): a Nova key that the metadata no longer lists is out of root's
+    `authorized_keys` before the SSH server starts, or the server is not started. The change of the
+    two files can be finished after a failure or a power loss at any point: the record
+    (`state/ssh/nova_keys`) first becomes old and new keys, then `authorized_keys` is replaced, then
+    the record shrinks. A record that could not grow means no new key is added in that boot, so a
+    key is never taken for one the user added. When no new `authorized_keys` can be written, the
+    withdrawn line is overwritten in place with `#` (no free block needed) and the file is read
+    again: `ssh-keys updated=0 revoked=removed` and SSH starts; if the line is still there or the
+    file cannot be read completely, `ssh available=0 reason=revoked_key_not_removed`, no SSH in
+    that boot, the workload runs as usual. A full volume with **unchanged** Nova keys still gets
+    SSH (`ssh-keys updated=0`), and lines the user added stay. Unit tests stop the rotation at
+    each of the three writes as a full volume, a power loss before the rename and one after it,
+    each followed by a reboot with the same keys and by one with yet another key.
+  - S2 `d961e8e`, follow-up `a31f7aa` (P3): a Hub certificate that does not verify during a layer
+    download is `hub_certificate_invalid`, final, never retried. A layer download attempt runs in a
+    child of PID 1 that is killed at the capability's expiry on the monotonic clock
+    (`layer_download_deadline`, final), whatever the Hub sends and however slowly; the body is read
+    one socket read at a time, so the attempt itself also notices the deadline between reads.
+    PID 1 reads the power button every 50 ms while the child runs (child killed, partial file
+    removed, read-only remount, power off). The follow-up: the bounded download refuses a target
+    that already exists (what it removes after a failure is only what the attempt wrote) and
+    sleeps between looks when there is no power-button source.
+  - S3 `9e6d5ec` (P3): the stub resolver uses a reply only if it answers the question that was sent
+    (transaction id, QR, opcode, exactly one question with that name, type and class IN); other
+    datagrams are skipped (at most 8 per query, 3 s in total). Compression pointers must point
+    strictly backwards; CNAME records are followed from the asked name for at most 8 hops and
+    addresses are taken only from class IN records owned by the name the chain ends at. A
+    truncated (TC), error or malformed reply gives no address at all. After three Hub calls or
+    layer attempts in a row without an answer the cached addresses are given up: each later call
+    asks the DHCP name servers once, within its own deadline, and falls back to the former
+    addresses if they say nothing. TLS verification of the Hub's name is unchanged.
+  - S4 `f4346f0` (P3): `_abandon()` sends its forced SIGKILL to the command's pid and process
+    group only when the orderly stop broke off and the command is still an uncollected child; a
+    number whose leader was already reaped is not signalled.
+  - Harness `18cec8b`: TCG cases `ssh-key-rotation` (the metadata lists another key pair at the
+    reboot: old key refused, new key accepted, the user's own line kept and accepted) and
+    `ssh-key-rotation-full-disk` (the same with a full boot volume: the withdrawn key is refused,
+    the workload runs, the new key is not installed until space is freed with the user's key; the
+    third boot installs it).
+  - Harness `a7d53b8` and `869deb1`, both in the existing case `unresponsive-hub`, no guest source
+    change. Two complete runs failed in that case and are kept, not counted:
+    `evidence/s-review/final-attempt1` (disk from `a31f7aa`; harness exception: a read of the
+    workload's heartbeat file met it empty between truncation and write; the read is now repeated)
+    and `final-attempt2` (disk from `a7d53b8`; 271 of 272 checks: the console was read between the
+    `hub-call timeout` line and the `result … delivered=0` line that PID 1 prints one loop step
+    later; the check now waits up to 10 s for the second line and requires it after the first).
+    What both checks require is unchanged; the guest printed both lines in the failed run
+    (`final-attempt2/unresponsive-hub/console-boot1.log`). The three disks are byte-identical.
+- Behaviour to know: after a key rotation on a full volume nobody may be able to log in until
+  space is freed from the workload or the volume is extended (old key removed, new key not
+  recorded, no key of the user's); and in the `revoked_key_not_removed` case there is no SSH at
+  all in that boot. Both are chosen over a login with a withdrawn key. Operator text is in
+  [`guest/oci-root-carrier/README.md`](../guest/oci-root-carrier/README.md).
+- Verified at `869deb1`, clean tree (`evidence/s-review/unit-tests.log`, `repo-checks.log`):
+  `tests/unit/test_hub_instance_*.py`, `test_cli_contract.py`, `test_hub_contract.py` with
+  `uv run --no-project --python 3.12 --with pytest --with-editable .` **657 passed, 18 skipped** (the
+  `hub_instance_*` files alone: 274 passed); Hub `.venv` `test_instance_oci_root`,
+  `test_oci_chroot_compat`, `test_instances` **363 passed, 17 skipped**; Ruff check and format check
+  (794 files), lane manifest, working and staged architecture guard passed. `hub/` and
+  `hub/tests/golden` have no diff against `0bda88c`; `oci-chroot` is not touched. One earlier run
+  of the first selection at `a7d53b8`, made while two carrier builds ran, reported 1 failed of 657
+  and only its last line was kept; eight later runs of the same selection passed
+  (`unit-repeat.log`), so that failure is unexplained, not reproduced.
+- Carrier: built twice from `869deb1` (`source.json`: clean) into `out/s-final3-a` and
+  `out/s-final3-b`, `disk.raw` and `initrd.img` byte-identical (`cmp`;
+  `evidence/s-review/final-reproducibility.log`).
+  `~/.cache/palimpsest-oci-root/out/s-final3-a/disk.raw`, SHA-256
+  `b643a41c837bbc7d5ae5aa58cc600fe380bc426a4713d0377361d07b637dacea` (`disk.raw.sha256` next to it), 235929600
+  bytes.
+- TCG on that disk, one complete run: **22/22 cases, 272/272 checks, 39 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/s-review/final` (every case records the same disk digest).
+  Checks per case: `alpine-lifecycle` 60, `alpine-scsi` 20, `bad-user` 8, `corrupt-layer` 8, `dns-outage-reboot` 12, `dns-outage-reboot-pending` 10, `early-exit` 3, `full-state-disk` 11, `hub-refused` 9, `hub-unresolvable` 9, `lost-report-expired` 9, `lost-report-reboot` 7, `lost-report-same-boot` 6, `nginx-stdout` 8, `no-shell` 4, `power-button-metadata-outage` 8, `slow-metadata` 7, `ssh-key-rotation` 13, `ssh-key-rotation-full-disk` 19, `stdout-as-user` 8, `ubuntu-ready` 21, `unresponsive-hub` 12.
+- Not changed, by decision or scope: a certificate failure when a **result or restart report** is
+  sent is still "no answer" and is repeated (nothing is sent to the unverified peer; the workload
+  keeps running); while a downloaded layer is hashed and during one DHCP helper attempt (up to
+  25 s) the power button is handled at the next wait; after the addresses were given up they are
+  looked up once per call and not cached again in PID 1; the one-fork-wide reuse window of a
+  process group number in the ordinary reap path is documented, not closed; the earlier limits
+  (stalled storage, unguarded `_spawn`) stand.
+- Not verified: anything on Nova or under KVM (task 2.6, section 3). No TCG case covers the
+  `revoked_key_not_removed` branch (it needs a volume that cannot even be overwritten in place), a
+  power loss between the writes of a rotation, S2 (certificate failure, the download deadline, a
+  trickling Hub, the power button during a download), S3 (forged, truncated or malformed DNS
+  replies, the repeated lookup) or S4: those are unit-tested only. The TCG key rotation uses the
+  stand-in metadata service; whether Nova's metadata really lists the new key pair after a change
+  on a real cloud (Nova fixes `key_name` at creation for most operations) was not examined, nor
+  ENOSPC behaviour on a Ceph-backed volume. Enabling the mode for users needs separate approval.
+
 ## 2026-12-23 OCI-root second review follow-up, `73792e9..2a313a4` (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of
