@@ -45,6 +45,18 @@ def disk(vid, gib):
     raise TimeoutError("missing device")
 
 
+def golden_root(vid, gib):
+    """A just-attached disk shows its partitions before udev has probed their filesystems; wait for the probe."""
+    for _ in range(60):
+        subprocess.run(["udevadm", "settle", "--timeout=10"], check=False)
+        gold = disk(vid, gib)
+        roots = [d for d in gold.get("children", []) if d["fstype"] == "ext4" and int(d["size"]) > 2 * 2**30]
+        if len(roots) == 1:
+            return gold, roots[0]
+        time.sleep(1)
+    raise RuntimeError("golden root filesystem not found")
+
+
 def digest(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -84,11 +96,11 @@ def pack(source):
 
 
 def build_golden():
-    gold = disk(cfg["target"], cfg["target_gib"])
-    (root,) = [d for d in gold["children"] if d["fstype"] == "ext4" and int(d["size"]) > 2 * 2**30]
+    gold, root = golden_root(cfg["target"], cfg["target_gib"])
     with phase("copy"):
         cmd("mkdir", "-p", "/mnt/gold")
         cmd("growpart", "/dev/" + gold["name"], str(int(root["name"].removeprefix(gold["name"]).lstrip("p"))))
+        cmd("udevadm", "settle", "--timeout=30")
         cmd("mount", "-t", "ext4", "/dev/" + root["name"], "/mnt/gold")
         cmd("resize2fs", "/dev/" + root["name"])
         if Path("/mnt/gold" + SITE).exists():
