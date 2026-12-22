@@ -17,7 +17,10 @@ nice -n 10 hub/.venv/bin/python scripts/run_oci_root_carrier_tcg.py --carrier <t
 
 `build` runs without network in a container of the pinned image and writes `disk.raw` (MBR, GRUB
 for BIOS, `PAL-BOOT` ext2 with kernel and initramfs, a minimal `PAL-STATE` ext4 that PID 1 grows),
-`initrd.img`, `vmlinuz`, `pins.json` and `manifest.json`. The archives are cached under
+`initrd.img`, `vmlinuz`, `pins.json` and `manifest.json`. Next to them (not inside the disk) it
+writes `disk.raw.sha256`, the expected digest in `sha256sum -c` format, and `source.json`: the
+commit, whether the working tree was exactly that commit before and after the build (`clean`),
+and the lock digest. Only a `clean` build can be reproduced from its commit; qualify no other. The archives are cached under
 `~/.cache/palimpsest-oci-root/debs` and verified against the lock on every build.
 
 Changing a package means: edit `packages.json`, run `resolve`, review the lock diff, rebuild and

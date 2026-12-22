@@ -9,6 +9,7 @@ import os
 import struct
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -267,3 +268,48 @@ def test_the_build_refuses_to_run_outside_a_root_linux_container(capsys, tmp_pat
         == 2
     )
     assert "root Linux build container is required" in capsys.readouterr().err
+
+
+def test_the_builder_records_the_commit_whether_the_tree_was_clean_and_the_expected_disk_digest(tmp_path):
+    """Review P3: a disk must say what it was built from and what it must hash to."""
+
+    def git(status, commit="a" * 40, code=0):
+        def run(argv, capture_output, text, check):
+            assert argv[:3] == ["git", "-C", str(tmp_path)]
+            out = commit + "\n" if argv[3] == "rev-parse" else status
+            return SimpleNamespace(returncode=code, stdout=out)
+
+        return run
+
+    clean = build.source_state(tmp_path, run=git(""))
+    assert clean == {"schema": build.SOURCE_SCHEMA, "commit": "a" * 40, "clean": True, "changed_paths": 0}
+    dirty = build.source_state(tmp_path, run=git(" M src/x.py\n?? new.py\n"))
+    assert dirty["clean"] is False and dirty["changed_paths"] == 2 and dirty["commit"] == "a" * 40
+    # Git cannot be asked, or there is no commit: never called clean.
+    assert build.source_state(tmp_path, run=git("", code=128)) == {
+        "schema": build.SOURCE_SCHEMA,
+        "commit": None,
+        "clean": False,
+        "changed_paths": None,
+    }
+
+    def absent(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    assert build.source_state(tmp_path, run=absent)["clean"] is False
+    (tmp_path / "disk.raw").write_bytes(b"disk bytes")
+    digest = hashlib.sha256(b"disk bytes").hexdigest()
+    document = {"disk": {"sha256": digest, "size": 10}, "lock_digest": "sha256:" + "1" * 64}
+    source = build.write_receipts(tmp_path, document, clean, clean)
+    assert source["clean"] is True and source["disk_sha256"] == digest
+    assert (tmp_path / "disk.raw.sha256").read_text() == digest + "  disk.raw\n"  # `sha256sum -c` format.
+    assert json.loads((tmp_path / "source.json").read_text()) == source
+    # Changed during the build, or another commit afterwards: not clean.
+    assert build.write_receipts(tmp_path, document, clean, dirty)["clean"] is False
+    moved = {**clean, "commit": "b" * 40}
+    assert build.write_receipts(tmp_path, document, clean, moved)["clean"] is False
+    # A disk that is not the one the build reported gets no receipt.
+    (tmp_path / "disk.raw").write_bytes(b"other bytes")
+    (tmp_path / "disk.raw.sha256").unlink()
+    refused(build.write_receipts, tmp_path, document, clean, clean)
+    assert not (tmp_path / "disk.raw.sha256").exists()

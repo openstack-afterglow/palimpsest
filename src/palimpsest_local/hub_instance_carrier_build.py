@@ -527,6 +527,62 @@ def build(lock: dict, archives: Path, work: Path, output: Path, sources: Path | 
     return document
 
 
+# --- receipts beside the output (host side) -------------------------------------------------------
+
+SOURCE_SCHEMA = "palimpsest.instance.oci-root.carrier-source.v1"
+
+
+def source_state(repository: Path, run=subprocess.run) -> dict:
+    """Which commit a carrier was built from and whether the working tree was exactly that commit.
+
+    The builder mounts the working tree, not a commit: a disk built with uncommitted or untracked
+    files cannot be reproduced from the commit it names. `clean` is false whenever that cannot be
+    ruled out, including when Git itself cannot be asked.
+    """
+
+    def git(*arguments: str) -> str | None:
+        try:
+            done = run(["git", "-C", str(repository), *arguments], capture_output=True, text=True, check=False)
+        except OSError:
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    commit = (git("rev-parse", "--verify", "HEAD") or "").strip()
+    status = git("status", "--porcelain", "--untracked-files=all")
+    known = bool(re.fullmatch(r"[0-9a-f]{40,64}", commit)) and status is not None
+    changed = len(status.splitlines()) if status is not None else None
+    return {
+        "schema": SOURCE_SCHEMA,
+        "commit": commit if known else None,
+        "clean": known and changed == 0,
+        "changed_paths": changed,
+    }
+
+
+def write_receipts(output: Path, document: dict, before: dict, after: dict) -> dict:
+    """`disk.raw.sha256` (for `sha256sum -c`) and `source.json`, next to the disk and not inside it.
+
+    The digest is taken from the file on disk again and must equal what the build reported.
+    `before` and `after` are `source_state` around the build: the tree counts as clean only when
+    both are clean and name the same commit.
+    """
+    identity = archive.file_identity(output / "disk.raw")
+    if identity["sha256"] != document["disk"]["sha256"] or identity["size"] != document["disk"]["size"]:
+        raise CarrierError("disk.raw differs from its manifest")
+    source = {
+        **before,
+        "clean": bool(before["clean"] and after["clean"] and before["commit"] == after["commit"]),
+        "changed_paths": max(before["changed_paths"] or 0, after["changed_paths"] or 0)
+        if before["changed_paths"] is not None and after["changed_paths"] is not None
+        else None,
+        "disk_sha256": identity["sha256"],
+        "lock_digest": document["lock_digest"],
+    }
+    (output / "disk.raw.sha256").write_text(identity["sha256"] + "  disk.raw\n")
+    (output / "source.json").write_bytes(json.dumps(source, indent=1, sort_keys=True).encode() + b"\n")
+    return source
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--lock", type=Path, required=True)

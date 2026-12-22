@@ -164,13 +164,18 @@ def build_once(args, lock: dict, output: Path) -> dict:
     builder = sorted({(p["sha256"], p["file"]) for p in lock["packages"] if p["role"] == "builder"}, key=lambda i: i[1])
     (output / "builder.sha256").write_text("".join(f"{digest}  {name}\n" for digest, name in builder))
     image = lock["builder_image"]
+    before = build_module.source_state(REPOSITORY)
     docker(
         ["run", "--rm", "--name", "pal-ocir-build", "--network", "none", *limits(args)]
         + ["-v", f"{CACHE / 'debs'}:/in/debs:ro", "-v", f"{REPOSITORY / 'src'}:/in/src:ro"]
         + ["-v", f"{args.lock.resolve()}:/in/lock.json:ro", "-v", f"{output}:/out"]
         + [f"{image['reference'].split(':')[0]}@{image['digest']}", "bash", "-c", BUILD]
     )
-    return json.loads((output / "manifest.json").read_text())
+    manifest = json.loads((output / "manifest.json").read_text())
+    source = build_module.write_receipts(output, manifest, before, build_module.source_state(REPOSITORY))
+    tree = "clean" if source["clean"] else "NOT CLEAN: this disk cannot be reproduced from the commit alone"
+    print(f"source: commit {source['commit']} ({tree}); expected digest in {output / 'disk.raw.sha256'}")
+    return manifest
 
 
 def build(args) -> int:
