@@ -35,9 +35,11 @@ INIT = "#!/bin/sh\nexec /usr/bin/python3 -I -B /bootstrap/hub_instance_root.py\n
 # Every helper the guest modules execute by path, plus what PID 1 reads. `pal/bin` holds the static
 # tools that stay usable after the root switch, under the reserved directory's carrier view.
 REQUIRED_FILES = (
+    "bin/sh",  # The interpreter of `/init` and of the DHCP callback.
     "usr/bin/python3",
     "bin/busybox",
     "sbin/modprobe",
+    "sbin/blkid",  # `nova_ceph_boot._unique_label`: how PID 1 finds the state partition.
     "sbin/losetup",
     "sbin/sfdisk",
     "sbin/e2fsck",
@@ -58,6 +60,32 @@ _SECRET_MARKERS = (b"PRIVATE KEY-----", b"BEGIN OPENSSH PRIVATE KEY")
 _SECRET_NAMES = re.compile(r"(^|/)(seed\.json|id_(rsa|ed25519|ecdsa)|[^/]*\.pem\.key|clouds\.ya?ml)$")
 
 CarrierError = archive.CarrierError
+
+
+def resolve_pinned(pins: dict, path: str) -> str | None:
+    """The pinned regular file a path names inside the initramfs, following pinned symlinks.
+
+    Lexical only: a target is relative to the link's directory or, when absolute, to the root of
+    the tree. A target outside the tree, a loop or a symlinked parent directory resolves to None.
+    """
+    for _ in range(8):
+        if path in pins["files"]:
+            return path
+        target = pins["symlinks"].get(path)
+        if target is None:
+            return None
+        parts = [] if target.startswith("/") else path.split("/")[:-1]
+        for part in target.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    return None
+                parts.pop()
+            else:
+                parts.append(part)
+        path = "/".join(parts)
+    return None
 
 
 def validate_pins(pins) -> dict:
@@ -97,6 +125,11 @@ def validate_pins(pins) -> dict:
     for required in REQUIRED_FILES:
         if required not in files and required not in links:
             raise CarrierError("carrier pins: required file missing " + required)
+        resolved = resolve_pinned(pins, required)
+        if resolved is None:
+            raise CarrierError("carrier pins: required file does not resolve " + required)
+        if required != guest.CA_BUNDLE.lstrip("/") and files[resolved]["mode"] & 0o111 != 0o111:
+            raise CarrierError("carrier pins: required file is not executable " + required)
     for index in MODULE_INDEXES:
         if "lib/modules/" + pins["kernel_release"] + "/" + index not in files:
             raise CarrierError("carrier pins: module index missing " + index)

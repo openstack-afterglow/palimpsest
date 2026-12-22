@@ -22,7 +22,7 @@ SOURCES = Path(carrier.__file__).resolve().parent
 
 def make_tree(tmp_path):
     tree = tmp_path / "tree"
-    files = {name: 0o755 for name in carrier.REQUIRED_FILES}
+    files = {name: 0o755 for name in carrier.REQUIRED_FILES if name != "bin/sh"}
     files[hub_instance_root.CA_BUNDLE.lstrip("/")] = 0o644
     for index in carrier.MODULE_INDEXES:
         files[f"lib/modules/{KERNEL}/{index}"] = 0o644
@@ -46,9 +46,12 @@ def refused(call, *args):
 
 def test_every_helper_the_guest_executes_by_path_is_a_required_carrier_file():
     used = set()
-    for name in ("hub_instance_root.py", "hub_instance_supervisor.py"):
+    # nova_ceph_boot is included for the helpers hub_instance_root reuses (`_unique_label`: blkid).
+    for name in ("hub_instance_root.py", "hub_instance_supervisor.py", "nova_ceph_boot.py"):
         used |= set(re.findall(r'\["(/s?bin/[a-z0-9.]+)"', (SOURCES / name).read_text()))
-    assert {"/sbin/modprobe", "/sbin/sfdisk", "/sbin/e2fsck", "/sbin/resize2fs", "/sbin/losetup"} <= used
+    used -= {"/sbin/ip", "/sbin/modinfo", "/bin/mount", "/bin/umount"}  # Only the Ceph precedent's own paths.
+    assert {"/sbin/modprobe", "/sbin/sfdisk", "/sbin/e2fsck", "/sbin/resize2fs", "/sbin/losetup", "/sbin/blkid"} <= used
+    assert carrier.INIT.startswith("#!/bin/sh\n") and "bin/sh" in carrier.REQUIRED_FILES
     assert {path.lstrip("/") for path in used} <= set(carrier.REQUIRED_FILES)
     view = hub_instance_root.CARRIER_VIEW + "/"
     for path in (hub_instance_ssh.SERVER, hub_instance_ssh.KEYGEN, hub_instance_ssh.BUSYBOX):
@@ -129,6 +132,14 @@ def test_credentials_cannot_be_pinned_into_the_generic_carrier(tmp_path):
         (lambda p: p.update(kernel_release="../x"), "kernel release"),
         (lambda p: p["files"].pop("sbin/resize2fs"), "required file missing sbin/resize2fs"),
         (lambda p: p["files"].pop("pal/bin/dropbear"), "required file missing pal/bin/dropbear"),
+        (lambda p: p["files"].pop("sbin/blkid"), "required file missing sbin/blkid"),
+        (lambda p: p["symlinks"].pop("bin/sh"), "required file missing bin/sh"),
+        (lambda p: p["symlinks"].update({"bin/sh": "missing"}), "required file does not resolve bin/sh"),
+        (lambda p: p["symlinks"].update({"bin/sh": "../../outside"}), "required file does not resolve bin/sh"),
+        (lambda p: p["symlinks"].update({"bin/sh": "/bin/busybox", "bin/x": "sh"}), None),
+        (lambda p: p["symlinks"].update({"bin/sh": "loop", "bin/loop": "sh"}), "required file does not resolve bin/sh"),
+        (lambda p: p["files"]["sbin/blkid"].update(mode=0o644), "required file is not executable sbin/blkid"),
+        (lambda p: p["files"]["bin/busybox"].update(mode=0o644), "required file is not executable bin/sh"),
         (lambda p: p["files"].pop(f"lib/modules/{KERNEL}/modules.dep"), "module index missing modules.dep"),
         (lambda p: p["files"].update({"init": p["files"]["bin/busybox"]}), "builder-owned path init"),
         (
@@ -148,4 +159,7 @@ def test_credentials_cannot_be_pinned_into_the_generic_carrier(tmp_path):
 def test_pin_manifest_is_refused_rather_than_partly_used(tmp_path, change, expected):
     _, pins = make_tree(tmp_path)
     change(pins)
-    assert refused(carrier.validate_pins, pins).endswith(expected)
+    if expected is None:
+        assert carrier.validate_pins(pins) is pins
+    else:
+        assert refused(carrier.validate_pins, pins).endswith(expected)
