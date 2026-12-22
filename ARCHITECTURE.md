@@ -4871,9 +4871,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "63a4782f25dd7724b4dac69863bed92a8980ede639847575a09211aea04463ff",
-  "reviewed_at": "2026-12-22T22:38:56Z",
-  "summary": "TCG harness only: the unresponsive-hub heartbeat read retries when it meets the file empty; no guest source change."
+  "source_sha256": "50b787893c5f32f754f8252d81906ad4cfed80d257a32d5c782d4aba30b7917b",
+  "reviewed_at": "2026-12-22T23:11:05Z",
+  "summary": "TCG harness only: the unresponsive-hub case waits up to 10 s for the undelivered-result line that PID 1 prints one loop step after the timeout line, and requires that order; no guest source change."
 }
 ```
 <!-- architecture-review:end -->

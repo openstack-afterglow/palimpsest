@@ -1243,9 +1243,13 @@ def scenario_silent_hub(
         hub.puts("/restart-status"),
     )
     found = machine.wait(r"^palimpsest-init: hub-call timeout=1 seconds=30", max(5.0, arrived + 75 - time.time()))
+    # PID 1 prints the timeout when it kills the call and the result line one loop step later,
+    # after it collected the call: the console can be read between the two lines. Both are still
+    # required, the second after the first and within ten seconds.
+    undelivered = machine.wait(r"^palimpsest-init: result status=ready code=- delivered=0", 10) if found else None
     evidence.check(
         "boot1: the hanging call is ended at its 30 s deadline and the result stays undelivered",
-        bool(found) and bool(machine.lines("result status=ready code=- delivered=0")),
+        bool(found) and bool(undelivered) and undelivered.start() > found.start(),
         machine.lines("hub-call") + machine.lines("result"),
     )
     done = guest.run(
