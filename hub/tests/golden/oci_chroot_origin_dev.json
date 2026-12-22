@@ -1,0 +1,1139 @@
+{
+ "cases": {
+  "create/application": {
+   "cinder_create": {
+    "image_id": "282ff2cb-3d9d-4deb-831b-b3ba0128f2f4",
+    "metadata": {
+     "palimpsest_image_id": "282ff2cb-3d9d-4deb-831b-b3ba0128f2f4",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:b4ce3482eb440742efb32f29e6fa4d96062a9d0b8a4d5a8730264987117c8813",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 4
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "flavor_id": "small",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:b4ce3482eb440742efb32f29e6fa4d96062a9d0b8a4d5a8730264987117c8813"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "2b61ddda-4844-4374-b35a-927b6ae2cd6d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "cluster": null,
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": null,
+    "gpu_profile": null,
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": null,
+    "key_name": null,
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "service",
+    "mode": "application",
+    "name": "actual-api-instance",
+    "provenance": {
+     "base_image_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "no",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 1,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 4,
+    "command": [
+     "/bin/echo",
+     "actual command"
+    ],
+    "flavor_id": "small",
+    "image_id": "282ff2cb-3d9d-4deb-831b-b3ba0128f2f4",
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "name": "actual-api-instance",
+    "network_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "request_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "security_group_ids": [
+     "f533f549-a84b-4d7a-b81a-7ed55c4f46b9"
+    ],
+    "writable_gib": 1
+   },
+   "stored": {
+    "request_digest": "sha256:b4ce3482eb440742efb32f29e6fa4d96062a9d0b8a4d5a8730264987117c8813",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+     "boot_gib": 4,
+     "cluster": null,
+     "cluster_profile": null,
+     "cluster_server_id": null,
+     "command": [
+      "/bin/echo",
+      "actual command"
+     ],
+     "flavor_id": "small",
+     "gpu": null,
+     "gpu_profile": null,
+     "image_id": "282ff2cb-3d9d-4deb-831b-b3ba0128f2f4",
+     "image_job_id": null,
+     "key_name": null,
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "service",
+     "mode": "application",
+     "name": "actual-api-instance",
+     "network_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "provenance": {
+      "base_image_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+     },
+     "readiness_argv": [],
+     "request_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "restart": null,
+     "runtime": {
+      "cmd": [],
+      "entrypoint": [],
+      "env": [],
+      "user": "0",
+      "working_dir": "/"
+     },
+     "security_group_ids": [
+      "f533f549-a84b-4d7a-b81a-7ed55c4f46b9"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 1
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 25522,
+    "sha256": "622b3dddc143d9ad8042b7ab97ace4317ed93dbdf97bdd0599d04ce51d3cb9fa"
+   }
+  },
+  "create/cluster-server": {
+   "cinder_create": {
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "metadata": {
+     "palimpsest_image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:34bbb3069af93b76e3db70382d8afffb596b668a9d73339d06d816e40f9ff164",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 4
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "698fbf83-8fdd-4306-9e05-8190398514f8"
+     }
+    ],
+    "flavor_id": "small",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:34bbb3069af93b76e3db70382d8afffb596b668a9d73339d06d816e40f9ff164"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "698fbf83-8fdd-4306-9e05-8190398514f8",
+    "cluster": {
+     "node_name": "pal-d97ecb5ef7ea4eb2af02c55c3c237997",
+     "profile": "k3s-qualified",
+     "role": "server",
+     "server_address": null,
+     "server_instance_id": null
+    },
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": null,
+    "gpu_profile": null,
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": null,
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "service",
+    "mode": "oci-chroot",
+    "name": "actual-api-instance",
+    "provenance": {
+     "config_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+     "manifest_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+     "root_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "no",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "96c21785-17e2-43d4-801a-b7f68fdde969",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 1,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 4,
+    "cluster_profile": "k3s-qualified",
+    "command": [],
+    "flavor_id": "small",
+    "gpu_profile": null,
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "layer_digests": [],
+    "name": "actual-api-instance",
+    "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "security_group_ids": [
+     "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+    ],
+    "writable_gib": 1
+   },
+   "stored": {
+    "request_digest": "sha256:34bbb3069af93b76e3db70382d8afffb596b668a9d73339d06d816e40f9ff164",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": null,
+     "boot_gib": 4,
+     "cluster": {
+      "node_name": "pal-d97ecb5ef7ea4eb2af02c55c3c237997",
+      "profile": "k3s-qualified",
+      "qualification": {
+       "base_image": {
+        "architecture": "x86_64",
+        "os_hash_algo": "sha512",
+        "os_hash_value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "os_type": "linux"
+       },
+       "flavor_ids": [
+        "small"
+       ],
+       "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+       "project_ids": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       ]
+      },
+      "role": "server",
+      "server_address": null,
+      "server_instance_id": null
+     },
+     "cluster_profile": "k3s-qualified",
+     "cluster_server_id": null,
+     "command": [
+      "/bin/k3s"
+     ],
+     "flavor_id": "small",
+     "gpu": null,
+     "gpu_profile": null,
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "key_name": null,
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "service",
+     "mode": "oci-chroot",
+     "name": "actual-api-instance",
+     "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+     "provenance": {
+      "config_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "manifest_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "root_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+     },
+     "readiness_argv": [],
+     "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "restart": null,
+     "runtime": {
+      "cmd": [
+       "/app/proof"
+      ],
+      "entrypoint": [],
+      "env": [],
+      "user": "1000:1000",
+      "working_dir": "/"
+     },
+     "security_group_ids": [
+      "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 1
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 43510,
+    "sha256": "073172526c03b332384aea9509a8f57b351946f1357d9381b54cf13ec6fc3e5b"
+   }
+  },
+  "create/dev": {
+   "cinder_create": {
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "metadata": {
+     "palimpsest_image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:6d7e7ff96857fd1a2630408f6a97c33c221144b33c20c81cecd6922e56185e13",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 4
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "698fbf83-8fdd-4306-9e05-8190398514f8"
+     }
+    ],
+    "flavor_id": "small",
+    "key_name": "laptop",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:6d7e7ff96857fd1a2630408f6a97c33c221144b33c20c81cecd6922e56185e13"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "698fbf83-8fdd-4306-9e05-8190398514f8",
+    "cluster": null,
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": null,
+    "gpu_profile": null,
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": "laptop",
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "dev",
+    "mode": "oci-chroot",
+    "name": "actual-api-instance",
+    "provenance": {
+     "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "no",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "96c21785-17e2-43d4-801a-b7f68fdde969",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 1,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 4,
+    "command": [],
+    "flavor_id": "small",
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": "laptop",
+    "layer_digests": [],
+    "lifecycle": "dev",
+    "name": "actual-api-instance",
+    "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "readiness_argv": [
+     "/app/check"
+    ],
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "security_group_ids": [
+     "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+    ],
+    "writable_gib": 1
+   },
+   "stored": {
+    "request_digest": "sha256:6d7e7ff96857fd1a2630408f6a97c33c221144b33c20c81cecd6922e56185e13",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": null,
+     "boot_gib": 4,
+     "cluster": null,
+     "cluster_profile": null,
+     "cluster_server_id": null,
+     "command": [
+      "/app/server",
+      "--port",
+      "8080"
+     ],
+     "flavor_id": "small",
+     "gpu": null,
+     "gpu_profile": null,
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "key_name": "laptop",
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      },
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "dev",
+     "mode": "oci-chroot",
+     "name": "actual-api-instance",
+     "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+     "provenance": {
+      "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     },
+     "readiness_argv": [
+      "/app/check"
+     ],
+     "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "restart": null,
+     "resume_without_probe": true,
+     "runtime": {
+      "cmd": [
+       "--port",
+       "8080"
+      ],
+      "entrypoint": [
+       "/app/server"
+      ],
+      "env": [
+       "PORT=8080"
+      ],
+      "user": "1000:1000",
+      "working_dir": "/app"
+     },
+     "security_group_ids": [
+      "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 1
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 29208,
+    "sha256": "5bbcf40e95b9addbb9b3bf291383b8ccdcfdd64e587be49a4d9afb3f4e05357e"
+   }
+  },
+  "create/gpu": {
+   "cinder_create": {
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "metadata": {
+     "palimpsest_image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:8d8f0ba5595074497ae7da73e8158ad140a9120c0e8e541e3f73aad96c881889",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 4
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "698fbf83-8fdd-4306-9e05-8190398514f8"
+     }
+    ],
+    "flavor_id": "small",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:8d8f0ba5595074497ae7da73e8158ad140a9120c0e8e541e3f73aad96c881889"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "698fbf83-8fdd-4306-9e05-8190398514f8",
+    "cluster": null,
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": {
+     "base_image": {
+      "architecture": "x86_64",
+      "os_hash_algo": "sha512",
+      "os_hash_value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "os_type": "linux"
+     },
+     "device_count": 1,
+     "driver_version": "580.95.05",
+     "flavor_id": "small",
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "pci_alias": "RTX-3060-LHR:1,GA106-audio:1",
+     "project_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "gpu_profile": "rtx-qualified",
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": null,
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "service",
+    "mode": "oci-chroot",
+    "name": "actual-api-instance",
+    "provenance": {
+     "config_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+     "manifest_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+     "root_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "no",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "96c21785-17e2-43d4-801a-b7f68fdde969",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 1,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 4,
+    "command": [],
+    "flavor_id": "small",
+    "gpu_profile": "rtx-qualified",
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "layer_digests": [],
+    "name": "actual-api-instance",
+    "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "security_group_ids": [
+     "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+    ],
+    "writable_gib": 1
+   },
+   "stored": {
+    "request_digest": "sha256:8d8f0ba5595074497ae7da73e8158ad140a9120c0e8e541e3f73aad96c881889",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": null,
+     "boot_gib": 4,
+     "cluster": null,
+     "cluster_profile": null,
+     "cluster_server_id": null,
+     "command": [
+      "/app/proof"
+     ],
+     "flavor_id": "small",
+     "gpu": {
+      "base_image": {
+       "architecture": "x86_64",
+       "os_hash_algo": "sha512",
+       "os_hash_value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "os_type": "linux"
+      },
+      "device_count": 1,
+      "driver_version": "580.95.05",
+      "flavor_id": "small",
+      "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+      "pci_alias": "RTX-3060-LHR:1,GA106-audio:1",
+      "project_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "gpu_profile": "rtx-qualified",
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "key_name": null,
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "service",
+     "mode": "oci-chroot",
+     "name": "actual-api-instance",
+     "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+     "provenance": {
+      "config_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "manifest_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "root_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+     },
+     "readiness_argv": [],
+     "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "restart": null,
+     "runtime": {
+      "cmd": [
+       "/app/proof"
+      ],
+      "entrypoint": [],
+      "env": [],
+      "user": "1000:1000",
+      "working_dir": "/"
+     },
+     "security_group_ids": [
+      "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 1
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 41218,
+    "sha256": "c29aeb1877b76ba07af48d50e2776fef3cb338450b1b40a99ecf725732b2257a"
+   }
+  },
+  "create/oci-job-key-ca-restart-no": {
+   "cinder_create": {
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "metadata": {
+     "palimpsest_image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:10ebb8ad9c6599e160a8a67a52b02cacb44602f003b17be88c031d3d5e81486d",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 8
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "698fbf83-8fdd-4306-9e05-8190398514f8"
+     }
+    ],
+    "flavor_id": "small",
+    "key_name": "laptop",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:10ebb8ad9c6599e160a8a67a52b02cacb44602f003b17be88c031d3d5e81486d"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "698fbf83-8fdd-4306-9e05-8190398514f8",
+    "cluster": null,
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": null,
+    "gpu_profile": null,
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": "laptop",
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "service",
+    "mode": "oci-chroot",
+    "name": "actual-api-instance",
+    "provenance": {
+     "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "no",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "96c21785-17e2-43d4-801a-b7f68fdde969",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 2,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 8,
+    "command": [],
+    "flavor_id": "small",
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": "laptop",
+    "layer_digests": [],
+    "name": "actual-api-instance",
+    "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "readiness_argv": [
+     "/app/check"
+    ],
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": "no",
+    "security_group_ids": [
+     "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+    ],
+    "writable_gib": 2
+   },
+   "stored": {
+    "request_digest": "sha256:10ebb8ad9c6599e160a8a67a52b02cacb44602f003b17be88c031d3d5e81486d",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": null,
+     "boot_gib": 8,
+     "cluster": null,
+     "cluster_profile": null,
+     "cluster_server_id": null,
+     "command": [
+      "/app/server",
+      "--port",
+      "8080"
+     ],
+     "flavor_id": "small",
+     "gpu": null,
+     "gpu_profile": null,
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "key_name": "laptop",
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      },
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "service",
+     "mode": "oci-chroot",
+     "name": "actual-api-instance",
+     "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+     "provenance": {
+      "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     },
+     "readiness_argv": [
+      "/app/check"
+     ],
+     "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "restart": "no",
+     "runtime": {
+      "cmd": [
+       "--port",
+       "8080"
+      ],
+      "entrypoint": [
+       "/app/server"
+      ],
+      "env": [
+       "PORT=8080"
+      ],
+      "user": "1000:1000",
+      "working_dir": "/app"
+     },
+     "security_group_ids": [
+      "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 2
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 25930,
+    "sha256": "3b742874f3bb418bfceefb4335f83928572dd60db64f6d0b25b615c356d2c213"
+   }
+  },
+  "create/oci-job-readiness": {
+   "cinder_create": {
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "metadata": {
+     "palimpsest_image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:f1a09c7eb66a1c341e88f83738960a7013e237c776e8a7cd81a09b2853beb4eb",
+     "palimpsest_volume_role": "boot"
+    },
+    "name": "actual-api-instance-boot",
+    "size": 4
+   },
+   "nova_create": {
+    "block_device_mapping_v2": [
+     {
+      "boot_index": "0",
+      "delete_on_termination": true,
+      "destination_type": "volume",
+      "source_type": "volume",
+      "uuid": "698fbf83-8fdd-4306-9e05-8190398514f8"
+     }
+    ],
+    "flavor_id": "small",
+    "metadata": {
+     "palimpsest_instance_id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+     "palimpsest_request_digest": "sha256:f1a09c7eb66a1c341e88f83738960a7013e237c776e8a7cd81a09b2853beb4eb"
+    },
+    "name": "actual-api-instance",
+    "networks": [
+     {
+      "uuid": "0efcf24e-b64f-4875-8294-d05703096b0d"
+     }
+    ],
+    "security_groups": [
+     {
+      "name": "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     }
+    ]
+   },
+   "projection": {
+    "boot_volume_id": "698fbf83-8fdd-4306-9e05-8190398514f8",
+    "cluster": null,
+    "created_at": "2030-01-02T03:04:05+00:00",
+    "error_code": null,
+    "gpu": null,
+    "gpu_profile": null,
+    "id": "d97ecb5e-f7ea-4eb2-af02-c55c3c237997",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "key_name": null,
+    "layer_digests": [
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    ],
+    "lifecycle": "service",
+    "mode": "oci-chroot",
+    "name": "actual-api-instance",
+    "provenance": {
+     "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+     "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+    },
+    "provider_phase": "server_attempted",
+    "provider_status": null,
+    "readiness_semantics": "point-in-time execution/probe proof, not ongoing health",
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "restart": {
+     "last_exit_code": null,
+     "policy": "unless-stopped",
+     "recorded_at": null,
+     "restarts": 0,
+     "state": null
+    },
+    "result": null,
+    "result_recorded_at": null,
+    "resume_result": null,
+    "server_create_attempted": true,
+    "server_id": "96c21785-17e2-43d4-801a-b7f68fdde969",
+    "source_instance_id": null,
+    "status": "booting",
+    "updated_at": "2030-01-02T03:04:05+00:00",
+    "writable_gib": 1,
+    "writable_storage": "guest-private boot-disk ext4 loop filesystem"
+   },
+   "request": {
+    "boot_gib": 4,
+    "command": [],
+    "flavor_id": "small",
+    "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+    "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+    "layer_digests": [],
+    "name": "actual-api-instance",
+    "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+    "readiness_argv": [
+     "/app/check"
+    ],
+    "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+    "security_group_ids": [
+     "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+    ],
+    "writable_gib": 1
+   },
+   "stored": {
+    "request_digest": "sha256:f1a09c7eb66a1c341e88f83738960a7013e237c776e8a7cd81a09b2853beb4eb",
+    "spec_json": {
+     "_boot_prepare": {
+      "phase": "nova_observed",
+      "server_create_attempted": true,
+      "version": 1,
+      "volume_create_attempted": true
+     },
+     "base_image_digest": null,
+     "boot_gib": 4,
+     "cluster": null,
+     "cluster_profile": null,
+     "cluster_server_id": null,
+     "command": [
+      "/app/server",
+      "--port",
+      "8080"
+     ],
+     "flavor_id": "small",
+     "gpu": null,
+     "gpu_profile": null,
+     "image_id": "f533f549-a84b-4d7a-b81a-7ed55c4f46b9",
+     "image_job_id": "70a37754-eb5a-4e7d-b8cd-887aaf11cda7",
+     "key_name": null,
+     "layer_digests": [
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     ],
+     "layers": [
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      },
+      {
+       "digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+       "size_bytes": 65
+      }
+     ],
+     "lifecycle": "service",
+     "mode": "oci-chroot",
+     "name": "actual-api-instance",
+     "network_id": "0efcf24e-b64f-4875-8294-d05703096b0d",
+     "provenance": {
+      "config_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "manifest_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32",
+      "root_digest": "sha256:43a10e0aab5b71e968485dfd3350e1bf8d6a328df8218742e203f9bd37645d32"
+     },
+     "readiness_argv": [
+      "/app/check"
+     ],
+     "request_id": "2b61ddda-4844-4374-b35a-927b6ae2cd6d",
+     "restart": null,
+     "restart_capability_hash": "30be26e32ccb6c8744984fe2266d254e28230cc644936e4f82c54fca7c4b3ac9",
+     "runtime": {
+      "cmd": [
+       "--port",
+       "8080"
+      ],
+      "entrypoint": [
+       "/app/server"
+      ],
+      "env": [
+       "PORT=8080"
+      ],
+      "user": "1000:1000",
+      "working_dir": "/app"
+     },
+     "security_group_ids": [
+      "7b1b88bb-19a8-45a6-a1d5-3eaa75108b80"
+     ],
+     "source_instance_id": null,
+     "writable_gib": 1
+    },
+    "status": "booting"
+   },
+   "user_data": {
+    "bytes": 25874,
+    "sha256": "af84a6a6cfbf4106bd6a5f2f240b41158bd7419ec066b3ae00d39c51602e12d9"
+   }
+  },
+  "render": {
+   "runner": {
+    "cluster": "ce2fd1dc556e6e5b26ecceb5c7417f0a6db1e2a9d0424855e0ec550c5e95b68f",
+    "default": "186b74849af3d405c2070e86cb82e39c6d5dbab7c0f888d75ef0d5dfbb218941",
+    "gpu": "b750f369222f4167e983e47db9e1b7b5d9f00080bbaa4c7e2bc253e493a0744d",
+    "session_reporter": "9d8118e717200976cce2a471a2676a7c5b2654697f4081ff74b14e67aad0242f"
+   },
+   "user_data": {
+    "application": {
+     "bytes": 25730,
+     "sha256": "a77a50e8b26f06592a626e9df8fa0d3b3e6bdcd0b64499721d9a89d82fbf2bf0"
+    },
+    "ca-certificates": {
+     "bytes": 25938,
+     "sha256": "419aae26a0d71e8eba85853dc118c5ffcf659e1dc8e0caeb1cbf102c54778fcf"
+    },
+    "cluster": {
+     "bytes": 43710,
+     "sha256": "6b22784fda338154f563ea1acbd5406f776cc8d136f0d70752576386140f06e7"
+    },
+    "dev-session": {
+     "bytes": 29236,
+     "sha256": "67f9efa3c03e453a9b4345b82f5b3709c0ddb13e13dc2a8df954efef7b2b608e"
+    },
+    "gpu": {
+     "bytes": 41446,
+     "sha256": "2052fc5902d09ca4c282469bd6e3e35989272fed7446fa9079a5659261abb8e1"
+    },
+    "plain": {
+     "bytes": 25750,
+     "sha256": "62dd8adff437eda4b3956e68ed62f890ed9c73c1fa174b2d8f3446c03322c3d0"
+    },
+    "readiness-restart": {
+     "bytes": 25894,
+     "sha256": "e9445e5780b08f71cb45a9a00187da2000ceeb783282b12cebbe58526ddcf7d5"
+    }
+   }
+  }
+ },
+ "recorded_from_commit": "33bff1750d5dca0de0b39b530a38f5eaf22bdcbf",
+ "recorded_package_version": "0.3.48"
+}
