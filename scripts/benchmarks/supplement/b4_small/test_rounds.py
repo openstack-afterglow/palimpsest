@@ -74,3 +74,46 @@ def test_authentication_timeout_is_retried_but_other_errors_are_not(monkeypatch)
     with pytest.raises(RuntimeError, match="project mismatch"):
         cloud.c
     assert len(waits) == 3
+
+
+def test_lost_lineage_and_slow_delete_do_not_stop_the_campaign(tmp_path, monkeypatch):
+    tries = {}
+
+    def parent(self, v):
+        raise TimeoutError("ssh")
+
+    def delete_volume(self, v):
+        tries[v] = tries.get(v, 0) + 1
+        if self.v[v].startswith("r0-g4-1") and tries[v] <= 4 or self.v[v].startswith("r0-g1-") and tries[v] == 1:
+            raise TimeoutError("absence not verified")
+        del self.v[v]
+
+    monkeypatch.setattr(Fake, "parent", parent)
+    monkeypatch.setattr(Fake, "delete_volume", delete_volume)
+    f, o, rows, err = go(tmp_path, set(), [1, 4], 1)
+    assert err is None and sum(r["event"] == "batch_result" for r in rows) == 4
+    assert [r["key"] for r in rows if r["event"] == "release_deferred"] == ["r0-g4-1"]
+    assert all("unverified" in r["parent"] for r in rows if r["event"] == "clone")
+    assert not f.s and not f.v  # the final cleanup removed the deferred volume
+
+
+def test_ownership_mismatch_still_stops(tmp_path, monkeypatch):
+    def refuse(self, i):
+        raise b4.Stop("server ownership")
+
+    monkeypatch.setattr(Fake, "delete_server", refuse)
+    assert "ownership" in str(go(tmp_path, set(), [1], 1)[3])
+
+
+def test_resume_skips_only_complete_pairs_of_the_first_round():
+    seen = []
+
+    class Dry(Rounds):
+        def __init__(self): self.end = 1e9
+        def one(self, spec): seen.append((spec["round"], spec["c"]))
+        def rec(self, *a, **k): pass
+        def clock(self): return 0
+        def monotonic(self): return 0
+
+    Dry().run_rounds([1, 2, 4, 10, 20], 7, 5, 3)
+    assert len(seen) == 14 and [c for r, c in seen if r == 5] == [b["c"] for b in round_batches(5, [1, 2, 4, 10, 20])[6:]]

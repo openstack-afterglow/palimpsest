@@ -10,7 +10,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-RUNS = ("stage4", "stage10", "stage20", "main5", "rounds10", "rounds10b")
+RUNS = ("stage4", "stage10", "stage20", "main5", "rounds10", "rounds10b", "rounds10c")
 SLOW = {"SLOW_OPS", "MDS_SLOW_METADATA_IO", "PG_AVAILABILITY", "OSD_DOWN", "PG_DEGRADED"}
 
 
