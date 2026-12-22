@@ -1,0 +1,473 @@
+# ruff: noqa: F811
+"""`runtime_mode="oci-root"` admission: real SQL and instance API, fake cloud.
+
+These tests define what the Hub refuses and what it hands to a carrier. They do not boot a carrier,
+run its PID 1 or qualify SSH: no test here is evidence that an oci-root guest works.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from palimpsest_local.image_manifest import manifest_from_result
+from palimpsest_local.oci_image import RESERVED_PATH_POLICY_ID
+from pydantic import ValidationError
+from sqlalchemy import func, select
+from test_instances import (  # noqa: F401
+    DIGEST,
+    PAYLOAD,
+    PROJECT,
+    USER,
+    advance_instance,
+    create_and_advance,
+    gpu_request,
+    instance_hub,
+    request_body,
+)
+
+from palimpsest_hub.api import instances
+from palimpsest_hub.image_models import PalimpsestHubImageJob, PalimpsestHubPublicationPayload
+from palimpsest_hub.instance_models import PalimpsestHubInstance
+from palimpsest_hub.models import PalimpsestHubLayer
+from palimpsest_hub.services import instance_oci_root as oci_root
+from palimpsest_hub.services import instance_options, published_images
+
+CARRIER_HASH = "c" * 128
+# `register_image` accepts only bytes with the SquashFS magic; nothing mounts them here.
+OCI_PAYLOAD = b"hsqs-oci-root-admission-fixture"
+OCI_DIGEST = "sha256:" + hashlib.sha256(OCI_PAYLOAD).hexdigest()
+RUNTIME = {
+    "entrypoint": ["/app/server"],
+    "cmd": ["--port", "8080"],
+    "env": ["PORT=8080"],
+    "working_dir": "/app",
+    "user": "1000:1000",
+}
+
+
+def carrier_record(**changes):
+    return {
+        "architecture": "x86_64",
+        "os_type": "linux",
+        "os_hash_algo": "sha512",
+        "os_hash_value": CARRIER_HASH,
+        "contract": oci_root.CARRIER_CONTRACT,
+        **changes,
+    }
+
+
+def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH):
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {image_id: carrier_record()}
+    image = h.provider.get_image
+    monkeypatch.setattr(
+        h.provider,
+        "get_image",
+        lambda identity: {
+            **image(identity),
+            "properties": {},
+            "size": 64 * 1024**2,
+            "os_hash_algo": "sha512",
+            "os_hash_value": content,
+        },
+    )
+
+
+async def proven_job(h, monkeypatch, *, proof=True, converted=True):
+    """A completed, published image job as the build worker records it (conversion receipts)."""
+    monkeypatch.setattr(published_images, "get_settings", lambda: SimpleNamespace())
+    manifest = manifest_from_result(
+        {
+            "layers": [
+                {
+                    "digest": OCI_DIGEST,
+                    "size_bytes": len(OCI_PAYLOAD),
+                    **({"source": {"conversion": {"ordinal": 0}, "oci_layer": {"ordinal": 0}}} if converted else {}),
+                }
+            ],
+            "runtime": RUNTIME,
+            "source": {
+                "metadata": {
+                    "image": {"reserved_path_policy": RESERVED_PATH_POLICY_ID if proof else "other.policy"},
+                }
+            },
+        },
+        os_family="alpine",
+        os_version="3",
+        source_kind="registry",
+    )
+    job_id, job_request = str(uuid4()), str(uuid4())
+    source = h.store.root / "oci-root-worker-output"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(OCI_PAYLOAD)
+    h.store.publish_verified(source, h.store.inspect_file(source, max_bytes=len(OCI_PAYLOAD)))
+    async with h.factory() as session:
+        session.add(
+            PalimpsestHubPublicationPayload(
+                project_id=PROJECT, created_by=USER, blob_digest=OCI_DIGEST, size_bytes=len(OCI_PAYLOAD)
+            )
+        )
+        await session.commit()
+        await published_images.register_image(
+            session,
+            h.store,
+            {"project_id": PROJECT, "user_id": USER},
+            job_request,
+            "oci-root-source",
+            manifest,
+            image_id=job_id,
+            require_staged=True,
+        )
+        session.add(
+            PalimpsestHubImageJob(
+                id=job_id,
+                project_id=PROJECT,
+                created_by=USER,
+                request_id=job_request,
+                name="oci-root-source",
+                kind="registry",
+                request_digest=OCI_DIGEST,
+                request_json={},
+                status="complete",
+                output_digests=[OCI_DIGEST],
+                result_json={"layers": manifest["layers"], "source": {}, "runtime": RUNTIME, "manifest": manifest},
+            )
+        )
+        await session.commit()
+    return job_id
+
+
+async def oci_root_body(h, monkeypatch, **overrides):
+    job_id = await proven_job(h, monkeypatch)
+    body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root", **overrides)
+    configure_carrier(h, monkeypatch, body["image_id"])
+    return body
+
+
+async def nothing_happened(h):
+    """No instance row and no provider write: the refusal came before any allocation."""
+    async with h.factory() as session:
+        assert await session.scalar(select(func.count()).select_from(PalimpsestHubInstance)) == 0
+    assert h.provider.volume_creates == h.provider.creates == []
+
+
+def detail(response):
+    return json.dumps(response.json()["detail"])
+
+
+@pytest.mark.asyncio
+async def test_oci_root_without_a_configured_carrier_is_refused_before_quota_reads_or_allocation(
+    instance_hub, monkeypatch
+):
+    h = instance_hub
+    job_id = await proven_job(h, monkeypatch)
+
+    def no_quota_read():
+        raise AssertionError("refusal must precede the access preflight")
+
+    monkeypatch.setattr(h.provider, "get_limits", no_quota_read)
+    for configured in ("absent", "empty"):
+        if configured == "empty":
+            h.settings.palimpsest_hub_instance_oci_root_carriers = {}
+        body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root")
+        response = await h.client.post("/v1/instances", json=body)
+        assert response.status_code == 422, response.text
+        assert "no operator-qualified carrier image is configured" in detail(response)
+        assert "oci-chroot was not substituted" in detail(response) and len(detail(response)) < 400
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"gpu_profile": "rtx-qualified"}, "excludes gpu_profile"),
+        ({"cluster_profile": "k3s-qualified"}, "excludes cluster profiles"),
+        ({"lifecycle": "dev"}, "lifecycle=service only"),
+        ({"volumes": {"data": {"create": True}}}, "excludes managed volumes"),
+    ],
+)
+async def test_oci_root_with_gpu_cluster_dev_or_volumes_is_422_even_when_a_carrier_exists(
+    instance_hub, monkeypatch, change, reason
+):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch)
+    response = await h.client.post("/v1/instances", json={**body, **change})
+    assert response.status_code == 422, response.text
+    assert reason in response.text
+    await nothing_happened(h)
+    # The same selectors stay available to the default mode: the request model did not narrow it.
+    without = {key: item for key, item in {**body, **change}.items() if key not in ("runtime_mode", "volumes")}
+    assert instances.InstanceRequest.model_validate(without).runtime_mode == "oci-chroot"
+
+
+def test_service_refuses_the_same_combinations_for_callers_that_bypass_the_request_model():
+    settings = SimpleNamespace(palimpsest_hub_instance_oci_root_carriers={"carrier": carrier_record()})
+    base = {"runtime_mode": "oci-root", "image_id": "carrier"}
+    for change in ({"gpu_profile": "g"}, {"cluster_profile": "c"}, {"cluster_server_id": "s"}, {"lifecycle": "dev"}):
+        with pytest.raises(Exception) as refusal:
+            oci_root.admit_request({**base, **change}, settings)
+        assert refusal.value.status_code == 422
+    oci_root.admit_request(base, settings)
+    with pytest.raises(Exception) as unknown:
+        oci_root.selected({"runtime_mode": "oci-root-v2"})
+    assert unknown.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_oci_root_requires_the_carrier_as_image_and_oci_chroot_refuses_a_carrier(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch)
+    other = await h.client.post("/v1/instances", json={**body, "image_id": str(uuid4())})
+    assert other.status_code == 422 and "operator-qualified carrier image" in other.text
+    chroot = {key: item for key, item in body.items() if key != "runtime_mode"}
+    as_base = await h.client.post("/v1/instances", json=chroot)
+    assert as_base.status_code == 422 and "boots only with runtime_mode=oci-root" in as_base.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+async def test_oci_root_refuses_application_layers(instance_hub, monkeypatch):
+    h = instance_hub
+    application = request_body(runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, application["image_id"])
+    response = await h.client.post("/v1/instances", json=application)
+    assert response.status_code == 422 and "not application layers" in response.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other-policy", "unconverted-layer", "job-without-manifest"])
+async def test_oci_root_refuses_an_image_not_proven_free_of_the_reserved_directory(instance_hub, monkeypatch, case):
+    h = instance_hub
+    if case == "job-without-manifest":
+        job_id = str(uuid4())
+        async with h.factory() as session:
+            layer = await session.scalar(select(PalimpsestHubLayer).where(PalimpsestHubLayer.blob_digest == DIGEST))
+            layer.config_json = {"base_image_digest": None}
+            session.add(
+                PalimpsestHubImageJob(
+                    id=job_id,
+                    project_id=PROJECT,
+                    created_by=USER,
+                    request_id=str(uuid4()),
+                    kind="registry",
+                    name="older-job",
+                    request_digest=DIGEST,
+                    request_json={},
+                    status="complete",
+                    output_digests=[DIGEST],
+                    result_json={"layers": [], "source": {}, "runtime": RUNTIME},
+                )
+            )
+            await session.commit()
+    else:
+        job_id = await proven_job(h, monkeypatch, proof=case != "other-policy", converted=case != "unconverted-layer")
+    body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, body["image_id"])
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == 422, response.text
+    assert "/.palimpsest" in response.text and "rebuild the image" in response.text
+    await nothing_happened(h)
+    # The default mode still accepts the very same image.
+    default = {key: item for key, item in body.items() if key != "runtime_mode"}
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {}
+    assert (await create_and_advance(h, json=default)).status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_oci_root_boot_volume_must_hold_layers_writable_capacity_and_carrier(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch, boot_gib=4, writable_gib=3)
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == 422 and "too small for the oci-root layers" in response.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+async def test_oci_root_create_stores_the_selector_and_sends_one_json_document_without_runner_code(
+    instance_hub, monkeypatch
+):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch, readiness_argv=["/app/check"], key_name="laptop")
+    response = await create_and_advance(h, json=body)
+    assert response.status_code == 202, response.text
+    item = response.json()
+    # `mode` keeps its provenance meaning; the new selector is a separate field.
+    assert (item["runtime_mode"], item["mode"], item["status"]) == ("oci-root", "oci-chroot", "booting")
+    assert item["writable_storage"] == oci_root.WRITABLE_STORAGE
+    assert item["restart"]["policy"] == "unless-stopped"
+    assert h.provider.volume_creates[0]["image_id"] == body["image_id"]
+    nova = h.provider.creates[0]
+    assert nova["key_name"] == "laptop"
+    raw = base64.b64decode(nova["user_data"]).decode()
+    assert not raw.startswith("#cloud-config") and "write_files" not in raw and "runner.py" not in raw
+    assert "import " not in raw and len(raw) < 4096
+    document = json.loads(raw)
+    assert set(document) == {"schema", "contract", "reserved_root", "spec"}
+    assert document["schema"] == oci_root.BOOTSTRAP_SCHEMA and document["contract"] == oci_root.CARRIER_CONTRACT
+    assert document["reserved_root"] == "/.palimpsest"
+    guest = document["spec"]
+    assert guest["runtime_mode"] == "oci-root" and guest["mode"] == "oci-chroot"
+    assert guest["instance_id"] == item["id"] and guest["origin"] == "https://hub.example.test"
+    assert guest["layers"] == [{"digest": OCI_DIGEST, "size_bytes": len(OCI_PAYLOAD)}]
+    assert guest["command"] == ["/app/server", "--port", "8080"] and guest["runtime"] == RUNTIME
+    assert guest["readiness_argv"] == ["/app/check"] and guest["writable_bytes"] == 1024**3
+    assert guest["restart"]["policy"] == "unless-stopped" and "session_report" not in guest
+    assert "gpu" not in guest and "cluster" not in guest
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, item["id"])
+        assert row.spec_json["runtime_mode"] == "oci-root"
+        assert row.spec_json["oci_root"] == {
+            "contract": oci_root.CARRIER_CONTRACT,
+            "reserved_root": "/.palimpsest",
+            "carrier": {
+                "image_id": body["image_id"],
+                "architecture": "x86_64",
+                "os_type": "linux",
+                "os_hash_algo": "sha512",
+                "os_hash_value": CARRIER_HASH,
+            },
+        }
+        assert row.capability_hash == hashlib.sha256(guest["capability"].encode()).hexdigest()
+        assert guest["capability"] not in json.dumps(row.spec_json)
+    # The existing guest capability contract serves the carrier unchanged.
+    auth = {"Authorization": "Bearer " + guest["capability"]}
+    layer = await h.client.get(f"/v1/instance-bootstrap/{item['id']}/layers/{OCI_DIGEST}", headers=auth)
+    assert layer.status_code == 200 and layer.content == OCI_PAYLOAD
+    ready = {"instance_id": item["id"], "status": "ready", "exit_code": None, "stdout": "", "stderr": ""}
+    assert (
+        await h.client.put(f"/v1/instance-bootstrap/{item['id']}/result", json=ready, headers=auth)
+    ).status_code == 204
+    shown = (await h.client.get("/v1/instances/" + item["id"])).json()
+    assert (shown["status"], shown["runtime_mode"]) == ("ready", "oci-root")
+    # Idempotent replay; and the selector is part of the immutable request.
+    assert (await create_and_advance(h, json=body)).json()["id"] == item["id"]
+    default = {key: value for key, value in body.items() if key != "runtime_mode"}
+    assert (await h.client.post("/v1/instances", json=default)).status_code == 409
+    assert len(h.provider.creates) == len(h.provider.volume_creates) == 1
+    assert (await h.client.delete("/v1/instances/" + item["id"])).status_code == 202
+    assert h.provider.deletes == [item["server_id"]]
+
+
+@pytest.mark.asyncio
+async def test_oci_root_carrier_with_other_glance_content_is_refused_before_allocation(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch)
+    configure_carrier(h, monkeypatch, body["image_id"], content="d" * 128)
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == 422 and "Qualified base image content changed" in response.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["removed", "repinned"])
+async def test_oci_root_carrier_requalification_between_volume_and_server_sends_no_nova_create(
+    instance_hub, monkeypatch, change
+):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch)
+    accepted = await h.client.post("/v1/instances", json=body)
+    assert accepted.status_code == 202 and accepted.json()["provider_phase"] == "volume_ready", accepted.text
+    if change == "removed":
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {}
+    else:
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {
+            body["image_id"]: carrier_record(os_hash_value="e" * 128)
+        }
+    advanced = await advance_instance(h, accepted.json())
+    assert advanced.status_code == 422, advanced.text
+    assert h.provider.creates == [] and len(h.provider.volume_creates) == 1
+    shown = (await h.client.get("/v1/instances/" + accepted.json()["id"])).json()
+    assert (shown["status"], shown["error_code"]) == ("error", "create_inputs_changed")
+    assert shown["server_create_attempted"] is False
+
+
+@pytest.mark.asyncio
+async def test_oci_root_reuses_only_an_instance_that_was_itself_admitted_as_oci_root(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch)
+    first = (await create_and_advance(h, json=body)).json()
+    reuse = request_body(
+        image_id=body["image_id"], layer_digests=[], source_instance_id=first["id"], command=[], runtime_mode="oci-root"
+    )
+    reused = await create_and_advance(h, json=reuse)
+    assert reused.status_code == 202, reused.text
+    assert reused.json()["runtime_mode"] == "oci-root" and len(h.provider.creates) == 2
+    # A default-mode instance of the same image carries no proof and cannot be promoted.
+    h.settings.palimpsest_hub_instance_oci_root_carriers[str(uuid4())] = carrier_record()
+    chroot = request_body(layer_digests=[], image_job_id=body["image_job_id"], command=[])
+    plain = (await create_and_advance(h, json=chroot)).json()
+    assert plain["runtime_mode"] == "oci-chroot"
+    promote = request_body(
+        image_id=body["image_id"], layer_digests=[], source_instance_id=plain["id"], command=[], runtime_mode="oci-root"
+    )
+    refused = await h.client.post("/v1/instances", json=promote)
+    assert refused.status_code == 422 and "admitted as oci-root" in refused.text
+    assert len(h.provider.creates) == 3
+
+
+def test_carrier_configuration_is_validated_and_kept_apart_from_base_images():
+    from palimpsest_hub.config import Settings
+
+    identity = str(uuid4())
+    assert oci_root.validate_carriers({identity: carrier_record()}) == {identity: carrier_record()}
+    for broken in (
+        {"not-a-uuid": carrier_record()},
+        {identity.upper(): carrier_record()},
+        {identity: carrier_record(architecture="aarch64")},
+        {identity: carrier_record(os_hash_value="C" * 128)},
+        {identity: carrier_record(os_hash_algo="md5")},
+        {identity: carrier_record(contract="palimpsest.instance.oci-root.carrier.v0")},
+        {identity: {key: item for key, item in carrier_record().items() if key != "contract"}},
+        {identity: {**carrier_record(), "secret": "x"}},
+        {str(uuid4()): carrier_record() for _ in range(oci_root.MAX_CARRIERS + 1)},
+    ):
+        with pytest.raises(ValueError):
+            oci_root.validate_carriers(broken)
+    values = {
+        "database_url": "sqlite+aiosqlite:///fixture.db",
+        "redis_url": "redis://localhost:6379",
+        "palimpsest_hub_local_path": "/var/empty/cas",
+        "os_auth_url": "https://keystone.example/v3",
+        "os_username": "service",
+        "os_password": "fixture",
+        "os_project_name": "service",
+    }
+    assert Settings(**values).palimpsest_hub_instance_oci_root_carriers == {}
+    assert Settings(**values, palimpsest_hub_instance_oci_root_carriers={identity: carrier_record()})
+    with pytest.raises(ValidationError, match="contract is invalid"):
+        Settings(**values, palimpsest_hub_instance_oci_root_carriers={identity: carrier_record(contract="v2")})
+    base = {key: item for key, item in carrier_record().items() if key != "contract"}
+    with pytest.raises(ValidationError, match="cannot also be a base"):
+        Settings(
+            **values,
+            palimpsest_hub_instance_oci_root_carriers={identity: carrier_record()},
+            palimpsest_hub_instance_base_images={identity: base},
+        )
+
+
+def test_instance_options_list_carriers_apart_from_base_images():
+    from test_instance_options import Provider, actor, image, settings
+
+    provider = Provider()
+    provider.image_rows = [
+        image("usable"),
+        image("carrier", os_hash_algo="sha512", os_hash_value=CARRIER_HASH),
+        image("carrier-other-bytes", os_hash_algo="sha512", os_hash_value="0" * 128),
+    ]
+    plain = instance_options.choices(provider, actor(), settings())
+    assert {item["id"] for item in plain["images"]} == {"usable", "carrier", "carrier-other-bytes"}
+    assert plain["runtime_modes"] == {"oci-chroot": {"default": True}, "oci-root": {"carrier_images": []}}
+    configured = settings()
+    configured.palimpsest_hub_instance_oci_root_carriers = {
+        "carrier": carrier_record(),
+        "carrier-other-bytes": carrier_record(),
+    }
+    offered = instance_options.choices(provider, actor(), configured)
+    assert [item["id"] for item in offered["images"]] == ["usable"]
+    assert [item["id"] for item in offered["runtime_modes"]["oci-root"]["carrier_images"]] == ["carrier"]

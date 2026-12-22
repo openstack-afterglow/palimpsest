@@ -21,6 +21,7 @@ from palimpsest_hub.auth import package_target_project_id
 from palimpsest_hub.config import InstanceGpuProfile, Settings
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import PalimpsestWorkerLease, exact_identity
+from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services import preflight
 from palimpsest_hub.services.blob_references import retain_blob
 from palimpsest_hub.services.devcontainer_binding import guard_runtime, is_managed, refuse_selector
@@ -204,6 +205,8 @@ def projection(row):
         "image_job_id": row.spec_json.get("image_job_id"),
         "boot_volume_id": row.boot_volume_id,
         "mode": row.spec_json["mode"],
+        # How the guest runs the stack; `mode` above stays layer provenance. Absent means oci-chroot.
+        "runtime_mode": oci_root.projected(row.spec_json),
         "lifecycle": row.spec_json.get("lifecycle", "service"),
         "key_name": row.spec_json.get("key_name"),
         "gpu_profile": row.spec_json.get("gpu_profile"),
@@ -215,7 +218,11 @@ def projection(row):
         ),
         "provenance": row.spec_json.get("provenance"),
         "writable_gib": row.spec_json["writable_gib"],
-        "writable_storage": "guest-private boot-disk ext4 loop filesystem",
+        "writable_storage": (
+            oci_root.WRITABLE_STORAGE
+            if oci_root.projected(row.spec_json) == oci_root.OCI_ROOT
+            else "guest-private boot-disk ext4 loop filesystem"
+        ),
         "result": row.result_json,
         # The latest restore report of a resumed dev guest; `result` stays the sealed first result.
         "resume_result": row.spec_json.get("resume_result"),
@@ -536,6 +543,8 @@ async def snapshot(session, req, actor, store, settings=None):
         raise HTTPException(422, "An executable command or image default command is required")
     if len(command) > 128 or sum(len(arg.encode()) for arg in command) > 16384 or not command[0]:
         raise HTTPException(422, "Resolved runtime command exceeds instance argument limits")
+    if oci_root.selected(req):
+        oci_root.require_image(mode, job, source)
     return {
         **req,
         **(
@@ -559,6 +568,8 @@ async def create(factory, store, settings, actor, conn, req):
 
     project = request_project(actor, conn)
     await _legacy_download(actor)
+    # `oci-chroot` is the meaning of an absent key: it is neither digested nor stored.
+    req = oci_root.normalized(req)
     if req["writable_gib"] > settings.palimpsest_hub_instance_max_writable_gib:
         raise HTTPException(422, "Writable filesystem capacity exceeds configured limit")
     # Adding an opt-in selector must not invalidate pre-upgrade CPU idempotency.
@@ -589,6 +600,8 @@ async def create(factory, store, settings, actor, conn, req):
             if old.request_digest != digest:
                 raise HTTPException(409, "request_id is already bound to a different immutable request")
             return projection(old)
+        # Refuse an unavailable runtime before quota reads, admission locks or any allocation.
+        oci_root.admit_request(req, settings)
         _, digests, _, published = await _snapshot_inputs(session, req, actor, settings)
         # Replays above stay idempotent; only a new allocation needs the access preflight.
         await run_blocking(
@@ -635,6 +648,10 @@ async def create(factory, store, settings, actor, conn, req):
         spec = await snapshot(session, req, actor, store, settings)
         spec["gpu"] = qualified_gpu(spec, project, settings)
         spec["cluster"] = await cluster_snapshot(session, spec, actor, conn, settings)
+        if oci_root.selected(spec):
+            # Only an oci-root row carries this key; an oci-chroot row is stored exactly as before.
+            spec["oci_root"] = oci_root.qualified(spec, settings)
+            oci_root.require_capacity(spec)
         if not set(spec["layer_digests"]) <= set(lock_digests) or (
             spec["base_image_digest"] and spec["base_image_digest"] not in lock_digests
         ):
@@ -648,7 +665,7 @@ async def create(factory, store, settings, actor, conn, req):
                 spec,
                 project,
                 settings.palimpsest_hub_instance_max_boot_gib,
-                settings.palimpsest_hub_instance_base_images,
+                oci_root.base_images(spec, settings),
                 spec["gpu"],
             )
         except HTTPException:
@@ -867,13 +884,15 @@ async def allocation_authority(session, row, actor, conn, settings, *, no_call, 
             "qualification"
         ):
             raise HTTPException(422, "Runtime qualification changed before allocation")
+        if oci_root.selected(spec) and oci_root.qualified(spec, settings) != spec.get("oci_root"):
+            raise HTTPException(422, "oci-root carrier qualification changed before allocation")
         await run_blocking(
             provider_inputs,
             conn,
             spec,
             row.project_id,
             settings.palimpsest_hub_instance_max_boot_gib,
-            settings.palimpsest_hub_instance_base_images,
+            oci_root.base_images(spec, settings),
             gpu,
         )
         if spec.get("cluster") and spec["cluster"]["role"] == "agent":
@@ -1116,7 +1135,9 @@ async def advance_prepared_boot(session, row, actor, conn, settings, *, allocate
         ),
         **({"restart": {"policy": "unless-stopped", "capability": restart_token}} if restart_token is not None else {}),
     }
-    user_data = base64.b64encode(render_bootstrap(guest).encode()).decode()
+    # The carrier's PID 1 reads one JSON document; it has no cloud-init and receives no runner code.
+    rendered = oci_root.render_user_data(guest, spec) if oci_root.selected(spec) else render_bootstrap(guest)
+    user_data = base64.b64encode(rendered.encode()).decode()
     if len(user_data) > 65535:
         fail_preparation(row, "create_bootstrap_input_limit")
         await session.commit()

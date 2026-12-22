@@ -120,6 +120,17 @@ Creation also requires name, boot `image_id`, flavor/network IDs, `boot_gib` and
 arrays use argv, not shell text. The console gets provider choices through
 `/instance-options`; its truncated choices are not a full provider inventory.
 
+Unreleased (2026-12-22 source): the create request also takes optional
+`runtime_mode`. Omit it or send `oci-chroot` for the behaviour above; nothing
+about that mode changed. `oci-root` asks for a VM whose `/` is the composed image
+and needs `image_id` to be one of the operator-qualified carrier images listed in
+`/instance-options` under `runtime_modes["oci-root"].carrier_images`. That list
+is empty on a Hub without a carrier and the request is then refused with 422
+before anything is allocated; the Hub never substitutes `oci-chroot`. `oci-root`
+excludes `gpu_profile`, `cluster_profile`, `lifecycle: "dev"` and `volumes`.
+Instance responses carry `runtime_mode`; `mode` keeps its layer-provenance
+meaning. No deployed Hub offers `oci-root` yet and no carrier has been booted.
+
 ### Layer composition
 
 | Method | Path | Purpose |

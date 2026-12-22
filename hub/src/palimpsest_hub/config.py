@@ -296,6 +296,9 @@ class Settings(DatabaseSettings):
     palimpsest_hub_instance_base_images: dict[str, dict[str, str]] = Field(default_factory=dict)
     palimpsest_hub_instance_gpu_profiles: dict[str, InstanceGpuProfile] = Field(default_factory=dict)
     palimpsest_hub_instance_cluster_profiles: dict[str, InstanceClusterProfile] = Field(default_factory=dict)
+    # Content-pinned Glance carrier images for `runtime_mode="oci-root"`. Empty (default) refuses that
+    # mode; `oci-chroot` never reads this. A carrier is not a base image and is not offered as one.
+    palimpsest_hub_instance_oci_root_carriers: dict[str, dict[str, str]] = Field(default_factory=dict)
     # Publication is local unless an exact operator-bound CephFS mount is selected.
     palimpsest_hub_publication_manila_share_id: str = ""
     palimpsest_hub_publication_manila_export: str = ""
@@ -422,6 +425,24 @@ class Settings(DatabaseSettings):
             ):
                 raise ValueError("qualified base image content and target are invalid")
         return value
+
+    @field_validator("palimpsest_hub_instance_oci_root_carriers")
+    @classmethod
+    def qualified_oci_root_carriers(cls, value: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+        from palimpsest_hub.services.instance_oci_root import validate_carriers
+
+        return validate_carriers(value)
+
+    @model_validator(mode="after")
+    def oci_root_carriers_are_not_base_images(self) -> Settings:
+        carriers = set(self.palimpsest_hub_instance_oci_root_carriers)
+        if carriers & (
+            set(self.palimpsest_hub_instance_base_images)
+            | {profile.image_id for profile in self.palimpsest_hub_instance_gpu_profiles.values()}
+            | {profile.image_id for profile in self.palimpsest_hub_instance_cluster_profiles.values()}
+        ):
+            raise ValueError("An oci-root carrier image cannot also be a base, GPU or cluster profile image")
+        return self
 
     @field_validator("palimpsest_hub_instance_gpu_profiles")
     @classmethod

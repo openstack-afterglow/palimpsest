@@ -26,6 +26,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import exact_identity
 from palimpsest_hub.services import instance_lifecycle as lifecycle
+from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services import instance_options
 from palimpsest_hub.services import instances as service
 from palimpsest_hub.services.devcontainer_binding import refuse_selector
@@ -47,6 +48,10 @@ class InstanceRequest(BaseModel):
     request_id: UUID
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
     lifecycle: Literal["service", "dev"] = "service"
+    # How the guest runs the layer stack. Omitted or `oci-chroot`: an Ubuntu base runs it in a chroot
+    # (unchanged). `oci-root`: `image_id` names an operator-qualified carrier whose PID 1 makes the
+    # composed image the VM's `/`. Refused when no carrier is configured; never substituted.
+    runtime_mode: Literal["oci-chroot", "oci-root"] = "oci-chroot"
     # None lets the Hub choose: unless-stopped for a service instance with a readiness probe, else no.
     restart: Literal["no", "unless-stopped"] | None = None
     key_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_. @-]{0,254}$")
@@ -115,6 +120,18 @@ class InstanceRequest(BaseModel):
             raise ValueError("cluster_profile excludes GPU and caller-selected execution")
         if self.restart == "unless-stopped" and (not self.readiness_argv or self.gpu_profile or self.cluster_profile):
             raise ValueError("restart=unless-stopped needs a readiness probe and excludes GPU and cluster profiles")
+        reason = oci_root.refuse_combination(
+            {
+                "runtime_mode": self.runtime_mode,
+                "gpu_profile": self.gpu_profile,
+                "cluster_profile": self.cluster_profile,
+                "cluster_server_id": self.cluster_server_id,
+                "lifecycle": self.lifecycle,
+                **({"volumes": True} if "volumes" in self.model_fields_set else {}),
+            }
+        )
+        if reason is not None:
+            raise ValueError(reason)
         return self
 
 

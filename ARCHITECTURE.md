@@ -1,5 +1,20 @@
 # Palimpsest Architecture
 
+## OCI-root Hub instances, phase 1 — 2026-12-22 source (admission only; not stamped, not live)
+
+`POST /v1/instances` takes `runtime_mode`: `oci-chroot` (default) or `oci-root`. It is separate from `spec["mode"]`, which stays layer provenance (`oci-chroot` / `application`) and keeps every existing comparison. `services/instance_oci_root.py` owns the new rules; `services/instances.py` calls it at five points and is otherwise unchanged.
+
+- **Absent means `oci-chroot`.** The default is removed from the request before it is digested or stored, so an `oci-chroot` request has the same request digest, the same `spec_json`, the same Cinder/Nova arguments and the same user data as before, and a stored row is never rewritten on read. `tests/test_oci_chroot_compat.py` compares all of that with values recorded from `origin/dev` `33bff17` (`hub/tests/golden/`). Additive response fields: `runtime_mode` on an instance, `runtime_modes` on `/v1/instance-options`.
+- **Carrier configuration.** `PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS` maps a Glance image UUID to `architecture`, `os_type`, `os_hash_algo`, `os_hash_value` and `contract` (`palimpsest.instance.oci-root.carrier.v1`); at most 16; a carrier may not also be a base, GPU or cluster profile image. Default empty. No Kolla variable renders it yet.
+- **Refusals, all before the first quota read, admission lock or allocation.** No carrier configured, or `image_id` is not a configured carrier: 422 (the message says nothing was allocated and nothing was substituted). `gpu_profile`, `cluster_profile`/`cluster_server_id`, `lifecycle=dev` or `volumes` with `oci-root`: 422 from the request model and again in the service. An `oci-chroot` request that names a carrier image: 422.
+- **Refusals under the admission mutex, still before allocation.** `application` layers; an image without proof that it is free of the reserved `/.palimpsest` directory; a boot volume smaller than layers + `writable_gib` + 1 GiB; a carrier whose live Glance hash differs from the pin (through the existing `provider_inputs` check).
+- **Reserved-directory proof.** The proof is the completed image job's own manifest: `source.metadata.image.reserved_path_policy` equals `dev.pieroot.palimpsest.reserved-root.v1` and every manifest layer carries a `source.conversion` receipt, i.e. each layer passed the converter that rejects `.palimpsest` members. Jobs without a manifest must be rebuilt. `source_instance_id` is accepted only when the source row was itself admitted as `oci-root`. The Hub does not open layer bytes; the guest checks the mounted lowers again.
+- **Stored binding and second fence.** An `oci-root` row stores `runtime_mode` and `oci_root` (`contract`, `reserved_root`, pinned `carrier`). `allocation_authority` recomputes it before the Cinder and the Nova POST; a removed or re-pinned carrier ends the row with `create_inputs_changed` and no further provider call.
+- **Guest input.** Nova `user_data` for `oci-root` is one JSON document (`schema` `palimpsest.instance.oci-root.bootstrap.v1`, `contract`, `reserved_root`, `spec`) with the same capability, layer list, runtime, command, readiness, CA and restart fields as the runner spec. It contains no cloud-config and no code. The layer, result and restart-status endpoints are unchanged.
+- **Rollback hazard.** A Hub older than this change ignores `runtime_mode`; if it advanced a stored `oci-root` row it would send cloud-config to a carrier. Delete `oci-root` rows before downgrading.
+
+Tested with real SQL and the fake provider only. No carrier image exists in any cloud, and no guest has consumed this user data through the API.
+
 ## M5.5 stored layer composition
 
 The Hub composes an ordinary or legacy published `linux/amd64` Ubuntu OCI root with ordered, distinct payloads selected from recorded image extensions. Each selector pins a source publication UUID and manifest digest, plus the payload digest at an unambiguous logical slot. The service follows exact extension origins to the terminal recorded base, validates every prefix and graph membership, checks access to all cited publications, and includes every ancestor's audience. Matching bytes alone do not establish ancestry. Managed results cannot act as ordinary extension or migration inputs.
@@ -2106,6 +2121,12 @@ still checks actual architecture and filesystem tools. Application-layer mode
 additionally requires exact base-digest provenance; OCI mode requires the exact
 completed job's ordered stack and runtime, not a user-written descriptor flag.
 
+`runtime_mode` (2026-12-22) chooses the guest contract and is independent of that
+provenance mode: omitted or `oci-chroot` is everything described in this section,
+unchanged; `oci-root` boots an operator-pinned carrier image named by `image_id`
+and is refused before allocation when no carrier is configured. See "OCI-root Hub
+instances, phase 1" at the top of this document.
+
 `(project_id, request_id UUID)` uniquely binds immutable instance intent. Initial
 `POST /v1/instances` persists retained inputs and a private versioned preparation
 intent, then requests **one image-backed Cinder root**, never a Nova server. The
@@ -3169,6 +3190,14 @@ uv run python scripts/test_lanes.py run gate2
 구조 영향이 없는 bugfix/refactor도 source를 읽은 뒤 이 문서 `Maintenance`의 최신 summary에 영향 없음과 이유를 남긴다. 계획 문서나 roadmap만 갱신하고 구현 상태를 승격하지 않는다.
 
 ## Maintenance
+
+2026-12-22 `runtime_mode` on Hub instances (`api/instances.py`, `config.py`,
+`services/instances.py`, `services/instance_options.py`, new
+`services/instance_oci_root.py`): additive opt-in `oci-root` admission next to the
+unchanged `oci-chroot` default, described in "OCI-root Hub instances, phase 1".
+Self-reviewed by the implementing agent only; no independent review, so the review
+marker below is deliberately NOT re-stamped and the working guard reports a stale
+snapshot. Unit-tested against a fake provider, not live-verified.
 
 2026-12-19 local worker diagnostic proposal: distinguish a verified empty
 claim settlement from an assigned or unresolved attempt. No change to lease,
