@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from test_instances import (  # noqa: F401
     advance_instance,
     create_and_advance,
     gpu_request,
+    guest_spec,
     instance_hub,
     request_body,
 )
@@ -638,3 +640,100 @@ async def test_hub_user_data_and_guest_reports_satisfy_the_carrier_pid_1_contrac
         "error", "guest_execution_failed", None, "", "oci-root init failed at layers: layer_digest_mismatch"
     )
     assert instances.InstanceResult.model_validate_json(failed).error_code == "guest_execution_failed"
+
+
+async def expire(h, instance_id, **changes):
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, instance_id)
+        row.capability_expires_at = h.clock.now - timedelta(seconds=1)
+        for name, value in changes.items():
+            setattr(row, name, value)
+        await session.commit()
+
+
+async def stored(h, instance_id):
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, instance_id)
+        return row.status, row.result_json, row.result_recorded_at, row.updated_at, row.error_code
+
+
+@pytest.mark.asyncio
+async def test_an_identical_replay_of_the_stored_oci_root_result_is_acknowledged_after_the_expiry(
+    instance_hub, monkeypatch
+):
+    """Review N6: the Hub stored `ready`, the 204 was lost and the next attempt came after the expiry."""
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch, readiness_argv=["/app/check"])
+    item = (await create_and_advance(h, json=body)).json()
+    guest = json.loads(base64.b64decode(h.provider.creates[0]["user_data"]).decode())["spec"]
+    path = f"/v1/instance-bootstrap/{item['id']}/result"
+    auth = {"Authorization": "Bearer " + guest["capability"]}
+    ready = {"instance_id": item["id"], "status": "ready", "exit_code": None, "stdout": "up", "stderr": ""}
+    sent = json.dumps(ready, separators=(",", ":")).encode()
+    headers = {**auth, "Content-Type": "application/json"}
+    # Nothing is stored yet: after the expiry a first result is as unwelcome as before.
+    await expire(h, item["id"])
+    assert (await h.client.put(path, content=sent, headers=headers)).status_code == 404
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, item["id"])
+        row.capability_expires_at = h.clock.now + timedelta(seconds=600)
+        await session.commit()
+    assert (await h.client.put(path, content=sent, headers=headers)).status_code == 204  # Stored; reply "lost".
+    before = await stored(h, item["id"])
+    assert before[0] == "ready" and before[1]["stdout"] == "up"
+    await expire(h, item["id"])
+    h.clock.now += timedelta(seconds=30)
+    # The guest sends the very same bytes again: acknowledged, and nothing about the row changes.
+    replayed = await h.client.put(path, content=sent, headers=headers)
+    assert replayed.status_code == 204 and replayed.headers["cache-control"] == "no-store"
+    assert await stored(h, item["id"]) == before
+    assert (await h.client.get("/v1/instances/" + item["id"])).json()["status"] == "ready"
+    # A different result, in any field, is still not found and changes nothing.
+    for change in (
+        {"stdout": "up!"},
+        {"stderr": "x"},
+        {"status": "error", "error_code": "guest_execution_failed"},
+        {"exit_code": 0},
+    ):
+        other = await h.client.put(path, json={**ready, **change}, headers=auth)
+        assert other.status_code == 404, change
+    reread = await stored(h, item["id"])  # The owner's GET above reconciled the row: only `updated_at` moved.
+    assert reread[:3] + reread[4:] == before[:3] + before[4:]
+    # The capability checks are not weakened: another token, no token, another instance's id.
+    wrong = {"Authorization": "Bearer " + "w" * 43, "Content-Type": "application/json"}
+    assert (await h.client.put(path, content=sent, headers=wrong)).status_code == 404
+    assert (await h.client.put(path, content=sent, headers={"Content-Type": "application/json"})).status_code in (
+        401,
+        403,
+        404,
+    )
+    elsewhere = f"/v1/instance-bootstrap/{uuid4()}/result"
+    assert (await h.client.put(elsewhere, content=sent, headers=headers)).status_code in (404, 409)
+    # The other guest routes stay closed after the expiry.
+    layer = await h.client.get(f"/v1/instance-bootstrap/{item['id']}/layers/{OCI_DIGEST}", headers=auth)
+    assert layer.status_code == 404
+    # A deleted row or a row without its capability answers nothing, replay or not.
+    await expire(h, item["id"], status="deleting")
+    assert (await h.client.put(path, content=sent, headers=headers)).status_code == 404
+    await expire(h, item["id"], status="ready", capability_hash=None)
+    assert (await h.client.put(path, content=sent, headers=headers)).status_code == 404
+    assert (await stored(h, item["id"]))[1] == before[1]
+
+
+@pytest.mark.asyncio
+async def test_an_expired_oci_chroot_capability_still_refuses_an_identical_replay(instance_hub, monkeypatch):
+    """The default mode's result endpoint is unchanged by N6."""
+    h = instance_hub
+    body = await oci_root_body(h, monkeypatch, readiness_argv=["/app/check"])
+    default = {key: item for key, item in body.items() if key != "runtime_mode"}
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {}
+    item = (await create_and_advance(h, json=default)).json()
+    assert item["runtime_mode"] == "oci-chroot"
+    guest = guest_spec(h.provider)
+    path = f"/v1/instance-bootstrap/{item['id']}/result"
+    auth = {"Authorization": "Bearer " + guest["capability"]}
+    ready = {"instance_id": item["id"], "status": "ready", "exit_code": None, "stdout": "up", "stderr": ""}
+    assert (await h.client.put(path, json=ready, headers=auth)).status_code == 204
+    assert (await h.client.put(path, json=ready, headers=auth)).status_code == 204  # Unexpired: as before.
+    await expire(h, item["id"])
+    assert (await h.client.put(path, json=ready, headers=auth)).status_code == 404

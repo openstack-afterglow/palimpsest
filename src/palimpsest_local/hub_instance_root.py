@@ -399,6 +399,10 @@ def tls_context(spec: dict, bundle: str = CA_BUNDLE) -> ssl.SSLContext:
     return context
 
 
+# Outcomes of sending the first result. Also the exit statuses of the supervisor's sending child.
+ACKNOWLEDGED, UNANSWERED, REFUSED = "acknowledged", "unanswered", "refused"
+
+
 class HubClient:
     """The three guest calls of the instance-bootstrap API. `connect` is injected in tests."""
 
@@ -528,22 +532,29 @@ class HubClient:
             fail("result_state_unavailable")
         return body
 
-    def send(self, body: bytes, attempts: int = 1) -> bool:
-        """Network only: PUT the identical body; 204 is the only acknowledgement.
+    def send(self, body: bytes, attempts: int = 1) -> str:
+        """Network only: PUT the identical body. Returns `ACKNOWLEDGED`, `REFUSED` or `UNANSWERED`.
+
+        204 is the only acknowledgement. `REFUSED` is an answer that will not change by asking
+        again (the Hub does not know this capability, or holds a different result); `UNANSWERED`
+        is everything else: no connection, no reply, a server error.
 
         Nothing on the state partition is touched, so the supervisor can run this in a child
         process and kill it at a deadline. Execution is never retried, only these bytes.
         """
+        outcome = UNANSWERED
         for attempt in range(attempts):
             try:
-                if self._put("/result", body, self.spec["capability"]) == 204:
-                    return True
+                status = self._put("/result", body, self.spec["capability"])
+                if status == 204:
+                    return ACKNOWLEDGED
+                outcome = REFUSED if 400 <= status < 500 and status not in (408, 425, 429) else UNANSWERED
             except (OSError, http.client.HTTPException):
-                pass
+                outcome = UNANSWERED
             if attempt + 1 == attempts or self.clock.time() + 2 >= self.spec["expires_at"]:
                 break
             self.clock.sleep(1)
-        return False
+        return outcome
 
     def settle(self) -> None:
         """The Hub acknowledged the pending result."""
@@ -561,23 +572,28 @@ class HubClient:
         Used where nothing else needs PID 1 (a failed boot that then holds). The supervisor's
         loop uses `seal`, `send` and `settle` separately so that a silent Hub cannot stop it.
         """
-        return self.deliver(self.seal(status, code, exit_code=exit_code, stdout=stdout, stderr=stderr))
+        sealed = self.seal(status, code, exit_code=exit_code, stdout=stdout, stderr=stderr)
+        return self.deliver(sealed) == ACKNOWLEDGED
 
-    def replay(self) -> bool:
-        """Send the pending result again, byte for byte. True when the Hub acknowledged it."""
+    def replay(self) -> str:
+        """Send the pending result again, byte for byte: one attempt, the outcome of `send`.
+
+        The expiry of the capability is not looked at here. The Hub acknowledges an identical
+        replay of a result it already stored even after the expiry, and refuses everything else.
+        """
         self.reported = True
         record = self.ledger.load() if self.ledger is not None else None
         if record is None:
-            return False
+            return UNANSWERED
         if record["state"] == "acknowledged":
-            return True
+            return ACKNOWLEDGED
         return self.deliver(record["body"].encode(), attempts=1)
 
-    def deliver(self, body: bytes, attempts: int = 3) -> bool:
-        if self.send(body, attempts):
+    def deliver(self, body: bytes, attempts: int = 3) -> str:
+        outcome = self.send(body, attempts)
+        if outcome == ACKNOWLEDGED:
             self.settle()
-            return True
-        return False
+        return outcome
 
     def report_restart(self, restarts: int, last_exit_code: int, state: str) -> None:
         """Observation only: restarting never depends on the Hub being reachable. Network only."""
@@ -977,12 +993,16 @@ class Runtime:
         | absent    | absent             | first boot (after a reset: from empty again)              |
         | any       | error              | replay while pending and unexpired; hold first_boot_failed |
         | present   | absent             | reuse the assembly; run the first result again            |
-        | present   | ready, pending     | replay; serve; keep replaying until the capability expires |
+        | present   | ready, pending     | replay; serve; keep replaying until the Hub answers       |
         | present   | ready, acknowledged| serve; no report, no capability                           |
 
-        Every row but the last needs the bootstrap capability from the user data, which is valid
-        until it expires. After the expiry the Hub has failed the instance (`bootstrap_expired`),
-        so PID 1 holds with a console reason instead of serving a workload the Hub does not know.
+        Every row but the last needs the bootstrap capability from the user data. A result that is
+        not decided yet needs it unexpired: after the expiry the Hub has failed the instance
+        (`bootstrap_expired`), so PID 1 holds with a console reason instead of serving a workload
+        the Hub does not know. A pending result is replayed whatever the expiry says, because the
+        Hub may have stored it when only its reply was lost; it then acknowledges the identical
+        bytes again. PID 1 holds with `result_undelivered` only when the Hub refuses the replay
+        after the expiry: then the Hub never had the result and calls the instance failed.
         """
         self.stage = "metadata"
         now = self.clock.time  # Asked when the user data is validated, after any retries.
@@ -990,7 +1010,7 @@ class Runtime:
         if result is not None and result["status"] == "error":
             if result["state"] == "pending":
                 try:
-                    self.client = self._client(read_metadata(self._metadata, now=now)["spec"])
+                    self.client = self._client(read_metadata(self._metadata, now=0)["spec"])
                     self.client.replay()
                 except BootError:
                     pass
@@ -1017,7 +1037,8 @@ class Runtime:
             return
         # The first result is undecided or unacknowledged: the capability is needed once more.
         try:
-            observed = read_metadata(self._metadata, now=now)["spec"]
+            # `now=0`: a pending result is replayed with an expired capability too (see above).
+            observed = read_metadata(self._metadata, now=now if result is None else 0)["spec"]
         except BootError:
             if result is None:
                 raise
@@ -1027,7 +1048,10 @@ class Runtime:
         self.spec = observed
         self.client = self._client(observed)
         if result is not None:
-            self.undelivered = not self.client.replay()
+            outcome = self.client.replay()
+            self.undelivered = outcome != ACKNOWLEDGED
+            if outcome == REFUSED and self.clock.time() >= observed["expires_at"]:
+                fail("result_undelivered")
 
     def _layer_path(self, index: int) -> str:
         return f"{STATE}/layers/{index}.squashfs"

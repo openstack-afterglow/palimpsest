@@ -131,7 +131,10 @@ is empty on a Hub without a carrier and the request is then refused with 422
 before anything is allocated; the Hub never substitutes `oci-chroot`. `oci-root`
 excludes `gpu_profile`, `cluster_profile`, `lifecycle: "dev"` and `volumes`.
 Instance responses carry `runtime_mode`; `mode` keeps its layer-provenance
-meaning. No deployed Hub offers `oci-root` yet and no carrier has been booted.
+meaning. Guest-facing only: for an `oci-root` instance the first-result
+endpoint answers 204 to an identical replay of the result it already stored,
+also after the bootstrap capability expired; it accepts no new or different
+result then, and `oci-chroot` instances are unchanged. No deployed Hub offers `oci-root` yet and no carrier has been booted.
 
 ### Layer composition
 

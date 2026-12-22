@@ -1707,6 +1707,31 @@ def capability(row, supplied):
         raise HTTPException(404, "Bootstrap capability not found or expired")
 
 
+def result_capability(row, supplied) -> bool:
+    """`capability` for the first-result endpoint. True: only an identical replay may be answered.
+
+    An `oci-root` guest records its result before sending it and repeats the same bytes until it
+    sees the 204. When that reply is lost and the next attempt arrives after the capability
+    expired, the row already holds the result and says `ready`, while a 404 would make the guest
+    stop the workload. For that one case the expiry alone does not refuse the request: the token
+    must still be the row's, the row must not be deleted, and the caller must then compare the
+    body with the stored result and change nothing. Every other mode and case is `capability`.
+    """
+    try:
+        capability(row, supplied)
+        return False
+    except HTTPException:
+        if (
+            oci_root.projected(row.spec_json) != oci_root.OCI_ROOT
+            or row.result_json is None
+            or not row.capability_hash
+            or not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), row.capability_hash)
+            or row.status in ("deleting", "deleted")
+        ):
+            raise
+        return True
+
+
 def restart_capability(row, supplied):
     """The long-lived, restart-status-only guest capability of a running instance."""
     expected = row.spec_json.get("restart_capability_hash")

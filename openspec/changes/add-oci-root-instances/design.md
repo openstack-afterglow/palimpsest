@@ -46,7 +46,7 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 
 **DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only. Each is a new file renamed over the name: a symbolic link there (from the image, or made later in the retained root, as systemd-resolved does) is replaced and never followed. A reboot that cannot write one of them warns on the console and continues.
 
-**Reboot.** Nova reboot must return to the same upper. The retained spec excludes the bootstrap capability. Layers are re-verified from disk. A pending first result is the exception: replay the same body using the metadata capability while it remains valid, without fetching the layers again or deciding a new result.
+**Reboot.** Nova reboot must return to the same upper. The retained spec excludes the bootstrap capability. Layers are re-verified from disk. A pending first result is the exception: replay the same body using the metadata capability, without fetching the layers again or deciding a new result. The replay continues after the capability expired, because the Hub may hold the result while only its 204 was lost: for an `oci-root` row the Hub then acknowledges the identical body and nothing else. The guest stops the workload (`result_undelivered`) only when the Hub refuses a replay after the expiry.
 
 ## GPU
 

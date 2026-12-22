@@ -414,12 +414,18 @@ async def bootstrap_result(instance_id: UUID, request: Request):
         row = await session.get(PalimpsestHubInstance, str(instance_id))
         if row is None:
             raise HTTPException(404, "Bootstrap capability not found or expired")
-        service.capability(row, bearer(request))
+        replay_only = service.result_capability(row, bearer(request))
         if row.status in ("stopping", "stopped"):
             raise HTTPException(409, "Stopped instance cannot report new readiness")
         payload = result.model_dump(mode="json")
         for channel in ("stdout", "stderr"):
             payload[channel] = payload[channel].replace(bearer(request), "[redacted bootstrap capability]")
+        if replay_only:
+            # Expired capability of an oci-root row that already holds a result: the same result
+            # again is acknowledged and nothing is written; anything else stays not found.
+            if row.result_json != payload:
+                raise HTTPException(404, "Bootstrap capability not found or expired")
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         if row.spec_json.get("cluster"):
             settings = get_settings()
             token = cluster_join_token(row, settings)

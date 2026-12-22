@@ -27,6 +27,7 @@ class Client:
         self.on_report = lambda: None
         self.on_replay = lambda: None
         self.delivered = True
+        self.refusal = supervision.UNANSWERED  # What `send` returns while `delivered` is False.
         self.on_restart = lambda: None
 
     def seal(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
@@ -38,7 +39,7 @@ class Client:
     def send(self, body, attempts=1):
         self.sends.append((time.time(), body))
         (self.on_report if self.reports and len(self.sends) == 1 else self.on_replay)()
-        return self.delivered
+        return supervision.ACKNOWLEDGED if self.delivered else self.refusal
 
     def settle(self):
         self.settled += 1
@@ -375,7 +376,7 @@ def test_an_unacknowledged_ready_result_is_replayed_while_serving_until_the_hub_
     assert gaps[1] > gaps[0] * 1.2  # The delay doubles.
 
 
-def test_a_ready_result_that_is_never_acknowledged_stops_the_workload_at_the_expiry(tmp_path, handlers):
+def test_a_ready_result_that_the_hub_refuses_after_the_expiry_stops_the_workload(tmp_path, handlers):
     value, client = make(
         tmp_path,
         "touch ready; exec sleep 30",
@@ -383,10 +384,54 @@ def test_a_ready_result_that_is_never_acknowledged_stops_the_workload_at_the_exp
         redeliver_base=0.05,
         ttl=1.0,
     )
-    client.delivered = False
+    client.delivered, client.refusal = False, supervision.REFUSED
+    started = time.time()
     with pytest.raises(ValueError, match="^result_undelivered$"):
         value.run()
-    assert client.replays and wait_gone(value.main)
+    # Refusals before the expiry were retried; the first one after it ended the workload.
+    assert len(client.replays) >= 3 and time.time() - started >= 0.9 and wait_gone(value.main)
+    assert max(client.replays) >= value.spec["expires_at"] > client.replays[-2]
+
+
+def test_a_stored_result_whose_reply_was_lost_is_acknowledged_after_the_expiry_and_the_workload_keeps_running(
+    tmp_path, handlers
+):
+    """Review N6: without an answer nothing is known; the expiry alone must not stop a ready workload."""
+    value, client = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        redeliver_base=0.05,
+        redeliver_cap=0.2,
+        ttl=0.6,
+    )
+    client.delivered = False  # The Hub stored the result; no reply reaches the guest.
+    main = []
+
+    def answered_well_after_the_expiry():
+        main.append(value.main)
+        if time.time() >= value.spec["expires_at"] + 0.6:
+            client.delivered = True  # The identical replay is acknowledged although the capability expired.
+            value.request_stop()
+
+    client.on_replay = answered_well_after_the_expiry
+    assert value.run() == "shutdown"
+    assert value.undelivered is False and client.settled == 1
+    assert len({body for _, body in client.sends}) == 1  # Always the same bytes.
+    # The same command was alive through every attempt after the expiry: never stopped, never restarted.
+    assert len(set(main)) == 1 and value.restarts == 0 and "result" in value.events
+
+
+def test_an_error_result_is_not_sent_again_after_the_expiry(tmp_path, handlers):
+    value, client = make(tmp_path, "exit 3", redeliver_base=0.05, ttl=0.5)
+    client.delivered = False
+    assert value.run() == "idle"
+    time.sleep(0.6)
+    value._redeliver()  # The attempt in flight at the expiry is the last one.
+    sent = len(client.sends)
+    value._redeliver_at = 0.0
+    value._redeliver()
+    assert value.undelivered is False and len(client.sends) == sent and client.settled == 0
 
 
 def test_a_reboot_with_a_pending_ready_result_serves_and_replays_without_deciding_again(tmp_path, handlers):
@@ -533,12 +578,12 @@ def test_restart_status_is_sent_one_at_a_time_and_only_the_newest_waits(tmp_path
     value, _ = make(tmp_path, "exec sleep 30")
     value.client = client
     held = []
-    value._offload = lambda call: held.append(call) or {"pid": None, "ok": None}  # A call that stays in flight.
+    value._offload = lambda call: held.append(call) or {"pid": None, "outcome": None}  # It stays in flight.
     value._restart_report(1, 7, "backoff")
     value._restart_report(1, 7, "running")
     value._restart_report(2, 7, "backoff")
     assert len(held) == 1 and value._restart_next == (2, 7, "backoff")  # "running" of round 1 was superseded.
-    value._restart_call["ok"] = True
+    value._restart_call["outcome"] = supervision.ACKNOWLEDGED
     value._restart_tick()
     assert len(held) == 2 and value._restart_next is None
     for call in held:

@@ -65,6 +65,17 @@ def power_buttons(sysfs: str = "/sys/class/input", devices: str = "/dev/input") 
 
 
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Outcomes of a Hub call, as `hub_instance_root.HubClient.send` returns them. The position is the
+# exit status of the child process that made the call.
+ACKNOWLEDGED, UNANSWERED, REFUSED = "acknowledged", "unanswered", "refused"
+OUTCOMES = (ACKNOWLEDGED, UNANSWERED, REFUSED)
+
+
+def outcome_of(value) -> str:
+    """A call's return value as an outcome: one of `OUTCOMES`, or truthy for acknowledged."""
+    if value in OUTCOMES:
+        return value
+    return ACKNOWLEDGED if value and not isinstance(value, str) else UNANSWERED
 
 
 def runtime_identity(user: str, passwd: str | None, group: str | None) -> tuple[int, int]:
@@ -332,9 +343,10 @@ class Supervisor:
     # is an ordinary child of PID 1, so the same `_reap` collects it and nothing is left behind.
 
     def _offload(self, call) -> dict:
-        """Start `call` (returns truthy on success) outside the loop. See `_finished`."""
+        """Start `call` outside the loop. It returns an outcome of `OUTCOMES`, or any truthy value
+        for success. See `_finished`."""
         if self.inline_calls:
-            return {"pid": None, "ok": bool(call())}
+            return {"pid": None, "outcome": outcome_of(call())}
         pid = os.fork()
         if pid == 0:
             status = 1
@@ -344,18 +356,18 @@ class Supervisor:
                         signal.signal(getattr(signal, name), signal.SIG_DFL)
                 # Should the parent be unable to kill it: the default action of SIGALRM ends it.
                 signal.alarm(int(self.call_deadline) + 5)
-                status = 0 if call() else 1
+                status = OUTCOMES.index(outcome_of(call()))
             except BaseException:
                 status = 1
             os._exit(status)
         self.live.add(pid)
         return {"pid": pid, "until": self.clock.time() + self.call_deadline, "killed": False}
 
-    def _finished(self, task: dict) -> bool | None:
-        """None while the call runs; then whether it succeeded. Past the deadline it is killed."""
+    def _finished(self, task: dict) -> str | None:
+        """None while the call runs; then its outcome. Past the deadline it is killed: unanswered."""
         pid = task["pid"]
         if pid is None:
-            return task["ok"]
+            return task["outcome"]
         if pid in self.live:
             if not task["killed"] and self.clock.time() >= task["until"]:
                 task["killed"] = True
@@ -365,7 +377,9 @@ class Supervisor:
                 except (ProcessLookupError, PermissionError):
                     pass
             return None
-        return self.statuses.pop(pid, 1 << 8) == 0
+        status = self.statuses.pop(pid, 1 << 8)
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+        return OUTCOMES[code] if code < len(OUTCOMES) else UNANSWERED
 
     def _cancel_calls(self) -> None:
         """At shutdown: a pending result stays pending on the state partition for the next boot."""
@@ -468,10 +482,13 @@ class Supervisor:
     def _redeliver(self) -> None:
         """Deliver the pending result without blocking: start a call, or look at the one in flight.
 
-        A failed attempt is repeated with a doubling delay until the bootstrap capability expires.
-        The Hub fails an instance whose result has not arrived by then. From then on this guest
-        must not keep serving a workload the Hub calls failed: the workload is stopped and PID 1
-        holds with `result_undelivered`. An undelivered error result is simply left pending.
+        An attempt that was not acknowledged is repeated with a doubling delay. What ends the
+        attempts for a `ready` result is a refusal after the bootstrap capability expired: the Hub
+        acknowledges an identical replay of a result it already stored even then, so a refusal
+        means it never stored it and has failed the instance. This guest must not keep serving a
+        workload the Hub calls failed: the workload is stopped and PID 1 holds with
+        `result_undelivered`. Without an answer nothing is known, and the workload keeps running.
+        An error result is not sent again after the expiry; it stays pending.
         """
         if not self.undelivered:
             return
@@ -479,29 +496,30 @@ class Supervisor:
         if self._delivery is None:
             if self.clock.time() < self._redeliver_at:
                 return
-            if not self._first_attempt and self.clock.time() >= self.spec["expires_at"]:
-                self.undelivered = False
-                if status != "ready":
-                    return
-                self._stop_main()
-                raise ValueError("result_undelivered")
             body = self._body if self._body is not None else self.client.pending()
             if body is None:  # Nothing is pending any more.
                 self.undelivered = False
                 return
             self._delivery = self._offload(lambda: self.client.send(body))
-        delivered = self._finished(self._delivery)
-        if delivered is None:
+        outcome = self._finished(self._delivery)
+        if outcome is None:
             return
         self._delivery = None
         first, self._first_attempt = self._first_attempt, False
-        if delivered:
+        if outcome == ACKNOWLEDGED:
             self.client.settle()
             self.undelivered = False
             self.console("result", status=status, code=code or "-", delivered=1, **({} if first else {"replayed": 1}))
             return
         if first:
             self.console("result", status=status, code=code or "-", delivered=0)
+        if self.clock.time() >= self.spec["expires_at"] and (outcome == REFUSED or status != "ready"):
+            self.undelivered = False
+            if status != "ready":
+                return
+            self.console("result", status=status, code=code or "-", delivered=0, refused=1, expired=1)
+            self._stop_main()
+            raise ValueError("result_undelivered")
         self._redeliver_delay = min(max(self._redeliver_delay * 2, self.redeliver_base), self.redeliver_cap)
         self._redeliver_at = self.clock.time() + self._redeliver_delay
 

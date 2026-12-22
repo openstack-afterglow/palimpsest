@@ -306,12 +306,39 @@ def test_sealing_sending_and_settling_are_separate_so_that_sending_can_run_outsi
     assert value.pending() == body and json.loads(path.read_text())["state"] == "pending"
     recorded = path.read_bytes()
     hub.status = [500, 204]
-    assert value.send(body) is False and value.send(body) is True  # One request per call by default.
+    assert value.send(body) == init.UNANSWERED and value.send(body) == init.ACKNOWLEDGED  # One request each.
     assert [item[2] for item in hub.puts] == [body, body]
     assert path.read_bytes() == recorded  # Sending never touches the state partition.
     value.settle()
     assert json.loads(path.read_text())["state"] == "acknowledged" and value.pending() is None
     assert code(value.seal, "ready", stdout="something else") == "result_already_decided"
+
+
+def test_sending_tells_a_refusal_from_no_answer(hub):
+    """Review N6: only a refusal after the expiry means the Hub never had the result."""
+    value = client(hub)
+    for status, expected in (
+        (204, init.ACKNOWLEDGED),
+        (404, init.REFUSED),
+        (409, init.REFUSED),
+        (422, init.REFUSED),
+        (408, init.UNANSWERED),
+        (429, init.UNANSWERED),
+        (500, init.UNANSWERED),
+        (503, init.UNANSWERED),
+    ):
+        hub.status = status
+        assert value.send(b"{}") == expected, status
+
+    def unreachable(timeout):
+        raise ConnectionRefusedError
+
+    assert init.HubClient(spec(), connect=unreachable).send(b"{}") == init.UNANSWERED
+    # Several attempts report the last answer and stop at the first acknowledgement.
+    hub.puts.clear()
+    hub.status = [404, 503, 204, 404]
+    assert value.send(b"{}", attempts=2) == init.UNANSWERED and value.send(b"{}", attempts=2) == init.ACKNOWLEDGED
+    assert len(hub.puts) == 3
 
 
 def test_restart_status_uses_its_own_capability_and_never_raises(hub):
@@ -898,11 +925,13 @@ class Hub:
     replay = init.HubClient.replay
 
     def deliver(self, body, attempts=3):
+        """`answers`: True (acknowledged), False (no answer) or an outcome of `HubClient.send`."""
         Hub.sent.append(body)
-        delivered = Hub.answers.pop(0) if Hub.answers else True
-        if delivered and self.ledger is not None:
+        answer = Hub.answers.pop(0) if Hub.answers else True
+        outcome = {True: init.ACKNOWLEDGED, False: init.UNANSWERED}.get(answer, answer)
+        if outcome == init.ACKNOWLEDGED and self.ledger is not None:
             self.ledger.acknowledge()
-        return delivered
+        return outcome
 
 
 @pytest.fixture
@@ -969,7 +998,7 @@ def test_the_assembly_is_retained_before_the_root_switch_and_a_result_is_pending
     assert stat.S_IMODE((assembled.reserved / "state/result.json").stat().st_mode) == 0o600
     # The decided result cannot be replaced by a different one.
     assert code(assembled.client.report, "error", "command_failed") == "result_already_decided"
-    assert assembled.client.replay() is True and ledger(assembled)["state"] == "acknowledged"
+    assert assembled.client.replay() == init.ACKNOWLEDGED and ledger(assembled)["state"] == "acknowledged"
     assert Hub.sent[1] == Hub.sent[0] and len(Hub.sent) == 2
 
 
@@ -1010,10 +1039,46 @@ def test_a_lost_ready_report_is_replayed_identically_on_the_next_boot(assembled)
     third.state()
     third.identify()
     assert third.result_settled is True and third.undelivered is True and third.spec["capability"] == CAPABILITY
-    # Past the expiry the Hub has already failed the instance: hold.
+
+
+def test_a_pending_ready_result_is_replayed_after_the_expiry_and_held_only_when_the_hub_refuses_it(assembled):
+    """Review N6: the Hub may have stored the result when only its 204 was lost."""
+    Hub.answers = [False]
+    assembled.client.report("ready", stdout="up")
+    body = Hub.sent[0]
+    # The Hub stored it: after the expiry it acknowledges the identical bytes, and the guest serves.
+    Hub.answers = [True]
     late = assembled.again(now=NOW + 3600)
     late.state()
-    assert code(late.identify) == "result_undelivered"
+    late.identify()
+    assert late.result_settled is True and late.undelivered is False
+    assert Hub.sent == [body, body] and ledger(assembled)["state"] == "acknowledged"
+    # No answer after the expiry: nothing is known, so serve and let the supervisor keep asking.
+    pending = ledger(assembled)
+    pending["state"] = "pending"
+    (assembled.reserved / "state/result.json").write_text(json.dumps(pending))
+    Hub.answers = [False]
+    silent = assembled.again(now=NOW + 3600)
+    silent.state()
+    silent.identify()
+    assert silent.undelivered is True and silent.spec["expires_at"] == NOW + 3600
+    # The Hub refuses the replay after the expiry: it never had the result and failed the instance.
+    Hub.answers = [init.REFUSED]
+    refused = assembled.again(now=NOW + 3600)
+    refused.state()
+    assert code(refused.identify) == "result_undelivered"
+    assert ledger(assembled)["state"] == "pending" and Hub.sent[-1] == body
+    # A refusal before the expiry is not final: the supervisor retries until then.
+    Hub.answers = [init.REFUSED]
+    early = assembled.again()
+    early.state()
+    early.identify()
+    assert early.undelivered is True
+    # The exception is for a decided result only: without one, an expired capability still holds.
+    (assembled.reserved / "state/result.json").unlink()
+    undecided = assembled.again(now=NOW + 3600)
+    undecided.state()
+    assert code(undecided.identify) == "bootstrap_expired"
 
 
 def test_an_acknowledged_ready_result_resumes_without_any_report_or_capability(assembled):
