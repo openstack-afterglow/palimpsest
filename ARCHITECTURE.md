@@ -4869,9 +4869,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "bfb19f63519055f1d1e921670d9e23799c80b79dfec2c2ceb308a20faeb85a76",
+  "source_sha256": "34145c8615db162b64ef0871257eca6e48fa8dcd38c270a6b1b0cccfa91d10ca",
   "reviewed_at": "2026-12-22T18:13:15Z",
-  "summary": "Local source review: expose explicit instance runtime mode in CLI/client; omit by default and retain OCI-chroot wire and Hub golden contracts; no provider change."
+  "summary": "Local source review: offline serial QEMU TCG carrier harness, real guest lifecycle/SSH and stand-in fault cases, no KVM or cloud qualification. No runtime API change."
 }
 ```
 <!-- architecture-review:end -->
