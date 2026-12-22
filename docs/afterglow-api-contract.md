@@ -121,8 +121,10 @@ arrays use argv, not shell text. The console gets provider choices through
 `/instance-options`; its truncated choices are not a full provider inventory.
 
 Unreleased (2026-12-22 source): the create request also takes optional
-`runtime_mode`. Omit it or send `oci-chroot` for the behaviour above; nothing
-about that mode changed. `oci-root` asks for a VM whose `/` is the composed image
+`runtime_mode`. Omit it or send `oci-chroot` for the behaviour above: its request
+digests, stored specs and guest and provider inputs are unchanged. What did
+change for every instance is the response, which now carries `runtime_mode`
+(and `/instance-options` carries `runtime_modes`). `oci-root` asks for a VM whose `/` is the composed image
 and needs `image_id` to be one of the operator-qualified carrier images listed in
 `/instance-options` under `runtime_modes["oci-root"].carrier_images`. That list
 is empty on a Hub without a carrier and the request is then refused with 422
