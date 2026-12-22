@@ -300,3 +300,156 @@ def test_a_reboot_with_a_full_volume_keeps_the_keys_of_the_last_boot_instead_of_
     (fresh / "root").mkdir(parents=True)
     with pytest.raises(OSError):
         ssh.install_keys("/root", [KEY], prefix=str(fresh), record=str(tmp_path / "no-record"))
+
+
+# --- a Nova key that was withdrawn (review S1) ----------------------------------------------------
+
+
+class PowerLoss(BaseException):
+    """The machine stopped here: nothing after this point ran."""
+
+
+OLD, NEW, NEXT = public_key(b"a" * 32), public_key(b"b" * 32), public_key(b"c" * 32)
+ADDED = [f'command="/usr/bin/backup" {public_key(b"o" * 32)} backup@host', "# my laptop", public_key(b"l" * 32) + " me"]
+
+
+def booted(tmp_path):
+    """An instance after its first boot with the Nova key OLD, and what the user added over SSH."""
+    image, record = tmp_path / "image", tmp_path / "state/nova_keys"
+    record.parent.mkdir()
+    (image / "root").mkdir(parents=True)
+    target = ssh.install_keys("/root", [OLD], prefix=str(image), record=str(record))
+    with open(target, "a") as stream:
+        stream.write("\n".join(ADDED) + "\n")
+    return image, record, target
+
+
+def faulty(monkeypatch, point, kind):
+    """`write_private` whose write number `point` meets a full volume, or a power loss before or
+    after it reached the disk. A full volume stays full for the rest of the boot."""
+    real, count = init.write_private, [0]
+
+    def write(path, data, mode=0o600):
+        count[0] += 1
+        if kind == "full" and count[0] >= point:
+            raise OSError(28, "No space left on device")
+        if kind == "cut-before" and count[0] == point:
+            # What a cut between write and rename leaves: half of the new file, under its own name.
+            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            os.write(fd, data[: len(data) // 2])
+            os.close(fd)
+            raise PowerLoss
+        real(path, data, mode)
+        if kind == "cut-after" and count[0] == point:
+            raise PowerLoss
+
+    monkeypatch.setattr(init, "write_private", write)
+    return lambda: monkeypatch.setattr(init, "write_private", real)
+
+
+def entries(path):
+    return [line.strip() for line in open(path).read().splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("later", [NEW, NEXT], ids=["same-keys-next-boot", "rotated-again-next-boot"])
+@pytest.mark.parametrize("kind", ["full", "cut-before", "cut-after"])
+@pytest.mark.parametrize("point", [1, 2, 3])
+def test_a_key_rotation_stopped_at_any_write_never_leaves_a_withdrawn_key_usable(
+    tmp_path, monkeypatch, point, kind, later
+):
+    """Review S1. The rotation OLD -> NEW writes the record, authorized_keys and the record again.
+
+    The old source wrote authorized_keys first and the record once. A full volume at the first
+    write left OLD in the file and SSH was started; a failure of the record after the file was
+    written made the next boot take NEW for a key of the user's and keep it for ever.
+    """
+    image, record, target = booted(tmp_path)
+    heal = faulty(monkeypatch, point, kind)
+    warned = []
+    try:
+        ssh.install_keys(
+            "/root", [NEW], prefix=str(image), record=str(record), warn=lambda event, **f: warned.append((event, f))
+        )
+        returned = True  # The caller starts the SSH server now.
+    except PowerLoss:
+        returned = False
+    if returned:
+        assert OLD not in entries(target)
+        if kind == "full":
+            expected = {1: {"updated": 0, "revoked": "removed"}, 2: {"updated": 0, "revoked": "removed"}}
+            assert warned == [("ssh-keys", expected.get(point, {"updated": 1, "record": 0}))]
+            # A new key is in the file only when the record names it.
+            assert (NEW in entries(target)) == (point == 3)
+    else:
+        assert kind != "full"
+    # At every point: what the user added is there, and the record names every managed line.
+    assert [line for line in entries(target) if line in ADDED] == ADDED
+    assert {line for line in entries(target) if line in (OLD, NEW)} <= set(entries(record))
+    # The next boot, on a volume that can be written again.
+    heal()
+    warned.clear()
+    ssh.install_keys(
+        "/root", [later], prefix=str(image), record=str(record), warn=lambda event, **f: warned.append((event, f))
+    )
+    assert entries(target) == [later, *ADDED] and entries(record) == [later] and warned == []
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+    # And a later rotation takes out exactly the key of that boot.
+    ssh.install_keys("/root", [NEXT, OLD], prefix=str(image), record=str(record))
+    assert entries(target) == [NEXT, OLD, *ADDED] and entries(record) == [NEXT, OLD]
+
+
+def test_a_withdrawn_key_is_overwritten_in_place_when_no_new_file_can_be_written(tmp_path, monkeypatch):
+    """A full volume: no rename, but the bytes of the withdrawn line can be replaced where they are."""
+    image, record, target = booted(tmp_path)
+    before = open(target, "rb").read()
+    faulty(monkeypatch, 1, "full")
+    warned = []
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record), warn=lambda e, **f: warned.append((e, f)))
+    after = open(target, "rb").read()
+    assert after == b"#" * len(OLD) + before[len(OLD) :] and len(after) == len(before)
+    assert warned == [("ssh-keys", {"updated": 0, "revoked": "removed"})] and entries(record) == [OLD]
+    # The same full volume boots again: nothing left to remove, the keys of the last boot stay.
+    warned.clear()
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record), warn=lambda e, **f: warned.append((e, f)))
+    assert open(target, "rb").read() == after and warned == [("ssh-keys", {"updated": 0, "revoked": "removed"})]
+    # A withdrawn line with a carriage return, and one the user copied to the end, go as well.
+    with open(target, "wb") as stream:
+        stream.write((OLD + "\r\n" + ADDED[2] + "\n  " + OLD).encode())
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+    assert entries(target) == ["#" * (len(OLD) + 1), ADDED[2], "#" * (len(OLD) + 2)]
+
+
+def test_ssh_is_not_started_when_a_withdrawn_key_cannot_be_proven_removed(carrier, tmp_path, monkeypatch):
+    """Review S1: the old source printed `ssh-keys updated=0` and started the server with the old key."""
+    directory, calls, lines, spawned, run, common = carrier
+    target = tmp_path / "image/root/.ssh/authorized_keys"
+    assert ssh.start([OLD], run=run, check=lambda pid: None, **common) == 4321
+    with open(target, "a") as stream:
+        stream.write(ADDED[2] + "\n")
+    spawned.clear()
+    faulty(monkeypatch, 1, "full")
+
+    def read_only(path, lines):
+        raise OSError(30, "Read-only file system")
+
+    blank = ssh._blank
+    monkeypatch.setattr(ssh, "_blank", read_only)
+    # Unchanged Nova keys: the keys of the last boot serve, as before (review R1).
+    assert ssh.start([OLD], run=run, check=lambda pid: None, **common) == 4321
+    assert ("ssh-keys", {"updated": 0}) in lines and len(spawned) == 1
+    # Nova lists another key and the file cannot be changed at all: no server.
+    lines.clear()
+    assert ssh.start([NEW], run=run, check=lambda pid: None, **common) is None
+    assert lines == [("ssh", {"available": 0, "reason": "revoked_key_not_removed"})] and len(spawned) == 1
+    assert OLD in entries(target)
+    # Nor when the file is longer than what PID 1 reads of it, or is no longer readable.
+    monkeypatch.setattr(ssh, "_blank", blank)
+    monkeypatch.setattr(ssh, "KEYS_LIMIT", len(target.read_bytes()) - 1)
+    with pytest.raises(init.BootError) as error:
+        ssh.install_keys("/root", [NEW], prefix=str(tmp_path / "image"), record=str(directory / "nova_keys"))
+    assert error.value.code == "revoked_key_not_removed" and OLD in entries(target)
+    # A key the user took out of the file themselves needs no proof.
+    monkeypatch.setattr(ssh, "KEYS_LIMIT", 1024 * 1024)
+    monkeypatch.setattr(ssh, "_blank", read_only)
+    target.write_text(ADDED[2] + "\n")
+    assert ssh.start([NEW], run=run, check=lambda pid: None, **common) == 4321 and len(spawned) == 2
