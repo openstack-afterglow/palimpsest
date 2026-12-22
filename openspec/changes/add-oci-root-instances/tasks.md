@@ -8,20 +8,29 @@ Development starts after the current-mode experiments finish. Each live step nee
 - [x] 1.3 Reject images that contain the reserved internal path
 - [x] 1.4 Regression: unchanged `oci-chroot` requests produce byte-identical user data
 
-## 2. Guest and carrier (offline, then local KVM)
-- [ ] 2.1 PID 1: network, metadata, HTTPS layer fetch, verification, overlay, root switch
-- [ ] 2.2 Supervision: readiness, restart, output, shutdown, reports
-- [ ] 2.3 SSH in the composed root
-- [ ] 2.4 Credential-free carrier builder with pinned inputs
-- [ ] 2.5 Reboot with retained state
+## 2. Guest and carrier (offline, local TCG, then local KVM)
+- [x] 2.1 PID 1: network, metadata, HTTPS layer fetch, verification, overlay, root switch
+- [x] 2.2 Supervision: readiness, restart, output, shutdown, reports
+- [x] 2.3 SSH in the composed root
+- [x] 2.4 Credential-free carrier builder with pinned inputs
+- [x] 2.5 Reboot with retained state
 - [ ] 2.6 Local KVM boot test of the carrier
 
-Status of section 2 on 2026-12-23 (nothing ticked: no item has run in a guest):
-- 2.1, 2.5: `hub_instance_root.py` written; validators, the Hub client and the sequence with injected syscalls are unit-tested. DHCP, SquashFS, OverlayFS, the root switch and partition growth have never run.
-- 2.2: `hub_instance_supervisor.py` written and unit-tested with real child processes as an ordinary process, not as PID 1.
-- 2.3: `hub_instance_ssh.py` holds the argument vector and key handling only; no SSH server binary is selected or run.
-- 2.4: `hub_instance_carrier.py` verifies a pinned runtime tree and writes a deterministic initramfs from stand-in files. Preparing the tree from pinned packages and the bootable disk are not written.
-- 2.6: not started. Needs a Linux KVM host.
+The checked items are demonstrated in local x86_64 QEMU **TCG** with the pinned Ubuntu carrier,
+Alpine/Ubuntu image layers and metadata, DHCP/DNS and HTTPS Hub stand-ins. Both 11-case suites
+passed; see `~/.cache/palimpsest-oci-root/evidence/{final1,final2}/summary.json`:
+
+- 2.1: DHCP and DNS, linked metadata, TLS layer fetch and digest verification, SquashFS/OverlayFS,
+  real root switch and ext4 growth on emulated virtio-blk and virtio-scsi; bad digest fails closed.
+- 2.2: readiness, output, reboot-safe reports, restart, child reaping and ACPI shutdown in the
+  emulated guest; invalid user holds and an exited workload is never marked ready.
+- 2.3: key-only SSH in the actual composed root on both Alpine and Ubuntu; Ubuntu forced commands
+  use image Bash/libc, and an image with no suitable shell runs without SSH.
+- 2.4: two independent builds are byte-identical; no credential marker or related filename was
+  found in the raw disk and unpacked initramfs. The scan is a backstop; review the pins and inputs.
+- 2.5: retained upper, host key and re-verified layers survive clean and hard reboots; a pending
+  first result is replayed byte for byte after a hard cut without downloading layers again.
+- 2.6 remains open. No KVM, real Nova metadata/config or virtio, GPU, or performance qualification.
 
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image

@@ -24,19 +24,53 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
-## 2026-12-23 OCI-root Hub instances, phase 1 (local commits only; test-passed, not live-verified)
+## 2026-12-23 OCI-root Hub instances, phase 1 (local commits only; TCG, not KVM)
 
-- Branch `feat/oci-root-instances` in worktree `feat-oci-root`, based on dev `33bff17`. No push, PR, deploy, cloud, SSH or image upload. Change: [`openspec/changes/add-oci-root-instances`](../openspec/changes/add-oci-root-instances/tasks.md).
-- **Section 1 done (tasks 1.1-1.4 ticked).** `runtime_mode` on `POST /v1/instances`, default `oci-chroot`, separate from `spec["mode"]`. `oci-root` is refused with 422 before quota reads, locks or allocation when no carrier is configured (`PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS`, default empty), and with GPU or cluster profiles, `lifecycle=dev`, volumes, `application` layers, or an image without the converter's reserved-path proof. Details in ARCHITECTURE.md, "OCI-root Hub instances, phase 1".
-- **oci-chroot compatibility** is pinned to values recorded by running the test file against an unmodified export of origin/dev `33bff17` ([procedure](../hub/tests/golden/README.md)): user data and runner bytes, request digests, stored `spec_json`, Cinder/Nova arguments.
-- **Section 2 written, nothing ticked.** `src/palimpsest_local/hub_instance_{root,supervisor,ssh,carrier}.py`. Unit-tested on macOS only; see the status list in tasks.md. Found and fixed while staging: `python3 -I` keeps the script directory off `sys.path`, so the flat sibling import failed (`ModuleNotFoundError`, reproduced before the fix).
-- Checks run (hub `.venv`, Python 3.12.13, macOS):
-  - `cd hub && .venv/bin/python -m pytest tests/test_instance_oci_root.py tests/test_oci_chroot_compat.py tests/test_instances.py tests/test_instance_options.py tests/test_instance_lifecycle_api.py tests/test_instance_lifecycle.py tests/test_instance_restart.py tests/test_instance_runner_resume.py tests/test_instance_session_reporter.py -q` — **717 passed, 19 skipped in 123.59 s**.
-  - `PYTHONPATH=src hub/.venv/bin/python -m pytest tests/unit/test_hub_instance_carrier.py tests/unit/test_hub_instance_root.py tests/unit/test_hub_instance_ssh.py tests/unit/test_hub_instance_supervisor.py tests/unit/test_nova_boot_carrier.py tests/unit/test_nova_ceph_boot.py -q` — **261 passed**.
-  - Ruff check and format check clean on every changed file. Repository-wide `ruff check` reports 4 findings in files this branch does not touch (`hub/tests/test_image_jobs.py`, `src/palimpsest_local/oci_monitor_ipc.py`). The full suites were not run.
-  - `python3 scripts/check_architecture.py` reports a stale snapshot. Not stamped: there was no independent review.
-- **Open, needs the owner:** which pinned kernel, Python, BusyBox, e2fsprogs/util-linux and static Dropbear the carrier uses and where the Linux build runs; approval for a local KVM boot (2.6); whether the client/CLI gets a `runtime_mode` option (not in tasks.md section 1, not written); the Kolla variable for the carrier map (task 4.4).
-- **Known gaps in the design, not solved here:** the Hub host name is resolved by the initramfs' own resolver before the root switch; the workload and SSH run as root beside PID 1 and can read the retained restart capability in `/.palimpsest/state`; PID 1 does not verify the initramfs inventory at boot (the precedent did, against a per-run seed that the generic carrier does not have); Python stays resident as PID 1 and its memory is unmeasured; a Hub older than this change would send cloud-config to a carrier for a stored `oci-root` row.
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`, based on dev `33bff17`, resumed at
+  `bd2cdf2` plus CLI/TCG work in progress. No push, PR, release, deployment, cloud call, remote SSH
+  or image upload. Astra/Sol independent review was unavailable; source was self-reviewed locally.
+- `runtime_mode=oci-root` is an explicit API/client/CLI opt-in; `oci-chroot` remains the default.
+  The golden checks still match the `33bff17` reference for stored spec, request digest, provider
+  arguments, user-data and runner bytes. API/CLI details are in [ARCHITECTURE.md](../ARCHITECTURE.md).
+- The dev5 Ubuntu console shows the Dropbear listener started, but each loopback-banner connection
+  child re-executed using the image ELF interpreter, losing the listener's explicit loader arguments.
+  Ubuntu's loader ran and could not find `libtomcrypt.so.1`; Alpine lacked that interpreter and
+  `fexecve` returned ENOENT, causing Dropbear's built-in fork fallback. Both binaries now carry the
+  reserved carrier interpreter and transitive RPATH. No loader environment is exported to SSH
+  commands or workload. Ubuntu logs show successful re-exec and its forced Bash command mapped
+  image libc. This is runtime separation, not a boundary against a hostile image running as root.
+- The dev5 Alpine boot2 root mismatch was a test bug: all listed roots were `28:2`; that snapshot
+  happened not to contain `sleep`. The checker now identifies PID 1, the workload, the Dropbear
+  listener, the connection handler and the image shell by PID/ancestry, and checks every readable
+  userspace `/proc/<pid>/root`; a different root or an unreadable root for a live userspace command
+  fails. Kernel threads can retain an initramfs root; the checker exempts only `Kthread: 1` in procfs.
+- The fresh disk build comparison exposed copied boot-file inode `ctime`; the builder normalizes
+  those three times and reads them back. `~/.cache/palimpsest-oci-root/evidence/reproducibility.log`
+  records identical `disk.raw`, `initrd.img`, `vmlinuz`, `pins.json` and `manifest.json` from two
+  fresh builds. `credential-scan.log` records no filename/marker hit across 636 initramfs entries
+  and raw disk, confirms the boot `initrd.img` matches the scanned archive, and shows an empty state
+  filesystem apart from `lost+found`. The pinned public inputs and scan are not a forensic guarantee.
+- TCG uses QEMU x86_64 in one isolated local Docker container at a time. After Docker Hub
+  rate-limited a repeat, the final runs used digest/size-verified fixtures in
+  `~/.cache/palimpsest-oci-root/final-fixtures`: retained Alpine/Ubuntu layers, plus a derived Alpine
+  image config naming `nosuchuser` and an Alpine passwd overlay with no usable root shell.
+- An interim root scan incorrectly counted a kernel thread with the initramfs root. An interim
+  orphan check caught one transient zombie while a workload was creating orphans. Final checks
+  explicitly identify kernel threads and track a particular orphan from PID 1 adoption through
+  bounded reap. The unsuccessful runs are preserved under `evidence/preflight-*`.
+- Verified source: `1a96700` (SSH/ELF and reproducible disk), `854515c` (CLI/client), `a5b7609`
+  (TCG harness). Both final suites passed 11/11 cases, 138/138 checks and 18 boots each. Roots:
+  `~/.cache/palimpsest-oci-root/evidence/final1` and `final2`; read each `<case>/summary.json`
+  and `console-boot*.log`. Both used carrier disk SHA-256 `2eae215f2239a87fe33e3eee29a71f58ca8fb419c885e3fcd4fbabf022f9c27c`.
+  Passed in both (checks per run): `alpine-lifecycle` 53, `alpine-scsi` 18, `bad-user` 7, `corrupt-layer` 7, `early-exit` 3, `hub-refused` 7, `hub-unresolvable` 7, `lost-report-reboot` 7, `lost-report-same-boot` 6, `no-shell` 4, `ubuntu-ready` 19.
+- Tests: root guest, CLI/client and architecture guard unit tests **602 passed**; targeted Hub suite
+  **357 passed, 17 skipped** (including **13** `oci-chroot` golden checks). Ruff lint/format, staged and working architecture, lanes,
+  generated CLI reference and OCI fixture checks passed. The Hub test fixture now attaches PID 1's
+  result ledger, substituting only the read of the root-owned file on the unprivileged test host.
+- Still unproven: actual OpenStack instance configuration, metadata and lifecycle/quota cleanup,
+  virtio on Nova, native KVM (task 2.6 stays open), GPU, uptime beyond 3600 seconds and performance.
+  TCG wall times and the guest's PID 1 RSS are observations, not comparisons or performance claims.
+  Deployment, cloud qualification, and any Kolla/carrier-map rollout need separate approval.
 
 ## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
 
