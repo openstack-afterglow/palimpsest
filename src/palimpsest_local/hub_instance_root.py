@@ -34,7 +34,9 @@ from urllib.parse import urlsplit
 
 try:  # Package import in tests and tools; flat files in the carrier's /bootstrap.
     from . import nova_ceph_boot as precedent
-except ImportError:  # pragma: no cover - exercised only inside a carrier
+except ImportError:  # Flat files in the carrier; covered by the carrier staging test.
+    # `python3 -I` does not put the script's directory on sys.path, so the siblings are named here.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nova_ceph_boot as precedent
 
 BOOTSTRAP_SCHEMA = "palimpsest.instance.oci-root.bootstrap.v1"
@@ -752,15 +754,17 @@ def failure_code(error: BaseException) -> str:
 
 
 def main() -> int:
-    if precedent._runtime_identity() != ("linux", 0, 1):
-        print("palimpsest oci-root init refused: Linux root initramfs PID 1 required", file=sys.stderr)
-        return 1
+    # Imported before anything else can fail: a carrier that lacks a sibling must not get as far
+    # as a root switch.
     try:
         from . import hub_instance_ssh as ssh
         from . import hub_instance_supervisor as supervisor
-    except ImportError:  # pragma: no cover - flat files in the carrier
+    except ImportError:  # Flat files in the carrier; covered by the carrier staging test.
         import hub_instance_ssh as ssh
         import hub_instance_supervisor as supervisor
+    if precedent._runtime_identity() != ("linux", 0, 1):
+        print("palimpsest oci-root init refused: Linux root initramfs PID 1 required", file=sys.stderr)
+        return 1
 
     runtime = Runtime()
     try:
