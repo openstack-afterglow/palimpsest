@@ -415,7 +415,10 @@ async def bootstrap_result(instance_id: UUID, request: Request):
         if row is None:
             raise HTTPException(404, "Bootstrap capability not found or expired")
         replay_only = service.result_capability(row, bearer(request))
-        if row.status in ("stopping", "stopped"):
+        # An expired oci-root replay is decided below, also for a stopped row: it reports nothing
+        # new. A guest that was stopped before it saw the 204 replays when it is started again,
+        # and a 409 here would make it stop a workload whose result the Hub holds.
+        if row.status in ("stopping", "stopped") and not replay_only:
             raise HTTPException(409, "Stopped instance cannot report new readiness")
         payload = result.model_dump(mode="json")
         for channel in ("stdout", "stderr"):
