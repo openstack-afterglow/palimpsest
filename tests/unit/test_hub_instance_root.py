@@ -266,10 +266,16 @@ def test_layer_download_keeps_only_bytes_with_the_bound_size_and_digest(hub, tmp
     assert not late.exists()
 
 
-def test_result_report_matches_the_runner_body_and_retries_the_identical_bytes(hub):
+def test_result_report_matches_the_runner_body_and_retries_the_identical_bytes(hub, tmp_path, monkeypatch):
+    monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
     hub.status = [500, 204]
     noisy = "out " + CAPABILITY + " end"
-    assert client(hub).report("ready", exit_code=0, stdout=noisy, stderr="") is True
+    # Ready is never sent without a durable record of it.
+    assert code(client(hub).report, "ready") == "result_state_unavailable" and hub.puts == []
+    first = client(hub)
+    first.ledger = init.ResultLedger(str(tmp_path / "result.json"))
+    assert first.report("ready", exit_code=0, stdout=noisy, stderr="") is True
+    assert first.ledger.load()["state"] == "acknowledged"
     assert [path for path, _, _ in hub.puts] == [f"/v1/instance-bootstrap/{INSTANCE}/result"] * 2
     assert hub.puts[0] == hub.puts[1] and hub.puts[0][1] == "Bearer " + CAPABILITY
     assert json.loads(hub.puts[0][2]) == {
@@ -379,7 +385,7 @@ class Kernel:
         if filesystem == "squashfs" and self.plant is not None:
             os.makedirs(os.path.join(target, self.plant))
 
-    def run(self, argv, timeout=30, data=None):
+    def run(self, argv, timeout=30, data=None, accept=(0,)):
         self.calls.append(("run", tuple(argv), data))
         if argv[0] == "/sbin/losetup":
             self.loops += 1
@@ -423,7 +429,10 @@ def runtime(tmp_path, monkeypatch):
 
 def test_first_boot_grows_the_state_partition_once_then_downloads_verifies_and_composes(runtime, tmp_path):
     runtime.state()
-    assert runtime.resuming is False
+    assert runtime.resuming is False and runtime.partial is False
+    assert not [call for call in runtime.kernel.calls if call[0] == "run"]  # Nothing is changed before identify.
+    runtime.identify()
+    runtime.grow()
     assert [call[1] for call in runtime.kernel.calls if call[0] == "run"] == [
         ("/bin/busybox", "umount", init.STATE),
         ("/sbin/sfdisk", "--quiet", "-N", "2", "/dev/vda"),
@@ -435,7 +444,6 @@ def test_first_boot_grows_the_state_partition_once_then_downloads_verifies_and_c
     # The partition is grown while unmounted and mounted again afterwards.
     kinds = [call[0] if call[0] == "mount" else call[1][0] for call in runtime.kernel.calls]
     assert kinds == ["mount", "/bin/busybox", "/sbin/sfdisk", "/sbin/e2fsck", "/sbin/resize2fs", "mount"]
-    runtime.identify()
     assert runtime.spec["instance_id"] == INSTANCE and runtime.keys == [public_key()]
     mounts = runtime.layers()
     assert [item[0] for item in runtime.downloads] == [digest(LAYER_A), digest(LAYER_B)]
@@ -458,11 +466,21 @@ def test_first_boot_grows_the_state_partition_once_then_downloads_verifies_and_c
     assert stat.S_IMODE((runtime.reserved / "state/boot.json").stat().st_mode) == 0o600
 
 
+def settle(runtime):
+    """The first ready result was delivered: what a later boot finds on the state partition."""
+    body = json.dumps({"instance_id": INSTANCE, "status": "ready"})
+    record = {"state": "acknowledged", "status": "ready", "body": body}
+    (runtime.reserved / "state/result.json").write_text(json.dumps(record))
+    os.chmod(runtime.reserved / "state/result.json", 0o600)
+
+
 def test_reboot_reuses_layers_and_upper_without_download_growth_or_capability(runtime, tmp_path):
     runtime.state()
     runtime.identify()
+    runtime.grow()
     runtime.compose(runtime.layers())
     runtime.retain()
+    settle(runtime)
     (runtime.reserved / "state/upper/written-by-workload").write_text("kept")
     again = init.Runtime(
         syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(user_data={"spent": True}), client=None
@@ -491,8 +509,10 @@ def test_reboot_reuses_layers_and_upper_without_download_growth_or_capability(ru
 def test_reboot_refuses_another_instances_state_and_a_missing_upper(runtime):
     runtime.state()
     runtime.identify()
+    runtime.grow()
     runtime.compose(runtime.layers())
     runtime.retain()
+    settle(runtime)
     other = {"meta": {"palimpsest_instance_id": "12345678-1234-4234-8234-123456789abd"}}
     moved = init.Runtime(syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(other), client=None)
     moved.state()
@@ -509,8 +529,10 @@ def test_reboot_with_a_restart_policy_keeps_only_the_restart_status_client(runti
     runtime.fetch = metadata(user_data=document(spec=spec(restart=restart)))
     runtime.state()
     runtime.identify()
+    runtime.grow()
     runtime.compose(runtime.layers())
     runtime.retain()
+    settle(runtime)
     bound = []
     again = init.Runtime(
         syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=lambda value: bound.append(value)
@@ -532,7 +554,7 @@ def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_
     monkeypatch.setattr(init, "RESOLVER", str(tmp_path / "etc/resolv.conf"))
     run = runtime.kernel.run
 
-    def helper(argv, timeout=30, data=None):
+    def helper(argv, timeout=30, data=None, accept=(0,)):
         if "udhcpc" in argv:
             assert argv[argv.index("-i") + 1] == "eth0" and argv[argv.index("-s") + 1] == init.DHCP_SCRIPT
             (tmp_path / "run-resolv.conf").write_bytes(b"nameserver 192.0.2.53\n")
@@ -559,10 +581,199 @@ def test_the_dhcp_resolver_is_installed_in_the_initramfs_before_the_hub_name_is_
     assert code(runtime.network) == "network_interface"
 
 
-def test_an_incomplete_first_boot_is_held_instead_of_reused(runtime):
+# --- durable first-boot states (review P1-5) ------------------------------------------------------
+#
+# absent -> assembled (boot.json) -> result pending (result.json) -> result acknowledged
+
+
+class Hub:
+    """Client double that keeps the real ledger behaviour of `HubClient.report`/`replay`."""
+
+    answers: list = []
+    sent: list = []
+
+    def __init__(self, bound):
+        self.spec, self.reported, self.ledger = bound, False, None
+
+    download = None
+    result_body = init.HubClient.result_body
+    report = init.HubClient.report
+    replay = init.HubClient.replay
+
+    def deliver(self, body, attempts=3):
+        Hub.sent.append(body)
+        delivered = Hub.answers.pop(0) if Hub.answers else True
+        if delivered and self.ledger is not None:
+            self.ledger.acknowledge()
+        return delivered
+
+
+@pytest.fixture
+def assembled(runtime):
+    """A first boot up to the verified assembly, with the ledger-aware client double."""
+    Hub.answers, Hub.sent = [], []
+    downloads = runtime.client_factory
+
+    class Client(Hub):
+        def __init__(self, bound):
+            super().__init__(bound)
+            self.download = downloads(bound).download
+
+    runtime.client_factory = Client
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.compose(runtime.layers())
+    runtime.retain()
+    runtime.again = lambda fetch=None, now=NOW: init.Runtime(
+        syscalls=runtime.kernel,
+        run=runtime.kernel.run,
+        fetch=fetch or metadata(),
+        client=Client,
+        clock=SimpleNamespace(time=lambda: now, sleep=lambda seconds: None),
+    )
+    return runtime
+
+
+def ledger(runtime):
+    path = runtime.reserved / "state/result.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def test_a_reset_before_the_assembly_is_redone_from_empty_while_the_bootstrap_is_valid(runtime):
     (runtime.reserved / "state/layers").mkdir()
-    assert code(runtime.state) == "first_boot_state_not_empty"
-    assert not [call for call in runtime.kernel.calls if call[0] == "run"]
+    (runtime.reserved / "state/layers/0.squashfs").write_bytes(b"half a layer")
+    (runtime.reserved / "state/upper").mkdir()
+    (runtime.reserved / "state/lost+found").mkdir()
+    runtime.state()
+    assert runtime.resuming is False and runtime.partial is True
+    assert (runtime.reserved / "state/layers/0.squashfs").exists()  # Untouched until the instance is identified.
+    runtime.identify()
+    runtime.grow()
+    assert sorted(os.listdir(runtime.reserved / "state")) == ["lost+found"]
+    assert len(runtime.layers()) == 2 and len(runtime.downloads) == 2
+
+
+def test_a_reset_before_the_assembly_is_held_once_the_bootstrap_has_expired(runtime):
+    (runtime.reserved / "state/layers").mkdir()
+    runtime.clock = SimpleNamespace(time=lambda: NOW + 3600, sleep=lambda seconds: None)
+    runtime.state()
+    assert code(runtime.identify) == "bootstrap_expired"
+    assert (runtime.reserved / "state/layers").is_dir() and runtime.client is None
+
+
+def test_the_assembly_is_retained_before_the_root_switch_and_a_result_is_pending_before_it_is_sent(assembled):
+    retained = json.loads((assembled.reserved / "state/boot.json").read_text())
+    assert CAPABILITY not in json.dumps(retained) and ledger(assembled) is None
+    Hub.answers = [False]
+    assert assembled.client.report("ready", stdout="up") is False
+    assert ledger(assembled)["state"] == "pending" and ledger(assembled)["status"] == "ready"
+    assert ledger(assembled)["body"].encode() == Hub.sent[0] and CAPABILITY not in json.dumps(ledger(assembled))
+    assert stat.S_IMODE((assembled.reserved / "state/result.json").stat().st_mode) == 0o600
+    # The decided result cannot be replaced by a different one.
+    assert code(assembled.client.report, "error", "command_failed") == "result_already_decided"
+    assert assembled.client.replay() is True and ledger(assembled)["state"] == "acknowledged"
+    assert Hub.sent[1] == Hub.sent[0] and len(Hub.sent) == 2
+
+
+def test_a_reboot_before_any_result_runs_the_first_result_again_with_the_capability_from_metadata(assembled):
+    again = assembled.again()
+    again.state()
+    again.identify()
+    assert again.resuming is True and again.result_settled is False and again.undelivered is False
+    assert again.spec["capability"] == CAPABILITY and again.client.ledger is again.ledger
+    assembled.downloads.clear()
+    again.compose(again.layers())
+    assert assembled.downloads == []  # Verified layers are reused, never fetched again.
+    # After the capability expired there is nothing to report with: held, never served unreported.
+    late = assembled.again(now=NOW + 3600)
+    late.state()
+    assert code(late.identify) == "bootstrap_expired"
+    # A different instance's user data is refused.
+    changed = document(spec=spec(command=["/other"]))
+    moved = assembled.again(fetch=metadata(user_data=changed))
+    moved.state()
+    assert code(moved.identify) == "resume_identity_mismatch"
+
+
+def test_a_lost_ready_report_is_replayed_identically_on_the_next_boot(assembled):
+    Hub.answers = [False]
+    assembled.client.report("ready", stdout="up")
+    again = assembled.again()
+    again.state()
+    again.identify()
+    assert again.result_settled is True and again.undelivered is False
+    assert Hub.sent == [Hub.sent[0]] * 2 and ledger(assembled)["state"] == "acknowledged"
+    # Still unreachable: the workload is served and the supervisor keeps trying until the expiry.
+    assembled2 = ledger(assembled)
+    assembled2["state"] = "pending"
+    (assembled.reserved / "state/result.json").write_text(json.dumps(assembled2))
+    Hub.answers = [False]
+    third = assembled.again()
+    third.state()
+    third.identify()
+    assert third.result_settled is True and third.undelivered is True and third.spec["capability"] == CAPABILITY
+    # Past the expiry the Hub has already failed the instance: hold.
+    late = assembled.again(now=NOW + 3600)
+    late.state()
+    assert code(late.identify) == "result_undelivered"
+
+
+def test_an_acknowledged_ready_result_resumes_without_any_report_or_capability(assembled):
+    assembled.client.report("ready")
+    Hub.sent.clear()
+    again = assembled.again(fetch=metadata(user_data={"spent": True}), now=NOW + 10**6)
+    again.state()
+    again.identify()
+    assert again.result_settled is True and again.undelivered is False and Hub.sent == []
+    assert again.client is None and "capability" not in again.spec
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_a_first_boot_that_reported_an_error_is_never_run_again(assembled, delivered):
+    Hub.answers = [delivered]
+    assembled.client.report("error", "command_failed", exit_code=3)
+    Hub.sent.clear()
+    again = assembled.again()
+    again.state()
+    assert code(again.identify) == "first_boot_failed"
+    assert len(Hub.sent) == (0 if delivered else 1) and ledger(assembled)["state"] == "acknowledged"
+    assert again.client is None or again.client.reported is True  # No second, different report.
+
+
+def test_an_error_reported_before_the_assembly_also_blocks_a_second_first_boot(runtime):
+    Hub.answers, Hub.sent = [True], []
+    runtime.client_factory = Hub
+    runtime.state()
+    runtime.identify()
+    runtime.client.report(
+        "error", "guest_execution_failed", stderr="oci-root init failed at layers: layer_digest_mismatch"
+    )
+    again = init.Runtime(
+        syscalls=runtime.kernel, run=runtime.kernel.run, fetch=metadata(), client=Hub, clock=runtime.clock
+    )
+    again.state()
+    assert again.resuming is False and code(again.identify) == "first_boot_failed"
+
+
+def test_an_unreadable_result_record_is_refused(assembled):
+    (assembled.reserved / "state/result.json").write_text(json.dumps({"state": "acknowledged", "status": "ready"}))
+    again = assembled.again()
+    assert code(again.state) == "result_state_invalid"
+
+
+def test_boot_retains_the_assembly_only_on_a_first_boot_and_before_switching(runtime, monkeypatch):
+    order = []
+    for name in ("prepare", "network", "state", "identify", "grow", "layers", "compose", "retain", "switch"):
+        monkeypatch.setattr(runtime, name, lambda *args, name=name: order.append(name) or (1, 2))
+    runtime.spec = spec()
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    runtime.boot()
+    assert order == ["prepare", "network", "state", "identify", "grow", "layers", "compose", "retain", "switch"]
+    order.clear()
+    runtime.resuming = True
+    runtime.boot()
+    assert order == ["prepare", "network", "state", "identify", "layers", "compose", "switch"]
 
 
 def test_a_layer_that_contains_the_reserved_directory_is_refused_before_the_overlay(runtime):

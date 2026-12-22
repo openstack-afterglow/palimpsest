@@ -94,6 +94,8 @@ class Supervisor:
     probe_timeout = 10.0
     probe_interval = 1.0
     drain_seconds = 2.0
+    redeliver_base = 5.0
+    redeliver_cap = 60.0
     term_grace = 10.0
     tick = 0.2
 
@@ -106,6 +108,7 @@ class Supervisor:
         cwd: str = "/",
         identity: tuple[int, int] | None = None,
         resuming: bool = False,
+        undelivered: bool = False,
         retain=lambda: None,
         console=lambda event, **fields: None,
         sink=lambda channel, data: None,
@@ -131,6 +134,10 @@ class Supervisor:
         self.live: set[int] = set()
         self.main: int | None = None
         self.restarts = 0
+        # A ready result that the Hub has not acknowledged yet; replayed until the capability expires.
+        self.undelivered = undelivered
+        self._redeliver_at = 0.0
+        self._redeliver_delay = 0.0
 
     @classmethod
     def for_runtime(cls, runtime, *, console):  # pragma: no cover - needs the switched root
@@ -149,8 +156,9 @@ class Supervisor:
             env=environment(spec["runtime"]),
             cwd=spec["runtime"].get("working_dir") or "/",
             identity=runtime_identity(spec["runtime"].get("user") or "0", read("/etc/passwd"), read("/etc/group")),
-            resuming=runtime.resuming,
-            retain=runtime.retain,
+            # `resuming` here means: the first result is already decided (see Runtime.identify).
+            resuming=runtime.result_settled,
+            undelivered=runtime.undelivered,
             console=console,
             sink=lambda channel, data: os.write(stream, data),
         )
@@ -257,6 +265,27 @@ class Supervisor:
             status, code, exit_code=exit_status, stdout=self._text("stdout"), stderr=self._text("stderr")
         )
         self.console("result", status=status, code=code or "-", delivered=int(bool(delivered)))
+        if status == "ready" and not delivered:
+            self.undelivered = True
+
+    def _redeliver(self) -> None:
+        """Replay the pending ready result with a doubling delay; give up only at the expiry.
+
+        The Hub fails an instance whose result has not arrived when the bootstrap capability
+        expires. From then on this guest must not keep serving a workload the Hub calls failed:
+        the workload is stopped and PID 1 holds with `result_undelivered`.
+        """
+        if not self.undelivered or self.clock.time() < self._redeliver_at:
+            return
+        if self.clock.time() >= self.spec["expires_at"]:
+            self._stop_main()
+            raise ValueError("result_undelivered")
+        if self.client.replay():
+            self.undelivered = False
+            self.console("result", status="ready", code="-", delivered=1, replayed=1)
+            return
+        self._redeliver_delay = min(max(self._redeliver_delay * 2, self.redeliver_base), self.redeliver_cap)
+        self._redeliver_at = self.clock.time() + self._redeliver_delay
 
     # --- phases -------------------------------------------------------------------------------
 
@@ -336,6 +365,7 @@ class Supervisor:
         delay = self.restart_base
         started = self.clock.time()
         while not self.stopping:
+            self._redeliver()
             if self._alive(self.main):
                 self._step()
                 continue
@@ -377,6 +407,7 @@ class Supervisor:
             self._serve()
         while not self.stopping:
             # Nothing left to supervise: stay PID 1, keep reaping and forwarding, until shutdown.
+            self._redeliver()
             self._step()
             if not self.reap_all and not self.live and not self.selector.get_map():
                 return "idle"

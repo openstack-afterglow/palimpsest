@@ -24,6 +24,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -353,6 +354,7 @@ class HubClient:
         self.spec = spec
         self.clock = clock
         self.reported = False
+        self.ledger = None
         host, port = validate_origin(spec["origin"])
         if connect is None:
             context = tls_context(spec)
@@ -455,16 +457,46 @@ class HubClient:
         return body
 
     def report(self, status: str, code=None, *, exit_code=None, stdout: str = "", stderr: str = "") -> bool:
-        """Deliver the one sealed result. The identical body is retried; execution never is."""
+        """Decide the one first result, record it as pending, then deliver it.
+
+        The record is durable before the first byte is sent, so that a lost reply or a power loss
+        leaves a pending result that the next boot replays instead of an instance that never
+        reports. A different second result is refused. Without a ledger (state not mounted yet)
+        only an error can be reported.
+        """
         self.reported = True
         body = self.result_body(status, code, exit_code, stdout, stderr)
-        for _ in range(3):
+        if self.ledger is not None:
+            try:
+                self.ledger.pending(status, body)
+            except OSError:
+                if status != "error":
+                    raise
+        elif status != "error":
+            fail("result_state_unavailable")
+        return self.deliver(body)
+
+    def replay(self) -> bool:
+        """Send the pending result again, byte for byte. True when the Hub acknowledged it."""
+        self.reported = True
+        record = self.ledger.load() if self.ledger is not None else None
+        if record is None:
+            return False
+        if record["state"] == "acknowledged":
+            return True
+        return self.deliver(record["body"].encode(), attempts=1)
+
+    def deliver(self, body: bytes, attempts: int = 3) -> bool:
+        """The identical body is retried; execution never is. 204 is the only acknowledgement."""
+        for attempt in range(attempts):
             try:
                 if self._put("/result", body, self.spec["capability"]) == 204:
+                    if self.ledger is not None:
+                        self.ledger.acknowledge()
                     return True
             except (OSError, http.client.HTTPException):
                 pass
-            if self.clock.time() + 2 >= self.spec["expires_at"]:
+            if attempt + 1 == attempts or self.clock.time() + 2 >= self.spec["expires_at"]:
                 break
             self.clock.sleep(1)
         return False
@@ -503,6 +535,58 @@ def write_private(path: str, data: bytes, mode: int = 0o600) -> None:
     finally:
         os.close(fd)
     os.replace(temporary, path)
+    directory = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)  # The rename itself must survive a power loss.
+    finally:
+        os.close(directory)
+
+
+class ResultLedger:
+    """The first result on the state partition: absent, `pending`, then `acknowledged`.
+
+    `pending` holds the exact body that was (or was about to be) sent; it contains no capability.
+    Together with `boot.json` (the verified assembly) these are the durable states of a first boot.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def load(self) -> dict | None:
+        if not os.path.lexists(self.path):
+            return None
+        try:
+            record = precedent.strict_json(precedent.read_regular(self.path, private=True, maximum=2 * MAX_RESULT_BODY))
+            body = json.loads(record["body"])
+            valid = (
+                set(record) == {"state", "status", "body"}
+                and record["state"] in ("pending", "acknowledged")
+                and record["status"] in ("ready", "error")
+                and len(record["body"].encode()) <= MAX_RESULT_BODY
+                and isinstance(body, dict)
+                and body.get("status") == record["status"]
+            )
+        except (BootError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            valid = False
+        if not valid:
+            fail("result_state_invalid")
+        return record
+
+    def _write(self, state: str, status: str, body: str) -> None:
+        write_private(self.path, precedent.canonical({"state": state, "status": status, "body": body}))
+
+    def pending(self, status: str, body: bytes) -> None:
+        current = self.load()
+        if current is not None:
+            if current["body"].encode() != body:
+                fail("result_already_decided")
+            return
+        self._write("pending", status, body.decode())
+
+    def acknowledge(self) -> None:
+        current = self.load()
+        if current is not None and current["state"] != "acknowledged":
+            self._write("acknowledged", current["status"], current["body"])
 
 
 def write_identity_files(root: str, hostname: str, resolv: bytes) -> None:
@@ -533,7 +617,7 @@ def write_identity_files(root: str, hostname: str, resolv: bytes) -> None:
         os.close(directory)
 
 
-def run_tool(argv: list[str], *, timeout: float = 30, data: bytes | None = None) -> str:
+def run_tool(argv: list[str], *, timeout: float = 30, data: bytes | None = None, accept=(0,)) -> str:
     """A carrier helper with bounded time and output; its stderr never reaches the console."""
     try:
         done = subprocess.run(
@@ -543,7 +627,7 @@ def run_tool(argv: list[str], *, timeout: float = 30, data: bytes | None = None)
         fail("command_timeout")
     except OSError:
         fail("command_failed")
-    if done.returncode != 0 or len(done.stdout) > precedent.MAX_JSON:
+    if done.returncode not in accept or len(done.stdout) > precedent.MAX_JSON:
         fail("command_failed")
     return done.stdout.decode("utf-8", errors="replace")
 
@@ -579,6 +663,13 @@ class Runtime:
         self.hostname = ""
         self.resuming = False
         self.resolv = b""
+        # Durable first-boot states, read in `state()` and decided in `identify()`.
+        self.partial = False  # Leftovers of a first boot that was reset before its assembly.
+        self.ledger = None
+        self.result = None
+        self.result_settled = False  # A ready result was decided: the supervisor must not decide again.
+        self.undelivered = False  # ...but the Hub has not acknowledged it yet.
+        self.device = None
 
     # 1. Pseudo-filesystems, private propagation, kernel modules.
     def prepare(self) -> None:
@@ -633,33 +724,79 @@ class Runtime:
         precedent._mount_entry(STATE, "ext4")
 
     def state(self) -> None:
+        """Mount the state partition and read which durable state the instance is in.
+
+        Nothing is changed here: what to do with leftovers is decided after `identify()`.
+        """
         self.stage = "state_partition"
-        device = precedent._unique_label(STATE_LABEL, "ext4")
+        self.device = precedent._unique_label(STATE_LABEL, "ext4")
         precedent._mkdir(STATE)
-        self._mount_state(device)
+        self._mount_state(self.device)
+        self.ledger = ResultLedger(STATE + "/result.json")
+        self.result = self.ledger.load()
         self.resuming = os.path.lexists(STATE + "/boot.json")
-        if self.resuming:
-            return
-        if set(os.listdir(STATE)) - {"lost+found"}:
-            # A first boot that did not complete. Its partial state is evidence, not a base to reuse.
-            fail("first_boot_state_not_empty")
-        # The builder ships a minimal last partition; the boot volume is larger. Grow it exactly
-        # once, while nothing on the disk is mounted, and never on a reboot.
+        self.partial = not self.resuming and bool(set(os.listdir(STATE)) - {"lost+found", "result.json"})
+
+    def grow(self) -> None:
+        """First boot only, after the instance is identified: empty the partition and grow it.
+
+        Without `boot.json` the root was never switched, so anything on the partition was written by
+        PID 1 itself during a first boot that was reset. It is removed and the first boot starts
+        over; `identify()` has already established that the bootstrap capability is still valid.
+        The builder ships a minimal last partition and the boot volume is larger. Growing is
+        idempotent, so repeating it after a reset is safe; it never runs on a reboot.
+        """
         self.stage = "state_grow"
-        disk, number = partition_of(device)
+        for name in sorted(set(os.listdir(STATE)) - {"lost+found", "result.json"}) if self.partial else ():
+            path = os.path.join(STATE, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+        disk, number = partition_of(self.device)
         self.run(["/bin/busybox", "umount", STATE])
         self.run(["/sbin/sfdisk", "--quiet", "-N", str(number), disk], data=b", +\n", timeout=60)
-        self.run(["/sbin/e2fsck", "-f", "-p", device], timeout=600)
-        self.run(["/sbin/resize2fs", device], timeout=600)
-        self._mount_state(device)
+        # 1: errors were corrected, which is what a reset in the middle of a resize leaves.
+        self.run(["/sbin/e2fsck", "-f", "-p", self.device], timeout=600, accept=(0, 1))
+        self.run(["/sbin/resize2fs", self.device], timeout=600)
+        self._mount_state(self.device)
 
-    # 4. Which instance this is: Nova metadata on first boot, the retained copy on a reboot.
+    def _client(self, spec: dict):
+        client = self.client_factory(spec)
+        client.ledger = self.ledger
+        return client
+
+    # 4. Which instance this is, and where its first boot stands.
     def identify(self) -> None:
+        """Nova metadata, compared with what the state partition retains.
+
+        | boot.json | result.json        | action                                                    |
+        |-----------|--------------------|-----------------------------------------------------------|
+        | absent    | absent             | first boot (after a reset: from empty again)              |
+        | any       | error              | replay while pending and unexpired; hold first_boot_failed |
+        | present   | absent             | reuse the assembly; run the first result again            |
+        | present   | ready, pending     | replay; serve; keep replaying until the capability expires |
+        | present   | ready, acknowledged| serve; no report, no capability                           |
+
+        Every row but the last needs the bootstrap capability from the user data, which is valid
+        until it expires. After the expiry the Hub has failed the instance (`bootstrap_expired`),
+        so PID 1 holds with a console reason instead of serving a workload the Hub does not know.
+        """
         self.stage = "metadata"
+        now = self.clock.time()
+        result = self.result
+        if result is not None and result["status"] == "error":
+            if result["state"] == "pending":
+                try:
+                    self.client = self._client(read_metadata(self.fetch, now=now)["spec"])
+                    self.client.replay()
+                except BootError:
+                    pass
+            fail("first_boot_failed")
         if not self.resuming:
-            observed = read_metadata(self.fetch, now=self.clock.time())
+            observed = read_metadata(self.fetch, now=now)
             self.spec, self.keys, self.hostname = observed["spec"], observed["authorized_keys"], observed["hostname"]
-            self.client = self.client_factory(self.spec)
+            self.client = self._client(self.spec)
             return
         retained = precedent.strict_json(precedent.read_regular(STATE + "/boot.json", private=True))
         self.spec = validate_spec(retained.get("spec"), retained=True)
@@ -670,9 +807,25 @@ class Runtime:
         self.hostname = retained.get("hostname")
         if not isinstance(self.hostname, str) or not _HOSTNAME.fullmatch(self.hostname):
             fail("resume_state_invalid")
-        if self.spec.get("restart") is not None:
-            # Only the restart-status observation outlives the spent bootstrap capability.
-            self.client = self.client_factory({**self.spec, "capability": "", "expires_at": 0})
+        self.result_settled = result is not None
+        if result is not None and result["state"] == "acknowledged":
+            if self.spec.get("restart") is not None:
+                # Only the restart-status observation outlives the spent bootstrap capability.
+                self.client = self.client_factory({**self.spec, "capability": "", "expires_at": 0})
+            return
+        # The first result is undecided or unacknowledged: the capability is needed once more.
+        try:
+            observed = read_metadata(self.fetch, now=now)["spec"]
+        except BootError:
+            if result is None:
+                raise
+            fail("result_undelivered")
+        if retained_spec(observed) != self.spec:
+            fail("resume_identity_mismatch")
+        self.spec = observed
+        self.client = self._client(observed)
+        if result is not None:
+            self.undelivered = not self.client.replay()
 
     def _layer_path(self, index: int) -> str:
         return f"{STATE}/layers/{index}.squashfs"
@@ -744,7 +897,7 @@ class Runtime:
         sys.path[:] = [CARRIER_VIEW + entry if entry.startswith("/") else entry for entry in sys.path]
 
     def retain(self) -> None:
-        """Before the first ready report: what a reboot needs, without the spent capability."""
+        """The verified assembly: what a reboot needs, without the bootstrap capability."""
         document = {"spec": retained_spec(self.spec), "hostname": self.hostname}
         write_private(STATE + "/boot.json", precedent.canonical(document))
 
@@ -754,13 +907,19 @@ class Runtime:
         self.state()
         self.identify()
         console("instance", id=self.spec["instance_id"], resume=int(self.resuming), layers=len(self.spec["layers"]))
+        if not self.resuming:
+            self.grow()
         identity = self.compose(self.layers())
+        if not self.resuming:
+            # The verified assembly is durable before the root is switched and anything of the
+            # image runs: from here a reboot reuses the layers and the upper.
+            self.retain()
         self.switch(identity)
         self.stage = "running"
 
 
 # Fixed codes that reach PID 1 as a plain ValueError from the stdlib-only supervisor module.
-_VALUE_CODES = frozenset({"invalid_runtime_identity"})
+_VALUE_CODES = frozenset({"invalid_runtime_identity", "result_undelivered"})
 
 
 def failure_code(error: BaseException) -> str:

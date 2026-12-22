@@ -21,6 +21,9 @@ class Client:
         self.reports = []
         self.restarts = []
         self.on_report = lambda: None
+        self.on_replay = lambda: None
+        self.delivered = True
+        self.replays = []
         self.on_restart = lambda: None
 
     def report(self, status, code=None, *, exit_code=None, stdout="", stderr=""):
@@ -28,7 +31,12 @@ class Client:
             {"status": status, "code": code, "exit_code": exit_code, "stdout": stdout, "stderr": stderr}
         )
         self.on_report()
-        return True
+        return self.delivered
+
+    def replay(self):
+        self.replays.append(time.time())
+        self.on_replay()
+        return self.delivered
 
     def report_restart(self, restarts, last_exit_code, state):
         self.restarts.append((restarts, last_exit_code, state, time.time()))
@@ -43,7 +51,7 @@ def handlers():
         signal.signal(number, handler)
 
 
-def make(tmp_path, command, *, readiness=(), restart=False, resuming=False, ttl=30.0, **settings):
+def make(tmp_path, command, *, readiness=(), restart=False, resuming=False, undelivered=False, ttl=30.0, **settings):
     client = Client()
     events = []
     spec = {
@@ -60,6 +68,7 @@ def make(tmp_path, command, *, readiness=(), restart=False, resuming=False, ttl=
         env={"PATH": "/usr/bin:/bin", "MARK": str(tmp_path)},
         cwd=str(tmp_path),
         resuming=resuming,
+        undelivered=undelivered,
         retain=lambda: events.append("retain"),
         console=lambda event, **fields: events.append(event),
         sink=lambda channel, data: forwarded[channel].extend(data),
@@ -288,6 +297,46 @@ def test_a_rebooted_instance_serves_again_without_a_second_result(tmp_path, hand
     assert value.run() == "shutdown"
     assert client.reports == [] and "retain" not in value.events
     assert [item[:3] for item in client.restarts] == [(1, 9, "backoff"), (1, 9, "running")]
+
+
+def test_an_unacknowledged_ready_result_is_replayed_while_serving_until_the_hub_takes_it(tmp_path, handlers):
+    """Review P1-5: three quick attempts are not the end of the first result."""
+    value, client = make(
+        tmp_path, "touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"], redeliver_base=0.05
+    )
+    client.delivered = False
+
+    def accepted_on_the_third():
+        if len(client.replays) == 3:
+            client.delivered = True
+            value.request_stop()
+
+    client.on_replay = accepted_on_the_third
+    assert value.run() == "shutdown"
+    assert len(client.reports) == 1 and len(client.replays) >= 3 and value.undelivered is False
+    gaps = [b - a for a, b in zip(client.replays, client.replays[1:], strict=False)]
+    assert gaps[1] > gaps[0] * 1.2  # The delay doubles.
+
+
+def test_a_ready_result_that_is_never_acknowledged_stops_the_workload_at_the_expiry(tmp_path, handlers):
+    value, client = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        redeliver_base=0.05,
+        ttl=1.0,
+    )
+    client.delivered = False
+    with pytest.raises(ValueError, match="^result_undelivered$"):
+        value.run()
+    assert client.replays and wait_gone(value.main)
+
+
+def test_a_reboot_with_a_pending_ready_result_serves_and_replays_without_deciding_again(tmp_path, handlers):
+    value, client = make(tmp_path, "exec sleep 30", resuming=True, undelivered=True, redeliver_base=0.05)
+    client.on_replay = value.request_stop
+    assert value.run() == "shutdown"
+    assert client.reports == [] and len(client.replays) == 1 and value.undelivered is False
 
 
 @pytest.mark.parametrize(
