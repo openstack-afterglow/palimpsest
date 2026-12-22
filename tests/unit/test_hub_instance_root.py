@@ -1895,3 +1895,196 @@ def test_a_sealed_result_or_a_spent_capability_is_not_reported_again_and_a_faili
     life = Life(boot=boot_error("metadata_unavailable"))
     life.runtime.client = None
     assert life.run() == 1 and life.order == ["boot", "hold"]
+
+
+# --- layer downloads: a certificate, a total deadline, the power button (review S2) ---------------
+
+
+def test_a_certificate_that_does_not_verify_is_final_and_never_retried(runtime, tmp_path):
+    """The old source called it `layer_download_unavailable` and asked again until the expiry."""
+    import ssl
+
+    def unverified(timeout):
+        raise ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate")
+
+    layer, target = spec()["layers"][0], tmp_path / "0.squashfs"
+    value = init.HubClient(spec(), connect=unverified, clock=SimpleNamespace(time=lambda: NOW))
+    assert code(value.download, layer, str(target), NOW + 60) == "hub_certificate_invalid" and not target.exists()
+    assert "hub_certificate_invalid" not in init.LAYER_TRANSIENT
+    # Another TLS failure (a reset during the handshake) is still a Hub that is not there.
+    value.connect = lambda timeout: (_ for _ in ()).throw(ssl.SSLError(1, "handshake failure"))
+    assert code(value.download, layer, str(target), NOW + 60) == "layer_download_unavailable"
+    # The boot sequence does not wait for it once.
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.patience = runtime.spec["expires_at"]
+    runtime.client.download = value.download = init.HubClient(spec(), connect=unverified).download
+    runtime.clock = clock = Ticking()
+    assert code(runtime.layers) == "hub_certificate_invalid" and clock.sleeps == []
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs the openssl command for a throwaway certificate")
+def test_the_hubs_name_is_verified_against_its_certificate_on_a_real_connection(tmp_path, monkeypatch):
+    """A layer is taken from a server whose certificate names the Hub, and from no other."""
+    import ssl
+
+    def certificate(name):
+        key, pem = tmp_path / (name + ".key"), tmp_path / (name + ".pem")
+        argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=" + name]
+        argv += ["-addext", "subjectAltName=DNS:" + name, "-keyout", str(key), "-out", str(pem)]
+        subprocess.run(argv, check=True, capture_output=True, timeout=60)
+        return key, pem
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(LAYER_A)))
+            self.end_headers()
+            self.wfile.write(LAYER_A)
+
+    servers = {}
+    for name in ("hub.example.test", "other.example.test"):
+        key, pem = certificate(name)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(pem, key)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers[name] = (server, pem)
+    trust = tmp_path / "bundle.pem"
+    trust.write_text("".join(pem.read_text() for _, pem in servers.values()))  # Both issuers are trusted.
+    real = init.tls_context
+    monkeypatch.setattr(init, "tls_context", lambda bound: real(bound, str(trust)))
+    layer = spec()["layers"][0]
+    try:
+        for name, expected in (("hub.example.test", None), ("other.example.test", "hub_certificate_invalid")):
+            port = servers[name][0].server_port
+            value = init.HubClient(spec(origin=f"https://hub.example.test:{port}"))
+            value.addresses = [(2, ("127.0.0.1", port))]
+            target = tmp_path / (name + ".squashfs")
+            if expected is None:
+                value.download(layer, str(target), value.clock.time() + 60)
+                assert target.read_bytes() == LAYER_A
+            else:
+                assert code(value.download, layer, str(target), value.clock.time() + 60) == expected
+                assert not target.exists()
+    finally:
+        for server, _ in servers.values():
+            server.shutdown()
+            server.server_close()
+
+
+def trickling_hub(seconds):
+    """Answers a GET with the right length and then one byte every 0.1 s for `seconds`."""
+    import socket
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        try:
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(LAYER_A)}\r\n\r\n".encode())
+            for index in range(int(seconds * 10)):
+                connection.sendall(LAYER_A[index : index + 1])
+                threading.Event().wait(0.1)
+            connection.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    port = listener.getsockname()[1]
+    return listener, lambda timeout: http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+
+def test_a_hub_that_trickles_a_layer_is_noticed_at_the_deadline_not_at_the_end_of_the_megabyte(tmp_path):
+    """The old source read a megabyte at a time and looked at the deadline only after each."""
+    import time
+
+    listener, connect = trickling_hub(4)
+    try:
+        value = init.HubClient(spec(), connect=connect)
+        started = time.monotonic()
+        target = tmp_path / "0.squashfs"
+        assert code(value.download, spec()["layers"][0], str(target), time.time() + 0.5) == "layer_download_failed"
+        assert time.monotonic() - started < 2.5 and not target.exists()
+    finally:
+        listener.close()
+
+
+def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_button(tmp_path):
+    """Per-operation timeouts add up without a bound; the whole attempt runs in a child that is killed."""
+    import time
+
+    target = tmp_path / "0.squashfs"
+
+    def kept():
+        target.write_bytes(LAYER_A)
+
+    assert init.download_bounded(kept, seconds=30, target=str(target)) is False and target.read_bytes() == LAYER_A
+    # The child's own verdict comes back as its code, and nothing of the attempt is left.
+    for failure in (*init.LAYER_CODES, "something_else"):
+
+        def failed(failure=failure):
+            target.write_bytes(b"partial")
+            precedent.fail(failure)
+
+        expected = failure if failure in init.LAYER_CODES else "layer_download_failed"
+        assert code(init.download_bounded, failed, seconds=30, target=str(target)) == expected
+        assert not target.exists()
+
+    # A Hub that never finishes: killed at the deadline, final, collected.
+    def endless():
+        target.write_bytes(b"partial")
+        time.sleep(60)
+
+    started = time.monotonic()
+    assert code(init.download_bounded, endless, seconds=0.4, target=str(target)) == "layer_download_deadline"
+    assert time.monotonic() - started < 5 and not target.exists()
+    assert "layer_download_deadline" not in init.LAYER_TRANSIENT
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)  # No child is left behind.
+    # The power button during the download: the child is killed first, then the caller is told.
+    polls = []
+    started = time.monotonic()
+    pressed = init.download_bounded(
+        endless, seconds=60, target=str(target), pressed=lambda seconds: polls.append(seconds) or len(polls) == 3
+    )
+    assert pressed is True and len(polls) == 3 and time.monotonic() - started < 5 and not target.exists()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)
+
+
+def test_the_boot_sequence_downloads_layers_in_the_bounded_child_and_obeys_the_power_button(runtime, monkeypatch):
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    monkeypatch.setattr(os, "sync", lambda: None)
+    monkeypatch.setattr(init, "raise_file_limit", lambda: None)
+    assert init.start()[0].bound is init.download_bounded  # What the carrier uses.
+    runtime.state()
+    runtime.identify()
+    runtime.grow()
+    runtime.bound = init.download_bounded
+    assert len(runtime.layers()) == 2 and runtime.downloads == []  # Not in this process: in the child.
+    first = runtime.reserved / "state/layers/0.squashfs"
+    assert first.read_bytes() == LAYER_A
+    # A press while a layer is being fetched: the child is stopped, the disk closed, the power cut.
+    shutil.rmtree(runtime.reserved / "state/layers")
+    runtime.kernel.loops = 0
+
+    def endless(layer, target, deadline):
+        open(target, "xb").write(b"partial")
+        threading.Event().wait(60)
+
+    runtime.client.download = endless
+    off = []
+    runtime.watch, runtime.power_off = Watch(2), lambda: off.append(runtime.stage)
+    assert code(runtime.layers) == "power_off_failed"  # Only because this power-off returns.
+    assert ("power-button", {"pressed": 1, "stage": "layers"}) in lines and off == ["power_off"]
+    assert not first.exists() and ("state", {"readonly": 1}) in lines
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)

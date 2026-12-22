@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -93,6 +94,13 @@ DHCP_TRANSIENT = frozenset({"command_failed", "command_timeout"})
 # `layer_digest_mismatch` and is never retried.
 ORIGIN_TRANSIENT = frozenset({"origin_unresolved"})
 LAYER_TRANSIENT = frozenset({"layer_download_unavailable"})
+# The Hub's certificate did not verify (untrusted issuer, another name, expired). Asking again
+# does not change that, and whoever answered is not known to be the Hub: final, never retried.
+HUB_CERTIFICATE = "hub_certificate_invalid"
+# What one layer download can end with, by position in the exit status of `download_bounded`'s child.
+LAYER_CODES = ("layer_download_unavailable", "layer_download_failed", "layer_digest_mismatch", HUB_CERTIFICATE)
+# The whole download, whatever the Hub sends and however slowly, did not end by its deadline.
+LAYER_DEADLINE = "layer_download_deadline"
 DNS_PORT = 53
 MODULES = ("virtio_pci", "virtio_blk", "virtio_scsi", "sd_mod", "ext4", "loop", "squashfs", "overlay", "virtio_net")
 KEY_TYPES = (
@@ -559,9 +567,16 @@ class HubClient:
         One attempt. `layer_download_unavailable` is a Hub that could not be reached or did not
         answer properly (no connection, a timeout, a transfer that ended early, 5xx, 408, 425,
         429) and is
-        worth another attempt. Everything else is final: another status, a declared or received
-        size other than the layer's, the deadline, a local write error, a wrong digest.
+        worth another attempt. Everything else is final: a certificate that does not verify
+        (`hub_certificate_invalid`), another status, a declared or received size other than the
+        layer's, the deadline, a local write error, a wrong digest.
+
+        `deadline` is a wall-clock time (the capability's expiry). The body is read one socket
+        read at a time, so a Hub that trickles bytes is noticed at the deadline, which is also
+        kept on the monotonic clock. Connecting and the response header are bounded per socket
+        operation only: the total bound of PID 1 is `download_bounded`.
         """
+        limit = time.monotonic() + (deadline - self.clock.time())
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         kept = False
         connection = None
@@ -581,11 +596,12 @@ class HubClient:
             digest = hashlib.sha256()
             count = 0
             while True:
-                chunk = response.read(1024 * 1024)
+                # At most one read of the socket: `read` would wait until the whole megabyte came.
+                chunk = response.read1(1024 * 1024)
                 if not chunk:
                     break
                 count += len(chunk)
-                if count > layer["size_bytes"] or self.clock.time() >= deadline:
+                if count > layer["size_bytes"] or self.clock.time() >= deadline or time.monotonic() >= limit:
                     fail("layer_download_failed")
                 digest.update(chunk)
                 try:
@@ -603,6 +619,8 @@ class HubClient:
             except OSError:
                 fail("layer_download_failed")
             kept = True
+        except ssl.SSLCertVerificationError:
+            fail(HUB_CERTIFICATE)
         except (OSError, http.client.HTTPException):
             fail("layer_download_unavailable")
         finally:
@@ -776,6 +794,75 @@ class HubClient:
             self._put("/restart-status", body, restart["capability"])
         except (OSError, http.client.HTTPException):
             pass
+
+
+def download_bounded(call, *, seconds: float, target: str, pressed=lambda seconds: False, reap: float = 10.0) -> bool:
+    """One layer download in a child of PID 1 with a total deadline. True: the power button.
+
+    `HubClient.download` bounds single socket operations and looks at its deadline between
+    reads of the body. A Hub that accepts the connection and trickles the TLS handshake or the
+    response header could still keep PID 1 in one call far beyond the expiry, and PID 1 could
+    not read the power button meanwhile. So `call` (one download attempt, which writes
+    `target`) runs in a forked child. This process waits for it, asks `pressed(seconds)`
+    between looks, and kills the child `seconds` from now on the monotonic clock.
+
+    Returns False when the child kept the layer; the caller verifies the file itself. Raises
+    the child's own failure code, `LAYER_DEADLINE` at the deadline (final), and
+    `layer_download_unavailable` when no child could be forked. When `pressed` says so the
+    child is killed and collected, `target` is removed and True is returned.
+    """
+    try:
+        pid = os.fork()
+    except OSError:
+        fail("layer_download_unavailable")
+    if pid == 0:
+        status = 1
+        try:
+            for name in ("SIGTERM", "SIGINT", "SIGPWR"):
+                if hasattr(signal, name):
+                    signal.signal(getattr(signal, name), signal.SIG_DFL)
+            call()
+            status = 0
+        except BootError as error:
+            status = 10 + LAYER_CODES.index(error.code) if error.code in LAYER_CODES else 1
+        except BaseException:
+            status = 1
+        os._exit(status)
+    until, stopped, status = time.monotonic() + seconds, None, 1 << 8
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done, status = pid, 1 << 8
+        if done == pid:
+            break
+        if stopped is not None:
+            if time.monotonic() >= until:
+                break  # Not collected in time; whoever reaps next takes it.
+            time.sleep(0.02)
+            continue
+        if time.monotonic() >= until:
+            stopped = LAYER_DEADLINE
+        elif pressed(0.05):
+            stopped = "power"
+        if stopped is not None:
+            until = time.monotonic() + reap
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+    if stopped is None and code == 0:
+        return False
+    try:
+        os.unlink(target)  # A killed child leaves what it had written so far.
+    except OSError:
+        pass
+    if stopped == "power":
+        return True
+    if stopped is not None:
+        fail(stopped)
+    fail(LAYER_CODES[code - 10] if 10 <= code < 10 + len(LAYER_CODES) else "layer_download_failed")
 
 
 # --- Root assembly --------------------------------------------------------------------------------
@@ -998,6 +1085,7 @@ class Runtime:
         watch=None,
         power_off=None,
         isolate=None,
+        bound=None,
     ):
         self.syscalls = syscalls if syscalls is not None else precedent.Syscalls()
         self.set_hostname = set_hostname if set_hostname is not None else getattr(socket, "sethostname", None)
@@ -1009,6 +1097,9 @@ class Runtime:
         self.watch = watch
         self.power_off = power_off
         self.isolate = isolate  # Given to every client: see `HubClient.isolate`.
+        # `download_bounded` in PID 1: a layer download in a child with a total deadline, during
+        # which the power button is read. None: the download runs in this process.
+        self.bound = bound
         self.stage = "prepare_mounts"
         self.spec = None
         self.client = None
@@ -1071,6 +1162,26 @@ class Runtime:
         if self.watch is None or self.power_off is None:
             self.clock.sleep(seconds)
         elif self.watch.wait(seconds):
+            self._power_button()
+
+    def _pressed(self, seconds: float) -> bool:
+        """Wait `seconds` of real time for a child; True as soon as the power button is pressed."""
+        if self.watch is None or self.power_off is None:
+            time.sleep(seconds)
+            return False
+        return bool(self.watch.wait(seconds))
+
+    def _download(self, layer: dict, path: str) -> None:
+        """One attempt for one layer, until the capability expires at the latest."""
+        deadline = self.spec["expires_at"]
+        if self.bound is None:
+            self.client.download(layer, path, deadline)
+        elif self.bound(
+            lambda: self.client.download(layer, path, deadline),
+            seconds=deadline - self.clock.time(),
+            target=path,
+            pressed=self._pressed,
+        ):
             self._power_button()
 
     def _power_button(self) -> None:
@@ -1329,11 +1440,7 @@ class Runtime:
         for index, layer in enumerate(spec["layers"]):
             path = self._layer_path(index)
             if not self.resuming:
-                self._retry(
-                    "layers",
-                    lambda layer=layer, path=path: self.client.download(layer, path, spec["expires_at"]),
-                    LAYER_TRANSIENT,
-                )
+                self._retry("layers", lambda layer=layer, path=path: self._download(layer, path), LAYER_TRANSIENT)
             # Also after a download: the bytes that get mounted are the bytes on disk.
             precedent.verify_file(path, layer["digest"], layer["size_bytes"])
             source = "retained" if self.resuming else "hub"
@@ -1543,6 +1650,8 @@ def start() -> tuple:
         power_off=supervisor.power_off,
         # The replay at boot and the error report of a failed boot: 30 s in total, in a child.
         isolate=lambda call: supervisor.call_bounded(call, console=console),
+        # Layer downloads: a child that is killed at the expiry, with the power button read meanwhile.
+        bound=download_bounded,
     )
     return runtime, ssh, supervisor
 
