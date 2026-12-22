@@ -1254,25 +1254,70 @@ def lifecycle(runtime, *, prepare, start_ssh, supervise, power_off, hold, consol
     return 1
 
 
-def main() -> int:
-    # Imported before anything else can fail: a carrier that lacks a sibling must not get as far
-    # as a root switch.
+# Open files of the workload and of SSH sessions, inherited from PID 1. The kernel starts init
+# with 1024 (soft) and 4096 (hard), which a database or a proxy outgrows. The soft value stays
+# moderate because some programs walk every possible descriptor; the hard value is the kernel's
+# default ceiling (fs.nr_open), so a workload can raise its own limit.
+FILE_LIMIT = (65536, 1048576)
+
+
+def raise_file_limit(limits=None) -> tuple[int, int] | None:
+    """Raise RLIMIT_NOFILE to `FILE_LIMIT`, never lowering it. None when it could not be changed."""
+    try:
+        if limits is None:
+            import resource as limits
+        soft, hard = limits.getrlimit(limits.RLIMIT_NOFILE)
+        infinity = limits.RLIM_INFINITY
+        wanted_hard = hard if hard == infinity or hard >= FILE_LIMIT[1] else FILE_LIMIT[1]
+        wanted_soft = soft if soft == infinity or soft >= FILE_LIMIT[0] else FILE_LIMIT[0]
+        if wanted_hard != infinity and (wanted_soft == infinity or wanted_soft > wanted_hard):
+            wanted_soft = wanted_hard
+        limits.setrlimit(limits.RLIMIT_NOFILE, (wanted_soft, wanted_hard))
+        return wanted_soft, wanted_hard
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def start() -> tuple:
+    """Everything `main` needs before the guarded life begins: siblings, limits, the runtime.
+
+    Imported before anything else can fail: a carrier that lacks a sibling must not get as far
+    as a root switch.
+    """
     try:
         from . import hub_instance_ssh as ssh
         from . import hub_instance_supervisor as supervisor
     except ImportError:  # Flat files in the carrier; covered by the carrier staging test.
         import hub_instance_ssh as ssh
         import hub_instance_supervisor as supervisor
+    limit = raise_file_limit()
+    console("limits", nofile="-" if limit is None else f"{limit[0]}:{limit[1]}")
+    return Runtime(), ssh, supervisor
+
+
+def main() -> int:
     if precedent._runtime_identity() != ("linux", 0, 1):
         print("palimpsest oci-root init refused: Linux root initramfs PID 1 required", file=sys.stderr)
         return 1
+    try:
+        runtime, ssh, supervisor = start()
+    except BaseException as error:
+        # Also guarded: a missing sibling module or a constructor that fails must not make PID 1
+        # exit, because that panics the kernel and loses the console line.
+        try:
+            console("failed", stage="startup", code=failure_code(error), **failure_origin(error))
+        except BaseException:
+            pass
+        precedent.retain_pid1()
+        return 1
     return lifecycle(
-        Runtime(),
+        runtime,
         prepare=lambda runtime: supervisor.Supervisor.for_runtime(runtime, console=console, log=WORKLOAD_LOG),
         start_ssh=lambda runtime: ssh.start(runtime.keys, console=console),
         supervise=lambda value: value.run(),
         power_off=supervisor.power_off,
-        hold=precedent.retain_pid1,
+        # A held instance still powers off when Nova presses the button.
+        hold=lambda: supervisor.hold(console=console, quiesce=runtime.quiesce),
     )
 
 

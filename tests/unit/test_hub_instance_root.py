@@ -1265,6 +1265,74 @@ def test_only_a_linux_root_pid_1_runs_and_failures_expose_fixed_codes_only(monke
         assert init.failure_code(error) == "layer_digest_mismatch"
 
 
+def test_a_failure_before_the_guarded_life_is_printed_and_held_instead_of_ending_pid_1(monkeypatch):
+    """Review P3: sibling imports and the Runtime constructor ran outside the failure guard."""
+    monkeypatch.setattr(precedent, "_runtime_identity", lambda: ("linux", 0, 1))
+    lines, held, lived = [], [], []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    monkeypatch.setattr(precedent, "retain_pid1", lambda: held.append(True))
+    monkeypatch.setattr(init, "lifecycle", lambda *args, **kwargs: lived.append(True))
+    monkeypatch.setattr(init, "raise_file_limit", lambda: (65536, 1048576))
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("secret " + CAPABILITY)
+
+    monkeypatch.setattr(init, "Runtime", broken)
+    assert init.main() == 1 and held == [True] and lived == []
+    assert lines[0] == ("limits", {"nofile": "65536:1048576"})
+    event, fields = lines[1]
+    assert event == "failed" and fields["stage"] == "startup" and fields["code"] == "guest_execution_failed"
+    assert fields["error"] == "RuntimeError" and CAPABILITY not in repr(lines)
+
+    def missing():
+        raise ImportError("No module named 'hub_instance_ssh'")
+
+    lines.clear()
+    monkeypatch.setattr(init, "start", missing)
+    assert init.main() == 1 and held == [True, True] and lived == []
+    assert lines[0][1]["stage"] == "startup" and lines[0][1]["error"] == "ImportError"
+    # Even a console that fails does not end PID 1.
+    monkeypatch.setattr(init, "console", broken)
+    assert init.main() == 1 and len(held) == 3
+
+
+def test_the_guarded_life_gets_a_hold_that_obeys_the_power_button(monkeypatch):
+    from palimpsest_local import hub_instance_supervisor as supervision
+
+    monkeypatch.setattr(precedent, "_runtime_identity", lambda: ("linux", 0, 1))
+    monkeypatch.setattr(init, "console", lambda *args, **fields: None)
+    monkeypatch.setattr(init, "raise_file_limit", lambda: None)
+    monkeypatch.setattr(init, "Runtime", lambda: SimpleNamespace(quiesce="quiesce of this runtime"))
+    seen = {}
+    monkeypatch.setattr(init, "lifecycle", lambda runtime, **parts: seen.update(parts, runtime=runtime) or 1)
+    monkeypatch.setattr(supervision, "hold", lambda **arguments: seen.update(held=arguments))
+    assert init.main() == 1
+    seen["hold"]()
+    assert seen["held"]["quiesce"] == "quiesce of this runtime" and seen["power_off"] is supervision.power_off
+
+
+def test_the_open_file_limit_is_raised_and_never_lowered():
+    def limits(soft, hard, refuse=False):
+        calls = []
+
+        def setrlimit(kind, pair):
+            if refuse:
+                raise ValueError("not allowed")
+            calls.append((kind, pair))
+
+        return SimpleNamespace(
+            RLIMIT_NOFILE=7, RLIM_INFINITY=-1, getrlimit=lambda kind: (soft, hard), setrlimit=setrlimit, calls=calls
+        )
+
+    kernel = limits(1024, 4096)  # What the kernel gives init.
+    assert init.raise_file_limit(kernel) == (65536, 1048576) and kernel.calls == [(7, (65536, 1048576))]
+    assert init.raise_file_limit(limits(1024, 524288)) == (65536, 1048576)
+    assert init.raise_file_limit(limits(1048576, 1048576)) == (1048576, 1048576)
+    assert init.raise_file_limit(limits(100000, -1)) == (100000, -1)
+    assert init.raise_file_limit(limits(1024, 2**30)) == (65536, 2**30)
+    assert init.raise_file_limit(limits(1024, 4096, refuse=True)) is None
+
+
 # --- the whole life of PID 1 (review P1-3) --------------------------------------------------------
 
 

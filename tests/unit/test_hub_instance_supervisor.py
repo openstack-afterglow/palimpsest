@@ -437,7 +437,14 @@ def test_an_error_result_is_not_sent_again_after_the_expiry(tmp_path, handlers):
 
 
 def test_a_reboot_with_a_pending_ready_result_serves_and_replays_without_deciding_again(tmp_path, handlers):
-    value, client = make(tmp_path, "exec sleep 30", resuming=True, undelivered=True, redeliver_base=0.05)
+    value, client = make(
+        tmp_path,
+        "exec sleep 30",
+        readiness=["/bin/sh", "-c", "exit 0"],  # A service: without a probe it would be a finished one-shot.
+        resuming=True,
+        undelivered=True,
+        redeliver_base=0.05,
+    )
     client.on_replay = value.request_stop
     assert value.run() == "shutdown"
     assert client.reports == [] and len(client.replays) == 1 and value.undelivered is False
@@ -792,3 +799,89 @@ def test_shutdown_closes_the_log_so_that_the_state_partition_can_be_remounted_re
     client.on_report = value.request_stop
     assert value.run() == "shutdown"
     assert value.sink.fd is None and (tmp_path / "log/workload.log").read_bytes() == b"up\n"
+
+
+# --- smaller findings of the review (P3) ----------------------------------------------------------
+
+
+def test_a_one_shot_command_that_completed_is_not_run_again_on_a_reboot_without_a_restart_policy(tmp_path, handlers):
+    value, client = make(tmp_path, "echo run >> runs", resuming=True)
+    assert value.run() == "idle"
+    assert not (tmp_path / "runs").exists() and value.main is None and client.reports == []
+    assert "command-skipped" in value.events and "command-start" not in value.events
+    # A pending result of that command is still delivered.
+    value, client = make(tmp_path, "echo run >> runs", resuming=True, undelivered=True)
+    assert value.run() == "idle"
+    assert not (tmp_path / "runs").exists() and len(client.sends) == 1 and value.undelivered is False
+    # The restart policy says run it again; a service with a readiness probe always starts again.
+    value, client = make(tmp_path, "echo run >> runs; sleep 0.05", resuming=True, restart=True, restart_base=0.05)
+    client.on_restart = value.request_stop
+    assert value.run() == "shutdown" and (tmp_path / "runs").read_text().count("run") == 1
+    value, client = make(
+        tmp_path, "echo service >> runs; exec sleep 30", resuming=True, readiness=["/bin/sh", "-c", "exit 0"]
+    )
+    value.tick = 0.3
+    stop = value._serve
+
+    def serve_briefly():
+        value.request_stop()
+        stop()
+
+    value._serve = serve_briefly
+    assert value.run() == "shutdown" and "command-start" in value.events and wait_gone(value.main)
+
+
+def test_a_held_pid_1_still_powers_off_when_the_power_button_is_pressed(tmp_path, handlers):
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    lines, done = [], []
+
+    def off():
+        done.append("off")
+        raise OSError(1, "power-off returned")
+
+    os.write(writer, event(1, 28, 1) + event(1, 116, 0))  # Another key, and a power-key release: nothing.
+    supervision.hold(
+        console=lambda name, **fields: lines.append((name, fields)),
+        quiesce=lambda: done.append("quiesce"),
+        off=off,
+        buttons=lambda: [reader],
+        reap=False,
+        turns=1,
+    )
+    assert done == [] and lines == []
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    os.write(writer, event(1, 116, 1))
+    started = time.time()
+    supervision.hold(
+        console=lambda name, **fields: lines.append((name, fields)),
+        quiesce=lambda: done.append("quiesce"),
+        off=off,
+        buttons=lambda: [reader],
+        reap=False,
+        turns=2,
+    )
+    # The disk is closed before the power-off; a power-off that fails is held, not exited.
+    assert done == ["quiesce", "off"] and time.time() - started < 5
+    assert lines == [
+        ("power-button", {"pressed": 1, "held": 1}),
+        ("failed", {"stage": "power_off", "code": "power_off_failed"}),
+    ]
+    os.close(writer)
+
+
+def test_the_log_is_closed_when_supervision_ends_with_a_failure(tmp_path, handlers):
+    value, client = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        redeliver_base=0.05,
+        ttl=0.3,
+    )
+    value.sink = supervision.WorkloadLog(str(tmp_path / "log/workload.log"))
+    value.sink("stdout", b"x")
+    client.delivered, client.refusal = False, supervision.REFUSED
+    with pytest.raises(ValueError, match="^result_undelivered$"):
+        value.run()
+    assert value.sink.fd is None

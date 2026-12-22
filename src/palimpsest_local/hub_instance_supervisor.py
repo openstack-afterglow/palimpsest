@@ -228,6 +228,82 @@ def power_off() -> None:  # pragma: no cover - only meaningful as PID 1 of a VM
     raise OSError(ctypes.get_errno(), "power-off returned")
 
 
+def terminate_everything(console, *, clock=time, term_grace: float = 10.0, kill_grace: float = 10.0) -> None:
+    """PID 1 only, before power-off: SSH sessions, the server and orphans, so the disk can be closed."""
+    if os.getpid() != 1:
+        return
+    for number, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
+        try:
+            os.kill(-1, number)
+        except ProcessLookupError:
+            return
+        until = clock.time() + grace
+        while clock.time() < until:
+            try:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                    clock.sleep(0.05)
+            except ChildProcessError:
+                return
+    console("stop-unsettled", phase="everything", pid=-1)
+
+
+def hold(
+    *, console, quiesce=lambda: None, off=None, buttons=power_buttons, reap: bool | None = None, turns=None
+) -> None:
+    """Where PID 1 stays after a failure: the VM and its disk are kept as evidence. Never returns.
+
+    It reaps whatever still exits and it still obeys the power button, so that a Nova stop or
+    soft reboot of a held instance does not wait for its timeout: everything is terminated, the
+    disk is closed (`quiesce`) and the machine powers off. If that fails, it goes on holding.
+    `turns` bounds the loop in tests; the carrier never sets it.
+    """
+    off = off if off is not None else power_off
+    reap = os.getpid() == 1 if reap is None else reap
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        try:
+            signal.signal(number, lambda *_: None)
+        except (OSError, ValueError):
+            pass
+    selector = selectors.DefaultSelector()
+    try:
+        for descriptor in buttons():
+            selector.register(descriptor, selectors.EVENT_READ)
+    except Exception:
+        pass
+    while turns is None or turns > 0:
+        turns = None if turns is None else turns - 1
+        pressed = False
+        try:
+            while reap and os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+        try:
+            if not selector.get_map():
+                time.sleep(1)
+            for key, _ in selector.select(1) if selector.get_map() else ():
+                try:
+                    chunk = os.read(key.fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(key.fd)
+                    os.close(key.fd)
+                pressed = pressed or power_pressed(chunk)
+            if pressed:
+                console("power-button", pressed=1, held=1)
+                terminate_everything(console)
+                quiesce()
+                off()
+        except BaseException:
+            try:
+                console("failed", stage="power_off", code="power_off_failed")
+            except BaseException:
+                pass
+
+
 class Supervisor:
     restart_base = 2.0
     restart_cap = 60.0
@@ -536,22 +612,8 @@ class Supervisor:
             os.close(key.fd)
 
     def _terminate_everything(self) -> None:
-        """PID 1 only, at shutdown: SSH sessions, the server and orphans, so the disk can be closed."""
-        if os.getpid() != 1 or not self.reap_all:
-            return
-        for number, grace in ((signal.SIGTERM, self.term_grace), (signal.SIGKILL, self.kill_grace)):
-            try:
-                os.kill(-1, number)
-            except ProcessLookupError:
-                return
-            until = self.clock.time() + grace
-            while self.clock.time() < until:
-                try:
-                    if os.waitpid(-1, os.WNOHANG)[0] == 0:
-                        self.clock.sleep(0.05)
-                except ChildProcessError:
-                    return
-        self.console("stop-unsettled", phase="everything", pid=-1)
+        if self.reap_all:
+            terminate_everything(self.console, clock=self.clock, term_grace=self.term_grace, kill_grace=self.kill_grace)
 
     def _idle(self, seconds: float) -> None:
         until = self.clock.time() + seconds
@@ -724,14 +786,31 @@ class Supervisor:
 
     def run(self) -> str:
         """Returns "shutdown" after a stop request. A real PID 1 never returns for any other reason."""
+        try:
+            return self._run()
+        finally:
+            # Also when supervision ends with a failure and PID 1 goes on to hold: a descriptor
+            # open for writing would keep the state partition from being remounted read-only.
+            close = getattr(self.sink, "close", None)
+            if close is not None:
+                close()
+
+    def _run(self) -> str:
         for name in ("SIGTERM", "SIGINT", "SIGPWR"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), self.request_stop)
-        self.console("command-start", resume=int(self.resuming))
-        self.main = self._spawn(self.spec["command"], capture=True)
-        # A rebooted instance keeps its sealed first result: it restores and serves, without a report.
-        if self.resuming or self._first_result():
-            self._serve()
+        restarting = (self.spec.get("restart") or {}).get("policy") == "unless-stopped"
+        if self.resuming and not self.spec["readiness_argv"] and not restarting:
+            # Without a readiness probe the first result is the command's own exit: it ran to its
+            # end with status 0 before this boot. Running it again is the restart policy's call,
+            # and there is none.
+            self.console("command-skipped", reason="one_shot_completed", resume=1)
+        else:
+            self.console("command-start", resume=int(self.resuming))
+            self.main = self._spawn(self.spec["command"], capture=True)
+            # A rebooted instance keeps its sealed first result: it restores and serves, without a report.
+            if self.resuming or self._first_result():
+                self._serve()
         while not self.stopping:
             # Nothing left to supervise: stay PID 1, keep reaping and forwarding, until shutdown.
             self._redeliver()
@@ -744,7 +823,4 @@ class Supervisor:
         self._terminate_everything()
         if self.reap_all:
             self._reap()
-        close = getattr(self.sink, "close", None)
-        if close is not None:
-            close()  # The state partition is remounted read-only next.
         return "shutdown"
