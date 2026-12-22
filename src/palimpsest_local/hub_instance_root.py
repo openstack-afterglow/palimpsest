@@ -56,6 +56,15 @@ NEWROOT = "/newroot"
 METADATA_HOST = "169.254.169.254"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 NET_SYSFS = "/sys/class/net"
+DEV = "/dev"
+# devtmpfs holds device nodes only. Programs and images expect these names too: nginx's official
+# image logs to /dev/stdout and /dev/stderr, shells use /dev/fd for process substitution.
+DEV_LINKS = (
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+)
 DHCP_SCRIPT = "/run/udhcpc-script"
 DHCP_RESOLV = "/run/resolv.conf"
 # The initramfs' own resolver file: the C library reads it when the Hub's host name is resolved.
@@ -729,6 +738,14 @@ def partition_of(device: str, sysfs: str = "/sys/class/block") -> tuple[str, int
     return "/dev/" + disk, number
 
 
+def dev_links(directory: str) -> None:
+    """The standard-stream names of `/dev` as links into procfs; they move with `/dev` at the switch."""
+    for name, target in DEV_LINKS:
+        path = os.path.join(directory, name)
+        if not os.path.lexists(path):
+            os.symlink(target, path)
+
+
 def relocate_imports(prefix: str) -> None:
     """Point this interpreter's import system at the initramfs' new location.
 
@@ -792,6 +809,7 @@ class Runtime:
         ):
             precedent._mkdir(target)
             self.syscalls.mount(filesystem, target, filesystem, mount_flags, options)
+        dev_links(DEV)
         self.syscalls.mount(None, "/", flags=precedent.MS_PRIVATE | precedent.MS_REC)
         if precedent._mount_entry("/")["fstype"] not in {"rootfs", "ramfs", "tmpfs"}:
             fail("initramfs_required")

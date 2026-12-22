@@ -462,6 +462,8 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(init, "RESERVED_ROOT", str(reserved))
     monkeypatch.setattr(init, "STATE", str(reserved / "state"))
     monkeypatch.setattr(init, "NEWROOT", str(tmp_path / "newroot"))
+    (tmp_path / "dev").mkdir()
+    monkeypatch.setattr(init, "DEV", str(tmp_path / "dev"), raising=False)
     monkeypatch.setattr(precedent, "_mount_entry", lambda path, filesystem=None, ro=False: {"fstype": filesystem})
     monkeypatch.setattr(precedent, "_unique_label", lambda label, filesystem: "/dev/vda2")
     monkeypatch.setattr(init, "partition_of", lambda device: ("/dev/vda", 2))
@@ -623,6 +625,22 @@ def test_prepare_mounts_terminals_and_shared_memory_under_dev_and_a_read_only_ca
     view = [call for call in mounts if call[2] == init.CARRIER_VIEW]
     assert view[0][4] == precedent.MS_BIND and view[1][4] & precedent.MS_RDONLY
     assert [call[1][1] for call in runtime.kernel.calls if call[0] == "run"] == list(init.MODULES)
+
+
+def test_prepare_links_the_standard_stream_names_that_devtmpfs_does_not_have(runtime, tmp_path, monkeypatch):
+    """Review N3: an image that logs to /dev/stdout (nginx) or uses /dev/fd needs these names."""
+    monkeypatch.setattr(precedent, "_mkdir", lambda path: None)
+    monkeypatch.setattr(precedent, "_mount_entry", lambda path, filesystem=None, ro=False: {"fstype": "rootfs"})
+    (tmp_path / "dev/stderr").write_text("already there")  # Never replaced.
+    runtime.prepare()
+    dev = tmp_path / "dev"
+    assert {name: os.readlink(dev / name) for name in ("fd", "stdin", "stdout")} == {
+        "fd": "/proc/self/fd",
+        "stdin": "/proc/self/fd/0",
+        "stdout": "/proc/self/fd/1",
+    }
+    assert (dev / "stderr").read_text() == "already there" and dict(init.DEV_LINKS)["stderr"] == "/proc/self/fd/2"
+    runtime.prepare()  # Idempotent.
 
 
 def test_the_state_partition_is_awaited_for_a_bounded_time_but_an_ambiguous_label_is_not(runtime, monkeypatch):

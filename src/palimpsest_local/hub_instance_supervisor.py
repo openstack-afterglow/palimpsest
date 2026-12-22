@@ -229,6 +229,11 @@ class Supervisor:
                 for number in (signal.SIGTERM, signal.SIGINT, signal.SIGPIPE, signal.SIGCHLD):
                     signal.signal(number, signal.SIG_DFL)
                 if self.identity is not None:
+                    if capture and self.identity[0] != 0:
+                        # /dev/stdout is a link to /proc/self/fd/1: opening it is a new open of
+                        # the pipe, which checks the pipe's owner. Give the pipes to the user.
+                        os.fchown(1, self.identity[0], -1)
+                        os.fchown(2, self.identity[0], -1)
                     os.setgroups([])
                     os.setgid(self.identity[1])
                     os.setuid(self.identity[0])
