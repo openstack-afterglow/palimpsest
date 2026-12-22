@@ -28,7 +28,7 @@ The carrier runs four stdlib-only files from `/bootstrap`:
 - `hub_instance_ssh.py` runs key-only Dropbear under `/.palimpsest/carrier/pal/bin`. The builder sets its and `dropbearkey`'s ELF interpreter and transitive library path to the read-only carrier view, for direct exec and per-connection re-exec. The image gets no library environment overrides or carrier libraries in its OS paths. Logins use the image's root account and listed shell (no fallback). On the first boot root's `authorized_keys` becomes exactly the Nova keys; `state/ssh/nova_keys` records those lines, and a reboot replaces only them, so lines the user added stay. `/etc/passwd`, `/etc/group`, `/etc/shells` and `authorized_keys` are read with a non-blocking open, only when regular, up to 1 MiB; the instance host key is retained and its public key is printed. SSH unavailability does not by itself fail the workload.
 - `hub_instance_carrier.py` stages verified files and the deterministic initramfs. `hub_instance_carrier_build.py` assembles a BIOS/MBR raw disk from Ubuntu 24.04 pins: GRUB, `PAL-BOOT` ext2, and growable `PAL-STATE` ext4. Boot file inode times are normalized even when `mke2fs -d` copies source `ctime`. The host script writes `disk.raw.sha256` and `source.json` (commit, `clean`, lock digest) beside the output; the working tree is checked before and after the build.
 
-The TCG harness (`scripts/run_oci_root_carrier_tcg.py`, `scripts/oci_root_carrier_tcg_driver.py`) has 16 cases; its stand-ins can delay DHCP, answer metadata with 503, drop or never finish a Hub reply, and acknowledge only an identical replay after the capability expired. Local evidence and its limits are in the [handoff](docs/development-handoff.md). QEMU TCG exercises the real Linux carrier, but emulated virtio is not Nova virtio qualification, and the stand-ins do not qualify Nova metadata/config, KVM, GPU, or performance.
+The TCG harness (`scripts/run_oci_root_carrier_tcg.py`, `scripts/oci_root_carrier_tcg_driver.py`) has 20 cases; its stand-ins can delay DHCP or hand out a lease without a name service, answer metadata with 503 for a time or until told otherwise, answer a result with 503, drop or never finish a Hub reply, and acknowledge only an identical replay after the capability expired. Local evidence and its limits are in the [handoff](docs/development-handoff.md). QEMU TCG exercises the real Linux carrier, but emulated virtio is not Nova virtio qualification, and the stand-ins do not qualify Nova metadata/config, KVM, GPU, or performance.
 
 ## M5.5 stored layer composition
 
@@ -4871,9 +4871,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7c916cab71a819c4e4dcfff2edad127c0b77a009995e1caf31c4a84fe5d758c3",
-  "reviewed_at": "2026-12-22T20:38:04Z",
-  "summary": "Review R7: a ready workload is stopped only after five consecutive refusals spanning 300 s after the expiry; decided by the supervisor, not at boot."
+  "source_sha256": "2aa73dd2433f17379992d0cdd2f4ea2f87973375027fbde1c5bac5f53eea8f06",
+  "reviewed_at": "2026-12-22T20:58:05Z",
+  "summary": "TCG harness: 20 cases; stand-ins for a lease without name service, a metadata outage switch and a Hub outage; no guest source change."
 }
 ```
 <!-- architecture-review:end -->

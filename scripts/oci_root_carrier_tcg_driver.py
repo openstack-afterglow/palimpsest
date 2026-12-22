@@ -7,7 +7,8 @@ Started by `scripts/run_oci_root_carrier_tcg.py` inside a container that has NET
 * a bridge with a tap device; dnsmasq hands out one address, a router, a name server and the
   classless route to 169.254.169.254 (DHCP option 121, as Neutron does);
 * a stand-in Nova metadata service on 169.254.169.254:80 (user data and meta_data.json), which can
-  answer 503 for a while; dnsmasq can be started late;
+  answer 503 for a while or until told otherwise; dnsmasq can be started late, and restarted
+  without its name service;
 * a stand-in Hub on HTTPS with a certificate of the run's throwaway CA, serving the layer, result
   and restart-status routes of the instance-bootstrap API and logging every request. It can drop
   the reply to a stored result, hold every PUT unanswered, and after the capability's expiry it
@@ -99,9 +100,13 @@ def network(evidence: Evidence, names: dict[str, str]) -> list[str]:
     return argv
 
 
-def serve_metadata(evidence: Evidence, case: Path, unavailable_seconds: float = 0) -> None:
-    """`unavailable_seconds`: answer 503 for that long, counted from the first request (review N1)."""
+def serve_metadata(evidence: Evidence, case: Path, unavailable_seconds: float = 0) -> dict:
+    """`unavailable_seconds`: answer 503 for that long, counted from the first request (review N1).
+
+    Returns a switch: while its `outage` is true every request is answered 503 (review R3).
+    """
     first: list[float] = []
+    switch = {"outage": False}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -112,7 +117,7 @@ def serve_metadata(evidence: Evidence, case: Path, unavailable_seconds: float = 
             name = files.get(self.path)
             first.append(time.time())
             status = 200 if name else 404
-            if time.time() - first[0] < unavailable_seconds:
+            if time.time() - first[0] < unavailable_seconds or switch["outage"]:
                 name, status = None, 503
             body = (case / name).read_bytes() if name else b""
             evidence.log("metadata.jsonl", {"path": self.path, "status": status, "from": self.client_address[0]})
@@ -123,6 +128,7 @@ def serve_metadata(evidence: Evidence, case: Path, unavailable_seconds: float = 
 
     server = http.server.ThreadingHTTPServer((METADATA, 80), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    return switch
 
 
 class Hub:
@@ -252,13 +258,16 @@ class Dhcp:
         self.argv = argv
         self.process: subprocess.Popen | None = None
 
-    def start(self) -> None:
+    def start(self, *, dns: bool = True) -> None:
+        """`dns=False`: DHCP only. Nothing listens on port 53, so every name lookup fails (review R2)."""
         if self.process is None:
-            self.process = subprocess.Popen(self.argv)
+            self.process = subprocess.Popen(self.argv + ([] if dns else ["--port=0"]))
 
     def kill(self) -> None:
         if self.process is not None:
             self.process.kill()
+            self.process.wait()
+            self.process = None
 
 
 class Machine:
@@ -924,6 +933,17 @@ def scenario_failure(evidence: Evidence, case: Path, hub: Hub, machine: Machine,
         text[-300:],
     )
     results = hub.puts("/result")
+    if settings.get("expect_retry"):
+        # Review R2: an unresolved name and an unreachable Hub are retried until the capability
+        # expires; the failure comes at the expiry, not at the first attempt.
+        retries = [line for line in machine.lines("retry") if "stage=" + settings["expect_retry"] in line]
+        failed_at = evidence.directory.joinpath(f"console-boot{machine.boots}.log").stat().st_mtime
+        evidence.facts["boot1_failed_seconds_before_expiry"] = round(hub.spec["expires_at"] - failed_at, 1)
+        evidence.check(
+            "boot1: the failure was retried with backoff and became final only at the bootstrap expiry",
+            len(retries) >= 3 and -30 <= hub.spec["expires_at"] - failed_at <= 60,
+            f"{retries} expiry-failure={round(hub.spec['expires_at'] - failed_at, 1)}s",
+        )
     if settings.get("expect_report"):
         evidence.check(
             "boot1: Hub received exactly one error result naming the stage",
@@ -1318,6 +1338,284 @@ def scenario_dev_stdout(
     machine.kill()
 
 
+def power_off(evidence: Evidence, machine: Machine, label: str, seconds: float = 180) -> None:
+    machine.qmp("system_powerdown")
+    evidence.check(
+        f"{label}: power button powers off with the disk closed",
+        machine.exited(seconds) and bool(machine.lines("state readonly=1")),
+        machine.text()[-300:],
+    )
+    machine.kill()
+
+
+def scenario_dns_outage(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review R2: on a reboot the name service fails at first. The instance must serve, not hold.
+
+    `pending`: the first boot's result is still pending (its reply was dropped and the power cut);
+    otherwise it is acknowledged and only restart reports still need the Hub.
+    """
+    pending = bool(settings.get("pending"))
+    hub.drop_result_ack = pending
+    machine.boot()
+    first = r"^palimpsest-init: result status=ready code=- delivered=" + ("0" if pending else "1")
+    found = machine.wait(first + "|" + FAILED, 900)
+    evidence.check(
+        "boot1: ready, " + ("decided but not acknowledged" if pending else "acknowledged"),
+        bool(found) and "status=ready" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    evidence.check(
+        "boot1: the Hub's name was resolved through the DHCP name server",
+        "query[A] hub.palimpsest.test" in machine.lease_log(),
+    )
+    if pending:
+        machine.kill()  # Power loss with the result still pending.
+        hub.drop_result_ack = False
+    else:
+        power_off(evidence, machine, "boot1")
+    # The reboot gets its lease, and no name service: nothing listens on port 53.
+    machine.dhcp.kill()
+    machine.dhcp.start(dns=False)
+    puts_before = len(hub.puts(""))
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
+    evidence.check(
+        "boot2: the workload is started although the Hub's name does not resolve",
+        bool(found) and "resume=1" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    evidence.check(
+        "boot2: the console says the lookup failed and was deferred; nothing failed",
+        len(machine.lines("origin resolved=0 deferred=1")) == 1 and not machine.lines("failed"),
+        machine.lines("origin") + machine.lines("failed"),
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 120)
+    guest.pin(machine)
+    done = guest.run("cat /srv/app/pid; cat /.palimpsest/state/result.json")
+    state = "pending" if pending else "acknowledged"
+    evidence.check(
+        f"boot2: SSH works, the workload runs and the result is still {state}",
+        done.returncode == 0 and f'"state":"{state}"' in done.stdout,
+        done.stdout[:300] + done.stderr[-200:],
+    )
+    if not pending:
+        # A restart while the name is unresolved: the report cannot be sent, the restart happens.
+        done = guest.run(
+            "p=$(cat /srv/app/pid); kill -9 $p; echo killed $p; sleep 12; n=$(cat /srv/app/pid); echo now $n; kill -0 $n && echo alive"
+        )
+        words = done.stdout.split()
+        evidence.check(
+            "boot2: the killed command is restarted while the Hub's name is unresolved",
+            "alive" in words and len(words) >= 4 and words[1] != words[3],
+            done.stdout + done.stderr,
+        )
+    else:
+        time.sleep(10)  # At least one replay attempt of the supervisor without a name service.
+    evidence.check(
+        "boot2: no request reached the Hub and no name was answered while the name service was down",
+        len(hub.puts("")) == puts_before and "reply hub.palimpsest.test" not in machine.lease_log(),
+        hub.puts("")[puts_before:],
+    )
+    # The name service returns. The calls that still need the Hub look the name up themselves.
+    machine.dhcp.kill()
+    machine.dhcp.start()
+    restored = len(machine.lease_log())
+    if pending:
+        found = machine.wait(r"^palimpsest-init: result status=ready code=- delivered=1 replayed=1", 180)
+        done = guest.run("cat /.palimpsest/state/result.json")
+        acknowledged = [r["note"] for r in hub.puts("/result") if r["status"] == 204]
+        dropped = [r["note"] for r in hub.puts("/result") if r["status"] == 0]
+        evidence.check(
+            "boot2: once the name resolves the pending result is replayed, acknowledged and recorded",
+            bool(found)
+            and '"state":"acknowledged"' in done.stdout
+            and len(acknowledged) == 1
+            and bool(dropped)
+            and acknowledged[0] == "identical replay " + dropped[0].removeprefix("sealed "),
+            machine.lines("result") + [done.stdout[:200]],
+        )
+    else:
+        done = guest.run(
+            "p=$(cat /srv/app/pid); kill -9 $p; echo killed $p; sleep 20; n=$(cat /srv/app/pid); echo now $n; kill -0 $n && echo alive"
+        )
+        until = time.time() + 90
+        while time.time() < until and len(hub.puts("/restart-status")) == puts_before:
+            time.sleep(1)
+        reports = [r for r in hub.puts("")[puts_before:] if r["path"].endswith("/restart-status")]
+        evidence.check(
+            "boot2: once the name resolves a restart report reaches the Hub",
+            "alive" in done.stdout.split() and bool(reports) and all(r["status"] == 204 for r in reports),
+            done.stdout + str(reports)[:400],
+        )
+    evidence.check(
+        "boot2: that lookup went to the DHCP name server after the root switch",
+        "query[A] hub.palimpsest.test" in machine.lease_log()[restored:],
+        "",
+    )
+    evidence.check("boot2: nothing failed", not machine.lines("failed"), machine.lines("failed"))
+    power_off(evidence, machine, "boot2")
+
+
+FILL = r"""set -u
+a=$(df -k / | awk 'NR==2 {print $4}')
+[ "$a" -gt 4096 ] && fallocate -l $((a - 2048))k /fill-large
+dd if=/dev/zero of=/fill-rest bs=64k 2>/dev/null
+sync
+df -k / | awk 'NR==2 {print "available-kb=" $4}'
+if echo probe > /.palimpsest/state/probe 2>/dev/null && [ -s /.palimpsest/state/probe ]; then echo state-writable; else echo state-full; fi
+rm -f /.palimpsest/state/probe"""
+
+
+def scenario_full_disk(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review R1: the Hub acknowledges while `result.json` cannot be rewritten; then a reboot like that."""
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: result status=ready code=- delivered=0|" + FAILED, 900)
+    evidence.check(
+        "boot1: ready decided, the Hub is in an outage (503)",
+        bool(found) and "delivered=0" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 60)
+    guest.pin(machine)
+    pid = guest.run("cat /srv/app/pid").stdout.strip()
+    done = guest.run(FILL, timeout=600)
+    evidence.check(
+        "boot1: the boot volume is full; the state partition cannot be written",
+        "available-kb=0" in done.stdout and "state-full" in done.stdout,
+        done.stdout[-300:] + done.stderr[-300:],
+    )
+    hub.refuse_results = 0  # The Hub answers again: the next replay is acknowledged.
+    found = machine.wait(r"^palimpsest-init: result status=ready code=- delivered=1 replayed=1", 240)
+    evidence.check(
+        "boot1: the Hub acknowledged and PID 1 says so",
+        bool(found) and len([r for r in hub.puts("/result") if r["status"] == 204]) == 1,
+        machine.lines("result"),
+    )
+    time.sleep(8)
+    done = guest.run(f"kill -0 {pid} && cat /srv/app/pid && echo same-command; cat /.palimpsest/state/result.json")
+    evidence.check(
+        "boot1: the ledger write failed, is reported once, and the same command is still supervised",
+        len(machine.lines("result-state recorded=0")) == 1
+        and "same-command" in done.stdout
+        and done.stdout.split()[0] == pid
+        and '"state":"pending"' in done.stdout
+        and not machine.lines("failed")
+        and not machine.lines("command-stopped"),
+        machine.lines("result-state") + machine.lines("failed") + [done.stdout[:300]],
+    )
+    sent = len([r for r in hub.puts("/result") if r["status"] == 204])
+    time.sleep(10)
+    evidence.check(
+        "boot1: the Hub is not asked again; only the local write is repeated",
+        len([r for r in hub.puts("/result") if r["status"] == 204]) == sent == 1,
+        hub.puts("/result")[-3:],
+    )
+    power_off(evidence, machine, "boot1")
+    # The same full volume boots again: the ledger still says pending.
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
+    evidence.check(
+        "boot2: a full volume still boots and starts the verified workload",
+        bool(found) and "resume=1" in found[0],
+        found[0] if found else machine.text()[-600:],
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 120)
+    acknowledged = [r["note"] for r in hub.puts("/result") if r["status"] == 204]
+    evidence.check(
+        "boot2: the pending result was replayed, the Hub acknowledged the identical bytes, the write failed again",
+        len(acknowledged) == 2
+        and acknowledged[1] == "identical replay " + acknowledged[0].removeprefix("sealed ")
+        and bool(machine.lines("result-state recorded=0"))
+        and not machine.lines("failed"),
+        machine.lines("result-state") + machine.lines("failed") + acknowledged[1:],
+    )
+    guest.pin(machine)
+    done = guest.run(
+        "df -k / | awk 'NR==2 {print \"available-kb=\" $4}'; cat /.palimpsest/state/result.json; echo; "
+        "pidof sleep > /dev/null && echo workload-running"
+    )
+    evidence.check(
+        "boot2: SSH works on the full volume with the keys of the last boot; the ledger is still pending",
+        done.returncode == 0
+        and "available-kb=0" in done.stdout
+        and '"state":"pending"' in done.stdout
+        and "workload-running" in done.stdout
+        and bool(machine.lines("ssh available=1")),
+        done.stdout[:300] + done.stderr[-200:] + str(machine.lines("ssh")),
+    )
+    done = guest.run("rm -f /fill-large /fill-rest; sync; df -k / | awk 'NR==2 {print \"available-kb=\" $4}'")
+    found = machine.wait(r"^palimpsest-init: result-state recorded=1", 150)
+    done = guest.run("cat /.palimpsest/state/result.json")
+    evidence.check(
+        "boot2: after space was freed the acknowledgement is recorded without asking the Hub again",
+        bool(found)
+        and '"state":"acknowledged"' in done.stdout
+        and len([r for r in hub.puts("/result") if r["status"] == 204]) == 2,
+        machine.lines("result-state") + [done.stdout[:200]],
+    )
+    power_off(evidence, machine, "boot2")
+
+
+def scenario_power_during_outage(
+    evidence: Evidence, case: Path, hub: Hub, machine: Machine, guest: Guest, settings: dict
+) -> None:
+    """Review R3: a reboot waits for metadata without a bound; the power button must end that wait."""
+    if not boot_ready(evidence, machine, "boot1"):
+        return
+    power_off(evidence, machine, "boot1")
+    machine.metadata["outage"] = True
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: retry stage=metadata attempt=4 |" + FAILED, 600)
+    evidence.check(
+        "boot2: metadata answers 503 and the reboot keeps retrying without a bound",
+        bool(found)
+        and "attempt=4" in found[0]
+        and any(" bounded=0" in line for line in machine.lines("dhcp"))
+        and len(machine.metadata_paths(503)) >= 4
+        and not machine.metadata_paths(),
+        machine.lines("retry") + machine.lines("dhcp"),
+    )
+    evidence.check(
+        "boot2: nothing failed and nothing was started",
+        not machine.lines("failed") and not machine.lines("command-start"),
+    )
+    pressed = time.time()
+    machine.qmp("system_powerdown")
+    off = machine.exited(40)
+    took = round(time.time() - pressed, 1)
+    evidence.facts["boot2_seconds_power_button_to_off_during_metadata_outage"] = took
+    evidence.check(
+        "boot2: the power button powers the guest off within 40 s during the outage",
+        off
+        and bool(machine.lines("power-button pressed=1 stage=metadata"))
+        and bool(machine.lines("state readonly=1")),
+        f"{took}s " + machine.text()[-400:],
+    )
+    machine.kill()
+    # Metadata is back: the instance resumes as after any clean stop.
+    machine.metadata["outage"] = False
+    machine.boot()
+    found = machine.wait(r"^palimpsest-init: command-start resume=1|" + FAILED, 900)
+    evidence.check(
+        "boot3: the instance resumes once metadata answers",
+        bool(found) and "resume=1" in found[0] and not machine.lines("failed"),
+        found[0] if found else machine.text()[-600:],
+    )
+    machine.wait(r"^palimpsest-init: ssh available=\d", 120)
+    guest.pin(machine)
+    done = guest.run("cat /srv/app/boots | wc -l; cat /.palimpsest/state/result.json")
+    evidence.check(
+        "boot3: the retained root is intact (two workload starts recorded, result acknowledged)",
+        done.returncode == 0 and done.stdout.split()[0] == "2" and '"state":"acknowledged"' in done.stdout,
+        done.stdout[:300] + done.stderr[-200:],
+    )
+    power_off(evidence, machine, "boot3")
+
+
 SCENARIOS = {
     "lifecycle": scenario_lifecycle,
     "ready-only": scenario_ready_only,
@@ -1328,6 +1626,9 @@ SCENARIOS = {
     "slow-network": scenario_slow_network,
     "silent-hub": scenario_silent_hub,
     "dev-stdout": scenario_dev_stdout,
+    "dns-outage": scenario_dns_outage,
+    "full-disk": scenario_full_disk,
+    "power-during-outage": scenario_power_during_outage,
 }
 
 
@@ -1355,11 +1656,12 @@ def main() -> int:
     dnsmasq = Dhcp(network(evidence, names))
     if not settings.get("dhcp_delay_seconds"):
         dnsmasq.start()
-    serve_metadata(evidence, args.case, settings.get("metadata_503_seconds", 0))
+    metadata = serve_metadata(evidence, args.case, settings.get("metadata_503_seconds", 0))
     hub = Hub(evidence, args.case, settings)
     hub.start()
     machine = Machine(evidence, disk, settings.get("bus", "virtio-blk"), settings.get("memory_mib", 1024))
     machine.dhcp = dnsmasq
+    machine.metadata = metadata
     guest = Guest(evidence, args.case)
     try:
         SCENARIOS[settings["scenario"]](evidence, args.case, hub, machine, guest, settings)

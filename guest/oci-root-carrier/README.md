@@ -35,7 +35,13 @@ failure and lost-report cases there are `slow-metadata` (DHCP answers after 40 s
 for 25 s), `unresponsive-hub` (every PUT gets a reply that never ends), `lost-report-expired` (the
 stored result is replayed after the capability expired; it waits about four minutes for that),
 `nginx-stdout` (the official nginx image, which logs to `/dev/stdout`) and `stdout-as-user` (the
-same names opened by a command that runs as `nobody`). A reboot is judged by its own part of the
+same names opened by a command that runs as `nobody`), `dns-outage-reboot` and
+`dns-outage-reboot-pending` (the reboot gets a lease but no name service, with an acknowledged and
+with a pending result; the name service returns later), `full-state-disk` (the Hub acknowledges
+while the boot volume is full, then the full volume reboots and space is freed) and
+`power-button-metadata-outage` (the power button while a reboot retries metadata that answers 503).
+`hub-unresolvable` and `hub-refused` set the capability to expire after 150 s, because an unresolved
+name and an unreachable Hub are now retried until then. A reboot is judged by its own part of the
 DHCP, DNS and metadata logs. This is not KVM, does
 not exercise real Nova/Cinder, and is not a performance benchmark.
 
@@ -59,6 +65,39 @@ into the evidence. Use this option to repeat boots from the same fixture image b
 The log is not masked: it holds whatever the workload prints, and it stays on the instance's own
 volume. If the volume is full the workload keeps running and the console says
 `workload-log writable=0` once.
+
+## What the guest does when something around it fails
+
+- **Hub name does not resolve.** A first boot retries the lookup (1 s doubling to 15 s, `retry
+  stage=origin`) until the bootstrap capability expires, then fails with `origin_unresolved`. On a
+  reboot one failed lookup is `origin resolved=0 deferred=1` and the boot goes on: the workload
+  starts, and each later Hub call (replay of a pending result, first result of a boot that had not
+  decided one, restart reports) asks the DHCP name servers itself, A and AAAA over UDP. That stub
+  uses no search list, no TCP fallback and no `/etc/hosts`; it never reads the image's resolver
+  configuration.
+- **Hub does not serve a layer.** No connection, a timeout, a transfer that ends early and the
+  statuses 5xx, 408, 425, 429 are `layer_download_unavailable` and retried the same way until the
+  expiry (`retry stage=layers`). Any other status, a declared size other than the layer's, too many
+  bytes or a local write error (`layer_download_failed`) and a wrong digest
+  (`layer_digest_mismatch`) fail the boot at once.
+- **Power button while booting.** Between retries of DHCP, metadata, the Hub's name and layers PID 1
+  reads the power button: `power-button pressed=1 stage=…`, remount read-only, power off. A press
+  during a running helper (one DHCP attempt takes up to 25 s) is handled at the next wait.
+- **Boot volume full or read-only when the Hub acknowledges.** The acknowledgement is kept and only
+  the write of `result.json` is repeated (2 s doubling to 60 s): `result-state recorded=0`, later
+  `recorded=1`. The workload is not touched and the Hub is not asked again. A reboot in that state
+  still starts the verified workload (the replay is acknowledged again) and keeps the SSH keys of
+  the last boot (`ssh-keys updated=0`), so that space can be freed over SSH. A first `ready` result
+  can still not be decided without a writable state partition.
+- **Hub accepts a connection and does not answer.** Every Hub call of PID 1 has a total deadline of
+  30 s: in the supervision loop, at the replay during boot and at the error report of a failed
+  boot (`hub-call timeout=1 seconds=30`). Layer downloads are bounded per socket operation (30 s)
+  and by the expiry.
+- **No process for a Hub call** (`hub-call started=0`): counted as no answer; a result is tried again
+  with its doubling delay, a restart report is dropped.
+- **Supervision itself fails.** The command and its session are stopped, if need be killed and
+  reaped directly (`command-stopped reason=supervision_failed`), and PID 1 holds. A held PID 1
+  never leaves a workload running that nobody reads, restarts or reports.
 
 ## When the Hub refuses a pending result
 

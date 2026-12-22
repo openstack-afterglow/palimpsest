@@ -110,16 +110,22 @@ CASES = {
     "hub-unresolvable": {
         **FAILURE,
         "origin": "https://nohub.palimpsest.test:8443",
+        # Review R2: the lookup is retried until the capability expires, so the expiry is near.
+        "expires_in": 150,
+        "expect_retry": "origin",
         "expect_stage": "metadata",
         "expect_code": "origin_unresolved",
         "expect_report": False,
-        "expect_again": "origin_unresolved",
+        # The error result was sealed and could not be sent: the next boot does not try again.
+        "expect_again": "first_boot_failed",
     },
     "hub-refused": {
         **FAILURE,
         "origin": f"https://{HUB_NAME}:8444",
+        "expires_in": 150,
+        "expect_retry": "layers",
         "expect_stage": "layers",
-        "expect_code": "layer_download_failed",
+        "expect_code": "layer_download_unavailable",
         "expect_report": False,
         "expect_again": "first_boot_failed",
     },
@@ -206,6 +212,28 @@ CASES = {
         "probe_expect": "",
         "expect_log": ["to-stdout-as-65534", "to-stderr", "fd-listed", "piped"],
     },
+    # Review R2: on the reboot the lease comes without a name service. Acknowledged result and a
+    # restart policy: the workload runs, restart reports wait for the name.
+    "dns-outage-reboot": {"scenario": "dns-outage", "image": "alpine", "os_id": "alpine", "restart": True},
+    # ...and with the first result still pending: the workload runs first, the replay follows.
+    "dns-outage-reboot-pending": {"scenario": "dns-outage", "image": "alpine", "os_id": "alpine", "pending": True},
+    # Review R1: the Hub acknowledges while the boot volume is full, and the instance reboots full.
+    "full-state-disk": {
+        "scenario": "full-disk",
+        "image": "alpine",
+        "os_id": "alpine",
+        "refuse_results": 1000000,
+        "volume_gib": 3,
+        # A command that writes nothing after it started: on a full volume a workload that keeps
+        # rewriting a file frees and takes a block all the time, which PID 1's write could catch.
+        "command": [
+            "/bin/sh",
+            "-c",
+            "echo $$ > /srv/app/pid; echo boot >> /srv/app/boots; touch /run/workload-ready; exec sleep 100000",
+        ],
+    },
+    # Review R3: the power button during a metadata outage on a reboot.
+    "power-button-metadata-outage": {"scenario": "power-during-outage", "image": "alpine", "os_id": "alpine"},
 }
 # Settings that shape the guest's input on the host and are not the driver's business.
 HOST_ONLY = ("image", "origin", "restart", "corrupt_index", "command", "readiness", "user", "expires_in")
