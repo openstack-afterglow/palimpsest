@@ -313,6 +313,9 @@ class Supervisor:
     drain_seconds = 2.0
     redeliver_base = 2.0
     redeliver_cap = 60.0
+    # Recording the Hub's acknowledgement on a state partition that cannot be written now.
+    settle_base = 2.0
+    settle_cap = 60.0
     # Total time one Hub call may take, whatever the Hub does: connect, TLS, request and reply.
     call_deadline = 30.0
     term_grace = 10.0
@@ -329,6 +332,7 @@ class Supervisor:
         identity: tuple[int, int] | None = None,
         resuming: bool = False,
         undelivered: bool = False,
+        unsettled: bool = False,
         retain=lambda: None,
         console=lambda event, **fields: None,
         sink=lambda channel, data: None,
@@ -362,6 +366,12 @@ class Supervisor:
             self.selector.register(descriptor, selectors.EVENT_READ, POWER)
         self._redeliver_at = 0.0
         self._redeliver_delay = 0.0
+        # The Hub acknowledged the result in this boot, but the ledger on the state partition
+        # could not be rewritten (full or read-only). Only that local write is repeated.
+        self._unsettled = unsettled
+        self._settle_at = 0.0
+        self._settle_delay = 0.0
+        self._settle_failed = False
         # Hub calls run in child processes (see `_offload`). `inline_calls` runs them in the loop
         # instead; it exists for tests of the loop's own decisions and is never set by the carrier.
         self.inline_calls = inline_calls
@@ -396,6 +406,7 @@ class Supervisor:
             # `resuming` here means: the first result is already decided (see Runtime.identify).
             resuming=runtime.result_settled,
             undelivered=runtime.undelivered,
+            unsettled=bool(getattr(runtime, "unsettled", False)),
             console=console,
             sink=WorkloadLog(log),
             power=power,
@@ -645,6 +656,7 @@ class Supervisor:
         `result_undelivered`. Without an answer nothing is known, and the workload keeps running.
         An error result is not sent again after the expiry; it stays pending.
         """
+        self._settle_ledger()
         if not self.undelivered:
             return
         status, code = self._result
@@ -662,8 +674,10 @@ class Supervisor:
         self._delivery = None
         first, self._first_attempt = self._first_attempt, False
         if outcome == ACKNOWLEDGED:
-            self.client.settle()
+            # What the Hub said is kept here first; writing it down may have to wait for the disk.
             self.undelivered = False
+            self._unsettled, self._settle_at, self._settle_delay = True, 0.0, 0.0
+            self._settle_ledger()
             self.console("result", status=status, code=code or "-", delivered=1, **({} if first else {"replayed": 1}))
             return
         if first:
@@ -677,6 +691,30 @@ class Supervisor:
             raise ValueError("result_undelivered")
         self._redeliver_delay = min(max(self._redeliver_delay * 2, self.redeliver_base), self.redeliver_cap)
         self._redeliver_at = self.clock.time() + self._redeliver_delay
+
+    def _settle_ledger(self) -> None:
+        """Write the Hub's acknowledgement to the ledger; on failure try that write again later.
+
+        `settle` rewrites `result.json`. On a full or read-only state partition that raises. The
+        workload is healthy and the Hub has its result, so this is a console line and a retry
+        with a doubling delay, never the end of supervision. Until it succeeds the ledger says
+        `pending`; a reboot then replays the identical bytes, which the Hub acknowledges again.
+        """
+        if not self._unsettled or self.clock.time() < self._settle_at:
+            return
+        try:
+            self.client.settle()
+        except Exception as error:  # OSError (ENOSPC, EROFS, EIO) or an unreadable record.
+            if not self._settle_failed:  # Once per outage.
+                self._settle_failed = True
+                self.console("result-state", recorded=0, error=type(error).__name__[:64])
+            self._settle_delay = min(max(self._settle_delay * 2, self.settle_base), self.settle_cap)
+            self._settle_at = self.clock.time() + self._settle_delay
+            return
+        self._unsettled = False
+        if self._settle_failed:
+            self._settle_failed = False
+            self.console("result-state", recorded=1)
 
     # --- phases -------------------------------------------------------------------------------
 
@@ -788,12 +826,53 @@ class Supervisor:
         """Returns "shutdown" after a stop request. A real PID 1 never returns for any other reason."""
         try:
             return self._run()
+        except BaseException:
+            self._abandon()
+            raise
         finally:
             # Also when supervision ends with a failure and PID 1 goes on to hold: a descriptor
             # open for writing would keep the state partition from being remounted read-only.
             close = getattr(self.sink, "close", None)
             if close is not None:
                 close()
+
+    def _abandon(self) -> None:
+        """Supervision ended with an exception: the workload must not outlive it.
+
+        PID 1 goes on to hold, where nothing reads the workload's output pipes, probes it,
+        restarts it or reports about it. A command left running there would look alive and block
+        on a full pipe sooner or later. So it is terminated for certain: the orderly stop first,
+        and whatever that could not do is done with SIGKILL directly, without the loop.
+        """
+        main = self.main
+        for step in (self._cancel_calls, self._stop_main):
+            try:
+                step()
+            except BaseException:
+                pass
+        if main is not None:
+            for kill in (os.killpg, os.kill) if main in self.live else (os.killpg,):
+                try:
+                    kill(main, signal.SIGKILL)
+                except OSError:
+                    pass
+            until = time.monotonic() + self.kill_grace
+            while main in self.live and time.monotonic() < until:  # Reaped here, not by the loop.
+                try:
+                    if os.waitpid(main, os.WNOHANG)[0] == main:
+                        self.live.discard(main)
+                    else:
+                        time.sleep(0.02)
+                except OSError:
+                    self.live.discard(main)
+            try:
+                self._close_outputs()
+            except BaseException:
+                pass
+            try:
+                self.console("command-stopped", reason="supervision_failed")
+            except BaseException:
+                pass
 
     def _run(self) -> str:
         for name in ("SIGTERM", "SIGINT", "SIGPWR"):
@@ -818,6 +897,8 @@ class Supervisor:
             if not self.reap_all and not self.live and not self._outputs():
                 return "idle"
         self.console("shutdown")
+        self._settle_at = 0.0
+        self._settle_ledger()  # Once more before the disk is closed.
         self._cancel_calls()
         self._stop_main()
         self._terminate_everything()

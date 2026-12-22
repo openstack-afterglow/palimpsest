@@ -4,6 +4,7 @@ root; kernel behaviour stays unproven.
 """
 
 import base64
+import errno
 import hashlib
 import http.client
 import http.server
@@ -925,14 +926,15 @@ class Hub:
     report = init.HubClient.report
     replay = init.HubClient.replay
 
-    def deliver(self, body, attempts=3):
+    deliver = init.HubClient.deliver
+    settle = init.HubClient.settle
+    unsettled = False
+
+    def send(self, body, attempts=1):
         """`answers`: True (acknowledged), False (no answer) or an outcome of `HubClient.send`."""
         Hub.sent.append(body)
         answer = Hub.answers.pop(0) if Hub.answers else True
-        outcome = {True: init.ACKNOWLEDGED, False: init.UNANSWERED}.get(answer, answer)
-        if outcome == init.ACKNOWLEDGED and self.ledger is not None:
-            self.ledger.acknowledge()
-        return outcome
+        return {True: init.ACKNOWLEDGED, False: init.UNANSWERED}.get(answer, answer)
 
 
 @pytest.fixture
@@ -1090,6 +1092,41 @@ def test_an_acknowledged_ready_result_resumes_without_any_report_or_capability(a
     again.identify()
     assert again.result_settled is True and again.undelivered is False and Hub.sent == []
     assert again.client is None and "capability" not in again.spec
+
+
+def test_a_full_state_partition_does_not_turn_the_hubs_acknowledgement_into_a_failed_boot(assembled, monkeypatch):
+    """Review R1: `result.json` cannot be rewritten; the Hub has the result and the workload is verified."""
+    lines = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
+    Hub.answers = [False]
+    assembled.client.report("ready", stdout="up")
+    body = Hub.sent[0]
+    write = init.write_private
+
+    def full(path, data, mode=0o600):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(init, "write_private", full)
+    Hub.answers = [True]
+    again = assembled.again()
+    again.state()
+    again.identify()  # Used to raise OSError here: PID 1 held a healthy, acknowledged instance.
+    assert again.result_settled is True and again.undelivered is False and again.unsettled is True
+    assert Hub.sent == [body, body] and ledger(assembled)["state"] == "pending"
+    assert ("result-state", {"recorded": 0}) in lines
+    again.compose(again.layers())  # The verified assembly is mounted as on any reboot.
+    # The supervisor gets the client and repeats only the local write.
+    assert again.client.unsettled is True
+    monkeypatch.setattr(init, "write_private", write)
+    again.client.settle()
+    assert ledger(assembled)["state"] == "acknowledged" and len(Hub.sent) == 2
+    # The same in the call that a failed boot uses (`report`): the answer is the Hub's.
+    (assembled.reserved / "state/result.json").unlink()
+    monkeypatch.setattr(init.ResultLedger, "acknowledge", lambda self: full(self.path, b""))
+    fresh = assembled.again()
+    fresh.state()
+    fresh.identify()
+    assert fresh.client.report("ready") is True and fresh.client.unsettled is True
 
 
 @pytest.mark.parametrize("delivered", [True, False])

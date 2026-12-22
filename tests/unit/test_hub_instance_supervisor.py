@@ -4,6 +4,7 @@ This proves the loop's own logic (one sealed report, restart delays, session cle
 prove behaviour as a real PID 1: orphan adoption, signals from the kernel, ACPI shutdown, power-off.
 """
 
+import errno
 import os
 import signal
 import stat
@@ -75,6 +76,7 @@ def make(
     restart=False,
     resuming=False,
     undelivered=False,
+    unsettled=False,
     ttl=30.0,
     client=None,
     power=(),
@@ -99,6 +101,7 @@ def make(
         cwd=str(tmp_path),
         resuming=resuming,
         undelivered=undelivered,
+        **({"unsettled": True} if unsettled else {}),
         retain=lambda: events.append("retain"),
         console=lambda event, **fields: events.append(event),
         sink=lambda channel, data: forwarded[channel].extend(data),
@@ -885,3 +888,120 @@ def test_the_log_is_closed_when_supervision_ends_with_a_failure(tmp_path, handle
     with pytest.raises(ValueError, match="^result_undelivered$"):
         value.run()
     assert value.sink.fd is None
+
+
+# --- a state partition that cannot be written when the Hub acknowledges (review R1) --------------
+
+
+def full_disk(client, failures):
+    """`settle` fails like a full state partition for the first `failures` calls."""
+    calls = []
+
+    def settle():
+        calls.append(time.time())
+        if len(calls) <= failures:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        client.settled += 1
+
+    client.settle = settle
+    return calls
+
+
+def test_a_full_state_partition_when_the_hub_acknowledges_does_not_end_supervision(tmp_path, handlers):
+    value, client = make(
+        tmp_path,
+        "touch ready; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        redeliver_base=0.05,
+        settle_base=0.05,
+        settle_cap=0.2,
+    )
+    calls = full_disk(client, 3)
+    console, lines = value.console, []
+
+    def watch(name, **fields):
+        console(name, **fields)
+        lines.append((name, fields))
+        if (name, fields) == ("result-state", {"recorded": 1}):
+            value.request_stop()
+
+    value.console = watch
+    main = []
+    client.on_report = lambda: main.append(value.main)
+    assert value.run() == "shutdown"  # Used to raise OSError out of the loop: PID 1 went to hold.
+    # The Hub was asked once: its acknowledgement was kept in memory, only the local write was repeated.
+    assert len(client.sends) == 1 and client.settled == 1 and len(calls) == 4
+    assert value.undelivered is False and value._unsettled is False
+    gaps = [b - a for a, b in zip(calls, calls[1:], strict=False)]
+    assert gaps[0] >= 0.04 and gaps[2] > gaps[0] * 1.2  # A doubling delay, not a busy loop.
+    results = [(name, fields) for name, fields in lines if name.startswith("result")]
+    assert results == [
+        ("result-state", {"recorded": 0, "error": "OSError"}),  # Once, not once per attempt.
+        ("result", {"status": "ready", "code": "-", "delivered": 1}),
+        ("result-state", {"recorded": 1}),
+    ]
+    assert main == [value.main] and value.restarts == 0  # The same command all along.
+
+
+def test_an_acknowledgement_that_a_full_disk_kept_out_of_the_ledger_at_boot_is_written_while_serving(
+    tmp_path, handlers
+):
+    value, client = make(
+        tmp_path,
+        "exec sleep 30",
+        readiness=["/bin/sh", "-c", "exit 0"],
+        resuming=True,
+        unsettled=True,
+        settle_base=0.05,
+    )
+    calls = full_disk(client, 2)
+    console = value.console
+    value.console = lambda name, **fields: (console(name, **fields), fields.get("recorded") and value.request_stop())
+    assert value.run() == "shutdown"
+    assert len(calls) == 3 and client.settled == 1 and client.sends == [] and client.reports == []
+    # Still full at shutdown: one more attempt, and the stop is not disturbed by its failure.
+    value, client = make(
+        tmp_path, "exec sleep 30", readiness=["/bin/sh", "-c", "exit 0"], resuming=True, unsettled=True
+    )
+    calls = full_disk(client, 10**6)
+    value.settle_base = 60.0
+    value.console = lambda name, **fields: name == "result-state" and value.request_stop()
+    assert value.run() == "shutdown" and len(calls) == 2 and value._unsettled is True
+
+
+@pytest.mark.parametrize("error", [RuntimeError("loop defect"), MemoryError(), OSError(errno.EIO, "I/O error")])
+def test_supervision_that_ends_with_an_exception_leaves_no_workload_behind(tmp_path, handlers, error):
+    """Review R1: PID 1 holds afterwards, and a held PID 1 neither reads output nor restarts."""
+    value, client = make(
+        tmp_path,
+        "touch ready; (exec sleep 31) & echo $! > child; exec sleep 30",
+        readiness=["/bin/sh", "-c", "test -s child && test -e ready"],
+    )
+
+    def broken():
+        raise error
+
+    value._serve = broken
+    with pytest.raises(type(error)):
+        value.run()
+    child = int((tmp_path / "child").read_text())
+    assert wait_gone(value.main) and wait_gone(child)  # The command and its session.
+    assert value.main not in value.live and not value._outputs()
+    assert value.events[-1] == "command-stopped"
+    # Also when the orderly stop itself fails: the direct SIGKILL does not need the loop.
+    value, client = make(tmp_path, "exec sleep 30", readiness=["/bin/sh", "-c", "exit 0"])
+    value._serve = broken
+    value._step = lambda timeout=None: (_ for _ in ()).throw(RuntimeError("the loop is broken too"))
+    step = supervision.Supervisor._step
+    probes = []
+
+    def until_ready(timeout=None):
+        if "result" in value.events:
+            raise RuntimeError("the loop is broken too")
+        probes.append(1)
+        step(value, timeout)
+
+    value._step = until_ready
+    with pytest.raises(type(error)):
+        value.run()
+    assert probes and wait_gone(value.main)

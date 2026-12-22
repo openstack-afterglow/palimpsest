@@ -413,6 +413,8 @@ class HubClient:
         self.clock = clock
         self.reported = False
         self.ledger = None
+        # The Hub acknowledged the result but the ledger could not be rewritten (see `deliver`).
+        self.unsettled = False
         host, port = validate_origin(spec["origin"])
         if connect is None:
             context = tls_context(spec)
@@ -592,9 +594,18 @@ class HubClient:
         return self.deliver(record["body"].encode(), attempts=1)
 
     def deliver(self, body: bytes, attempts: int = 3) -> str:
+        """Send, and record an acknowledgement. The outcome is the Hub's answer in every case.
+
+        `settle` rewrites `result.json`; on a full or read-only state partition that raises
+        OSError. The Hub has the result all the same, so the answer is returned and `unsettled`
+        tells the caller that only the local record is missing: the supervisor writes it later.
+        """
         outcome = self.send(body, attempts)
         if outcome == ACKNOWLEDGED:
-            self.settle()
+            try:
+                self.settle()
+            except OSError:
+                self.unsettled = True
         return outcome
 
     def report_restart(self, restarts: int, last_exit_code: int, state: str) -> None:
@@ -847,6 +858,7 @@ class Runtime:
         self.result = None
         self.result_settled = False  # A ready result was decided: the supervisor must not decide again.
         self.undelivered = False  # ...but the Hub has not acknowledged it yet.
+        self.unsettled = False  # The Hub acknowledged it in this boot; the ledger still says pending.
         self.device = None
         # Until when a first boot keeps retrying DHCP and metadata; None on a reboot: no bound.
         self.patience: float | None = None
@@ -1055,6 +1067,10 @@ class Runtime:
         if result is not None:
             outcome = self.client.replay()
             self.undelivered = outcome != ACKNOWLEDGED
+            # A full state partition: acknowledged, not recorded. The workload is served anyway.
+            self.unsettled = outcome == ACKNOWLEDGED and bool(getattr(self.client, "unsettled", False))
+            if self.unsettled:
+                console("result-state", recorded=0)
             if outcome == REFUSED and self.clock.time() >= observed["expires_at"]:
                 fail("result_undelivered")
 

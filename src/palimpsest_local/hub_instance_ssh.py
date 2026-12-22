@@ -101,7 +101,7 @@ def public_host_key(output: str) -> str | None:
     return None
 
 
-def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | None = None) -> str:
+def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | None = None, warn=None) -> str:
     """Put the Nova keys into root's authorized_keys; never through an image symlink.
 
     PID 1 manages only the Nova keys. `record` is a file on the state partition that lists the
@@ -138,9 +138,17 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | 
         managed = {line.strip() for line in written.splitlines()} | set(keys)
         present = supervisor.read_text(target, follow=False) or ""
         lines += [line for line in present.splitlines() if line.strip() and line.strip() not in managed]
-    root.write_private(target, ("\n".join(lines) + "\n").encode())
-    if record is not None:
-        root.write_private(record, ("\n".join(keys) + "\n").encode())
+    try:
+        root.write_private(target, ("\n".join(lines) + "\n").encode())
+        if record is not None:
+            root.write_private(record, ("\n".join(keys) + "\n").encode())
+    except OSError:
+        # A reboot with a full or read-only volume: the keys of the last boot are still in place,
+        # and SSH is how the user frees space. Only a first boot has nothing to fall back on.
+        if written is None or not os.path.isfile(target):
+            raise
+        if warn is not None:
+            warn("ssh-keys", updated=0)
     return target
 
 
@@ -179,7 +187,7 @@ def start(keys: list[str], *, console, run=None, spawn=None, read=None, check=No
             return None
         os.makedirs(DIRECTORY, mode=0o700, exist_ok=True)
         os.chmod(DIRECTORY, 0o700)
-        install_keys(chosen["home"], keys, prefix=prefix, record=DIRECTORY + "/" + NOVA_KEYS)
+        install_keys(chosen["home"], keys, prefix=prefix, record=DIRECTORY + "/" + NOVA_KEYS, warn=console)
         if not os.path.lexists(HOST_KEY):
             run([KEYGEN, "-t", "ed25519", "-f", HOST_KEY], timeout=60)
         if os.path.islink(HOST_KEY) or os.stat(HOST_KEY).st_mode & 0o077:

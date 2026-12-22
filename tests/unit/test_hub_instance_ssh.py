@@ -273,3 +273,30 @@ def test_start_failure_is_a_console_line_and_never_an_exception(carrier):
 
     assert ssh.start([KEY], run=unreadable, **common) is None
     assert lines[-1] == ("ssh", {"available": 0, "reason": "host_key_unreadable"}) and spawned == []
+
+
+def test_a_reboot_with_a_full_volume_keeps_the_keys_of_the_last_boot_instead_of_losing_ssh(tmp_path, monkeypatch):
+    """Review R1: SSH is how the user frees space; a first boot still refuses what it cannot write."""
+    image = tmp_path / "root"
+    (image / "root").mkdir(parents=True)
+    record = tmp_path / "nova-keys"
+    target = ssh.install_keys("/root", [KEY], prefix=str(image), record=str(record))
+    before = open(target).read()
+
+    def full(path, data, mode=0o600):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(init, "write_private", full)
+    warned = []
+    again = ssh.install_keys(
+        "/root",
+        [KEY],
+        prefix=str(image),
+        record=str(record),
+        warn=lambda event, **fields: warned.append((event, fields)),
+    )
+    assert again == target and open(target).read() == before and warned == [("ssh-keys", {"updated": 0})]
+    fresh = tmp_path / "fresh"
+    (fresh / "root").mkdir(parents=True)
+    with pytest.raises(OSError):
+        ssh.install_keys("/root", [KEY], prefix=str(fresh), record=str(tmp_path / "no-record"))
