@@ -1090,3 +1090,50 @@ def test_a_call_outside_the_loop_runs_in_a_child_with_a_total_deadline_and_is_co
     assert pid != os.getpid() and wait_gone(pid)
     with pytest.raises(ChildProcessError):
         os.waitpid(pid, os.WNOHANG)  # Collected: no zombie is left to a PID 1 that may never reap again.
+
+
+# --- no process for a Hub call (review R6) --------------------------------------------------------
+
+
+def test_a_hub_call_that_cannot_be_forked_is_an_unanswered_attempt_not_the_end_of_supervision(
+    tmp_path, handlers, monkeypatch
+):
+    client = SilentHub(tmp_path, block=(), answer_after=0)  # Every call that is made is acknowledged.
+    value, _ = make(
+        tmp_path,
+        "touch ready; echo run >> runs; sleep 0.3; exit 7",
+        readiness=["/bin/sh", "-c", "test -e ready"],
+        restart=True,
+        client=client,
+        redeliver_base=0.1,
+        restart_base=0.05,
+        restart_cap=0.1,
+    )
+    fork, failed = supervision.fork_call, []
+
+    def scarce(call, *, alarm):
+        if len(failed) < 6:
+            failed.append(time.time())
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        return fork(call, alarm=alarm)
+
+    monkeypatch.setattr(supervision, "fork_call", scarce)
+    console, lines = value.console, []
+
+    def watch(name, **fields):
+        console(name, **fields)
+        lines.append((name, fields))
+        if name == "result" and fields.get("delivered") == 1:
+            value.request_stop()
+
+    value.console = watch
+    assert value.run() == "shutdown"  # Used to raise OSError out of the loop: PID 1 went to hold.
+    assert len(failed) == 6 and value.undelivered is False and client.settled == 1
+    assert [fields for name, fields in lines if name == "hub-call"] == [{"started": 0}]  # Once per shortage.
+    assert [fields for name, fields in lines if name == "result"] == [
+        {"status": "ready", "code": "-", "delivered": 0},
+        {"status": "ready", "code": "-", "delivered": 1, "replayed": 1},
+    ]
+    # Meanwhile the command was restarted: the loop went on, and dropped restart reports did not stop it.
+    assert value.restarts >= 1 and (tmp_path / "runs").read_text().count("run") >= 2
+    assert len(client.pids("send")) == 1

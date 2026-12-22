@@ -488,6 +488,7 @@ class Supervisor:
         # instead; it exists for tests of the loop's own decisions and is never set by the carrier.
         self.inline_calls = inline_calls
         self._sink_failed = False
+        self._fork_failed = False
         self._body: bytes | None = None  # The sealed result of this boot; None: ask the ledger.
         self._result = ("ready", None)  # What `undelivered` refers to, for the console line.
         self._first_attempt = False  # The next delivery outcome is this boot's first.
@@ -641,7 +642,17 @@ class Supervisor:
         for success. See `_finished`."""
         if self.inline_calls:
             return {"pid": None, "outcome": outcome_of(call())}
-        pid = fork_call(call, alarm=int(self.call_deadline) + 5)
+        try:
+            pid = fork_call(call, alarm=int(self.call_deadline) + 5)
+        except OSError:
+            # No process to be had (EAGAIN at a pid or memory limit, ENOMEM): the call was not
+            # made. For a result delivery that is one unanswered attempt, repeated with the usual
+            # doubling delay; a restart-status report is an observation and is dropped.
+            if not self._fork_failed:  # Once per shortage.
+                self._fork_failed = True
+                self.console("hub-call", started=0)
+            return {"pid": None, "outcome": UNANSWERED}
+        self._fork_failed = False
         self.live.add(pid)
         return {"pid": pid, "until": self.clock.time() + self.call_deadline, "killed": False}
 
