@@ -41,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519  # noqa: E402
 from cryptography.x509.oid import NameOID  # noqa: E402
 from palimpsest_hub.services import instance_oci_root  # noqa: E402
 
+from palimpsest_local import hub_instance_gpu as guest_gpu  # noqa: E402
 from palimpsest_local import hub_instance_root as guest_init  # noqa: E402
 from palimpsest_local.oci_packer import SQUASHFS_PACKER_FIXED_ARGUMENTS  # noqa: E402
 
@@ -97,7 +98,8 @@ CASES = {
         "os_id": "alpine",
         "bus": "virtio-scsi",
         "probe": "ls /sys/block; grep ' /.palimpsest/state ' /proc/mounts",
-        "probe_expect": "/dev/sda2",
+        # The state partition is the last one: 2 on the CPU carrier, 3 after the GPU carrier's driver partition.
+        "probe_expect": "/dev/sda{state_partition}",
     },
     "corrupt-layer": {
         **FAILURE,
@@ -251,8 +253,119 @@ CASES = {
         ],
     },
 }
+# A spec that asks for a GPU. This emulation has no NVIDIA device, so the GPU carrier must refuse
+# the boot after it verified and mounted its driver partition, ran the driver's tool and asked the
+# kernel to load the module; the CPU carrier must refuse the spec itself. Neither may run the workload.
+GPU_REFUSED_BY_CPU_CARRIER = {
+    "expect_stage": "metadata",
+    "expect_code": "spec_fields",
+    "expect_report": False,
+    "expect_again": "spec_fields",
+}
+CASES["gpu-requested"] = {
+    **FAILURE,
+    "gpu": {"device_count": 1},
+    "variants": {
+        "cpu": GPU_REFUSED_BY_CPU_CARRIER,
+        "gpu": {
+            "expect_stage": "gpu",
+            "expect_code": "gpu_device_absent",
+            "expect_report": True,
+            "expect_again": "first_boot_failed",
+            "expect_console": ["gpu-assets device=/dev/vda2", "verified=1", "gpu-module name=nvidia loaded=0 pci=0"],
+            # The module must have been accepted by this kernel and then found no device.
+            "expect_console_pattern": ["NVRM: No NVIDIA (GPU|devices) (found|probed)"],
+            "forbid_console": [
+                "module verification failed",
+                "Unknown symbol",
+                "disagrees about version",
+                "gpu ready=1",
+            ],
+        },
+    },
+}
+# The profile names another driver than the carrier ships: refused before anything is mounted or loaded.
+CASES["gpu-wrong-driver"] = {
+    **FAILURE,
+    "gpu": {"device_count": 1, "driver_version": "535.999.99"},
+    "variants": {
+        "cpu": GPU_REFUSED_BY_CPU_CARRIER,
+        "gpu": {
+            "expect_stage": "gpu",
+            "expect_code": "gpu_driver_version_mismatch",
+            "expect_report": True,
+            "expect_again": "first_boot_failed",
+            "forbid_console": ["gpu-assets", "gpu-module", "NVRM"],
+        },
+    },
+}
+# No GPU is requested and none exists: an ordinary Ubuntu boot on the GPU carrier, in which root mounts
+# the carrier's driver partition over SSH and uses it the way PID 1 exposes it on a GPU instance. This
+# shows that the pinned kernel mounts the partition, that the driver's tool and NVML start with the
+# image's own loader and C library, that the image's `ldconfig` then resolves the driver libraries
+# while its C library stays its own, and that another user can read and run them. It is not PID 1's
+# own exposure (`GpuRuntime.expose`), which needs a device to be reached, and it computes nothing.
+GPU_USERSPACE_PROBE = r"""set -eu
+mkdir -p /mnt/gpu /usr/local/nvidia
+mount -t squashfs -o ro,nosuid,nodev /dev/vda2 /mnt/gpu
+mount --bind /mnt/gpu/usr/local/nvidia /usr/local/nvidia
+test "$(readlink /usr/local/nvidia/lib64)" = lib
+test -f /mnt/gpu/lib/modules/$(uname -r)/kernel/{module_directory}/nvidia.ko
+test -f /mnt/gpu/lib/modules/$(uname -r)/kernel/{module_directory}/nvidia-uvm.ko
+! ls /usr/local/nvidia/lib | grep -v -E '^lib(cuda|cudadebugger|nvidia-[a-z0-9-]+)\.so' || exit 1
+LD_LIBRARY_PATH=/usr/local/nvidia/lib /usr/local/nvidia/bin/nvidia-smi -h | head -1
+echo /usr/local/nvidia/lib > /etc/ld.so.conf.d/zz-palimpsest-nvidia.conf
+ldconfig
+ldconfig -p | grep -F 'libcuda.so.1 ' | grep -F '=> /usr/local/nvidia/lib/libcuda.so.1'
+ldconfig -p | grep -F 'libnvidia-ml.so.1 ' | grep -F '=> /usr/local/nvidia/lib/libnvidia-ml.so.1'
+test "$(ldconfig -p | grep -c -F '/usr/local/nvidia/')" -ge 5
+! ldconfig -p | grep -E '(libc|libm|libpthread|libdl|librt|ld-linux-x86-64)\.so' | grep -F /usr/local/nvidia || exit 1
+ldconfig -p | grep -F 'libc.so.6 ' | grep -F '=> /lib/x86_64-linux-gnu/libc.so.6'
+ln -s /usr/local/nvidia/bin/nvidia-smi /usr/local/bin/nvidia-smi
+env -u LD_LIBRARY_PATH su -s /bin/sh nobody -c 'nvidia-smi -h | head -1; head -c 4 /usr/local/nvidia/lib/libcuda.so.1 | od -An -c'
+touch /usr/local/nvidia/lib/written 2>/dev/null && exit 1
+echo gpu-userspace-ok
+"""
+CASES["gpu-driver-userspace"] = {
+    "scenario": "ready-only",
+    "image": "ubuntu",
+    "os_id": "ubuntu",
+    "memory_mib": 1024,
+    "only": "gpu",
+    "probe": GPU_USERSPACE_PROBE,
+    "probe_expect": "gpu-userspace-ok",
+}
 # Settings that shape the guest's input on the host and are not the driver's business.
 HOST_ONLY = ("image", "origin", "restart", "corrupt_index", "command", "readiness", "user", "expires_in")
+HOST_ONLY += ("gpu", "variants", "only")
+
+
+def for_carrier(settings: dict, manifest: dict) -> dict | None:
+    """A case as it applies to this carrier variant: its expectations and its partition numbers.
+
+    None: the case is about the other variant only and is not run on this carrier.
+    """
+    variant = "gpu" if "gpu" in manifest else "cpu"
+    if settings.get("only", variant) != variant:
+        return None
+    chosen = {**settings, **settings.get("variants", {}).get(variant, {})}
+    if "gpu" in chosen:
+        # The Hub's stored qualification; its renderer passes on the driver version and the count only.
+        driver = manifest["gpu"]["driver_version"] if variant == "gpu" else "535.309.01"
+        chosen["gpu"] = {
+            "image_id": str(uuid.uuid4()),
+            "flavor_id": "tcg-gpu",
+            "pci_alias": "tcg:1",
+            "project_id": uuid.uuid4().hex,
+            "base_image": {},
+            "driver_version": driver,
+            **chosen["gpu"],
+        }
+    if isinstance(chosen.get("probe_expect"), str):
+        chosen["probe_expect"] = chosen["probe_expect"].replace("{state_partition}", "3" if variant == "gpu" else "2")
+    if variant == "gpu" and isinstance(chosen.get("probe"), str):
+        chosen["probe"] = chosen["probe"].replace("{module_directory}", manifest["gpu"]["module_directory"])
+    return chosen
 
 
 def docker(*arguments: str, capture: bool = False, data: bytes | None = None, check: bool = True) -> str:
@@ -474,13 +587,26 @@ def prepare_case(name: str, settings: dict, image: dict, images: Path, case: Pat
         guest["readiness_argv"] = list(settings["readiness"])
     if "user" in settings:
         guest["runtime"]["user"] = settings["user"]
+    if "gpu" in settings:
+        guest["gpu"] = dict(settings["gpu"])
     spec = {
         "name": "tcg-" + name,
         "oci_root": {"contract": instance_oci_root.CARRIER_CONTRACT, "reserved_root": instance_oci_root.RESERVED_ROOT},
     }
     # The Hub's own renderer, and the guest's own validator on the result.
     user_data = instance_oci_root.render_user_data(guest, spec)
-    guest_init.validate_bootstrap(json.loads(user_data))
+    if "gpu" in guest:
+        # Only the GPU carrier's PID 1 knows the key; the CPU carrier's validator must refuse it.
+        try:
+            guest_init.validate_bootstrap(json.loads(user_data))
+            raise SystemExit("the CPU carrier's validator accepted a GPU request")
+        except guest_init.BootError:
+            pass
+        guest_gpu.install()
+    try:
+        guest_init.validate_bootstrap(json.loads(user_data))
+    finally:
+        guest_gpu.uninstall()
     (case / "user_data").write_text(user_data)
     meta = {
         "uuid": str(uuid.uuid4()),
@@ -554,7 +680,10 @@ def run_suite(args, chosen: list[str]) -> int:
             target.mkdir(parents=True, exist_ok=True)
             (target / "image.json").write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     for name in chosen:
-        settings = CASES[name]
+        settings = for_carrier(CASES[name], manifest)
+        if settings is None:
+            print(f"=== {name} === not run: it applies to the other carrier variant only", flush=True)
+            continue
         image_name = settings["image"]
         if args.fixtures:
             image = read_fixture(image_name, images / image_name)
@@ -580,10 +709,13 @@ def run_suite(args, chosen: list[str]) -> int:
             shutil.rmtree(case / "layers", ignore_errors=True)
     document = {
         "carrier": {
-            key: manifest[key] for key in ("kernel_release", "lock_digest", "disk", "initramfs", "guest_modules")
+            key: manifest[key]
+            for key in ("kernel_release", "lock_digest", "disk", "initramfs", "guest_modules", "gpu")
+            if key in manifest
         },
         "emulation": "QEMU x86_64 TCG full emulation in a local container; not KVM, not OpenStack",
         "cases": results,
+        "not_applicable": sorted(name for name in chosen if name not in results),
     }
     (evidence / "summary.json").write_text(json.dumps(document, indent=1, sort_keys=True) + "\n")
     if not args.fixtures:

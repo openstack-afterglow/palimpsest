@@ -942,6 +942,13 @@ def scenario_failure(evidence: Evidence, case: Path, hub: Hub, machine: Machine,
         machine.process.poll() is None and "Kernel panic" not in text and "Traceback" not in text,
         text[-300:],
     )
+    # What a case says the console must and must not show before the failure (GPU carrier cases).
+    for needle in settings.get("expect_console", []):
+        evidence.check(f"boot1: the console shows {needle!r}", needle in text, text[-1200:])
+    for pattern in settings.get("expect_console_pattern", []):
+        evidence.check(f"boot1: the console matches {pattern!r}", bool(re.search(pattern, text)), text[-1200:])
+    for needle in settings.get("forbid_console", []):
+        evidence.check(f"boot1: the console does not show {needle!r}", needle not in text, text[-1200:])
     results = hub.puts("/result")
     if settings.get("expect_retry"):
         # Review R2: an unresolved name and an unreachable Hub are retried until the capability
