@@ -1526,6 +1526,26 @@ def test_compression_ratio_and_timeout_are_deterministic(tmp_path: Path) -> None
             pass
 
 
+def test_ordinary_files_are_not_refused_for_metadata_that_normalization_counts_repeatedly(tmp_path: Path) -> None:
+    # 100 files are about 26 KiB of metadata and are charged three times, about 77 KiB.
+    limits = replace(DEFAULT_LAYER_CONVERSION_LIMITS, max_total_metadata_bytes=32 * 1024)
+    names = [f"f{index:03d}" for index in range(100)]
+    files = [_file(name) for name in names]
+    cas, image, _ = _snapshot(
+        tmp_path, _tar(*(f[0] for f in files), payloads={f[0].name: f[1] for f in files}), OCI_LAYER_MEDIA_TYPE
+    )
+    with cas.lease_layer(image, 0) as lease, stage_layer(lease, limits=limits) as staged:
+        assert staged.receipt.members == 100
+
+    again = [_file("same") for _ in range(300)]
+    cas, image, _ = _snapshot(
+        tmp_path, _tar(*(f[0] for f in again), payloads={"same": b"payload"}), OCI_LAYER_MEDIA_TYPE
+    )
+    with pytest.raises(LayerIntakeError, match="oci-changeset-metadata-limit"):
+        with cas.lease_layer(image, 0) as lease, stage_layer(lease, limits=limits):
+            pass
+
+
 def test_gzip_decoder_emits_only_bounded_python_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     member, payload = _file("zeros", b"\0" * (3 * 1024**2))
     uncompressed = _tar(member, payloads={member.name: payload})

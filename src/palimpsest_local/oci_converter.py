@@ -146,6 +146,12 @@ class LayerConversionLimits:
 
 DEFAULT_LAYER_CONVERSION_LIMITS = LayerConversionLimits()
 
+# Normalization charges work, not size: every regular file is charged three times
+# (prepass, lower-layer barrier, table entry), a missing parent once more. With the
+# plain limit, PyTorch's 78102-member CUDA layer (26 MiB of metadata) counted as
+# 79 MiB and was refused. Repeated replacement and marker work stay bounded.
+_NORMALIZATION_WORK_FACTOR = 4
+
 
 @dataclass(frozen=True, slots=True)
 class PhysicalLayerMember:
@@ -448,7 +454,7 @@ def _scan_tar(
                 normalized = normalize_changeset(
                     common_members,
                     max_entries=limits.max_normalized_entries,
-                    max_metadata_bytes=limits.max_total_metadata_bytes,
+                    max_metadata_bytes=_NORMALIZATION_WORK_FACTOR * limits.max_total_metadata_bytes,
                     checkpoint=deadline.check,
                 )
             except ChangesetValidationError as exc:

@@ -1316,7 +1316,10 @@ Warm workers authenticate the bounded CAS graph/prefix before lookup and reject
 noncurrent fixed semantic contracts. Cold workers replay preceding layers one
 at a time, retaining no closed-layer payload capabilities. Prefix admission
 caps128 layers,32GiB cumulative decompressed bytes and250000 members; the
-effective map bounds entries and cumulative metadata work. Intake still has its
+effective map bounds entries and cumulative metadata work. Normalization of one
+layer charges a regular file three times, so its work budget is four times the
+64MiB metadata limit (2026-12-23; a 78102-member CUDA layer with 26MiB was
+refused before). Intake still has its
 per-layer caps, and aggregate byte/member rejection occurs after each intake.
 One cooperative 1800 s prefix deadline (300 s until 2026-12-23, which a CUDA
 PyTorch image exceeded) reaches chunk/hash/scan/normalization
@@ -4891,9 +4894,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "5f02800617bd94a0bd671ec82df6555539147b68bc12a0523071b0e7217967f8",
-  "reviewed_at": "2026-12-23T08:24:28Z",
-  "summary": "Hub: a raw Glance image of an oci-root GPU carrier must have exactly the disk_bytes its carrier record declares, checked with the other provider inputs before any allocation; CPU carriers and converted images are not judged. No guest change."
+  "source_sha256": "e5b7101ac3dcc693b7e5d06613c042d79f3dac466434841a47df532035277115",
+  "reviewed_at": "2026-12-23T14:36:20Z",
+  "summary": "Layer normalization work budget is four times the physical metadata limit; a CUDA PyTorch layer was refused for metadata counted three times."
 }
 ```
 <!-- architecture-review:end -->
