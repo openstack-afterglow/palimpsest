@@ -1318,7 +1318,8 @@ at a time, retaining no closed-layer payload capabilities. Prefix admission
 caps128 layers,32GiB cumulative decompressed bytes and250000 members; the
 effective map bounds entries and cumulative metadata work. Intake still has its
 per-layer caps, and aggregate byte/member rejection occurs after each intake.
-One cooperative300s prefix deadline reaches chunk/hash/scan/normalization
+One cooperative 1800 s prefix deadline (300 s until 2026-12-23, which a CUDA
+PyTorch image exceeded) reaches chunk/hash/scan/normalization
 checkpoints, inside the existing parent hard boundary. Context entry failures
 retain their observed source/staging phase; new teardown failures are unknown.
 

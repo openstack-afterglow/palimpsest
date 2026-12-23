@@ -72,6 +72,10 @@ class LayerConversionLimits:
     chunks and before/after local spool operations.  It does not claim to
     preempt a kernel I/O syscall; the later converter-worker activation owns
     the hard wall-clock kill boundary.
+
+    The deadline covers one layer together with the replay of every layer below
+    it, so a small layer on top of a multi-gigabyte CUDA image needs minutes.
+    300 s stopped such a build that was still making progress.
     """
 
     max_members: int = 250_000
@@ -87,7 +91,7 @@ class LayerConversionLimits:
     max_xattr_bytes_per_member: int = 1024 * 1024
     max_total_xattr_bytes: int = 64 * 1024**2
     max_compression_ratio: int = 2048
-    timeout_seconds: float = 300.0
+    timeout_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
         integer_fields = (

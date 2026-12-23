@@ -1519,7 +1519,7 @@ def test_compression_ratio_and_timeout_are_deterministic(tmp_path: Path) -> None
         with cas.lease_layer(image, 0) as lease, stage_layer(lease, limits=limits):
             pass
 
-    ticks = iter((0.0, 0.0, 301.0))
+    ticks = iter((0.0, 0.0, DEFAULT_LAYER_CONVERSION_LIMITS.timeout_seconds + 1))
     cas, image, _ = _snapshot(tmp_path, uncompressed, OCI_LAYER_MEDIA_TYPE)
     with pytest.raises(LayerIntakeError, match="oci-layer-timeout"):
         with cas.lease_layer(image, 0) as lease, stage_layer(lease, clock=lambda: next(ticks)):
