@@ -386,6 +386,18 @@ def require_capacity(spec) -> None:
         )
 
 
+def require_carrier_size(spec, disk_format, size: int) -> None:
+    """A raw Glance image of a GPU carrier has exactly the `disk_bytes` its record declares.
+
+    The capacity rule counts on that number. Glance's content hash already pins the bytes; this
+    refuses a record that names another size than the disk that was uploaded, before allocation.
+    A carrier without `disk_bytes` (a CPU carrier) and a converted image (qcow2) are not judged.
+    """
+    declared = ((spec.get("oci_root") or {}).get("carrier") or {}).get("disk_bytes")
+    if declared is not None and disk_format == "raw" and size != int(declared):
+        raise HTTPException(422, "oci-root GPU carrier image size differs from its qualified disk_bytes")
+
+
 def base_images(spec, settings) -> dict:
     """Content pins for `provider_inputs`. Unchanged object for `oci-chroot`."""
     pinned = settings.palimpsest_hub_instance_base_images

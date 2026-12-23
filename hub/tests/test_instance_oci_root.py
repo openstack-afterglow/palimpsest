@@ -1039,6 +1039,33 @@ async def test_oci_root_gpu_flavor_and_profile_must_agree_before_any_volume_exis
 
 
 @pytest.mark.asyncio
+async def test_a_raw_gpu_carrier_image_must_have_the_disk_size_its_record_declares(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    image = h.provider.get_image
+
+    def uploaded(size, disk_format="raw"):
+        monkeypatch.setattr(
+            h.provider, "get_image", lambda identity: {**image(identity), "disk_format": disk_format, "size": size}
+        )
+
+    # The record says 342884352 bytes; Glance holds a raw image of another size.
+    uploaded(GPU_DISK_BYTES + 1024**2)
+    other = await h.client.post("/v1/instances", json=body)
+    assert other.status_code == 422 and "differs from its qualified disk_bytes" in other.text
+    await nothing_happened(h)
+    # A converted image has no such size to compare; the content pin is what binds it.
+    uploaded(200 * 1024**2, "qcow2")
+    assert (await h.client.post("/v1/instances", json={**body, "request_id": str(uuid4())})).status_code == 202
+    # The builder's disk as it is.
+    uploaded(GPU_DISK_BYTES)
+    assert (await h.client.post("/v1/instances", json={**body, "request_id": str(uuid4())})).status_code == 202
+    # A CPU carrier declares no size and is not judged.
+    assert oci_root.require_carrier_size({"oci_root": {"carrier": carrier_record()}}, "raw", 1) is None
+    assert oci_root.require_carrier_size({}, "raw", 1) is None
+
+
+@pytest.mark.asyncio
 async def test_a_gpu_carrier_without_a_gpu_request_boots_like_any_carrier(instance_hub, monkeypatch):
     h = instance_hub
     body = await oci_root_gpu_body(h, monkeypatch)

@@ -333,6 +333,8 @@ def provider_inputs(conn, spec, project, max_boot, base_images=None, gpu=None):
         raise HTTPException(422, "Boot volume size is outside configured or image limits")
     if int(value(image, "size", 0) or 0) > spec["boot_gib"] * 1024**3:
         raise HTTPException(422, "Boot volume is smaller than the base image")
+    if oci_root.selected(spec):
+        oci_root.require_carrier_size(spec, value(image, "disk_format"), int(value(image, "size", 0) or 0))
     if spec["writable_gib"] >= spec["boot_gib"]:
         raise HTTPException(422, "Writable filesystem capacity must be smaller than boot volume")
     if spec["mode"] == "application":
