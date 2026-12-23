@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from palimpsest_local import hub_instance_gpu as guest_gpu
 from palimpsest_local import hub_instance_root as guest_init
 from palimpsest_local.image_manifest import manifest_from_result
 from pydantic import ValidationError
@@ -212,7 +213,8 @@ async def test_oci_root_without_a_configured_carrier_is_refused_before_quota_rea
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"gpu_profile": "rtx-qualified"}, "excludes gpu_profile"),
+        # This carrier ships no driver and no profile is configured; the GPU rules are tested below.
+        ({"gpu_profile": "rtx-qualified"}, "GPU profile is not operator-qualified"),
         ({"cluster_profile": "k3s-qualified"}, "excludes cluster profiles"),
         ({"lifecycle": "dev"}, "lifecycle=service only"),
         ({"volumes": {"data": {"create": True}}}, "excludes managed volumes"),
@@ -834,3 +836,398 @@ async def test_an_expired_oci_chroot_capability_still_refuses_an_identical_repla
     assert (await h.client.put(path, json=ready, headers=auth)).status_code == 204  # Unexpired: as before.
     await expire(h, item["id"])
     assert (await h.client.put(path, json=ready, headers=auth)).status_code == 404
+
+
+# --- GPU: only through a profile that is bound to a GPU carrier ----------------------------------
+
+DRIVER = "535.309.01"
+GPU_DISK_BYTES = 342884352  # 225 MiB of CPU carrier layout and a 102 MiB driver partition.
+GPU_ALIAS = "GTX-1080-Ti:1"
+GPU_PROFILE = "gtx-oci-root"
+
+
+def gpu_carrier_record(**changes):
+    return carrier_record(**{"gpu_driver_version": DRIVER, "disk_bytes": str(GPU_DISK_BYTES), **changes})
+
+
+async def oci_root_gpu_body(h, monkeypatch, **overrides):
+    """An `oci-root` request with a GPU profile bound to a GPU carrier. SQL and provider fixtures only:
+    nothing here loads a driver, and no test in this file is evidence that a GPU computes."""
+    job_id = await proven_job(h, monkeypatch)
+    body = request_body(
+        layer_digests=[],
+        image_job_id=job_id,
+        command=[],
+        runtime_mode="oci-root",
+        gpu_profile=GPU_PROFILE,
+        flavor_id="gpu-gtx1080ti",
+        **overrides,
+    )
+    configure_carrier(h, monkeypatch, body["image_id"])
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: gpu_carrier_record()}
+    h.settings.palimpsest_hub_instance_gpu_profiles[GPU_PROFILE] = {
+        "image_id": body["image_id"],
+        "flavor_id": body["flavor_id"],
+        "pci_alias": GPU_ALIAS,
+        "driver_version": DRIVER,
+        "device_count": 1,
+        "project_ids": [PROJECT],
+    }
+    monkeypatch.setattr(
+        h.provider,
+        "fetch_flavor_extra_specs",
+        lambda flavor: {**flavor, "extra_specs": {"pci_passthrough:alias": GPU_ALIAS}},
+    )
+    return body
+
+
+def no_quota_read(h, monkeypatch):
+    def refuse():
+        raise AssertionError("the refusal must precede the access preflight")
+
+    monkeypatch.setattr(h.provider, "get_limits", refuse)
+
+
+@pytest.mark.asyncio
+async def test_oci_root_gpu_binds_the_profile_to_its_gpu_carrier_and_sends_driver_and_count_only(
+    instance_hub, monkeypatch
+):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch, key_name="laptop")
+    response = await create_and_advance(h, json=body)
+    assert response.status_code == 202, response.text
+    item = response.json()
+    assert (item["runtime_mode"], item["gpu_profile"], item["status"]) == ("oci-root", GPU_PROFILE, "booting")
+    pin = {key: carrier_record()[key] for key in ("architecture", "os_type", "os_hash_algo", "os_hash_value")}
+    # The stored qualification has the keys of an oci-chroot GPU row; its guest image is the carrier.
+    assert item["gpu"] == {
+        "image_id": body["image_id"],
+        "flavor_id": "gpu-gtx1080ti",
+        "pci_alias": GPU_ALIAS,
+        "driver_version": DRIVER,
+        "device_count": 1,
+        "project_id": PROJECT,
+        "base_image": pin,
+    }
+    assert item["restart"]["policy"] == "no"
+    assert h.provider.volume_creates[0]["image_id"] == body["image_id"]
+    assert h.provider.creates[0]["flavor_id"] == "gpu-gtx1080ti"
+    raw = base64.b64decode(h.provider.creates[0]["user_data"]).decode()
+    assert not raw.startswith("#cloud-config") and "runner.py" not in raw and "import " not in raw
+    document = json.loads(raw)
+    assert set(document) == {"schema", "contract", "reserved_root", "spec"}
+    # The guest verifies the driver and the exact count; the flavor, the alias and the project stay here.
+    assert document["spec"]["gpu"] == {"driver_version": DRIVER, "device_count": 1}
+    assert GPU_ALIAS not in raw and PROJECT not in raw and "gpu-gtx1080ti" not in raw
+    # The GPU carrier's PID 1 accepts exactly this document; the CPU carrier's refuses the key.
+    now = h.clock.now.timestamp()
+    with pytest.raises(guest_init.BootError) as refused:
+        guest_init.validate_bootstrap(json.loads(raw), now=now)
+    assert refused.value.code == "spec_fields"
+    guest_gpu.install()
+    try:
+        spec = guest_init.validate_bootstrap(json.loads(raw), now=now)
+        assert guest_init.retained_spec(spec)["gpu"] == {"driver_version": DRIVER, "device_count": 1}
+    finally:
+        guest_gpu.uninstall()
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, item["id"])
+        assert row.spec_json["oci_root"]["carrier"] == {
+            "image_id": body["image_id"],
+            **pin,
+            "gpu_driver_version": DRIVER,
+            "disk_bytes": str(GPU_DISK_BYTES),
+        }
+        assert row.spec_json["gpu"] == item["gpu"]
+    # Idempotent replay: the same request is the same instance and allocates nothing more.
+    assert (await create_and_advance(h, json=body)).json()["id"] == item["id"]
+    assert len(h.provider.creates) == len(h.provider.volume_creates) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "status", "reason"),
+    [
+        ("cpu-carrier", 422, "ships no GPU driver"),
+        ("unknown-profile", 422, "GPU profile is not operator-qualified"),
+        ("invalid-profile", 422, "GPU profile qualification is invalid"),
+        ("other-project", 403, "not qualified for the exact caller project"),
+        ("other-carrier", 422, "exact oci-root GPU carrier image and flavor"),
+        ("base-image-profile", 422, "exact oci-root GPU carrier image and flavor"),
+        ("other-flavor", 422, "exact oci-root GPU carrier image and flavor"),
+        ("other-driver", 422, "differs from the driver its oci-root GPU carrier ships"),
+        ("more-devices-than-aliases", 422, "exceeds the devices its PCI aliases pass through"),
+        ("restart", 422, "excludes GPU"),
+    ],
+)
+async def test_oci_root_gpu_mismatch_is_refused_before_quota_reads_or_allocation(
+    instance_hub, monkeypatch, case, status, reason
+):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    profile = h.settings.palimpsest_hub_instance_gpu_profiles[GPU_PROFILE]
+    if case == "cpu-carrier":
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record()}
+    elif case == "unknown-profile":
+        h.settings.palimpsest_hub_instance_gpu_profiles.clear()
+    elif case == "invalid-profile":
+        profile["pci_alias"] = "/dev/nvidia0"
+    elif case == "other-project":
+        profile["project_ids"] = ["f" * 32]
+    elif case == "other-carrier":
+        other = str(uuid4())
+        h.settings.palimpsest_hub_instance_oci_root_carriers[other] = gpu_carrier_record()
+        profile["image_id"] = other
+    elif case == "base-image-profile":
+        # A profile that was qualified for the default mode: its image is an Ubuntu base image.
+        base = str(uuid4())
+        h.settings.palimpsest_hub_instance_base_images[base] = {
+            key: item for key, item in carrier_record().items() if key != "contract"
+        }
+        profile["image_id"] = base
+    elif case == "other-flavor":
+        profile["flavor_id"] = "gpu-rtx3060"
+    elif case == "other-driver":
+        profile["driver_version"] = "580.95.05"
+    elif case == "more-devices-than-aliases":
+        profile["device_count"] = 2
+    elif case == "restart":
+        body = {**body, "restart": "unless-stopped", "readiness_argv": ["/app/check"]}
+    no_quota_read(h, monkeypatch)
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == status, response.text
+    assert reason in response.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+async def test_a_carrier_bound_gpu_profile_never_selects_the_default_mode(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    no_quota_read(h, monkeypatch)
+    default = {key: item for key, item in body.items() if key != "runtime_mode"}
+    on_carrier = await h.client.post("/v1/instances", json=default)
+    assert on_carrier.status_code == 422 and "boots only with runtime_mode=oci-root" in on_carrier.text
+    # With an Ubuntu base image instead: the profile was not qualified for that guest.
+    on_base = await h.client.post("/v1/instances", json={**default, "image_id": str(uuid4())})
+    assert on_base.status_code == 422 and "needs runtime_mode=oci-root" in on_base.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+async def test_oci_root_gpu_flavor_and_profile_must_agree_before_any_volume_exists(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    # A GPU flavor on the GPU carrier without a profile: refused like on any other image.
+    plain = {key: item for key, item in body.items() if key != "gpu_profile"}
+    without = await h.client.post("/v1/instances", json=plain)
+    assert without.status_code == 422 and "require an explicit operator-qualified GPU profile" in without.text
+    # The flavor passes through other devices than the profile was qualified with.
+    monkeypatch.setattr(
+        h.provider,
+        "fetch_flavor_extra_specs",
+        lambda flavor: {**flavor, "extra_specs": {"pci_passthrough:alias": "RTX-3060-LHR:1"}},
+    )
+    other = await h.client.post("/v1/instances", json={**body, "request_id": str(uuid4())})
+    assert other.status_code == 422 and "exact qualified PCI aliases" in other.text
+    # Glance holds other bytes than the carrier that was qualified.
+    configure_carrier(h, monkeypatch, body["image_id"], content="d" * 128)
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: gpu_carrier_record()}
+    changed = await h.client.post("/v1/instances", json={**body, "request_id": str(uuid4())})
+    assert changed.status_code == 422 and "Qualified base image content changed" in changed.text
+    await nothing_happened(h)
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_carrier_without_a_gpu_request_boots_like_any_carrier(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    monkeypatch.setattr(h.provider, "fetch_flavor_extra_specs", lambda flavor: {**flavor, "extra_specs": {}})
+    plain = {key: item for key, item in body.items() if key != "gpu_profile"}
+    response = await create_and_advance(h, json=plain)
+    assert response.status_code == 202, response.text
+    assert response.json()["gpu"] is None and response.json()["gpu_profile"] is None
+    assert "gpu" not in json.loads(base64.b64decode(h.provider.creates[0]["user_data"]).decode())["spec"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["driver", "disk-bytes", "profile-removed", "profile-device-count", "cpu-carrier"])
+async def test_oci_root_gpu_requalification_between_volume_and_server_sends_no_nova_create(
+    instance_hub, monkeypatch, change
+):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch)
+    accepted = await h.client.post("/v1/instances", json=body)
+    assert accepted.status_code == 202 and accepted.json()["provider_phase"] == "volume_ready", accepted.text
+    profile = h.settings.palimpsest_hub_instance_gpu_profiles[GPU_PROFILE]
+    if change == "driver":
+        # The operator replaced the carrier's driver and requalified the profile for it.
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {
+            body["image_id"]: gpu_carrier_record(gpu_driver_version="535.999.99")
+        }
+        profile["driver_version"] = "535.999.99"
+    elif change == "disk-bytes":
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {
+            body["image_id"]: gpu_carrier_record(disk_bytes=str(GPU_DISK_BYTES + 1024**2))
+        }
+    elif change == "profile-removed":
+        h.settings.palimpsest_hub_instance_gpu_profiles.clear()
+    elif change == "profile-device-count":
+        profile["pci_alias"], profile["device_count"] = "GTX-1080-Ti:2", 2
+    else:
+        h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record()}
+    advanced = await advance_instance(h, accepted.json())
+    assert advanced.status_code == 422, advanced.text
+    assert h.provider.creates == [] and len(h.provider.volume_creates) == 1
+    shown = (await h.client.get("/v1/instances/" + accepted.json()["id"])).json()
+    assert (shown["status"], shown["error_code"]) == ("error", "create_inputs_changed")
+    assert shown["server_create_attempted"] is False
+
+
+def test_the_driver_partition_of_a_gpu_carrier_is_taken_off_the_capacity_the_hub_counts_on():
+    cpu, gpu = carrier_record(), gpu_carrier_record()
+    reserved = GPU_DISK_BYTES - 225 * 1024**2
+    assert oci_root.CARRIER_BASELINE_BYTES == 225 * 1024**2 and reserved == 102 * 1024**2
+    assert oci_root.reserved_bytes(cpu) == oci_root.reserved_bytes(None) == oci_root.reserved_bytes({}) == 0
+    assert oci_root.reserved_bytes(gpu) == reserved
+    # 11 GiB of writable space fit in 12 GiB with 20 MiB to spare on the CPU carrier, not on the GPU carrier.
+    spec = {"layers": [{"size_bytes": 4096}], "writable_gib": 11, "boot_gib": 12}
+    oci_root.require_capacity(spec)
+    oci_root.require_capacity({**spec, "oci_root": {"carrier": {"image_id": "c", **cpu}}})
+    bound = {**spec, "oci_root": {"carrier": {"image_id": "c", **gpu}}}
+    with pytest.raises(HTTPException) as refusal:
+        oci_root.require_capacity(bound)
+    assert refusal.value.status_code == 422 and "boot_gib must be at least 13 " in refusal.value.detail
+    assert oci_root.minimum_boot_gib(spec) == 12 and oci_root.minimum_boot_gib(bound) == 13
+    oci_root.require_capacity({**bound, "boot_gib": 13})
+    for boot_gib, blocks in MEASURED_FREE_BLOCKS.items():
+        assert oci_root.guest_capacity(boot_gib, reserved) == oci_root.guest_capacity(boot_gib) - reserved
+        # The state file system of the GPU layout is `reserved` bytes shorter than the measured one. It
+        # then has at most that much less free space (its own metadata shrinks too), so the estimate
+        # stays below what the guest finds. The GPU layout itself was not measured here.
+        measured_cpu_layout = blocks * 4096 - EXT4_WITHHELD - PID1_FILES
+        assert oci_root.guest_capacity(boot_gib, reserved) <= measured_cpu_layout - reserved
+    # The one observation of the GPU layout itself: in local TCG its PID 1 grew a 4 GiB volume to a state
+    # file system of 3888627712 bytes, where the CPU layout gives 3991379968: 98 MiB less for 102 MiB.
+    assert 0 < 3991379968 - 3888627712 <= reserved
+    assert oci_root.guest_capacity(4, reserved) <= 3888627712 - EXT4_WITHHELD - PID1_FILES
+    # Every size: the minimum is the smallest volume that the rule admits.
+    for layers in ([4096], [3 * 1024**3, 900 * 1024**2], [20 * 1024**3]):
+        for writable_gib in (1, 8, 31, 64):
+            wanted = {
+                "layers": [{"size_bytes": size} for size in layers],
+                "writable_gib": writable_gib,
+                "oci_root": {"carrier": {"image_id": "c", **gpu}},
+            }
+            least = oci_root.minimum_boot_gib(wanted)
+            needed = oci_root.capacity_needed(wanted)
+            assert oci_root.guest_capacity(least, reserved) >= needed > oci_root.guest_capacity(least - 1, reserved)
+            assert least >= oci_root.minimum_boot_gib({key: wanted[key] for key in ("layers", "writable_gib")})
+
+
+@pytest.mark.asyncio
+async def test_oci_root_gpu_boot_volume_must_also_hold_the_driver_partition(instance_hub, monkeypatch):
+    h = instance_hub
+    body = await oci_root_gpu_body(h, monkeypatch, boot_gib=12, writable_gib=11)
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == 422 and "boot_gib must be at least 13 " in response.text
+    await nothing_happened(h)
+    # The same sizes on a CPU carrier, without a GPU, fit.
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record()}
+    monkeypatch.setattr(h.provider, "fetch_flavor_extra_specs", lambda flavor: {**flavor, "extra_specs": {}})
+    cpu = {key: item for key, item in body.items() if key != "gpu_profile"}
+    assert (await h.client.post("/v1/instances", json={**cpu, "request_id": str(uuid4())})).status_code == 202
+
+
+def test_gpu_carrier_configuration_names_its_driver_and_disk_size_or_neither():
+    from palimpsest_hub.config import Settings
+
+    identity = str(uuid4())
+    assert oci_root.validate_carriers({identity: gpu_carrier_record()}) == {identity: gpu_carrier_record()}
+    assert oci_root.gpu_driver(gpu_carrier_record()) == DRIVER and oci_root.gpu_driver(carrier_record()) is None
+    for broken in (
+        carrier_record(gpu_driver_version=DRIVER),
+        carrier_record(disk_bytes=str(GPU_DISK_BYTES)),
+        gpu_carrier_record(gpu_driver_version="535"),
+        gpu_carrier_record(gpu_driver_version="latest"),
+        gpu_carrier_record(gpu_driver_version="535.309.01-open"),
+        gpu_carrier_record(disk_bytes="0"),
+        gpu_carrier_record(disk_bytes="-1"),
+        gpu_carrier_record(disk_bytes="342884352 "),
+        gpu_carrier_record(disk_bytes="0x1470000"),
+        gpu_carrier_record(disk_bytes=str(225 * 1024**2)),  # No driver partition: not a GPU carrier's disk.
+        gpu_carrier_record(disk_bytes=str(GPU_DISK_BYTES + 1)),
+        gpu_carrier_record(disk_bytes=str(65 * 1024**3)),
+        {**gpu_carrier_record(), "disk_bytes": GPU_DISK_BYTES},
+        {**gpu_carrier_record(), "gpu": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            oci_root.validate_carriers({identity: broken})
+    values = {
+        "database_url": "sqlite+aiosqlite:///fixture.db",
+        "redis_url": "redis://localhost:6379",
+        "palimpsest_hub_local_path": "/var/empty/cas",
+        "os_auth_url": "https://keystone.example/v3",
+        "os_username": "service",
+        "os_password": "fixture",
+        "os_project_name": "service",
+    }
+    profile = {
+        "image_id": identity,
+        "flavor_id": "gpu-gtx1080ti",
+        "pci_alias": GPU_ALIAS,
+        "driver_version": DRIVER,
+        "device_count": 1,
+        "project_ids": [PROJECT],
+    }
+    bound = Settings(
+        **values,
+        palimpsest_hub_instance_oci_root_carriers={identity: gpu_carrier_record()},
+        palimpsest_hub_instance_gpu_profiles={GPU_PROFILE: profile},
+    )
+    assert bound.palimpsest_hub_instance_gpu_profiles[GPU_PROFILE].image_id == identity
+    for carriers, changed, message in (
+        ({identity: carrier_record()}, {}, "ships no GPU driver"),
+        ({identity: gpu_carrier_record()}, {"driver_version": "580.95.05"}, "differs from the driver"),
+        ({identity: gpu_carrier_record()}, {"device_count": 2}, "exceeds the devices"),
+        ({}, {}, "content-pinned instance base image"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            Settings(
+                **values,
+                palimpsest_hub_instance_oci_root_carriers=carriers,
+                palimpsest_hub_instance_gpu_profiles={GPU_PROFILE: {**profile, **changed}},
+            )
+    # A GPU carrier is no more a base image than a CPU carrier.
+    base = {key: item for key, item in carrier_record().items() if key != "contract"}
+    with pytest.raises(ValidationError, match="cannot also be a base"):
+        Settings(
+            **values,
+            palimpsest_hub_instance_oci_root_carriers={identity: gpu_carrier_record()},
+            palimpsest_hub_instance_base_images={identity: base},
+            palimpsest_hub_instance_gpu_profiles={GPU_PROFILE: profile},
+        )
+    # A profile of the default mode next to a carrier-bound one: both are accepted as they are.
+    chroot_image = str(uuid4())
+    both = Settings(
+        **values,
+        palimpsest_hub_instance_oci_root_carriers={identity: gpu_carrier_record()},
+        palimpsest_hub_instance_base_images={chroot_image: base},
+        palimpsest_hub_instance_gpu_profiles={
+            GPU_PROFILE: profile,
+            "rtx-chroot": {**profile, "image_id": chroot_image, "driver_version": "580.95.05"},
+        },
+    )
+    assert set(both.palimpsest_hub_instance_gpu_profiles) == {GPU_PROFILE, "rtx-chroot"}
+
+
+def test_instance_options_list_a_gpu_carrier_among_the_carriers():
+    from test_instance_options import Provider, actor, image, settings
+
+    provider = Provider()
+    provider.image_rows = [image("usable"), image("gpu-carrier", os_hash_algo="sha512", os_hash_value=CARRIER_HASH)]
+    configured = settings()
+    configured.palimpsest_hub_instance_oci_root_carriers = {"gpu-carrier": gpu_carrier_record()}
+    offered = instance_options.choices(provider, actor(), configured)
+    assert [item["id"] for item in offered["images"]] == ["usable"]
+    assert [item["id"] for item in offered["runtime_modes"]["oci-root"]["carrier_images"]] == ["gpu-carrier"]

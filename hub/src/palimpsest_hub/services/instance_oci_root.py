@@ -9,8 +9,15 @@ records layer provenance (`oci-chroot` or `application`) and keeps its exact mea
   layers, composes OverlayFS and switches the actual root. There is no cloud-init and no runner in
   the user data, and there is never a fallback to `oci-chroot`.
 
+A GPU is available to `oci-root` only through a GPU carrier: a carrier record that also names the
+NVIDIA driver its disk ships (`gpu_driver_version`) and the size of that disk (`disk_bytes`), and a
+GPU profile whose `image_id` is that carrier and whose `driver_version` is that driver. Any other
+combination is refused before quota is read. `oci-chroot` GPU profiles (their image is a base image)
+are not read, changed or reinterpreted here.
+
 Everything here runs before the first provider allocation or is a pure function of stored values.
-Nothing in this module proves that a carrier boots: that is a separate, live qualification.
+Nothing in this module proves that a carrier boots or that a GPU computes: those are separate, live
+qualifications.
 """
 
 from __future__ import annotations
@@ -31,7 +38,18 @@ RESERVED_ROOT = "/.palimpsest"
 CARRIER_CONTRACT = "palimpsest.instance.oci-root.carrier.v1"
 BOOTSTRAP_SCHEMA = "palimpsest.instance.oci-root.bootstrap.v1"
 CARRIER_KEYS = frozenset({"architecture", "os_type", "os_hash_algo", "os_hash_value", "contract"})
+# The content pin of a carrier, as `provider_inputs` compares it with Glance.
+PIN_KEYS = ("architecture", "os_hash_algo", "os_hash_value", "os_type")
+# A GPU carrier names both or neither: the driver on its read-only driver partition (PID 1 refuses
+# a request for another version) and the size of its disk image, in bytes as a decimal string.
+GPU_CARRIER_KEYS = frozenset({"gpu_driver_version", "disk_bytes"})
+# `hub_instance_carrier_build`: 1 MiB before the first partition, 160 MiB `PAL-BOOT`, 64 MiB
+# `PAL-STATE`. A larger carrier disk has that much more in front of the state partition.
+CARRIER_BASELINE_BYTES = 225 * 1024**2
+MAX_CARRIER_BYTES = 64 * 1024**3
 MAX_CARRIERS = 16
+_DRIVER_VERSION = re.compile(r"[0-9]{3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?\Z")
+_DISK_BYTES = re.compile(r"[1-9][0-9]{0,11}\Z")
 WRITABLE_STORAGE = "guest-private boot-disk filesystem holding the composed root's upper layer"
 
 
@@ -65,7 +83,7 @@ def validate_carriers(value: dict) -> dict:
         if (
             not isinstance(identity, str)
             or not isinstance(record, dict)
-            or set(record) != CARRIER_KEYS
+            or set(record) not in (CARRIER_KEYS, CARRIER_KEYS | GPU_CARRIER_KEYS)
             or any(not isinstance(item, str) for item in record.values())
         ):
             raise ValueError("oci-root carrier requires architecture, os_type, immutable Glance hash and contract")
@@ -83,6 +101,13 @@ def validate_carriers(value: dict) -> dict:
             or record["contract"] != CARRIER_CONTRACT
         ):
             raise ValueError("oci-root carrier image identity, content pin or contract is invalid")
+        if "gpu_driver_version" in record and (
+            _DRIVER_VERSION.fullmatch(record["gpu_driver_version"]) is None
+            or _DISK_BYTES.fullmatch(record["disk_bytes"]) is None
+            or not CARRIER_BASELINE_BYTES < int(record["disk_bytes"]) <= MAX_CARRIER_BYTES
+            or int(record["disk_bytes"]) % 512
+        ):
+            raise ValueError("oci-root GPU carrier requires its exact driver version and disk size in bytes")
     return value
 
 
@@ -90,12 +115,103 @@ def carriers(settings) -> dict:
     return getattr(settings, "palimpsest_hub_instance_oci_root_carriers", None) or {}
 
 
+def gpu_driver(record) -> str | None:
+    """The NVIDIA driver version a carrier record declares, or None for a carrier without a driver."""
+    return record.get("gpu_driver_version") if isinstance(record, dict) else None
+
+
+def reserved_bytes(carrier) -> int:
+    """What a carrier disk holds in front of the state partition beyond the CPU carrier's layout.
+
+    `carrier` is a configured record or the binding stored with a row. A CPU carrier has no
+    `disk_bytes` and reserves nothing more; a GPU carrier's driver partition is counted in full.
+    """
+    size = carrier.get("disk_bytes") if isinstance(carrier, dict) else None
+    return max(0, int(size) - CARRIER_BASELINE_BYTES) if size is not None else 0
+
+
+def gpu_binding_error(profile: dict, record) -> str | None:
+    """Why a GPU profile whose image is this carrier cannot be used, or None when it is bound.
+
+    The same rule for the configuration check and for every request: the carrier must ship a
+    driver, the profile must name exactly that version, and it cannot ask for more devices than
+    its PCI aliases pass through.
+    """
+    shipped = gpu_driver(record)
+    if shipped is None:
+        return "GPU profile names an oci-root carrier that ships no GPU driver"
+    if profile["driver_version"] != shipped:
+        return "GPU profile driver_version differs from the driver its oci-root GPU carrier ships"
+    granted = sum(int(item.rsplit(":", 1)[1]) for item in profile["pci_alias"].split(","))
+    if profile["device_count"] > granted:
+        return "GPU profile device_count exceeds the devices its PCI aliases pass through"
+    return None
+
+
+def _profile(req, settings):
+    """The validated operator profile a request names. 422 when it is not qualified."""
+    from palimpsest_hub.config import InstanceGpuProfile
+
+    configured = (getattr(settings, "palimpsest_hub_instance_gpu_profiles", None) or {}).get(req["gpu_profile"])
+    if configured is None:
+        raise HTTPException(422, "GPU profile is not operator-qualified")
+    try:
+        return InstanceGpuProfile.model_validate(
+            configured.model_dump() if isinstance(configured, InstanceGpuProfile) else configured
+        )
+    except ValueError:
+        raise HTTPException(422, "GPU profile qualification is invalid") from None
+
+
+def bound_gpu(req, project, settings):
+    """The profile of an `oci-root` GPU request, bound to the request's carrier, or a refusal.
+
+    Decided from the request and the configuration alone: it runs before quota is read and again
+    under the admission lock and before each allocation.
+    """
+    profile = _profile(req, settings)
+    if project not in profile.project_ids:
+        raise HTTPException(403, "GPU profile is not qualified for the exact caller project")
+    record = carriers(settings).get(req["image_id"])
+    if gpu_driver(record) is None:
+        raise HTTPException(
+            422,
+            "runtime_mode=oci-root with gpu_profile requires an operator-qualified GPU carrier image; "
+            "this carrier ships no GPU driver and nothing was allocated",
+        )
+    if req["image_id"] != profile.image_id or req["flavor_id"] != profile.flavor_id:
+        raise HTTPException(422, "GPU profile requires its exact oci-root GPU carrier image and flavor")
+    reason = gpu_binding_error(profile.model_dump(), record)
+    if reason is not None:
+        raise HTTPException(422, reason)
+    return profile
+
+
+def qualified_gpu(spec, project, settings) -> dict:
+    """The GPU qualification stored with an `oci-root` row; the carrier is its content-pinned guest.
+
+    Same keys as an `oci-chroot` GPU row. `base_image` is the carrier's content pin, which
+    `provider_inputs` compares with Glance and with `base_images()`.
+    """
+    if spec["mode"] != OCI_CHROOT:
+        raise HTTPException(422, "GPU profile requires its exact OCI guest image and flavor")
+    profile = bound_gpu(spec, project, settings)
+    record = carriers(settings)[spec["image_id"]]
+    try:
+        validate_carriers({spec["image_id"]: dict(record)})
+    except (ValueError, TypeError):
+        raise HTTPException(422, "oci-root carrier qualification is invalid") from None
+    return {
+        **profile.model_dump(exclude={"project_ids"}),
+        "project_id": project,
+        "base_image": {key: record[key] for key in PIN_KEYS},
+    }
+
+
 def refuse_combination(req) -> str | None:
     """The reason a request can never run as `oci-root`, whatever the operator configured."""
     if req.get("runtime_mode", OCI_CHROOT) != OCI_ROOT:
         return None
-    if req.get("gpu_profile") is not None:
-        return "runtime_mode=oci-root excludes gpu_profile until a GPU carrier is qualified"
     if req.get("cluster_profile") is not None or req.get("cluster_server_id") is not None:
         return "runtime_mode=oci-root excludes cluster profiles"
     if req.get("lifecycle", "service") != "service":
@@ -105,12 +221,23 @@ def refuse_combination(req) -> str | None:
     return None
 
 
-def admit_request(req, settings) -> None:
-    """Request-level refusal: no SQL write, no quota read, no provider call has happened yet."""
+def admit_request(req, settings, project=None) -> None:
+    """Request-level refusal: no SQL write, no quota read, no provider call has happened yet.
+
+    `project` is the caller's project; a GPU request cannot be admitted without it.
+    """
     configured = carriers(settings)
     if not selected(req):
         if req["image_id"] in configured:
             raise HTTPException(422, "An oci-root carrier image boots only with runtime_mode=oci-root")
+        if req.get("gpu_profile") is not None and configured:
+            named = (getattr(settings, "palimpsest_hub_instance_gpu_profiles", None) or {}).get(req["gpu_profile"])
+            image = named.get("image_id") if isinstance(named, dict) else getattr(named, "image_id", None)
+            if image in configured:
+                # A profile that was qualified for a carrier never selects a base image's runner.
+                raise HTTPException(
+                    422, "This GPU profile is bound to an oci-root GPU carrier and needs runtime_mode=oci-root"
+                )
         return
     reason = refuse_combination(req)
     if reason is not None:
@@ -123,6 +250,10 @@ def admit_request(req, settings) -> None:
         )
     if req["image_id"] not in configured:
         raise HTTPException(422, "runtime_mode=oci-root requires image_id to be an operator-qualified carrier image")
+    if req.get("gpu_profile") is not None:
+        if req.get("restart") == "unless-stopped":
+            raise HTTPException(422, "restart=unless-stopped excludes GPU profiles")
+        bound_gpu(req, project, settings)
 
 
 def _converted(layer) -> bool:
@@ -182,7 +313,9 @@ def qualified(spec, settings) -> dict:
     return {
         "contract": record["contract"],
         "reserved_root": RESERVED_ROOT,
-        "carrier": {"image_id": spec["image_id"], **{key: record[key] for key in sorted(CARRIER_KEYS - {"contract"})}},
+        # A CPU carrier's binding is its content pin, as before. A GPU carrier's also names its
+        # driver and disk size, so that a changed record is noticed before every allocation.
+        "carrier": {"image_id": spec["image_id"], **{key: record[key] for key in sorted(set(record) - {"contract"})}},
     }
 
 
@@ -199,10 +332,15 @@ VOLUME_OVERHEAD_DIVISOR = 25
 VOLUME_OVERHEAD_FIXED = 256 * 1024**2
 
 
-def guest_capacity(boot_gib: int) -> int:
-    """Bytes of a boot volume that the Hub counts on for layers, the upper and the guest's margin."""
+def guest_capacity(boot_gib: int, reserved: int = 0) -> int:
+    """Bytes of a boot volume that the Hub counts on for layers, the upper and the guest's margin.
+
+    `reserved` is `reserved_bytes()` of the carrier: a GPU carrier's driver partition lies in front
+    of the state partition and is taken off in full. The state file system is that much smaller,
+    so its own metadata is smaller too and the estimate stays on the safe side.
+    """
     volume = boot_gib * 1024**3
-    return volume - -(-volume // VOLUME_OVERHEAD_DIVISOR) - VOLUME_OVERHEAD_FIXED
+    return volume - -(-volume // VOLUME_OVERHEAD_DIVISOR) - VOLUME_OVERHEAD_FIXED - reserved
 
 
 def capacity_needed(spec) -> int:
@@ -210,15 +348,24 @@ def capacity_needed(spec) -> int:
     return sum(layer["size_bytes"] for layer in spec["layers"]) + spec["writable_gib"] * 1024**3 + GUEST_CAPACITY_MARGIN
 
 
+def _reserved(spec) -> int:
+    return reserved_bytes((spec.get("oci_root") or {}).get("carrier"))
+
+
 def minimum_boot_gib(spec) -> int:
-    needed = capacity_needed(spec)
+    needed, reserved = capacity_needed(spec), _reserved(spec)
     # x - x/25 - fixed >= needed; the estimate is then corrected for the rounding.
     boot = max(
-        1, -(-(needed + VOLUME_OVERHEAD_FIXED) * VOLUME_OVERHEAD_DIVISOR // ((VOLUME_OVERHEAD_DIVISOR - 1) * 1024**3))
+        1,
+        -(
+            -(needed + reserved + VOLUME_OVERHEAD_FIXED)
+            * VOLUME_OVERHEAD_DIVISOR
+            // ((VOLUME_OVERHEAD_DIVISOR - 1) * 1024**3)
+        ),
     )
-    while guest_capacity(boot) < needed:
+    while guest_capacity(boot, reserved) < needed:
         boot += 1
-    while boot > 1 and guest_capacity(boot - 1) >= needed:
+    while boot > 1 and guest_capacity(boot - 1, reserved) >= needed:
         boot -= 1
     return boot
 
@@ -231,7 +378,7 @@ def require_capacity(spec) -> None:
     (`guest_disk_capacity_insufficient`) and is compared with it over a range of sizes in
     `tests/test_instance_oci_root.py`.
     """
-    if capacity_needed(spec) > guest_capacity(spec["boot_gib"]):
+    if capacity_needed(spec) > guest_capacity(spec["boot_gib"], _reserved(spec)):
         raise HTTPException(
             422,
             "Boot volume is too small for the oci-root layers, writable capacity and carrier; "
@@ -245,7 +392,16 @@ def base_images(spec, settings) -> dict:
     if not selected(spec):
         return pinned
     carrier = spec["oci_root"]["carrier"]
-    return {**pinned, carrier["image_id"]: {key: item for key, item in carrier.items() if key != "image_id"}}
+    return {**pinned, carrier["image_id"]: {key: carrier[key] for key in PIN_KEYS}}
+
+
+def guest_gpu(gpu: dict) -> dict:
+    """What the GPU carrier's PID 1 verifies: the profile's driver version and device count.
+
+    The image, flavor, PCI alias and project of the stored qualification are the Hub's and the
+    provider's business; the guest gets none of them.
+    """
+    return {"driver_version": gpu["driver_version"], "device_count": gpu["device_count"]}
 
 
 def render_user_data(guest: dict, spec: dict) -> str:
@@ -254,6 +410,11 @@ def render_user_data(guest: dict, spec: dict) -> str:
         "schema": BOOTSTRAP_SCHEMA,
         "contract": spec["oci_root"]["contract"],
         "reserved_root": spec["oci_root"]["reserved_root"],
-        "spec": {**guest, "runtime_mode": OCI_ROOT, "name": spec["name"]},
+        "spec": {
+            **guest,
+            **({"gpu": guest_gpu(guest["gpu"])} if guest.get("gpu") is not None else {}),
+            "runtime_mode": OCI_ROOT,
+            "name": spec["name"],
+        },
     }
     return json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n"

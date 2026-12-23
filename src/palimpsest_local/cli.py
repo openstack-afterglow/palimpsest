@@ -1359,8 +1359,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=INSTANCE_RUNTIME_MODES,
         help=(
             "how the guest runs the image: oci-chroot (the Hub default: Ubuntu base, workload in a chroot) or "
-            "oci-root (opt-in: the image is the VM's /; --image-id must be an operator-qualified carrier image, "
-            "and GPU, cluster, dev lifecycle and volumes are excluded)"
+            "oci-root (opt-in: the image is the VM's /; --image-id must be an operator-qualified carrier image; "
+            "--gpu-profile needs an operator profile bound to a GPU carrier; cluster, dev lifecycle and volumes "
+            "are excluded)"
         ),
     )
     instance_create.add_argument(
@@ -3200,7 +3201,6 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
         excluded = [
             flag
             for flag, given in (
-                ("--gpu-profile", args.gpu_profile is not None),
                 ("--cluster-profile", args.cluster_profile is not None),
                 ("--cluster-server-id", args.cluster_server_id is not None),
                 ("--lifecycle dev", args.lifecycle == "dev"),

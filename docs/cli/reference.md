@@ -2111,7 +2111,7 @@ usage: palimpsest instance create [-h] --request-id REQUEST_ID --name NAME --ima
 | `--writable-gib` | int | `None` | guest-private writable capacity in GiB |
 | `--lifecycle` | one of: `service`, `dev` | `None` | service (default), or dev with idle auto-shelve |
 | `--key-name` | string | `None` | existing Nova SSH keypair name owned by the caller |
-| `--runtime-mode` | one of: `oci-chroot`, `oci-root` | `None` | how the guest runs the image: oci-chroot (the Hub default: Ubuntu base, workload in a chroot) or oci-root (opt-in: the image is the VM's /; --image-id must be an operator-qualified carrier image, and GPU, cluster, dev lifecycle and volumes are excluded) |
+| `--runtime-mode` | one of: `oci-chroot`, `oci-root` | `None` | how the guest runs the image: oci-chroot (the Hub default: Ubuntu base, workload in a chroot) or oci-root (opt-in: the image is the VM's /; --image-id must be an operator-qualified carrier image; --gpu-profile needs an operator profile bound to a GPU carrier; cluster, dev lifecycle and volumes are excluded) |
 | `--restart` | one of: `no`, `unless-stopped` | `None` | main command restart policy: unless-stopped restarts a crashed or OOM-killed long-running command (needs --readiness-json); default is chosen by the Hub (unless-stopped for service with a readiness probe, no for dev) |
 | `--layer-digest` | string; repeatable | `[]` | SHA-256 layer digest, in order (repeatable) |
 | `--image-job-id` | string | `None` | Hub image job id whose result selects the layer stack |

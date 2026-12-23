@@ -3590,10 +3590,21 @@ def test_cli_instance_create_sends_runtime_mode_only_when_the_flag_is_given(monk
     assert chosen == {**default, "runtime_mode": mode}
 
 
+def test_cli_sends_a_gpu_profile_with_oci_root_and_leaves_the_binding_to_the_hub(monkeypatch: pytest.MonkeyPatch):
+    """Whether the profile is bound to a GPU carrier is the operator's configuration: only the Hub knows."""
+    _instance_env(monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        "palimpsest_local.cli.HubClient.create_instance",
+        lambda self, request, **kwargs: sent.append(request) or {"id": _INSTANCE_ID},
+    )
+    assert cli.main(_instance_create_argv(**{"--runtime-mode": "oci-root", "--gpu-profile": "rtx"})) == 0
+    assert (sent[0]["runtime_mode"], sent[0]["gpu_profile"]) == ("oci-root", "rtx")
+
+
 @pytest.mark.parametrize(
     ("extra", "named"),
     [
-        ({"--gpu-profile": "rtx"}, "--gpu-profile"),
         ({"--cluster-profile": "k3s-agent"}, "--cluster-profile"),
         ({"--cluster-server-id": "77777777-7777-4777-8777-777777777777"}, "--cluster-server-id"),
         ({"--lifecycle": "dev"}, "--lifecycle dev"),

@@ -275,6 +275,9 @@ def qualified_gpu(spec, project, settings):
     identity = spec.get("gpu_profile")
     if identity is None:
         return None
+    if oci_root.selected(spec):
+        # The content-pinned guest of an oci-root GPU instance is its GPU carrier, not a base image.
+        return oci_root.qualified_gpu(spec, project, settings)
     configured = settings.palimpsest_hub_instance_gpu_profiles.get(identity)
     if configured is None:
         raise HTTPException(422, "GPU profile is not operator-qualified")
@@ -601,7 +604,7 @@ async def create(factory, store, settings, actor, conn, req):
                 raise HTTPException(409, "request_id is already bound to a different immutable request")
             return projection(old)
         # Refuse an unavailable runtime before quota reads, admission locks or any allocation.
-        oci_root.admit_request(req, settings)
+        oci_root.admit_request(req, settings, project)
         _, digests, _, published = await _snapshot_inputs(session, req, actor, settings)
         # Replays above stay idempotent; only a new allocation needs the access preflight.
         await run_blocking(

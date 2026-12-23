@@ -435,13 +435,21 @@ class Settings(DatabaseSettings):
 
     @model_validator(mode="after")
     def oci_root_carriers_are_not_base_images(self) -> Settings:
-        carriers = set(self.palimpsest_hub_instance_oci_root_carriers)
-        if carriers & (
+        from palimpsest_hub.services.instance_oci_root import gpu_binding_error
+
+        carriers = self.palimpsest_hub_instance_oci_root_carriers
+        if set(carriers) & (
             set(self.palimpsest_hub_instance_base_images)
-            | {profile.image_id for profile in self.palimpsest_hub_instance_gpu_profiles.values()}
             | {profile.image_id for profile in self.palimpsest_hub_instance_cluster_profiles.values()}
         ):
             raise ValueError("An oci-root carrier image cannot also be a base, GPU or cluster profile image")
+        # A GPU profile may name a carrier only as its GPU carrier: the carrier ships a driver and
+        # the profile names exactly that version. Such a profile serves `runtime_mode=oci-root` only.
+        for profile in self.palimpsest_hub_instance_gpu_profiles.values():
+            if profile.image_id in carriers:
+                reason = gpu_binding_error(profile.model_dump(), carriers[profile.image_id])
+                if reason is not None:
+                    raise ValueError(reason)
         return self
 
     @field_validator("palimpsest_hub_instance_gpu_profiles")
@@ -471,6 +479,8 @@ class Settings(DatabaseSettings):
     def gpu_images_are_content_pinned(self) -> Settings:
         if any(
             profile.image_id not in self.palimpsest_hub_instance_base_images
+            # ...or, for `runtime_mode=oci-root`, a content-pinned GPU carrier (checked above).
+            and profile.image_id not in self.palimpsest_hub_instance_oci_root_carriers
             for profile in self.palimpsest_hub_instance_gpu_profiles.values()
         ):
             raise ValueError("Every GPU profile requires an exact content-pinned instance base image")
