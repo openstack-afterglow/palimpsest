@@ -216,3 +216,6 @@ Build worker defect found there (2026-12-24, reproduced, not fixed; affects the 
       and the Hub job stays `building`. Accept a ledger whose cgroup provably no longer exists (for example by boot id and
       container identity), and give cleanup a limit that fits slow storage
 
+- [ ] `tmpfs` is on the builder's list of scratch filesystems but can never work: `mke2fs` punches holes there, so the
+      reserved-block test fails ("scratch formatting released reserved blocks", 16383888 of 16777216 blocks left; reproduced
+      2026-12-24 on kernel 6.8 with mke2fs 1.47). Allocate again after formatting, or take `tmpfs` off the list
