@@ -34,6 +34,7 @@ PORTABLE_FILES = {
         afterglow_tracking architecture_guard bundle_unpack cli_contract cli_project cli_reference cli_registry completion
         cli_volumes native_root_source_cli
         development_package_workflow native_kvm_openstack openstack_system_runner package_native_afterglow publish_development_package
+        qualify_oci_root_openstack
         host_journal host_inventory inventory local_catalog linux_install log_stream metrics packaging refs runtime_dispatch runtime_facade
         registry_intake run_source sandbox_policy state test_lanes ui console web_job_client web_operations
     """)
@@ -542,6 +543,11 @@ def select_changed(paths: tuple[str, ...]) -> Selection:
             selected.update(("core-cli", "qualification"))
             reasons.append(
                 f"{path}: runner/workflow contracts; all-portable CI collection and shard validation also recommended"
+            )
+        elif path == "scripts/qualify_oci_root_openstack.py":
+            selected.add("core-cli")
+            reasons.append(
+                f"{path}: offline record/driver contracts; a real qualification requires scoped cloud approval"
             )
         elif path in {"scripts/package_native_afterglow.py", "scripts/run_openstack_system.py"}:
             selected.add("core-cli")
