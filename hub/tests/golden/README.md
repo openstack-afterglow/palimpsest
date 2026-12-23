@@ -27,3 +27,7 @@ Record again only when `oci-chroot` is changed on purpose, from the commit that
 is then the reference, and say so in the commit message. A response key added
 later is listed in `ADDED_PROJECTION_KEYS` with the value that means "unchanged"
 instead of being recorded.
+
+Changed on purpose since the recording, only the `gpu` entries (`create/gpu` user data, `render` runner and user data
+`gpu`): 2026-12-24, `gpu_ldconfig()` in `instance_gpu_runtime.py`. Every other entry is still the first recording; a new
+recording differed from it in nothing else but the added `runtime_mode` key.

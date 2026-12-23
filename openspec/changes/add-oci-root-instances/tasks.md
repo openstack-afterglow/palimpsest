@@ -226,3 +226,8 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
       written without a re-read and the new length is given to the kernel with `BLKPG_RESIZE_PARTITION`. Reproduced and
       verified on a loop device. No local case could reach this: without a device the boot stops before it
 
+`oci-chroot` with a GPU, same images (released code is affected too, `origin/dev` has the same line):
+- [x] On an Ubuntu base `/sbin/ldconfig` is a shell wrapper. `nvidia-container-cli configure` cannot start it inside the image
+      root, exits 0, and the image has no library cache: `nvidia-smi` there does not find `libnvidia-ml.so` and the boot ends
+      with `gpu_vendor_command_failed`. The runner now passes `/sbin/ldconfig.real` where it exists
+- [ ] the runner discards the stderr of every vendor command, so the Hub shows only `gpu_vendor_command_failed`

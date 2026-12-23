@@ -1799,7 +1799,9 @@ def test_gpu_prerequisite_boundary_fails_closed_without_driver_install(version, 
 
     namespace = gpu_helper_namespace()
     trusted = SimpleNamespace(
-        resolve=lambda **kwargs: trusted, stat=lambda: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+        resolve=lambda **kwargs: trusted,
+        stat=lambda: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0),
+        exists=lambda: True,
     )
     namespace["pathlib"] = SimpleNamespace(Path=lambda tool: trusted)
     namespace["os"] = SimpleNamespace(access=lambda path, permission: True, X_OK=1)
@@ -1821,6 +1823,29 @@ def test_gpu_prerequisite_boundary_fails_closed_without_driver_install(version, 
     assert all(argv[0] in {"/usr/bin/nvidia-smi", "/usr/bin/nvidia-container-cli"} for argv in commands)
 
 
+@pytest.mark.parametrize("wrapper", [True, False])
+def test_gpu_library_cache_uses_the_real_ldconfig_behind_ubuntus_shell_wrapper(tmp_path, wrapper):
+    """The wrapper cannot start inside the image root, and the vendor tool still exits 0 without a cache."""
+    namespace = gpu_helper_namespace()
+    merged = tmp_path / "merged"
+    for name in ("dev", "proc", "sys", "etc"):
+        (merged / name).mkdir(parents=True)
+    real = namespace["pathlib"].Path
+
+    class Path(type(real())):
+        def exists(self, **kwargs):
+            return wrapper if str(self) == "/sbin/ldconfig.real" else super().exists(**kwargs)
+
+    namespace["pathlib"] = SimpleNamespace(Path=Path)
+    tables = iter([{1: merged.parent}, {1: merged.parent, 10: merged / "dev/nvidia0"}])
+    namespace["gpu_mount_table"] = lambda: next(tables)
+    commands = []
+    namespace["gpu_capture"] = commands.append
+    namespace["gpu_configure"]({}, ["GPU-fixture"], merged, {})
+    expected = "/sbin/ldconfig.real" if wrapper else "/sbin/ldconfig"
+    assert f"--ldconfig=@{expected}" in commands[0]
+
+
 @pytest.mark.parametrize("partial_failure", [False, True])
 def test_gpu_vendor_mounts_tracked_even_on_partial_failure_and_cleaned_in_reverse(tmp_path, partial_failure):
     namespace = gpu_helper_namespace()
@@ -1831,6 +1856,7 @@ def test_gpu_vendor_mounts_tracked_even_on_partial_failure_and_cleaned_in_revers
     current = {1: merged.parent}
     commands = []
     owned = {}
+    namespace["gpu_ldconfig"] = lambda: "/sbin/ldconfig"
 
     def capture(argv):
         commands.append(argv)

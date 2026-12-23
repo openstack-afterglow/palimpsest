@@ -4894,9 +4894,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "78ea2f2d65fb426c7bad0d771b6a2989cd95374f4d2f86732cc4776fc527c766",
-  "reviewed_at": "2026-12-23T22:17:39Z",
-  "summary": "oci-root first boot grows the state partition with BLKPG while the GPU driver partition is mounted"
+  "source_sha256": "6778197ae22c5ca9ccd12615f7cdc0509384252beb649a08c307094bfb7774c2",
+  "reviewed_at": "2026-12-23T22:42:22Z",
+  "summary": "GPU library cache of oci-chroot images uses ldconfig.real behind the Ubuntu shell wrapper"
 }
 ```
 <!-- architecture-review:end -->

@@ -104,9 +104,16 @@ def gpu_capture(argv, enter=None, environment=None):
         selected.close()
 
 
+def gpu_ldconfig():
+    # Ubuntu's /sbin/ldconfig is a shell wrapper. nvidia-container-cli starts the host file by descriptor
+    # inside the image root, where a script cannot run: it then exits 0 without a library cache.
+    real = '/sbin/ldconfig.real'
+    return real if pathlib.Path(real).exists() else '/sbin/ldconfig'
+
+
 def gpu_prerequisites(gpu):
     import re, stat
-    for tool in ('/usr/bin/nvidia-smi', '/usr/bin/nvidia-container-cli', '/sbin/ldconfig'):
+    for tool in ('/usr/bin/nvidia-smi', '/usr/bin/nvidia-container-cli', gpu_ldconfig()):
         try:
             target = pathlib.Path(tool).resolve(strict=True)
             mode = target.stat()
@@ -181,7 +188,7 @@ def gpu_configure(gpu, uuids, merged, owned):
     before = gpu_mount_table()
     try:
         gpu_capture(['/usr/bin/nvidia-container-cli', 'configure', '--no-cgroups', '--compute', '--utility',
-                     '--no-persistenced', '--no-fabricmanager', '--ldconfig=@/sbin/ldconfig',
+                     '--no-persistenced', '--no-fabricmanager', '--ldconfig=@' + gpu_ldconfig(),
                      '--device=' + ','.join(uuids), str(merged)])
     finally:
         # Partial vendor failure must retain the exact newly owned mount IDs too.
