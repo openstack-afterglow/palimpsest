@@ -219,3 +219,10 @@ Build worker defect found there (2026-12-24, reproduced, not fixed; affects the 
 - [ ] `tmpfs` is on the builder's list of scratch filesystems but can never work: `mke2fs` punches holes there, so the
       reserved-block test fails ("scratch formatting released reserved blocks", 16383888 of 16777216 blocks left; reproduced
       2026-12-24 on kernel 6.8 with mke2fs 1.47). Allocate again after formatting, or take `tmpfs` off the list
+
+First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): driver loaded, `gpu ready=1`, then
+`state_grow: command_failed` on both cards.
+- [x] `sfdisk` refuses a disk with a mounted partition, and only a GPU boot has one (the driver partition). The table is now
+      written without a re-read and the new length is given to the kernel with `BLKPG_RESIZE_PARTITION`. Reproduced and
+      verified on a loop device. No local case could reach this: without a device the boot stops before it
+

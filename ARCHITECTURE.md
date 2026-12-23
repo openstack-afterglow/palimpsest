@@ -4894,9 +4894,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "12c7bc67312a589536db7af838540da135d7d90d5354cf568f1e8fd3079bc1fb",
-  "reviewed_at": "2026-12-23T16:19:09Z",
-  "summary": "Harness case gpu-exposure-code added; it exercises existing carrier code, no architecture change."
+  "source_sha256": "78ea2f2d65fb426c7bad0d771b6a2989cd95374f4d2f86732cc4776fc527c766",
+  "reviewed_at": "2026-12-23T22:17:39Z",
+  "summary": "oci-root first boot grows the state partition with BLKPG while the GPU driver partition is mounted"
 }
 ```
 <!-- architecture-review:end -->

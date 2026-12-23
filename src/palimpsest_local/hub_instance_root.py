@@ -87,6 +87,7 @@ RETRY_CAP = 15.0
 # data has been read that expiry is unknown, so this fixed bound applies. A reboot has no expiry.
 UNKNOWN_EXPIRY_WAIT = 600.0
 METADATA_TRANSIENT = frozenset({"metadata_status", "metadata_unavailable"})
+BLKPG, BLKPG_RESIZE_PARTITION = 0x1269, 3  # linux/blkpg.h
 DHCP_TRANSIENT = frozenset({"command_failed", "command_timeout"})
 # The Hub's name not resolving and the Hub not answering a layer request are the same kind of
 # failure: a first boot retries them until the bootstrap capability expires. What the Hub or the
@@ -1130,6 +1131,40 @@ def partition_of(device: str, sysfs: str = "/sys/class/block") -> tuple[str, int
     return "/dev/" + disk, number
 
 
+def resize_partition(disk: str, number: int, sysfs: str = "/sys/class/block") -> None:
+    """Tell the kernel the size the MBR now has for one unmounted partition (BLKPG_RESIZE_PARTITION).
+
+    Unlike re-reading the table this works while another partition of the disk is mounted. The
+    start must be the one the kernel already uses: only the length may differ.
+    """
+    import ctypes
+    import fcntl
+
+    try:
+        fd = os.open(disk, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            table = os.pread(fd, 512, 0)
+            if len(table) != 512 or table[510:] != b"\x55\xaa" or not 1 <= number <= 4:
+                fail("state_partition_table")
+            start, sectors = struct.unpack_from("<II", table, 446 + 16 * (number - 1) + 8)
+            used = int(Path(sysfs, os.path.basename(disk), partition_name(disk, number), "start").read_text())
+            if start != used or not sectors:
+                fail("state_partition_table")
+            # struct blkpg_partition: start and length in bytes, number, two unused 64-byte names.
+            part = ctypes.create_string_buffer(struct.pack("=qqi128x4x", start * 512, sectors * 512, number), 152)
+            fcntl.ioctl(fd, BLKPG, struct.pack("iiiP", BLKPG_RESIZE_PARTITION, 0, 152, ctypes.addressof(part)))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        fail("state_partition_resize")
+
+
+def partition_name(disk: str, number: int) -> str:
+    """The kernel's name of a partition: vda + 3 is vda3, nvme0n1 + 3 is nvme0n1p3."""
+    name = os.path.basename(disk)
+    return f"{name}{'p' if name[-1:].isdigit() else ''}{number}"
+
+
 def capacity_needed(spec: dict) -> int:
     """Free bytes the grown state partition must have before a first boot downloads anything.
 
@@ -1395,7 +1430,15 @@ class Runtime:
                 os.unlink(path)
         disk, number = partition_of(self.device)
         self.run(["/bin/busybox", "umount", STATE])
-        self.run(["/sbin/sfdisk", "--quiet", "-N", str(number), disk], data=b", +\n", timeout=60)
+        # A GPU boot has the driver partition of this disk mounted. sfdisk refuses a disk in use and
+        # the kernel refuses to re-read its table, so the table is written and only this partition's
+        # new size is told to the kernel.
+        self.run(
+            ["/sbin/sfdisk", "--quiet", "--no-reread", "--no-tell-kernel", "-N", str(number), disk],
+            data=b", +\n",
+            timeout=60,
+        )
+        resize_partition(disk, number)
         # 1: errors were corrected, which is what a reset in the middle of a resize leaves.
         self.run(["/sbin/e2fsck", "-f", "-p", self.device], timeout=600, accept=(0, 1))
         self.run(["/sbin/resize2fs", self.device], timeout=600)

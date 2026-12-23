@@ -843,6 +843,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(precedent, "_mount_entry", lambda path, filesystem=None, ro=False: {"fstype": filesystem})
     monkeypatch.setattr(precedent, "_unique_label", lambda label, filesystem: "/dev/vda2")
     monkeypatch.setattr(init, "partition_of", lambda device: ("/dev/vda", 2))
+    monkeypatch.setattr(init, "resize_partition", lambda disk, number: kernel.calls.append(("resize", disk, number)))
     monkeypatch.setattr(precedent, "read_regular", lambda path, private=False, maximum=0: open(path, "rb").read())
     kernel = Kernel()
     downloads = []
@@ -879,15 +880,16 @@ def test_first_boot_grows_the_state_partition_once_then_downloads_verifies_and_c
     runtime.grow()
     assert [call[1] for call in runtime.kernel.calls if call[0] == "run"] == [
         ("/bin/busybox", "umount", init.STATE),
-        ("/sbin/sfdisk", "--quiet", "-N", "2", "/dev/vda"),
+        ("/sbin/sfdisk", "--quiet", "--no-reread", "--no-tell-kernel", "-N", "2", "/dev/vda"),
         ("/sbin/e2fsck", "-f", "-p", "/dev/vda2"),
         ("/sbin/resize2fs", "/dev/vda2"),
     ]
     grow = next(call for call in runtime.kernel.calls if call[0] == "run" and call[1][0] == "/sbin/sfdisk")
     assert grow[2] == b", +\n"  # Keep the start, take the rest of the disk.
     # The partition is grown while unmounted and mounted again afterwards.
-    kinds = [call[0] if call[0] == "mount" else call[1][0] for call in runtime.kernel.calls]
-    assert kinds == ["mount", "/bin/busybox", "/sbin/sfdisk", "/sbin/e2fsck", "/sbin/resize2fs", "mount"]
+    kinds = [call[1][0] if call[0] == "run" else call[0] for call in runtime.kernel.calls]
+    assert kinds == ["mount", "/bin/busybox", "/sbin/sfdisk", "resize", "/sbin/e2fsck", "/sbin/resize2fs", "mount"]
+    assert ("resize", "/dev/vda", 2) in runtime.kernel.calls
     assert runtime.spec["instance_id"] == INSTANCE and runtime.keys == [public_key()]
     mounts = runtime.layers()
     assert [item[0] for item in runtime.downloads] == [digest(LAYER_A), digest(LAYER_B)]
@@ -916,6 +918,35 @@ def settle(runtime):
     record = {"state": "acknowledged", "status": "ready", "body": body}
     (runtime.reserved / "state/result.json").write_text(json.dumps(record))
     os.chmod(runtime.reserved / "state/result.json", 0o600)
+
+
+def test_partition_resize_tells_the_kernel_only_a_new_length(tmp_path, monkeypatch):
+    """A GPU boot has another partition of the disk mounted; the whole table cannot be re-read then."""
+    import ctypes
+    import fcntl
+
+    table = bytearray(512)
+    table[510:] = b"\x55\xaa"
+    init.struct.pack_into("<II", table, 446 + 32 + 8, 4096, 9000)
+    disk = tmp_path / "vda"
+    disk.write_bytes(table)
+    start = tmp_path / "sys/vda/vda3/start"
+    start.parent.mkdir(parents=True)
+    start.write_text("4096\n")
+    seen = []
+
+    def ioctl(fd, request, argument):
+        operation, flags, size, address = init.struct.unpack("iiiP", argument)
+        seen.append((request, operation, flags, init.struct.unpack_from("=qqi", ctypes.string_at(address, size))))
+
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    init.resize_partition(str(disk), 3, str(tmp_path / "sys"))
+    assert seen == [(0x1269, 3, 0, (4096 * 512, 9000 * 512, 3))]
+    start.write_text("2048\n")  # Never moved: the kernel and the table must agree on the start.
+    with pytest.raises(init.BootError) as moved:
+        init.resize_partition(str(disk), 3, str(tmp_path / "sys"))
+    assert moved.value.code == "state_partition_table" and len(seen) == 1
+    assert init.partition_name("/dev/vda", 3) == "vda3" and init.partition_name("/dev/nvme0n1", 3) == "nvme0n1p3"
 
 
 def test_reboot_reuses_layers_and_upper_without_download_growth_or_capability(runtime, tmp_path):
