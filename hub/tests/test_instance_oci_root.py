@@ -18,7 +18,6 @@ import pytest
 from fastapi import HTTPException
 from palimpsest_local import hub_instance_root as guest_init
 from palimpsest_local.image_manifest import manifest_from_result
-from palimpsest_local.oci_image import RESERVED_PATH_POLICY_ID
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from test_instances import (  # noqa: F401
@@ -81,22 +80,46 @@ def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH):
     )
 
 
-async def proven_job(h, monkeypatch, *, proof=True, converted=True):
-    """A completed, published image job as the build worker records it (conversion receipts)."""
+async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_digest=OCI_DIGEST):
+    """A completed, published image job as the build worker records it (conversion receipts).
+
+    The shape is the one `hub_image_builder.materialized_result` writes, taken from a job that a real
+    worker built on 2026-12-23: `metadata.image` holds descriptors only and names no policy; each layer
+    carries the converter's receipt for exactly its bytes. `proof=False` is a producer that declares
+    another reserved-path policy.
+    """
     monkeypatch.setattr(published_images, "get_settings", lambda: SimpleNamespace())
+    descriptor = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": DIGEST, "size": 1045}
+    receipt = {"ordinal": 0, "image_digest": receipt_digest, "image_size": len(OCI_PAYLOAD), "filesystem": "squashfs"}
     manifest = manifest_from_result(
         {
             "layers": [
                 {
                     "digest": OCI_DIGEST,
                     "size_bytes": len(OCI_PAYLOAD),
-                    **({"source": {"conversion": {"ordinal": 0}, "oci_layer": {"ordinal": 0}}} if converted else {}),
+                    **(
+                        {
+                            "source": {
+                                "conversion": {"cache_result": "cold_miss", "receipt": receipt},
+                                "oci_layer": {"ordinal": 0},
+                            }
+                        }
+                        if converted
+                        else {}
+                    ),
                 }
             ],
             "runtime": RUNTIME,
             "source": {
                 "metadata": {
-                    "image": {"reserved_path_policy": RESERVED_PATH_POLICY_ID if proof else "other.policy"},
+                    "image": {
+                        "config_descriptor": descriptor,
+                        "layers": [{"ordinal": 0}],
+                        "manifest_descriptor": descriptor,
+                        "platform": {"architecture": "amd64", "os": "linux"},
+                        "root_descriptor": descriptor,
+                        **({} if proof else {"reserved_path_policy": "other.policy"}),
+                    },
                 }
             },
         },
@@ -245,7 +268,9 @@ async def test_oci_root_refuses_application_layers(instance_hub, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["other-policy", "unconverted-layer", "job-without-manifest"])
+@pytest.mark.parametrize(
+    "case", ["other-policy", "unconverted-layer", "receipt-of-other-bytes", "job-without-manifest"]
+)
 async def test_oci_root_refuses_an_image_not_proven_free_of_the_reserved_directory(instance_hub, monkeypatch, case):
     h = instance_hub
     if case == "job-without-manifest":
@@ -270,7 +295,13 @@ async def test_oci_root_refuses_an_image_not_proven_free_of_the_reserved_directo
             )
             await session.commit()
     else:
-        job_id = await proven_job(h, monkeypatch, proof=case != "other-policy", converted=case != "unconverted-layer")
+        job_id = await proven_job(
+            h,
+            monkeypatch,
+            proof=case != "other-policy",
+            converted=case != "unconverted-layer",
+            receipt_digest=DIGEST if case == "receipt-of-other-bytes" else OCI_DIGEST,
+        )
     body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root")
     configure_carrier(h, monkeypatch, body["image_id"])
     response = await h.client.post("/v1/instances", json=body)

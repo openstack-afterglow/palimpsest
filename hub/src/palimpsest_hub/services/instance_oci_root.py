@@ -125,12 +125,23 @@ def admit_request(req, settings) -> None:
         raise HTTPException(422, "runtime_mode=oci-root requires image_id to be an operator-qualified carrier image")
 
 
+def _converted(layer) -> bool:
+    """Whether the build worker recorded the converter's receipt for exactly this layer's bytes."""
+    conversion = (layer.get("source") or {}).get("conversion") if isinstance(layer, dict) else None
+    receipt = conversion.get("receipt") if isinstance(conversion, dict) else None
+    digest = layer.get("digest") if isinstance(layer, dict) else None
+    return isinstance(receipt, dict) and digest is not None and receipt.get("image_digest") == digest
+
+
 def require_image(mode, job, source) -> None:
     """Refuse a stack that is not proven free of the carrier's reserved directory.
 
-    The proof is the converter's own record in the completed image job: every layer of that job went
-    through the layer intake that rejects `.palimpsest` members. The Hub does not open layer bytes
-    here; the guest checks the mounted lowers again before it switches root.
+    The proof is the converter's own record in the completed image job: a layer whose receipt names
+    its digest is the output of the layer intake that rejects `.palimpsest` members
+    (`oci_converter`, category `oci-reserved-path`). The build worker records these receipts and
+    descriptors only; it does not write the policy identifier into `metadata.image`, so its absence
+    is not a refusal. A producer that does declare a policy must declare this one. The Hub does not
+    open layer bytes here; the guest checks the mounted lowers again before it switches root.
     """
     if mode != OCI_CHROOT:
         raise HTTPException(422, "runtime_mode=oci-root requires OCI image-job layers, not application layers")
@@ -145,10 +156,11 @@ def require_image(mode, job, source) -> None:
     layers = manifest.get("layers") if isinstance(manifest, dict) else None
     if (
         not isinstance(image, dict)
-        or image.get("reserved_path_policy") != RESERVED_PATH_POLICY_ID
+        or image.get("reserved_path_policy", RESERVED_PATH_POLICY_ID) != RESERVED_PATH_POLICY_ID
         or not isinstance(layers, list)
-        or [layer.get("digest") for layer in layers] != list(job.output_digests)
-        or any(not isinstance((layer.get("source") or {}).get("conversion"), dict) for layer in layers)
+        or not layers
+        or [layer.get("digest") if isinstance(layer, dict) else None for layer in layers] != list(job.output_digests)
+        or not all(_converted(layer) for layer in layers)
     ):
         raise HTTPException(
             422,
