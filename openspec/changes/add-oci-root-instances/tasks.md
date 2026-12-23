@@ -205,3 +205,14 @@ Building a CUDA image in the Hub worker (2026-12-23) met two limits of the layer
 layer including the replay of the layers below it (`9c5db9a`), and metadata counted three times (`ffe9dcd`).
 It also needs more scratch than the worker's 4 GiB default: 24 GiB was too small for
 `pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime`.
+
+Attempt 4 with both fixes reached layer conversion and ran into the 3600 s build limit (the code maximum): the worker
+waited for its Ceph-backed scratch volume about 80 % of the time (`/proc/pressure/io`) and used 2 min 41 s of CPU in 24 min.
+
+Build worker defect found there (2026-12-24, reproduced, not fixed; affects the released worker too, not only `oci-root`):
+- [ ] cleanup after the timeout exceeded its own 60 s because unmounting waited for the storage, the worker halted and its
+      container restarted. The restarted container has another private cgroup root, so `cleanup_image` refuses the ledger
+      (`root_inode` differs: "invalid image cgroup ledger") at every start. The worker loops, the loop device stays attached,
+      and the Hub job stays `building`. Accept a ledger whose cgroup provably no longer exists (for example by boot id and
+      container identity), and give cleanup a limit that fits slow storage
+
