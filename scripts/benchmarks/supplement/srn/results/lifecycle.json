@@ -1,0 +1,485 @@
+{
+ "env": [
+  0.00026791626858353176,
+  0.0033733133433283356,
+  0.0706942950553174,
+  0.07357851526502868
+ ],
+ "steps": {
+  "build-layer": {
+   "n": 6,
+   "mean_s": 147.8666666666667,
+   "cv": 0.16828114156662852,
+   "k": 35
+  },
+  "build-golden": {
+   "n": 45,
+   "mean_s": 177.88444444444445,
+   "cv": 0.23201498814771873,
+   "k": 19
+  },
+  "upload": {
+   "n": 7,
+   "mean_s": 1519.1142857142856,
+   "cv": 0.04263745503800703,
+   "k": 40
+  },
+  "build-docker-layer": {
+   "n": 7,
+   "mean_s": 405.17142857142863,
+   "cv": 0.22585357931956368,
+   "k": 20
+  },
+  "build-base": {
+   "n": 11,
+   "mean_s": 153.72727272727272,
+   "cv": 0.1361053868556437,
+   "k": 40
+  },
+  "build-variant": {
+   "n": 23,
+   "mean_s": 124.83043478260869,
+   "cv": 0.1816658320333862,
+   "k": 30
+  },
+  "patch-model": {
+   "n": 24,
+   "mean_s": 104.70416666666667,
+   "cv": 0.10764895275522322,
+   "k": 40
+  },
+  "patch-common": {
+   "n": 24,
+   "mean_s": 133.28333333333333,
+   "cv": 0.0895488553553314,
+   "k": 40
+  }
+ },
+ "hazard_per_stalled_s": {
+  "build": 0.0008534789937482663,
+  "upload": 0.003918879200548643
+ },
+ "evidence": {
+  "failures": {
+   "build": 4,
+   "upload": 4
+  },
+  "stalled_s": {
+   "build": 4686.700000000001,
+   "upload": 1020.7
+  },
+  "stalled_builds_phi": -0.11464712722765413,
+  "cluster_io_phi": 0.0706942950553174
+ },
+ "empty_cache": [
+  {
+   "arm": "layer",
+   "runs": 8,
+   "ok": 7,
+   "ok_ci95": [
+    0.5291051942301386,
+    0.9775830911367038
+   ],
+   "srn_success": 0.9782592152914406,
+   "srn_prepare_s": 167.268406637142,
+   "measured_prepare_s": 242.28571428571428,
+   "p_stall_at_deploy": 0.004490979217681131,
+   "srn_total_s": 276.4542224206575,
+   "measured_total_s": 361.3285714285715,
+   "measured_total_median_s": 278.5
+  },
+  {
+   "arm": "golden",
+   "runs": 9,
+   "ok": 7,
+   "ok_ci95": [
+    0.4525833436728053,
+    0.9367762376877729
+   ],
+   "srn_success": 0.8563088386421259,
+   "srn_prepare_s": 1817.7461290352858,
+   "measured_prepare_s": 1699.0285714285712,
+   "p_stall_at_deploy": 0.0025941979239892552,
+   "srn_total_s": 1934.0858663457552,
+   "measured_total_s": 1809.4285714285713,
+   "measured_total_median_s": 1764.0
+  },
+  {
+   "arm": "docker-layer",
+   "runs": 8,
+   "ok": 7,
+   "ok_ci95": [
+    0.5291051942301386,
+    0.9775830911367038
+   ],
+   "srn_success": 0.9647899786051832,
+   "srn_prepare_s": 436.2170438484074,
+   "measured_prepare_s": 444.14285714285705,
+   "p_stall_at_deploy": 0.004465002052172663,
+   "measured_total_s": 647.4285714285714,
+   "measured_total_median_s": 526.1
+  }
+ ],
+ "build_to_run": [
+  {
+   "path": "golden",
+   "vms": 1,
+   "deploy_s": 96.63051833963142,
+   "prepare_s": 1817.7461290352858,
+   "success": 0.8563088386421259,
+   "total_s": 1914.3766473749172
+  },
+  {
+   "path": "golden",
+   "vms": 2,
+   "deploy_s": 112.64336537555425,
+   "prepare_s": 1817.7461290352858,
+   "success": 0.8563088386421259,
+   "total_s": 1930.3894944108401
+  },
+  {
+   "path": "golden",
+   "vms": 4,
+   "deploy_s": 132.14185369278727,
+   "prepare_s": 1817.7461290352858,
+   "success": 0.8563088386421259,
+   "total_s": 1949.887982728073
+  },
+  {
+   "path": "golden",
+   "vms": 10,
+   "deploy_s": 193.65714305181902,
+   "prepare_s": 1817.7461290352858,
+   "success": 0.8563088386421259,
+   "total_s": 2011.4032720871048
+  },
+  {
+   "path": "golden",
+   "vms": 20,
+   "deploy_s": 273.0782988799813,
+   "prepare_s": 1817.7461290352858,
+   "success": 0.8563088386421259,
+   "total_s": 2090.824427915267
+  },
+  {
+   "path": "layer",
+   "vms": 1,
+   "deploy_s": 105.36279030439901,
+   "prepare_s": 167.268406637142,
+   "success": 0.9782592152914406,
+   "total_s": 272.631196941541
+  },
+  {
+   "path": "layer",
+   "vms": 2,
+   "deploy_s": 116.09434964755799,
+   "prepare_s": 167.268406637142,
+   "success": 0.9782592152914406,
+   "total_s": 283.36275628469997
+  },
+  {
+   "path": "layer",
+   "vms": 4,
+   "deploy_s": 125.90535032904089,
+   "prepare_s": 167.268406637142,
+   "success": 0.9782592152914406,
+   "total_s": 293.17375696618285
+  },
+  {
+   "path": "layer",
+   "vms": 10,
+   "deploy_s": 146.8872517761388,
+   "prepare_s": 167.268406637142,
+   "success": 0.9782592152914406,
+   "total_s": 314.1556584132808
+  },
+  {
+   "path": "layer",
+   "vms": 20,
+   "deploy_s": 215.80330596687466,
+   "prepare_s": 167.268406637142,
+   "success": 0.9782592152914406,
+   "total_s": 383.0717126040166
+  }
+ ],
+ "execution_4_vms": [
+  {
+   "arm": "layer",
+   "vms": 28,
+   "active_s": 36.805,
+   "boot_s": 60.175,
+   "prepare_s": 5.24,
+   "program_s": 2.7199999999999998,
+   "matmul_s": 0.1405
+  },
+  {
+   "arm": "golden",
+   "vms": 28,
+   "active_s": 33.8,
+   "boot_s": 49.69,
+   "prepare_s": 0.0,
+   "program_s": 14.665,
+   "matmul_s": 0.138
+  },
+  {
+   "arm": "docker-layer",
+   "vms": 28,
+   "active_s": 33.34,
+   "boot_s": 46.915,
+   "prepare_s": 90.13,
+   "program_s": 16.634999999999998,
+   "matmul_s": 0.1425
+  }
+ ],
+ "upload_policy": [
+  {
+   "policy": "one attempt",
+   "success": 0.7735484920113183,
+   "mean_s": 1539.3105111934328
+  },
+  {
+   "policy": "two attempts, retry at once (used)",
+   "success": 0.8580310752383071,
+   "mean_s": 1626.5081970006547
+  },
+  {
+   "policy": "two attempts, start and retry only when calm",
+   "success": 0.9638063597827617,
+   "mean_s": 1752.6205303177933
+  },
+  {
+   "policy": "three attempts, start and retry only when calm",
+   "success": 0.9931142952393347,
+   "mean_s": 1818.3273769970992
+  },
+  {
+   "policy": "five attempts, start and retry only when calm",
+   "success": 0.9997507812792547,
+   "mean_s": 1841.9867199227397
+  },
+  {
+   "policy": "one attempt, upload twice as fast",
+   "success": 0.8624460673218719,
+   "mean_s": 774.01857846898
+  }
+ ],
+ "changes": [
+  {
+   "change": "initial",
+   "arm": "layer",
+   "builds": 5,
+   "srn_success": 0.9519766895546633,
+   "srn_s": 696.0389375487081,
+   "n": 5,
+   "measured_median_s": 737.0,
+   "measured_mean_s": 906.76,
+   "new_mib": 1216.0
+  },
+  {
+   "change": "initial",
+   "arm": "golden-patch",
+   "builds": 4,
+   "srn_success": 0.9602770165810607,
+   "srn_s": 527.4394053933655,
+   "n": 5,
+   "measured_median_s": 465.7,
+   "measured_mean_s": 587.6600000000001,
+   "new_mib": 2192.0,
+   "with_upload_success": 0.5680851979899043,
+   "with_upload_s": 7003.311334602803
+  },
+  {
+   "change": "initial",
+   "arm": "golden-fresh",
+   "builds": 4,
+   "srn_success": 0.9489854903469916,
+   "srn_s": 757.0472095768879,
+   "n": 4,
+   "measured_median_s": 1321.25,
+   "measured_mean_s": 1183.875,
+   "new_mib": 5312.0,
+   "with_upload_success": 0.5614043785266625,
+   "with_upload_s": 7232.915531515899
+  },
+  {
+   "change": "change_model",
+   "arm": "layer",
+   "builds": 1,
+   "srn_success": 0.9794868303016435,
+   "srn_s": 143.16063297593334,
+   "n": 5,
+   "measured_median_s": 123.3,
+   "measured_mean_s": 150.62,
+   "new_mib": 236.0
+  },
+  {
+   "change": "change_model",
+   "arm": "golden-patch",
+   "builds": 1,
+   "srn_success": 0.9805729950218094,
+   "srn_s": 122.10813982612909,
+   "n": 5,
+   "measured_median_s": 102.9,
+   "measured_mean_s": 111.58,
+   "new_mib": 265.6,
+   "with_upload_success": 0.8596740268943796,
+   "with_upload_s": 1741.1727766804079
+  },
+  {
+   "change": "change_model",
+   "arm": "golden-fresh",
+   "builds": 1,
+   "srn_success": 0.9766768464270653,
+   "srn_s": 198.63449919300828,
+   "n": 4,
+   "measured_median_s": 168.85,
+   "measured_mean_s": 171.925,
+   "new_mib": 1328.0,
+   "with_upload_success": 0.8563088386421259,
+   "with_upload_s": 1817.7461290352858
+  },
+  {
+   "change": "change_common",
+   "arm": "layer",
+   "builds": 1,
+   "srn_success": 0.9779485084324232,
+   "srn_s": 173.40523430729004,
+   "n": 4,
+   "measured_median_s": 158.85000000000002,
+   "measured_mean_s": 171.07500000000002,
+   "new_mib": 272.0
+  },
+  {
+   "change": "change_common",
+   "arm": "golden-patch",
+   "builds": 4,
+   "srn_success": 0.9581490121686174,
+   "srn_s": 570.5463018512429,
+   "n": 5,
+   "measured_median_s": 533.0,
+   "measured_mean_s": 538.22,
+   "new_mib": 654.4,
+   "with_upload_success": 0.5668234982069463,
+   "with_upload_s": 7046.407798520434
+  },
+  {
+   "change": "change_common",
+   "arm": "golden-fresh",
+   "builds": 4,
+   "srn_success": 0.9489854903469916,
+   "srn_s": 757.0472095768879,
+   "n": 4,
+   "measured_median_s": 686.15,
+   "measured_mean_s": 680.325,
+   "new_mib": 5312.0,
+   "with_upload_success": 0.5614043785266625,
+   "with_upload_s": 7232.915531515899
+  }
+ ],
+ "break_even": {
+  "seconds": {
+   "initial_deficit": 168.59953215534256,
+   "gain_per_common_change": 397.1410675439529,
+   "common_changes": 1
+  },
+  "mib": {
+   "initial_deficit": -976.0,
+   "gain_per_common_change": 382.4,
+   "common_changes": 0
+  }
+ },
+ "upkeep": [
+  {
+   "common_per_day": 0.14285714285714285,
+   "models_per_day": 1,
+   "arm": "layer",
+   "all_current": 0.9979379588418008,
+   "stale_min_per_day": 2.969339267806834,
+   "builder_busy": 0.002062041158199551,
+   "new_gib_per_day": 0.26841517857142855
+  },
+  {
+   "common_per_day": 0.14285714285714285,
+   "models_per_day": 1,
+   "arm": "golden-patch",
+   "all_current": 0.9975176699720208,
+   "stale_min_per_day": 3.5745552402899783,
+   "builder_busy": 0.0024823300279791932,
+   "new_gib_per_day": 0.35066964285714286
+  },
+  {
+   "common_per_day": 0.14285714285714285,
+   "models_per_day": 1,
+   "arm": "golden-fresh",
+   "all_current": 0.9962877359069627,
+   "stale_min_per_day": 5.345660293973662,
+   "builder_busy": 0.0037122640930370735,
+   "new_gib_per_day": 2.0379464285714284
+  },
+  {
+   "common_per_day": 1,
+   "models_per_day": 4,
+   "arm": "layer",
+   "all_current": 0.9908730536771415,
+   "stale_min_per_day": 13.142802704916221,
+   "builder_busy": 0.00912694632285856,
+   "new_gib_per_day": 1.1875
+  },
+  {
+   "common_per_day": 1,
+   "models_per_day": 4,
+   "arm": "golden-patch",
+   "all_current": 0.9872088810786297,
+   "stale_min_per_day": 18.419211246773237,
+   "builder_busy": 0.01279111892137022,
+   "new_gib_per_day": 1.6765625000000002
+  },
+  {
+   "common_per_day": 1,
+   "models_per_day": 4,
+   "arm": "golden-fresh",
+   "all_current": 0.9813875052889964,
+   "stale_min_per_day": 26.80199238384514,
+   "builder_busy": 0.018612494711003784,
+   "new_gib_per_day": 10.375
+  },
+  {
+   "common_per_day": 4,
+   "models_per_day": 24,
+   "arm": "layer",
+   "all_current": 0.9504068283178347,
+   "stale_min_per_day": 71.41416722231797,
+   "builder_busy": 0.04959317168216499,
+   "new_gib_per_day": 6.59375
+  },
+  {
+   "common_per_day": 4,
+   "models_per_day": 24,
+   "arm": "golden-patch",
+   "all_current": 0.9382082572402106,
+   "stale_min_per_day": 88.9801095740967,
+   "builder_busy": 0.06179174275978942,
+   "new_gib_per_day": 8.78125
+  },
+  {
+   "common_per_day": 4,
+   "models_per_day": 24,
+   "arm": "golden-fresh",
+   "all_current": 0.9086603833109476,
+   "stale_min_per_day": 131.52904803223552,
+   "builder_busy": 0.09133961668905241,
+   "new_gib_per_day": 51.875
+  }
+ ],
+ "planned": [
+  {
+   "experiment": "empty cache, per repetition",
+   "all_three_arms_ok": 0.8081968588534699
+  },
+  {
+   "experiment": "GPU golden vs layer: one golden upload",
+   "upload_ok_now": 0.8580310752383071,
+   "upload_ok_when_calm_3": 0.9931142952393347
+  }
+ ]
+}

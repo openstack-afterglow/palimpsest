@@ -43,7 +43,7 @@ def ceph(src):
 def main(src, out):
     src, out = Path(src), Path(out)
     out.mkdir(exist_ok=True)
-    state, hosts, vms, failures, cold = ceph(src), {}, [], [], []
+    state, hosts, vms, failures, cold, execution = ceph(src), {}, [], [], [], []
     for run in RUNS:
         begun, ready = {}, {}
         for r in rows(src / "b4-small-20261222" / run / "ledger.jsonl"):
@@ -67,15 +67,19 @@ def main(src, out):
                 text = r.get("error") or " ".join(r.get("errors", []))
                 cause = "control_api" if "identity" in text or "timed out" in text.lower() else "vm_or_guest"
                 failures.append({"run": run, "batch": batch, "path": begun[batch][2], "c": begun[batch][1], "cause": cause, "error": text[:60]})
-    for run in ("cold-pilot", "cold10"):
+    for run in ("cold-pilot", "cold10", "cold10b"):
         for r in rows(src / "b4-small-20261222" / run / "ledger.jsonl"):
-            if r["event"] == "arm_result":
+            if r["event"] == "consumer_valid":  # guest time split: boot = guest - setup - process
+                phase, guest = r["phases"], r["total_s"] - r["active_s"]
+                execution.append({"run": run, "arm": r["arm"], "active_s": round(r["active_s"], 2), "boot_s": round(guest - phase["setup"] - phase["process"], 2),
+                                  "prepare_s": round(phase["setup"], 2), "program_s": round(phase["process"], 2), "matmul_s": round(r["compute_s"], 3)})
+            elif r["event"] == "arm_result":
                 cold.append({"run": run, "rep": r["rep"], "arm": r["arm"], "ok": r["ok"], "requested": r["requested"], "failed": int(bool(r["failed"])),
                              **{k: round(r[k], 1) if k in r else "" for k in ("built_s", "artifact_ready_s", "all_computed_s")}})
     start = state[0]["t"]
     for s in state:
         s["t"] = round(s["t"] - start)
-    for name, table in (("vms", vms), ("failures", failures), ("cold", cold), ("ceph", state)):
+    for name, table in (("vms", vms), ("failures", failures), ("cold", cold), ("execution", execution), ("ceph", state)):
         if table:
             write(out / f"{name}.csv", table)
         print(name, len(table))
