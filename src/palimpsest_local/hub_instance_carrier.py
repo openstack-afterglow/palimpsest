@@ -34,6 +34,10 @@ PINS_SCHEMA = "palimpsest.instance.oci-root.carrier-inputs.v1"
 MANIFEST_SCHEMA = "palimpsest.instance.oci-root.carrier-manifest.v1"
 GUEST_MODULES = ("hub_instance_root.py", "hub_instance_ssh.py", "hub_instance_supervisor.py", "nova_ceph_boot.py")
 INIT = "#!/bin/sh\nexec /usr/bin/python3 -I -B /bootstrap/hub_instance_root.py\n"
+# The GPU carrier variant (`hub_instance_carrier_gpu`) stages one more module and starts there. The
+# four modules above are the same files in both variants; the CPU carrier never contains this one.
+GPU_GUEST_MODULES = (*GUEST_MODULES, "hub_instance_gpu.py")
+GPU_INIT = "#!/bin/sh\nexec /usr/bin/python3 -I -B /bootstrap/hub_instance_gpu.py\n"
 # Every helper the guest modules execute by path, plus what PID 1 reads. `pal/bin` holds the static
 # tools that stay usable after the root switch, under the reserved directory's carrier view.
 REQUIRED_FILES = (
@@ -174,8 +178,16 @@ def verify_tree(tree: Path, pins: dict) -> None:
         raise CarrierError("carrier input missing a pinned path")
 
 
-def stage(tree: Path, pins: dict, root: Path, sources: Path | None = None) -> dict:
-    """Copy the verified tree into a new `root` and add `/init` and the guest modules."""
+def stage(
+    tree: Path, pins: dict, root: Path, sources: Path | None = None, *, modules=GUEST_MODULES, init: str = INIT
+) -> dict:
+    """Copy the verified tree into a new `root` and add `/init` and the guest modules.
+
+    `modules` and `init` are the CPU carrier's unless the GPU variant names its own pair.
+    """
+    if (tuple(modules), init) not in ((GUEST_MODULES, INIT), (GPU_GUEST_MODULES, GPU_INIT)):
+        raise CarrierError("carrier variant: unknown guest modules or init")
+    wanted = tuple(modules)
     validate_pins(pins)
     verify_tree(tree, pins)
     sources = sources if sources is not None else Path(__file__).resolve().parent
@@ -195,12 +207,12 @@ def stage(tree: Path, pins: dict, root: Path, sources: Path | None = None) -> di
     for name in ("bootstrap", "dev", "proc", "sys", "run", "newroot", guest.RESERVED_NAME):
         (root / name).mkdir()
     modules = {}
-    for name in GUEST_MODULES:
+    for name in wanted:
         target = root / "bootstrap" / name
         shutil.copyfile(sources / name, target, follow_symlinks=False)
         os.chmod(target, 0o644)
         modules[name] = archive.file_identity(target)
-    (root / "init").write_text(INIT)
+    (root / "init").write_text(init)
     os.chmod(root / "init", 0o755)
     # Directory modes are fixed here, not inherited from the builder's umask: the archive is the
     # same wherever it is built.
@@ -210,9 +222,18 @@ def stage(tree: Path, pins: dict, root: Path, sources: Path | None = None) -> di
     return modules
 
 
-def build_initramfs(tree: Path, pins: dict, work: Path, target: Path, sources: Path | None = None) -> dict:
+def build_initramfs(
+    tree: Path,
+    pins: dict,
+    work: Path,
+    target: Path,
+    sources: Path | None = None,
+    *,
+    modules=GUEST_MODULES,
+    init: str = INIT,
+) -> dict:
     """Write the initramfs and return the carrier manifest. `work` and `target` must not exist."""
-    modules = stage(tree, pins, work, sources)
+    modules = stage(tree, pins, work, sources, modules=modules, init=init)
     archive.write_initramfs(work, target)
     inputs = "sha256:" + hashlib.sha256(archive.canonical_json(pins)).hexdigest()
     return {

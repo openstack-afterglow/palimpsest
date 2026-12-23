@@ -7,6 +7,10 @@
     build     (no network) run `palimpsest_local.hub_instance_carrier_build` in a network-less
               linux/amd64 container of the pinned image; write disk.raw, initrd.img, manifest.json
 
+`--variant gpu` (before the command) uses guest/oci-root-carrier-gpu instead: its own packages and
+lock, a kernel and the NVIDIA driver built for it from that lock's `driver_snapshot`, and a disk
+with a read-only driver partition. The CPU variant's inputs and output are not touched by it.
+
 Only the local container engine is used: no cloud, no SSH, no upload, no credentials. The result
 is unqualified until it has booted; see docs/testing.md, "OCI-root carrier".
 """
@@ -31,6 +35,7 @@ sys.path.insert(0, str(REPOSITORY / "src"))
 from palimpsest_local import hub_instance_carrier_build as build_module  # noqa: E402
 
 INPUTS = REPOSITORY / "guest/oci-root-carrier"
+VARIANTS = {"cpu": INPUTS, "gpu": REPOSITORY / "guest/oci-root-carrier-gpu"}
 CACHE = Path(os.environ.get("PALIMPSEST_OCI_ROOT_CACHE", Path.home() / ".cache/palimpsest-oci-root"))
 DOCKER = os.environ.get("PALIMPSEST_DOCKER", shutil.which("docker") or "/opt/homebrew/bin/docker")
 SUITES = ("noble", "noble-updates", "noble-security")
@@ -49,6 +54,23 @@ apt-get install --download-only --no-install-recommends -y -o Dir::Cache::archiv
 cd /out/runtime
 apt-get download --print-uris $RUNTIME | grep "^'" > /out/runtime.uris
 apt-get download $RUNTIME >/dev/null
+"""
+
+# The kernel and its driver, from the lock's second snapshot. NVIDIA packages are in `restricted`.
+RESOLVE_DRIVER = r"""set -eu
+rm -f /etc/apt/sources.list.d/*
+: > /etc/apt/sources.list
+for suite in $SUITES; do
+ echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT $suite main universe restricted" >> /etc/apt/sources.list
+done
+apt-get update -q >/dev/null
+for role in runtime driver; do
+ mkdir -p /out/$role
+ cd /out/$role
+ if [ "$role" = runtime ]; then names="$RUNTIME"; else names="$DRIVER"; fi
+ apt-get download --print-uris $names | grep "^'" > /out/$role.uris
+ apt-get download $names >/dev/null
+done
 """
 
 BUILD = r"""set -eu
@@ -94,9 +116,29 @@ def load_lock(path: Path) -> dict:
     return build_module.validate_lock(json.loads(path.read_text()))
 
 
+def collect(scratch: Path, roles) -> list[dict]:
+    """The archives one resolving container left in `scratch`, as lock records; copied to the cache."""
+    packages = []
+    (CACHE / "debs").mkdir(exist_ok=True)
+    for role in roles:
+        urls = {}
+        for line in (scratch / f"{role}.uris").read_text().splitlines():
+            url, name = line.split()[:2]
+            urls[name] = url.strip("'")
+        found = sorted(path for path in (scratch / role).glob("*.deb"))
+        if {path.name for path in found} != set(urls):
+            raise SystemExit(f"{role}: downloaded archives differ from the resolved list")
+        for path in found:
+            record = {"role": role, "file": path.name, "sha256": sha256(path), "size": path.stat().st_size}
+            packages.append({**record, "url": urls[path.name]})
+            shutil.copyfile(path, CACHE / "debs" / path.name)
+    return packages
+
+
 def resolve(args) -> int:
-    request = json.loads((INPUTS / "packages.json").read_text())
-    for name in (*request["builder"], *request["runtime"]):
+    request = json.loads((args.inputs / "packages.json").read_text())
+    driver = request.get("driver", {})
+    for name in (*request["builder"], *request["runtime"], *driver.get("runtime", ()), *driver.get("packages", ())):
         if not _PACKAGE.fullmatch(name):
             raise SystemExit("invalid package name " + name)
     digest = image_digest(request["builder_image"])
@@ -111,23 +153,28 @@ def resolve(args) -> int:
         + ["-e", "BUILDER=" + " ".join(request["builder"]), "-e", "RUNTIME=" + " ".join(request["runtime"])]
         + [f"{repository}@{digest}", "bash", "-c", RESOLVE]
     )
-    packages = []
-    (CACHE / "debs").mkdir(exist_ok=True)
-    for role in build_module.ROLES:
-        urls = {}
-        for line in (scratch / f"{role}.uris").read_text().splitlines():
-            url, name = line.split()[:2]
-            urls[name] = url.strip("'")
-        found = sorted(path for path in (scratch / role).glob("*.deb"))
-        if {path.name for path in found} != set(urls):
-            raise SystemExit(f"{role}: downloaded archives differ from the resolved list")
-        for path in found:
-            record = {"role": role, "file": path.name, "sha256": sha256(path), "size": path.stat().st_size}
-            packages.append({**record, "url": urls[path.name]})
-            shutil.copyfile(path, CACHE / "debs" / path.name)
+    packages = collect(scratch, build_module.ROLES)
+    extra = {}
+    if driver:
+        # The GPU variant: the kernel and the driver for exactly that kernel, from their own snapshot.
+        shutil.rmtree(scratch)
+        scratch.mkdir(parents=True)
+        docker(
+            ["run", "--rm", "--name", "pal-ocir-resolve", *limits(args)]
+            + ["-v", f"{args.ca_bundle}:/etc/ssl/certs/ca-certificates.crt:ro", "-v", f"{scratch}:/out"]
+            + ["-e", "SNAPSHOT=" + driver["snapshot"], "-e", "SUITES=" + " ".join(SUITES)]
+            + ["-e", "RUNTIME=" + " ".join(driver["runtime"]), "-e", "DRIVER=" + " ".join(driver["packages"])]
+            + [f"{repository}@{digest}", "bash", "-c", RESOLVE_DRIVER]
+        )
+        packages += collect(scratch, ("runtime", "driver"))
+        extra = {
+            "driver_snapshot": driver["snapshot"],
+            "gpu": {"driver_version": driver["driver_version"], "module_directory": driver["module_directory"]},
+        }
     epoch = int(datetime.strptime(request["snapshot"], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).timestamp())
     lock = {
-        "schema": build_module.LOCK_SCHEMA,
+        **extra,
+        "schema": build_module.GPU_LOCK_SCHEMA if driver else build_module.LOCK_SCHEMA,
         "builder_image": {"reference": request["builder_image"], "platform": "linux/amd64", "digest": digest},
         "snapshot": request["snapshot"],
         "source_date_epoch": epoch,
@@ -194,7 +241,8 @@ def build(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--lock", type=Path, default=INPUTS / "inputs.lock.json")
+    parser.add_argument("--variant", choices=sorted(VARIANTS), default="cpu")
+    parser.add_argument("--lock", type=Path, help="default: inputs.lock.json of the variant")
     parser.add_argument("--cpus", type=float, default=2)
     parser.add_argument("--memory", default="3g")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -205,6 +253,9 @@ def main() -> int:
     building.add_argument("--output", type=Path, required=True)
     building.add_argument("--check-reproducible", action="store_true")
     args = parser.parse_args()
+    args.inputs = VARIANTS[args.variant]
+    if args.lock is None:
+        args.lock = args.inputs / "inputs.lock.json"
     return {"resolve": resolve, "fetch": fetch, "build": build}[args.command](args)
 
 

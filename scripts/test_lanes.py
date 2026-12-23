@@ -53,6 +53,7 @@ PORTABLE_FILES = {
         cloud_env cloud_layers cloud_layer_worker
         nova_bootstrap_service nova_boot_carrier nova_ceph_boot nova_cuda_probe nova_native_cloud native_worker_rotation
         hub_instance_carrier hub_instance_carrier_build hub_instance_root hub_instance_ssh hub_instance_supervisor
+        hub_instance_carrier_gpu hub_instance_gpu
         environment_benchmark benchmark_workflow benchmark_openstack benchmark_reporting
         benchmark_scenarios benchmark_scenario_cloud benchmark_scenario_peer benchmark_scenario_workloads
         benchmark_tensorflow_context
