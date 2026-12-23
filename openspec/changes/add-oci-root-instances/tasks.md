@@ -5,6 +5,7 @@ Development starts after the current-mode experiments finish. Each live step nee
 ## 1. API and admission (offline)
 - [x] 1.1 `runtime_mode` on the instance request, default `oci-chroot`; rows without it read as `oci-chroot`
 - [x] 1.2 Refuse `oci-root` with GPU or cluster profiles, `application` layers, or no configured carrier
+      (GPU since 2026-12-23: admitted only for a profile bound to a GPU carrier, see 4.1a)
 - [x] 1.3 Reject images that contain the reserved internal path
 - [x] 1.4 Regression: unchanged `oci-chroot` requests produce byte-identical user data
 
@@ -152,7 +153,55 @@ together with what the canary finds, and before users can select `oci-root`:
 - [ ] 3.4 Concurrent deployment, both modes
 
 ## 4. Extensions
-- [ ] 4.1 GPU carrier and one-card CUDA qualification
+- [x] 4.1a GPU carrier variant, guest GPU step and Hub admission (offline and local TCG without a GPU; below)
+- [ ] 4.1b One-card CUDA qualification on an RTX 3060 and on a GTX 1080 Ti (nothing run)
 - [ ] 4.2 Cinder snapshot clones as layer transport
 - [ ] 4.3 Common acceptance test for KVM, Apple Silicon and OpenStack
 - [ ] 4.4 Kolla settings, documentation, release
+
+### GPU carrier and admission, 4.1a (2026-12-23, local only; no GPU computation)
+
+Owner requirement of 2026-12-23: an unmodified CUDA PyTorch image computes on a GPU as the VM's root,
+on an RTX 3060 or a GTX 1080 Ti, with one driver branch. What exists now is the carrier disk and the
+Hub code for that run. **No GPU was used and nothing was computed.**
+
+- [x] Inputs `guest/oci-root-carrier-gpu`: kernel 6.8.0-134-generic with NVIDIA 535.309.01
+      (`linux-objects-nvidia-535`, `linux-signatures-nvidia`, `libnvidia-compute-535`,
+      `nvidia-utils-535`) from one snapshot, pinned by SHA-256. Not the CPU carrier's 6.8.0-147: the
+      archive has no 535 modules for it
+- [x] Builder `--variant gpu` (`b9a292f`): signed modules linked by the package's own script, version,
+      `vermagic`, signature and unresolved symbols checked; driver as a SquashFS partition, nothing of
+      it in the initramfs; `source.json` with versions, digests and the Hub's carrier keys. Two builds
+      from one clean commit are byte-identical. The CPU carrier still builds to the bytes of `869deb1`
+- [x] Guest `hub_instance_gpu.py` (`b9a292f`): partition digest, mount, `nvidia` and `nvidia_uvm`,
+      driver version and exact device count, device nodes, `nvidia-smi`, read-only bind at
+      `/usr/local/nvidia`, the image's `ldconfig`, workload environment; sixteen `gpu_*` codes; the
+      same on every boot; without `spec.gpu` the CPU boot
+- [x] Hub (`f625818`, `594883e`): carrier record with `gpu_driver_version` and `disk_bytes`; a GPU
+      profile bound to it by `image_id` and `driver_version`; every mismatch refused before the quota
+      read; the driver partition taken off the capacity; a raw carrier image of another size refused;
+      `oci-chroot` GPU rows, profiles and golden tests unchanged; CLI sends `--gpu-profile` with `oci-root`
+- [x] TCG without an NVIDIA device (`454eb94`): 25 of 25 cases, 320 of 320 checks on the GPU disk; 3 cases,
+      36 of 36 checks on the CPU disk of the same commit. The later case `gpu-exposure-code` (the
+      carrier's own expose, `ldconfig` and device-node code, called over SSH): 21 of 21 checks, run once
+- [ ] 4.1b: load the driver on a real card, compute with CUDA from the workload, from an SSH session
+      and as a non-root user, reboot, on an RTX 3060 and on a GTX 1080 Ti. Open before that: KVM and
+      Nova passthrough with kernel 6.8.0-134; whether 535 wants the GSP firmware on the RTX 3060 (not
+      on the disk); the SquashFS size and the `/usr/local/nvidia` use of a real CUDA image
+- [ ] Hub `resume` after `stop` stays refused for GPU rows (`restorable` excludes them, as for
+      `oci-chroot`); a Nova reboot is what the guest supports. Decide whether to allow it for `oci-root`
+- [ ] A GPU that is missing at a reboot is a console line only; decide on a report channel
+
+Evidence: `~/.cache/palimpsest-oci-root/evidence/gpu/` (`final`, `final-cpu`, `checks.log`,
+`regression-before-change.log`); disk `~/.cache/palimpsest-oci-root/out/gpu-final/`.; `exposure1`.
+
+Independent review of these commits (2026-12-23): no P1. Open before users can select it, besides the above:
+- [ ] boot the GPU carrier once without a GPU request on Nova before the first GPU run (kernel 6.8.0-134)
+- [ ] SSH sessions may not have `/usr/local/bin` on `PATH`; use absolute paths until checked
+- [ ] `granted` in `instance_oci_root.py` also counts audio aliases; refuse a GPU carrier image that is not raw
+- [ ] update policy for the pinned kernel and driver
+
+Building a CUDA image in the Hub worker (2026-12-23) met two limits of the layer intake, both fixed: 300 s per
+layer including the replay of the layers below it (`9c5db9a`), and metadata counted three times (`ffe9dcd`).
+It also needs more scratch than the worker's 4 GiB default: 24 GiB was too small for
+`pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime`.

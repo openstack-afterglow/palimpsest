@@ -4894,9 +4894,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "e5b7101ac3dcc693b7e5d06613c042d79f3dac466434841a47df532035277115",
-  "reviewed_at": "2026-12-23T14:36:20Z",
-  "summary": "Layer normalization work budget is four times the physical metadata limit; a CUDA PyTorch layer was refused for metadata counted three times."
+  "source_sha256": "12c7bc67312a589536db7af838540da135d7d90d5354cf568f1e8fd3079bc1fb",
+  "reviewed_at": "2026-12-23T16:19:09Z",
+  "summary": "Harness case gpu-exposure-code added; it exercises existing carrier code, no architecture change."
 }
 ```
 <!-- architecture-review:end -->

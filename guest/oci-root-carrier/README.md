@@ -26,6 +26,13 @@ and the lock digest. Only a `clean` build can be reproduced from its commit; qua
 Changing a package means: edit `packages.json`, run `resolve`, review the lock diff, rebuild and
 boot. Nothing here is uploaded anywhere, and no carrier is qualified for a cloud yet.
 
+A second variant with an NVIDIA driver partition is built from its own inputs with
+`--variant gpu`: see [`../oci-root-carrier-gpu/README.md`](../oci-root-carrier-gpu/README.md). It
+does not change what is built from this directory: the same lock gives the same `disk.raw` bytes
+as before that variant existed. The harness below runs on either disk; it reads the carrier's
+manifest, expects the state partition where that variant has it, and skips a case that is about the
+other variant only.
+
 The harness uses disposable Alpine and Ubuntu layers and local metadata, DHCP/DNS and HTTPS
 stand-ins. Its boot containers run with no Docker network. It serializes local runs and performs
 one full-emulation x86_64 QEMU boot at a time (`-accel tcg`, guest machine `pc`). A suite writes

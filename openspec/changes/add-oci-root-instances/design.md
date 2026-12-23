@@ -1,6 +1,7 @@
 # Design: OCI-root instances next to oci-chroot
 
 Status: CPU admission and carrier implemented and exercised in local QEMU TCG. No KVM, Nova, GPU, or performance qualification.
+GPU (2026-12-23): a GPU carrier variant and its Hub admission are implemented and exercised offline and in local QEMU TCG, which has no NVIDIA device. No GPU computation has been run.
 
 ## Two tracks, one front door
 
@@ -50,9 +51,26 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 
 ## GPU
 
-OCI images carry no kernel or driver. A GPU carrier variant ships a driver built for its kernel; PID 1 loads it and injects the matching user libraries. Precedent: the external-SDK experiment of 2026-11-02 computed with CUDA on an RTX 2000 Ada after an initramfs root switch. That did not go through the public Hub API, and it was one GPU model.
+OCI images carry no kernel or driver. A GPU carrier variant ships a driver built for its kernel; PID 1 loads it and makes the matching user libraries visible in the composed root. Precedent: the external-SDK experiment of 2026-11-02 computed with CUDA on an RTX 2000 Ada after an initramfs root switch. That did not go through the public Hub API, and it was one GPU model.
 
-GPU stays out of phase 1. Until phase 3 is qualified, `gpu_profile` with `oci-root` returns 422.
+Implemented on 2026-12-23, locally only (`guest/oci-root-carrier-gpu/README.md`). **Nothing has computed on a GPU with it.**
+
+**A separate variant, not a bigger carrier.** The GPU carrier has its own lock and output; the CPU carrier's inputs, guest files and bytes stay what was qualified. The fifth guest file exists only in the GPU variant and extends the boot sequence from outside, so the four shared files are identical in both.
+
+**Kernel and driver are one pinned pair.** NVIDIA 535.309.01 has computed on both an RTX 3060 and a GTX 1080 Ti in this cloud, and one branch must serve both; Pascal needs the proprietary module. Ubuntu's prebuilt, signed `nvidia-535` module objects exist for the kernel ABIs 6.8.0-134 and -136 only, not for the CPU carrier's 6.8.0-147, and the real 535 user-space packages are gone from the newer snapshot (transitional packages for 580). The GPU variant therefore takes kernel 6.8.0-134, its module objects and signatures and the 535.309.01 user space from one earlier snapshot, all pinned by SHA-256. Compiling the module in the builder (DKMS) was not chosen: it needs a compiler and kernel headers, is not Canonical's signed build and is harder to reproduce.
+
+**Driver on the disk, not in memory.** Modules, libraries and `nvidia-smi` are about 290 MiB unpacked. They are one SquashFS image (107 MiB) on a read-only partition between `PAL-BOOT` and `PAL-STATE`; the initramfs holds only its digest. PID 1 verifies the digest on every boot before it mounts the partition.
+
+**Verification before exposure, on every boot.** With `spec.gpu` PID 1 loads `nvidia` and `nvidia_uvm`, compares the loaded driver version and the exact device count (PCI functions, devices the driver claimed, devices `nvidia-smi` lists) with the profile, and creates the device nodes from the numbers the kernel reports. Any difference is one of sixteen fixed codes and ends the boot like any other failure. It never continues without the GPU.
+
+**One fixed directory, read-only.** The driver's `bin` and `lib` are bound read-only at `/usr/local/nvidia`, the directory NVIDIA's own CUDA images already name. The mount point, a link `/usr/local/bin/nvidia-smi` and one `ld.so.conf.d` file are in the upper layer; no image layer is changed. The directory holds NVIDIA's libraries only and never a C library, so it can be on a library path without replacing a library of the image.
+- Workload: `PATH` and `LD_LIBRARY_PATH` get the two directories appended after the image's own entries.
+- SSH sessions and other users do not inherit that environment: PID 1 runs the image's own `ldconfig` after the root switch. An image without `ldconfig` (musl) has only the environment.
+- Not chosen: `libnvidia-container` as in `oci-chroot` (the carrier has no container runtime, and it places files inside the image's own library directories); binding each library into the image's own library directory (needs to know that directory for every image); the environment alone (lost in SSH sessions).
+
+**Hub: a profile bound to a carrier.** A carrier record that also names `gpu_driver_version` and `disk_bytes` is a GPU carrier. A GPU profile whose `image_id` is that carrier and whose `driver_version` is that driver is bound to it. `gpu_profile` with `oci-root` is admitted only for such a profile, with the request's carrier and flavor, for a project the profile lists; everything else is refused before quota is read. `oci-chroot` GPU profiles are the ones whose image is a base image and are not touched. The guest receives the driver version and the device count only.
+
+**Capacity.** The driver partition is taken off what the Hub counts on of the boot volume, in full.
 
 ## Local
 
@@ -68,6 +86,9 @@ GPU stays out of phase 1. Until phase 3 is qualified, `gpu_profile` with `oci-ro
 | Large images make first boot slow over HTTPS | Phase 4 adds Cinder snapshot clones, already exercised by the concurrent-deployment experiment |
 | Kernel updates | Carrier versions are pinned; new instances move, existing ones keep theirs |
 | Workload runs as root next to PID 1 | Same trust level as today: the VM is the boundary |
+| GPU carrier's kernel is older than the CPU carrier's (6.8.0-134 against -147), because the archive has no 535 modules for newer ABIs | Separate variant with its own pins; move both when a driver branch with current modules has computed on both cards |
+| GPU step verified in emulation only up to the kernel's refusal to initialise without a device | First hardware run is task 4.1b; every later step fails closed with its own code |
+| A GPU instance whose GPU is missing after a reboot can only say so on the console (the result was acknowledged) | Documented; a Hub-visible state needs a report channel that outlives the bootstrap capability |
 
 ## Acceptance
 

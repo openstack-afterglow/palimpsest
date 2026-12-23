@@ -335,6 +335,63 @@ CASES["gpu-driver-userspace"] = {
     "probe": GPU_USERSPACE_PROBE,
     "probe_expect": "gpu-userspace-ok",
 }
+# The same boot, but the carrier's own guest code does the work: root runs the carrier's interpreter
+# on `hub_instance_gpu` from the carrier view and calls what PID 1 calls on a GPU instance once a
+# device was verified: the partition check, the mount, `GpuRuntime.expose` on the composed root,
+# `refresh_library_cache`, and `make_nodes` in a scratch directory with made-up majors. Then the image
+# is asked what it sees. It is still not PID 1's boot of a GPU instance: no device, no module, the
+# root is already switched, and the device nodes are not the driver's.
+GPU_EXPOSURE_PROBE = r"""set -eu
+C=/.palimpsest/carrier
+mkdir /tmp/pal-nodes
+PYTHONHOME=$C/usr $C/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 --library-path $C/usr/lib/x86_64-linux-gnu \
+  $C/usr/bin/python3 -B - <<'PY'
+import json, os, stat, sys
+sys.path.insert(0, "/.palimpsest/carrier/bootstrap")
+import hub_instance_gpu as gpu
+guest, precedent = gpu.guest, gpu.precedent
+lines = []
+guest.console = lambda event, **fields: lines.append([event, fields])
+runtime = gpu.GpuRuntime()
+record = gpu.load_assets("/.palimpsest/carrier" + gpu.ASSETS_FILE)
+state = [line.split()[0] for line in open("/proc/mounts") if line.split()[1] == guest.STATE][0]
+device = gpu.assets_device(state, record["partition"])
+gpu.verify_assets(device, record["assets"])
+os.makedirs(gpu.MOUNT, exist_ok=True)
+flags = precedent.MS_RDONLY | precedent.MS_NOSUID | precedent.MS_NODEV
+runtime.syscalls.mount(device, gpu.MOUNT, "squashfs", flags)
+precedent._mount_entry(gpu.MOUNT, "squashfs", ro=True)
+runtime.expose("/")
+cache = gpu.refresh_library_cache()
+gpu.make_nodes(gpu.device_nodes(195, 511, [0]), "/tmp/pal-nodes")
+nodes = {}
+for name in sorted(os.listdir("/tmp/pal-nodes")):
+    node = os.lstat("/tmp/pal-nodes/" + name)
+    nodes[name] = [stat.S_ISCHR(node.st_mode), os.major(node.st_rdev), os.minor(node.st_rdev), stat.S_IMODE(node.st_mode)]
+environment = gpu.workload_environment({"PATH": "/usr/bin"})
+print("guest-code", json.dumps([device, lines, cache, nodes, environment], sort_keys=True))
+PY
+grep -E '^[^ ]+ /usr/local/nvidia squashfs ro,nosuid,nodev' /proc/mounts
+test "$(readlink /usr/local/bin/nvidia-smi)" = /usr/local/nvidia/bin/nvidia-smi
+test "$(cat /etc/ld.so.conf.d/zz-palimpsest-nvidia.conf)" = /usr/local/nvidia/lib
+ldconfig -p | grep -F 'libcuda.so.1 ' | grep -F '=> /usr/local/nvidia/lib/libcuda.so.1'
+ldconfig -p | grep -F 'libc.so.6 ' | grep -F '=> /lib/x86_64-linux-gnu/libc.so.6'
+! ldconfig -p | grep -E '(libc|libm|libpthread|libdl|librt|ld-linux-x86-64)\.so' | grep -F /usr/local/nvidia || exit 1
+test -z "${LD_LIBRARY_PATH:-}"
+nvidia-smi -h | head -1
+su -s /bin/sh nobody -c 'nvidia-smi -h | head -1; head -c 4 /usr/local/nvidia/lib/libcuda.so.1 | od -An -c'
+touch /usr/local/nvidia/lib/written 2>/dev/null && exit 1
+echo gpu-exposure-ok
+"""
+CASES["gpu-exposure-code"] = {
+    "scenario": "ready-only",
+    "image": "ubuntu",
+    "os_id": "ubuntu",
+    "memory_mib": 1024,
+    "only": "gpu",
+    "probe": GPU_EXPOSURE_PROBE,
+    "probe_expect": "gpu-exposure-ok",
+}
 # Settings that shape the guest's input on the host and are not the driver's business.
 HOST_ONLY = ("image", "origin", "restart", "corrupt_index", "command", "readiness", "user", "expires_in")
 HOST_ONLY += ("gpu", "variants", "only")
