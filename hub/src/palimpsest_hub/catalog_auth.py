@@ -17,6 +17,7 @@ from palimpsest_hub.auth import (
     _get_reader_ks_client,
     _role_metadata,
     _value,
+    is_read_only_grant,
     keystone_token_header,
 )
 from palimpsest_hub.catalog_policy import global_admin_actions
@@ -235,6 +236,7 @@ def validate_token(token: str, project_id: str = "") -> dict[str, Any]:
         # Scope exchange is a standard human method, not proof that the original
         # subject's explicit delegation/binding/access-rule restrictions vanished.
         delegated = any(marker in access for marker in _REDUCED_TOKEN_MARKERS)
+        role_ids = [role["id"] for role in access.get("roles", [])]
         return {
             "token": token,
             "auth_ref": auth_ref,
@@ -247,7 +249,8 @@ def validate_token(token: str, project_id: str = "") -> dict[str, Any]:
             "user_domain_id": (access.get("user") or {}).get("domain", {}).get("id", ""),
             "expires_at": access.expires.isoformat(),
             "roles": list(access.role_names or []),
-            "role_ids": [role["id"] for role in access.get("roles", [])],
+            "role_ids": role_ids,
+            "read_only_grant": is_read_only_grant(role_ids),
             "system_scope": bool(access.get("system")),
             "domain_scope": bool(access.get("domain")),
             "auth_methods": methods,
@@ -265,6 +268,7 @@ def _global_admin_context(token_info: dict[str, Any]) -> dict[str, Any]:
     methods = token_info.get("auth_methods", ())
     if (
         not token_info.get("is_system_admin")
+        or token_info.get("read_only_grant")
         or not methods
         or not set(methods) <= _HUMAN_AUTH_METHODS
         or token_info.get("is_delegated")

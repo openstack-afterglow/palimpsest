@@ -74,6 +74,35 @@ Hub no longer computes or forwards a personal-owner policy credential and does n
 
 Registered actions remain independently attenuable. Reader-or-above: `packages:inventory`, `packages:read`, `cache:read`, `keys:list`, `keys:revoke_own`. Member-or-above additionally: `packages:write`, `cache:write`, `packages:manage_own`, `keys:issue`, `keys:revoke`. Manager-or-above additionally: `packages:delete`, `packages:manage`. Self-actions require the original Keystone token plus fresh exact key-owner/consumer-creator/project checks. Member may stop/delete its own consumers and exclusive boot volumes, never another private creator's resources or package/layer/export metadata. Reader may revoke its own key, never another owner's. Bearer keys retain only five stored read/write actions; no self-management delegation. Exact-own upload cancellation remains write-authorized. YAML can narrow, never uplift ownership/tier ceilings. `/v1/policy/capabilities` returns actions without role labels; `/v1/me` retains feature booleans.
 
+### Explicit read-only Hub grants
+
+An ordinary Keystone `reader` can list and revoke its own keys using its full
+human token. Revocation changes state; it is an emergency exception, not a read
+permission. `member` adds ordinary writes and `manager` inherits those writes
+plus the existing management actions. Neither is system administration.
+
+To distinguish a strictly read-only grant from an ordinary reader, the Hub can
+match a dedicated Keystone role ID via `PALIMPSEST_HUB_READ_ONLY_ROLE_ID`.
+When the validated token contains that ID, Hub permits only the existing
+read actions that the caller would otherwise have, including own-key listing.
+Package and image key revocation need a mutation-authorized grant; an
+independently presented full reader token retains exact-own emergency
+revocation. An otherwise verified system administrator presenting the marked
+grant is limited to the read subset of the same-project Hub actions and is
+refused on system-management and global catalog routes. Unmarked tokens,
+operator narrowing, key ownership and bearer-key limits keep their existing
+behavior.
+
+The setting is off by default. It assumes a trusted issuer can place a stable,
+dedicated role ID in the exact tokens intended to be attenuated while omitting
+it from independent full tokens. A normal Keystone reader role or ordinary
+project assignment does not by itself establish that distinction. Configure the
+same ID on every Hub API replica only after verifying token claims throughout
+the issuer's lifetime and exchange flows. Hub does not issue scoped read-only
+tokens, infer intent from client headers or police use outside Hub. This
+contract has synthetic Keystone coverage only; a live issuer capable of that
+separation was not validated.
+
 | Current trusted native role | Default authority |
 | --- | --- |
 | `reader` | Visible metadata/manifests, content/cache downloads and build/instance status; original-token own-key list/revoke; no writes, key issuance or consumer control |

@@ -24,6 +24,27 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-22 Hub explicit read-only grant (local dev-based change, not released)
+
+- Isolated branch `agentos/implement-a-narrow-defensive-15413975`, base dev `33bff17`.
+  Ordinary reader/member/manager and full human-system routes retain their prior
+  actions. Own-key emergency revocation is not a read action. A token carrying
+  the optional exact Keystone role ID is capped in both member and admin action
+  evaluation and denied on the independent global catalog admin path. Package
+  and image key ownership, stored bearer-key scopes and operator YAML are unchanged.
+- From `hub/`, `pytest -q --disable-warnings tests/test_auth.py -k
+  'explicit_read_only or standard_native_role or standard_role_and_legacy_denial
+  or policy or quota_override_routes'`: **88 passed**. The test modules
+  `test_catalog_auth.py test_catalog.py test_packages.py test_image_keys.py
+  test_public_images.py`: **199 passed**. The initial broader run timed out;
+  it also exposed four role tests which treated the old read classification as
+  the entire reader action set. Updated focused assertions preserve and verify
+  the full reader's emergency exception explicitly.
+- [Issuer prerequisites](project-package-registry.md#explicit-read-only-hub-grants): off
+  by default; no live issuer, claim propagation, deployment or remote write was
+  tested or performed. Verification uses loopback synthetic Keystone and disposable
+  SQLite/CAS; independent review was not performed in this worktree.
+
 ## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
 
 - Source `32768e75b78cc9e099c7380059bedf4ff6309b2d` on `fix/worker-claim-uncertain`

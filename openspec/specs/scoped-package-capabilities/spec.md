@@ -24,6 +24,12 @@ Native current owner-home and project domains SHALL remain enabled independently
 - **AND** stop/delete and prepared-root disposal admit management or fresh original-token exact-own consumer cleanup; package/layer/export deletion remains manager, and key issuance and revocation stay bound to the original token, the exact project and key ownership.
 - **AND** exact-own upload cancellation remains create/edit under its package/cache write action with creator/key ownership enforced; package keys retain only the existing read/write allowlist and cannot acquire project management/delete/key administration.
 
+#### Scenario: Explicit read-only ceiling is not the ordinary reader role
+- **WHEN** a validated Hub token contains the operator-configured exact read-only marker role ID
+- **THEN** Hub SHALL intersect its existing policy actions with read actions only, excluding own-key revocation along with all other write, management and system actions
+- **AND** a marked administrator SHALL NOT use a foreign logical target or the global catalog, while ordinary identity, project and ownership checks remain in force
+- **AND** independent full human tokens SHALL retain existing role and exact-owner emergency self-revocation checks; delegated subjects and bearer keys SHALL NOT gain rights from the marker.
+
 #### Scenario: Disabled native domain cannot borrow standard membership
 - **WHEN** an otherwise valid current core member's native home or project domain is disabled
 - **THEN** original token and key-owner authorization deny403 without consulting personal-owner fallback.
