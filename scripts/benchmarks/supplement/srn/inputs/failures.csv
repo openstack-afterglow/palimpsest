@@ -6,3 +6,7 @@ rounds10,r1-g20,golden,20,control_api,SDKException: Could not find versioned ide
 rounds10,r1-g20,golden,20,control_api,SDKException: Could not find versioned identity endpoints wh
 rounds10,r1-l10,layer,10,vm_or_guest,RuntimeError: error
 rounds10b,r3-l10,layer,10,vm_or_guest,error: Error -5 while decompressing data: incomplete or trun
+rounds10c,r9-g20,golden,20,vm_or_guest,Stop: guest failed: TimeoutExpired
+rounds10c,r9-g20,golden,20,vm_or_guest,TimeoutError: no completed guest proof
+rounds10c,r9-g20,golden,20,vm_or_guest,TimeoutError: no completed guest proof
+rounds10c,r9-g20,golden,20,vm_or_guest,TimeoutError: no completed guest proof
