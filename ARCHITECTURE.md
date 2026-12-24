@@ -4906,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "151f2a6b5e2ab2761d77fc96be3473c384da152253b5d09b7cc278aef35176b1",
-  "reviewed_at": "2026-12-24T11:11:14Z",
-  "summary": "Merge build-worker recovery and GPU diagnostics with the oci-root guest review closeout"
+  "source_sha256": "1893c2c44aec01fed1718e9cdc0a9ca408209fdc511456432083c327aae43c47",
+  "reviewed_at": "2026-12-24T11:56:04Z",
+  "summary": "Emulation driver expects the home-bound Nova key record"
 }
 ```
 <!-- architecture-review:end -->

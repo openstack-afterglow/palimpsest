@@ -1660,7 +1660,9 @@ def scenario_key_rotation(
 
     def files(done: subprocess.CompletedProcess) -> tuple[list[str], list[str]]:
         file, _, record = done.stdout.partition("---\n")
-        return file.splitlines(), record.splitlines()
+        header, *lines = record.splitlines() or [""]
+        # The record is bound to root's home; without that line it does not count as a record.
+        return file.splitlines(), lines if header == "home=/root" else ["unbound record", header, *lines]
 
     if not boot_ready(evidence, machine, "boot1"):
         return
