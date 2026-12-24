@@ -11,7 +11,7 @@ image's shell or commands. What that binary does decided the rules below:
 * Key: only the Nova key pair's public keys, from the instance's own metadata. Never a password
   (`-s`). This Dropbear has no option for a key directory, so the keys are written to
   `<root's home>/.ssh/authorized_keys` in the upper layer, replacing a file the image ships
-  on the first boot. Later boots replace only the lines PID 1 wrote itself: what the user added stays.
+  on the first boot. Later boots manage those Nova key identities: other keys the user added stay.
   A key that Nova no longer lists is gone before the server starts, or the server is not started
   (`ssh available=0 reason=revoked_key_not_removed`): see `install_keys`.
 * User: the image's `root`. PID 1 does not edit the image's account files, so an image without a
@@ -30,7 +30,10 @@ Stdlib only.
 
 from __future__ import annotations
 
+import base64
+import errno
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -50,10 +53,15 @@ KEYGEN = TOOLS + "/dropbearkey"
 BUSYBOX = TOOLS + "/busybox"
 DIRECTORY = root.STATE + "/ssh"
 HOST_KEY = DIRECTORY + "/host_ed25519"
-# The key lines PID 1 itself wrote to authorized_keys at the last boot: what it may remove again.
+# The home and Nova keys that PID 1 has installed or is about to install.
 NOVA_KEYS = "nova_keys"
 # As much of authorized_keys as PID 1 reads; a longer file cannot be proven free of a key.
 KEYS_LIMIT = 1024 * 1024
+RECORD_LIMIT = 1024 * 1024
+HOME_HEADER = b"home="
+KEY_TYPES = frozenset(kind.encode() for kind in root.KEY_TYPES)
+# One optional Dropbear options field, including quoted whitespace and escaped quotes.
+OPTIONS = re.compile(rb'^(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+\s+')
 # A key that Nova no longer lists may still be in authorized_keys: the server is not started.
 REVOKED_UNPROVEN = "revoked_key_not_removed"
 PORT = 22
@@ -90,7 +98,7 @@ def plan(
     if shell not in listed_shells(shells):
         return {"available": False, "reason": "image_shell_not_listed"}
     home = account[5] or "/"
-    if not home.startswith("/") or any(part in ("..", ".") for part in home.split("/")) or "\x00" in home:
+    if home_path(home) is None:
         return {"available": False, "reason": "image_root_home_invalid"}
     argv = [SERVER, "-F", "-E", "-s", "-m", "-p", str(PORT), "-r", HOST_KEY]
     return {"available": True, "argv": argv, "shell": "image", "path": shell, "home": home}
@@ -108,52 +116,82 @@ def public_host_key(output: str) -> str | None:
     return None
 
 
-def _text(lines: list[str]) -> bytes:
-    return ("\n".join(lines) + "\n").encode()
-
-
-def _blanked(line: str) -> bool:
-    """A line `_blank` left behind: nothing but `#`, as long as a key line."""
-    return len(line) >= 40 and not line.strip("#")
-
-
-def _present(path: str) -> list[str] | None:
-    """Every stripped, non-empty line of `path`; None unless the whole file could be read."""
-    try:
-        if os.lstat(path).st_size > KEYS_LIMIT:
-            return None
-    except OSError:
+def home_path(home: str) -> str | None:
+    parts = [part for part in home.split("/") if part]
+    if not home.startswith("/") or any(part in ("..", ".") for part in parts) or any(c in home for c in "\r\n\x00"):
         return None
-    text = supervisor.read_text(path, limit=KEYS_LIMIT, follow=False)
-    return None if text is None else [line.strip() for line in text.splitlines() if line.strip()]
+    return "/" + "/".join(parts)
 
 
-def _blank(path: str, lines: set[str]) -> None:
-    """Overwrite in place every line of `path` that is one of `lines` with `#` characters.
+def _text(lines: list[bytes]) -> bytes:
+    return b"\n".join(lines) + b"\n"
 
-    For a volume without a free block: a new file cannot be written and renamed there, but bytes
-    in blocks the file already has can be replaced. The file keeps its length and the line
-    becomes a comment to the server; a write that is cut short leaves a line that is no key.
-    Raises OSError; the caller reads the file again and believes only what it finds.
-    """
-    wanted = {line.encode() for line in lines}
+
+def _blanked(line: bytes) -> bool:
+    """A line `_blank` left behind: nothing but `#`, as long as a key line."""
+    return len(line) >= 40 and not line.strip(b"#")
+
+
+def _key_blob(line: bytes) -> bytes | None:
+    """The identity that Dropbear uses, independent of options, comments and spacing."""
+    line = line.lstrip()
+    if not line or line.startswith(b"#"):
+        return None
+    fields = line.split(None, 2)
+    if fields[0] not in KEY_TYPES:
+        options = OPTIONS.match(line)
+        if options is None:
+            return None
+        fields = line[options.end() :].split(None, 2)
+    if len(fields) < 2 or fields[0] not in KEY_TYPES:
+        return None
+    token = re.sub(rb"[^A-Za-z0-9+/]", b"", fields[1].split(b"=", 1)[0])
+    try:
+        return base64.b64decode(token + b"=" * (-len(token) % 4), validate=True)
+    except ValueError:
+        return None
+
+
+def _read_regular(fd: int, limit: int) -> bytes:
+    information = os.fstat(fd)
+    if not stat.S_ISREG(information.st_mode):
+        raise OSError(errno.EINVAL, "not a regular SSH file")
+    if information.st_size > limit:
+        raise OSError(errno.EFBIG, "SSH file exceeds read limit")
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+        if not chunk:
+            return bytes(data)
+        data += chunk
+    raise OSError(errno.EFBIG, "SSH file exceeds read limit")
+
+
+def _read_complete(path: str, limit: int) -> bytes | None:
+    """None only for absence; errors, unsafe files and incomplete reads are not absence."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        return _read_regular(fd, limit)
+    finally:
+        os.close(fd)
+
+
+def _blank(path: str, revoked: set[bytes]) -> None:
+    """Turn matching key lines into comments in place, without allocating a new file."""
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        information = os.fstat(fd)
-        if not stat.S_ISREG(information.st_mode) or information.st_size > KEYS_LIMIT:
-            raise OSError("authorized_keys is not a bounded regular file")
-        content = b""
-        while len(content) <= KEYS_LIMIT:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            content += chunk
+        content = _read_regular(fd, KEYS_LIMIT)
         offset = 0
         for line in content.split(b"\n"):
-            if line.strip() in wanted:
+            if _key_blob(line) in revoked:
                 view, position = memoryview(b"#" * len(line)), offset
                 while view:
                     count = os.pwrite(fd, view, position)
+                    if not count:
+                        raise OSError(errno.EIO, "short SSH key overwrite")
                     view, position = view[count:], position + count
             offset += len(line) + 1
         os.fsync(fd)
@@ -161,37 +199,47 @@ def _blank(path: str, lines: set[str]) -> None:
         os.close(fd)
 
 
+def _record(home: str, keys: list[bytes]) -> bytes:
+    return _text([HOME_HEADER + home.encode(), *keys])
+
+
+def _record_keys(content: bytes, home: str) -> tuple[list[bytes], bool]:
+    """Read the home-bound format, or migrate the old format (bare Nova key lines)."""
+    first, _, rest = content.partition(b"\n")
+    bound = first.startswith(HOME_HEADER)
+    if not content.endswith(b"\n") or (bound and first != HOME_HEADER + home.encode()):
+        root.fail(REVOKED_UNPROVEN)
+    managed = list(dict.fromkeys(line for line in (rest if bound else content).split(b"\n") if line))
+    for line in managed:
+        try:
+            if root.authorized_keys({"key": line.decode("ascii")})[0].encode() != line:
+                root.fail(REVOKED_UNPROVEN)
+        except (UnicodeError, root.BootError):
+            root.fail(REVOKED_UNPROVEN)
+    if not managed:  # A running server has never written an empty key ledger.
+        root.fail(REVOKED_UNPROVEN)
+    return managed, bound
+
+
 def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | None = None, warn=None) -> str:
-    """Put the Nova keys into root's authorized_keys; never through an image symlink.
+    """Install Nova keys without following image links or losing unrelated user keys.
 
-    PID 1 manages only the Nova keys. `record` is a file on the state partition that lists the
-    lines it wrote: every line of its own that can be in authorized_keys is in the record.
-
-    * no record (first boot): the file becomes exactly the Nova keys, then the record is
-      written. A file the image ships is replaced: an image does not bring its own login. A
-      boot that is cut between the two writes has no record and does the same again.
-    * record present (reboot): the lines of the record are taken out, the current Nova keys are
-      put first, and every other line stays. Keys and options the user added over SSH survive.
-
-    A reboot changes two files, and either write can fail (a full or read-only volume) or be cut
-    by a power loss. The order keeps the record a superset of the managed lines at every point:
-
-    1. if Nova lists a key the record does not have, the record becomes old and new keys;
-    2. authorized_keys is replaced (new file, rename);
-    3. the record shrinks to the current keys.
-
-    Whatever stops this, the next boot finds every line that was ever written in the record and
-    finishes the change; a key is never mistaken for one the user added. When 1 fails, no new
-    key is added in 2. When 2 fails, the lines of keys that Nova no longer lists are overwritten
-    in place (`_blank`), which needs no free block. The file is then read again: if such a line
-    is still there, or the file cannot be read, this raises `REVOKED_UNPROVEN` and the caller
-    must not start the server. Otherwise the keys of the last boot stay (`ssh-keys updated=0`),
-    which is how the user of a full volume gets in to free space.
-
-    Dropbear refuses the file unless the home, `.ssh` and the file belong to root and are not
-    writable by group or others, so those modes are set here.
+    On a first boot, replace the image's file before creating a record. On a reboot, the
+    record must cover the old and new identities before replacing authorized_keys; shrink it
+    only after the replacement is durable. A failed read is never permission to replace a
+    user's file. A failed replacement can leave it in place only if there are no revocations
+    or a complete reread proves all revoked identities were removed.
     """
+    home = home_path(home)
+    if home is None:
+        root.fail("ssh_home_unsafe")
     warn = warn if warn is not None else (lambda event, **fields: None)
+    current = [key.encode() for key in keys]
+    try:
+        written = _read_complete(record, RECORD_LIMIT) if record is not None else None
+    except OSError:
+        root.fail(REVOKED_UNPROVEN)
+    managed, bound = _record_keys(written, home) if written is not None else ([], False)
     directory = prefix + home.rstrip("/")
     walked = prefix
     for part in [item for item in home.split("/") if item] + [".ssh"]:
@@ -209,24 +257,37 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | 
             os.chmod(path, 0o700)
         elif mode & 0o022:
             os.chmod(path, mode & ~0o022)
-    written = supervisor.read_text(record, follow=False) if record is not None else None
     if written is None:
-        root.write_private(target, _text(keys))
+        root.write_private(target, _text(current))
         if record is not None:
-            root.write_private(record, _text(keys))
+            root.write_private(record, _record(home, current))
         return target
-    managed = list(dict.fromkeys(line.strip() for line in written.splitlines() if line.strip()))
-    known, revoked = set(managed), set(managed) - set(keys)
+
+    known = {_key_blob(line) for line in managed}
+    identities = {_key_blob(line) for line in current}
+    revoked = known - identities
+    try:
+        content = _read_complete(target, KEYS_LIMIT)
+    except OSError:
+        if revoked:
+            root.fail(REVOKED_UNPROVEN)
+        warn("ssh-keys", updated=0)
+        return target
+
     grown = True
-    if not set(keys) <= known:
+    if not bound or not identities <= known:
         try:
-            root.write_private(record, _text(keys + [line for line in managed if line not in keys]))
-            known |= set(keys)
+            union = current + [line for line in managed if _key_blob(line) not in identities]
+            root.write_private(record, _record(home, union))
+            known |= identities
         except OSError:
-            grown = False  # Nothing that the record does not name may be added now.
-    present = (supervisor.read_text(target, limit=KEYS_LIMIT, follow=False) or "").splitlines()
-    lines = [key for key in keys if key in known]
-    lines += [line for line in present if line.strip() and line.strip() not in known and not _blanked(line.strip())]
+            grown = False  # No new identity may be added or old identity forgotten.
+    lines = [line for line in current if _key_blob(line) in known]
+    lines += [
+        line
+        for line in (content or b"").split(b"\n")
+        if line.strip() and _key_blob(line) not in known and not _blanked(line.strip())
+    ]
     try:
         root.write_private(target, _text(lines))
     except OSError:
@@ -237,16 +298,19 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | 
                 _blank(target, revoked)
             except OSError:
                 pass
-        left = _present(target)
-        if left is None or revoked & set(left):
-            root.fail(REVOKED_UNPROVEN)
+            try:
+                left = _read_complete(target, KEYS_LIMIT)
+            except OSError:
+                root.fail(REVOKED_UNPROVEN)
+            if left is None or any(_key_blob(line) in revoked for line in left.split(b"\n")):
+                root.fail(REVOKED_UNPROVEN)
         warn("ssh-keys", updated=0, **({"revoked": "removed"} if revoked else {}))
         return target
     if not grown:
         warn("ssh-keys", updated=0, record=0)
-    elif managed != keys:
+    elif managed != current:
         try:
-            root.write_private(record, _text(keys))
+            root.write_private(record, _record(home, current))
         except OSError:
             warn("ssh-keys", updated=1, record=0)  # A superset: the next boot shrinks it.
     return target

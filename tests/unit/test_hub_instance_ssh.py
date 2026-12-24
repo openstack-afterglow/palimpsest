@@ -125,7 +125,7 @@ def test_a_reboot_keeps_the_keys_the_user_added_and_manages_only_the_nova_keys(t
     other = public_key(b"o" * 32)
     # First boot: exactly the Nova keys, and a record of what was written.
     ssh.install_keys("/root", [KEY], prefix=str(image), record=str(record))
-    assert target.read_text() == KEY + "\n" and record.read_text() == KEY + "\n"
+    assert target.read_text() == KEY + "\n" and record.read_text() == "home=/root\n" + KEY + "\n"
     assert stat.S_IMODE(record.stat().st_mode) == 0o600
     # The user adds a key with options, a comment and a second plain key.
     added = f'command="/usr/bin/backup" {other} backup@host\n# my laptop\n{public_key(b"l" * 32)} me@laptop\n'
@@ -136,16 +136,24 @@ def test_a_reboot_keeps_the_keys_the_user_added_and_manages_only_the_nova_keys(t
     target.write_text(added)
     rotated = public_key(b"r" * 32)
     ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
-    assert target.read_text() == rotated + "\n" + added and record.read_text() == rotated + "\n"
+    assert target.read_text() == rotated + "\n" + added and record.read_text() == "home=/root\n" + rotated + "\n"
     target.write_text(KEY + "\n" + rotated + "\n" + added)  # KEY is no longer managed: it is the user's now.
     ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
     assert target.read_text() == rotated + "\n" + KEY + "\n" + added
-    # A record that is not a plain file is not trusted: back to exactly the Nova keys.
+    # An unsafe record is not a first boot: refuse to touch either file.
     record.unlink()
     record.symlink_to(target)
-    ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
-    assert target.read_text() == rotated + "\n"
-    assert not record.is_symlink() and record.read_text() == rotated + "\n"  # Replaced, never written through.
+    with pytest.raises(init.BootError) as error:
+        ssh.install_keys("/root", [rotated], prefix=str(image), record=str(record))
+    assert error.value.code == ssh.REVOKED_UNPROVEN
+    assert record.is_symlink() and target.read_text() == rotated + "\n" + KEY + "\n" + added
+
+
+def test_a_legacy_key_record_is_bound_to_the_current_home_before_rotation(tmp_path):
+    image, record, target = booted(tmp_path)
+    record.write_text(OLD + "\n")
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+    assert entries(record) == ["home=/root", NEW] and entries(target) == [NEW, *ADDED]
 
 
 def test_files_of_the_image_are_read_without_blocking_and_only_when_regular(tmp_path):
@@ -234,7 +242,7 @@ def test_start_writes_only_nova_keys_generates_the_host_key_once_and_prints_it(c
     assert lines[-1] == ("ssh-host-key", {"fingerprint": init.key_fingerprint(host), "key": host})
     assert lines[-2] == ("ssh", {"available": 1, "user": "root", "port": 22, "shell": "/bin/sh"})
     assert len(spawned) == 1 and "-s" in spawned[0]
-    assert (directory / "nova_keys").read_text() == KEY + "\n"
+    assert (directory / "nova_keys").read_text() == "home=/root\n" + KEY + "\n"
     # A reboot keeps the host key that clients pinned, and the keys the user added meanwhile.
     calls.clear()
     with open(tmp_path / "image/root/.ssh/authorized_keys", "a") as stream:
@@ -391,11 +399,11 @@ def test_a_key_rotation_stopped_at_any_write_never_leaves_a_withdrawn_key_usable
     ssh.install_keys(
         "/root", [later], prefix=str(image), record=str(record), warn=lambda event, **f: warned.append((event, f))
     )
-    assert entries(target) == [later, *ADDED] and entries(record) == [later] and warned == []
+    assert entries(target) == [later, *ADDED] and entries(record) == ["home=/root", later] and warned == []
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
     # And a later rotation takes out exactly the key of that boot.
     ssh.install_keys("/root", [NEXT, OLD], prefix=str(image), record=str(record))
-    assert entries(target) == [NEXT, OLD, *ADDED] and entries(record) == [NEXT, OLD]
+    assert entries(target) == [NEXT, OLD, *ADDED] and entries(record) == ["home=/root", NEXT, OLD]
 
 
 def test_a_withdrawn_key_is_overwritten_in_place_when_no_new_file_can_be_written(tmp_path, monkeypatch):
@@ -407,7 +415,7 @@ def test_a_withdrawn_key_is_overwritten_in_place_when_no_new_file_can_be_written
     ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record), warn=lambda e, **f: warned.append((e, f)))
     after = open(target, "rb").read()
     assert after == b"#" * len(OLD) + before[len(OLD) :] and len(after) == len(before)
-    assert warned == [("ssh-keys", {"updated": 0, "revoked": "removed"})] and entries(record) == [OLD]
+    assert warned == [("ssh-keys", {"updated": 0, "revoked": "removed"})] and entries(record) == ["home=/root", OLD]
     # The same full volume boots again: nothing left to remove, the keys of the last boot stay.
     warned.clear()
     ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record), warn=lambda e, **f: warned.append((e, f)))
@@ -453,3 +461,88 @@ def test_ssh_is_not_started_when_a_withdrawn_key_cannot_be_proven_removed(carrie
     monkeypatch.setattr(ssh, "_blank", read_only)
     target.write_text(ADDED[2] + "\n")
     assert ssh.start([NEW], run=run, check=lambda pid: None, **common) == 4321 and len(spawned) == 2
+
+
+def test_oversized_authorized_keys_is_preserved_if_nova_did_not_revoke_a_key(tmp_path, monkeypatch):
+    image, record, target = booted(tmp_path)
+    before = ("# padding\n" * 110_000 + ADDED[-1] + "\n").encode()
+    before = open(target, "rb").read() + before
+    assert len(before) > ssh.KEYS_LIMIT
+    with open(target, "wb") as stream:
+        stream.write(before)
+    with monkeypatch.context() as patch:
+        faulty(patch, 1, "full")
+        assert ssh.install_keys("/root", [OLD], prefix=str(image), record=str(record)) == target
+        with pytest.raises(init.BootError) as error:
+            ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+        assert error.value.code == ssh.REVOKED_UNPROVEN
+    ssh.install_keys("/root", [OLD], prefix=str(image), record=str(record))
+    assert open(target, "rb").read() == before  # A writable volume must not truncate it either.
+
+
+@pytest.mark.parametrize("kind", ["replace", "full"])
+def test_revoking_nova_key_also_removes_edited_lines(tmp_path, monkeypatch, kind):
+    image, record, target = booted(tmp_path)
+    with open(target, "a") as stream:
+        stream.write(
+            f'\t{OLD.replace(" ", "  ")} workstation\ncommand="echo \\"hi\\" there",no-pty\t{OLD} other comment\n'
+        )
+    if kind == "full":
+        faulty(monkeypatch, 1, "full")
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+    remaining = [line for line in entries(target) if not line.startswith("#")]
+    assert remaining == ([NEW] if kind == "replace" else []) + [ADDED[0], ADDED[2]]
+
+
+def test_record_pins_root_home_across_reboots(tmp_path):
+    image, record, target = booted(tmp_path)
+    before = record.read_bytes()
+    other = image / "home/admin/.ssh"
+    other.mkdir(parents=True)
+    other_keys = other / "authorized_keys"
+    other_keys.write_text(ADDED[2] + "\n")
+    with pytest.raises(init.BootError) as error:
+        ssh.install_keys("/home/admin", [NEW], prefix=str(image), record=str(record))
+    assert error.value.code == ssh.REVOKED_UNPROVEN
+    assert record.read_bytes() == before and entries(target) == [OLD, *ADDED]
+    assert entries(other_keys) == [ADDED[2]]
+    ssh.install_keys("//root/", [NEW], prefix=str(image), record=str(record))
+    assert entries(target) == [NEW, *ADDED]
+
+
+def test_authorized_keys_tmp_fifo_is_unlinked_before_exclusive_open(tmp_path, monkeypatch):
+    image = tmp_path / "image"
+    (image / "root/.ssh").mkdir(parents=True)
+    temporary = image / "root/.ssh/authorized_keys.tmp"
+    os.mkfifo(temporary)
+    real_open = os.open
+
+    def open_exclusive(path, flags, *args, **kwargs):
+        if path == str(temporary):
+            assert not temporary.exists() and flags & os.O_EXCL  # Fail without blocking on the FIFO.
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_exclusive)
+    assert entries(ssh.install_keys("/root", [KEY], prefix=str(image))) == [KEY]
+    assert not temporary.exists()
+
+
+@pytest.mark.parametrize("unreadable", ["keys", "record"])
+def test_eio_reading_ssh_state_does_not_discard_user_keys(tmp_path, monkeypatch, unreadable):
+    image, record, target = booted(tmp_path)
+    before = record.read_bytes()
+    real_open = os.open
+    failed = []
+
+    def fail_once(path, flags, *args, **kwargs):
+        if path == (target if unreadable == "keys" else str(record)) and not failed:
+            failed.append(path)
+            raise OSError(5, "Input/output error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_once)
+    try:
+        ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+    except init.BootError as error:
+        assert error.code == ssh.REVOKED_UNPROVEN and record.read_bytes() == before
+    assert failed and entries(target)[1:] == ADDED
