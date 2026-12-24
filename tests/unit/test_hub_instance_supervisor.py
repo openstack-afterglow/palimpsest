@@ -6,10 +6,12 @@ prove behaviour as a real PID 1: orphan adoption, signals from the kernel, ACPI 
 
 import errno
 import os
+import select
 import signal
 import stat
 import sys
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -1068,29 +1070,48 @@ def test_supervision_that_ends_with_an_exception_leaves_no_workload_behind(tmp_p
 # --- the power button before the supervision loop exists (review R3) ------------------------------
 
 
-def test_a_wait_of_the_boot_sequence_ends_at_once_when_the_power_key_is_pressed(tmp_path):
-    reader, presser = press_after(0.4)
+def test_a_wait_of_the_boot_sequence_ends_at_once_when_the_power_key_is_pressed(monkeypatch):
+    # Read real pipe events, but advance a controlled clock instead of racing a delayed writer
+    # and a 0.35 s elapsed-time ceiling on a loaded host.
+    now, waits = 0.0, []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def select_now(readers, writers, errors, timeout):
+        waits.append(timeout)
+        ready = select.select(readers, writers, errors, 0)
+        if not ready[0]:
+            sleep(timeout + 1)  # A descheduled caller may return well after its timeout.
+        return ready
+
+    monkeypatch.setattr(supervision, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(supervision, "select", SimpleNamespace(select=select_now))
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
     opened = []
     watch = supervision.PowerWatch(buttons=lambda: opened.append(1) or [reader])
-    started = time.time()
-    assert watch.wait(0.1) is False and 0.1 <= time.time() - started < 0.35  # Nothing pressed: a sleep.
-    assert watch.wait(30.0) is True and time.time() - started < 5.0  # Not the 30 seconds.
-    presser.wait(10)
-    assert opened == [1]  # Opened once and kept.
-    # Other keys and the end of a device are not a press; without a device the wait is a sleep.
+    try:
+        assert watch.wait(0.1) is False and waits == [0.1]
+        os.write(writer, event(1, 116, 1))
+        started = now
+        assert watch.wait(30.0) is True and now == started and waits[-1] == 30.0
+        assert opened == [1]  # Opened once and kept.
+        # Other keys and the end of a device are not a press; without a device the wait is a sleep.
+        os.write(writer, event(1, 30, 1))
+        assert watch.wait(0.1) is False
+        assert watch.release() == [reader] and watch.descriptors == []
+    finally:
+        os.close(writer)
+        os.close(reader)
     other, writer = os.pipe()
-    os.set_blocking(other, False)
-    os.write(writer, event(1, 30, 1))
-    quiet = supervision.PowerWatch(buttons=lambda: [other])
-    assert quiet.wait(0.1) is False
     os.close(writer)
+    quiet = supervision.PowerWatch(buttons=lambda: [other])
     assert quiet.wait(0.1) is False and quiet.descriptors == []
     none = supervision.PowerWatch(buttons=lambda: [])
-    started = time.time()
-    assert none.wait(0.1) is False and time.time() - started >= 0.1
-    # The supervisor takes the same devices over, so a press queued on them still counts.
-    assert watch.release() == [reader] and watch.descriptors == []
-    os.close(reader)
+    started = now
+    assert none.wait(0.1) is False and now == started + 0.1
 
 
 def test_the_supervisor_takes_over_the_power_devices_the_boot_sequence_listened_on(tmp_path, monkeypatch, handlers):
@@ -1288,3 +1309,49 @@ def test_abandoning_signals_no_process_group_whose_leader_was_already_collected(
 
     value, signals = abandoned(breaks_at_once)
     assert signals == [("killpg", value.main, True), ("kill", value.main, True)]
+
+
+@pytest.mark.parametrize("finish", ["stop", "exit", "restart"])
+def test_command_group_is_killed_once_before_the_leader_is_collected(tmp_path, monkeypatch, finish):
+    if not hasattr(os, "waitid"):
+
+        def waitid(kind, pid, options):
+            assert kind == os.P_PID and options == os.WEXITED | os.WNOHANG | os.WNOWAIT
+            with closing(select.kqueue()) as queue:
+                change = select.kevent(
+                    pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT
+                )
+                try:
+                    exited = queue.control([change], 1, 0)
+                except ProcessLookupError:  # Already a zombie; nobody has collected this child.
+                    exited = True
+            return SimpleNamespace(si_pid=pid) if exited else None
+
+        monkeypatch.setattr(os, "waitid", waitid, raising=False)
+
+    command = "exec sleep 30" if finish == "stop" else "exit 0"
+    value, _ = make(tmp_path, command)
+    value.main = leader = value._spawn(value.spec["command"], capture=True)
+    real_killpg = os.killpg
+    signals = []
+
+    def signal_group(pid, number):
+        if pid == leader and number == signal.SIGKILL:
+            # waitpid(..., 0) will still have a child to collect after this signal.
+            signals.append(pid in value.live)
+        return real_killpg(pid, number)
+
+    monkeypatch.setattr(supervision.os, "killpg", signal_group)
+    try:
+        if finish != "stop":
+            if finish == "restart":
+                value.spec["restart"] = {"policy": "unless-stopped"}
+                value._idle = lambda _: value.request_stop()
+            value._serve()
+        value._stop_main()
+        value._stop_main()  # Shutdown may follow an exited command or a restart backoff.
+        assert signals == [True]
+        with pytest.raises(ChildProcessError):
+            os.waitpid(leader, os.WNOHANG)
+    finally:
+        value.selector.close()

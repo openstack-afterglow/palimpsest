@@ -478,6 +478,7 @@ class Supervisor:
         self.statuses: dict[int, int] = {}
         self.live: set[int] = set()
         self.main: int | None = None
+        self._killed_groups: set[int] = set()
         self.restarts = 0
         # A ready result that the Hub has not acknowledged yet; replayed until the capability expires.
         self.undelivered = undelivered
@@ -583,16 +584,29 @@ class Supervisor:
         return pid
 
     def _reap(self) -> None:
+        waitid = getattr(os, "waitid", None)
         for target in [-1] if self.reap_all else list(self.live):
             while True:
                 try:
-                    pid, status = os.waitpid(target, os.WNOHANG)
+                    if waitid is None:  # Portable tests on hosts without waitid; never signal after waitpid.
+                        pid, status = os.waitpid(target, os.WNOHANG)
+                    else:
+                        event = waitid(
+                            os.P_ALL if target == -1 else os.P_PID, max(0, target), os.WEXITED | os.WNOHANG | os.WNOWAIT
+                        )
+                        if event is None:
+                            break
+                        if event.si_pid == self.main:
+                            self._kill_main()
+                        pid, status = os.waitpid(event.si_pid, os.WNOHANG)
                 except ChildProcessError:
                     if target != -1:
                         self.live.discard(target)
+                        self._killed_groups.discard(target)
                     break
                 if pid == 0:
                     break
+                self._killed_groups.discard(pid)
                 if pid in self.live:
                     self.live.discard(pid)
                     self.statuses[pid] = status
@@ -733,6 +747,13 @@ class Supervisor:
                 os.kill(pid, number)  # No such group: the direct child is still ours to signal.
             except (ProcessLookupError, PermissionError):
                 pass
+
+    def _kill_main(self) -> None:
+        # Keeping the unreaped child reserves both its PID and the group's numeric identity.
+        pid = self.main
+        if pid is not None and pid in self.live and pid not in self._killed_groups:
+            self._kill_group(pid, signal.SIGKILL)
+            self._killed_groups.add(pid)
 
     def _settle(self, pid: int, phase: str) -> bool:
         """Wait a bounded time for a killed child; say so instead of blocking PID 1 forever."""
@@ -924,8 +945,7 @@ class Supervisor:
             until = self.clock.time() + self.term_grace
             while self._alive(self.main) and self.clock.time() < until:
                 self._step(0.05)
-        # Also after a clean exit: no leftover children of the command's session.
-        self._kill_group(self.main, signal.SIGKILL)
+        self._kill_main()  # Grace expired; a leader that exited was handled by _reap.
         self._settle(self.main, "command")
         self._close_outputs()
 
@@ -945,7 +965,6 @@ class Supervisor:
             until = self.clock.time() + self.drain_seconds
             while self._outputs() and self.clock.time() < until:
                 self._step(0.05)
-            self._kill_group(self.main, signal.SIGKILL)
             self._close_outputs()
             code = exit_code(self.statuses.pop(self.main, 127 << 8))
             self.restarts += 1
@@ -1004,11 +1023,16 @@ class Supervisor:
             # another process yet. Once it was reaped the number means nothing that is ours, and
             # a signal to it could reach a stranger's group.
             if not stopped and main in self.live:
-                for kill in (os.killpg, os.kill):
+                if main not in self._killed_groups:
+                    self._killed_groups.add(main)
                     try:
-                        kill(main, signal.SIGKILL)
+                        os.killpg(main, signal.SIGKILL)
                     except OSError:
                         pass
+                try:
+                    os.kill(main, signal.SIGKILL)
+                except OSError:
+                    pass
                 until = time.monotonic() + self.kill_grace
                 while main in self.live and time.monotonic() < until:  # Reaped here, not by the loop.
                     try:
