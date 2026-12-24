@@ -121,6 +121,7 @@ def console_evidence(text, secret, *payloads):
                         "attached_ro",
                         "blob_bytes",
                         "why",
+                        "images",
                     )
                     if k in row
                 }
@@ -397,7 +398,17 @@ class Campaign(rounds.Rounds):
             if all(row.get(k) == cfg[k] for k in ("nonce", "role", "method")):
                 if row.get("ok") is not True:
                     phase = row.get("phase")
-                    allowed = (*STAGES, "starting", "download", "golden", "layer", "provide", "start", "workload")
+                    allowed = (
+                        *STAGES,
+                        "starting",
+                        "download",
+                        "golden",
+                        "layer",
+                        "provide",
+                        "start",
+                        "images",
+                        "workload",
+                    )
                     raise GuestFailure(phase if phase in allowed else "unknown")
                 return row
         return None

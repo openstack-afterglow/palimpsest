@@ -204,6 +204,31 @@ def start(cfg):
     )
 
 
+def import_log():
+    """What k3s said about importing the image archive; those lines name files and images, never the token."""
+    try:
+        text = cmd("journalctl", "-u", "k3s", "-o", "cat", "--no-pager")
+    except subprocess.SubprocessError:
+        return ["journal unavailable"]
+    lines = [line for line in text.splitlines() if re.search(r"[Ii]mport(ing|ed)? |image event|image import", line)]
+    return [re.sub(r"[^ -~]|[A-Za-z0-9+/=]{40,}", "", line)[:240] for line in lines[-6:]]
+
+
+def wait_images(result, seconds=300):
+    """k3s can report a node Ready before its image archive is imported, and does not retry a failed import."""
+    begin, present = time.monotonic(), False
+    while not present and time.monotonic() - begin < seconds:
+        try:
+            present = BUSYBOX in cmd(BIN, "ctr", "-n", "k8s.io", "images", "ls", "-q").splitlines()
+        except subprocess.SubprocessError:
+            pass  # containerd is not up yet
+        if not present:
+            time.sleep(2)
+    result["images"] = {"present": present, "wait_s": round(time.monotonic() - begin, 1), "log": import_log()}
+    if not present:
+        raise RuntimeError("image archive was not imported")
+
+
 def kubectl(*args, stdin=None):
     return cmd(BIN, "kubectl", "--request-timeout=8s", *args, timeout=15, stdin=stdin)
 
@@ -254,7 +279,7 @@ def workload_objects(method):
     script = """
     downloaded=no
     for i in $(seq 1 120); do
-        if wget -q -T 3 -O /tmp/numbers http://fixture.default.svc.cluster.local:8080/numbers; then
+        if wget -q -T 3 -O /tmp/numbers http://fixture.default.svc.cluster.local:8080/numbers 2>/dev/null; then
             downloaded=yes
             break
         fi
@@ -393,12 +418,16 @@ def main(config):
             result["version"] = cfg["version"]
             if cfg["role"] == "server":
                 workload(result, stage, cfg["method"])
+            elif cfg["method"] != "install":
+                stage("images")
+                wait_images(result)
         result["ok"] = True
     except Exception as error:
         # Do not forward tracebacks, subprocess argv, stdout/stderr, or Kubernetes logs.
         result.update(ok=False, error=type(error).__name__, phase=phase)
         if cfg["role"] == "server" and phase in ("workload", "first_result"):
             result["why"] = diagnose()
+            result["images"] = {"log": import_log()}
     repeat("B1RESULT", base64.b64encode(zlib.compress(json.dumps(result).encode())).decode())
 
 

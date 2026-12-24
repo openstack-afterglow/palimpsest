@@ -510,3 +510,27 @@ def test_diagnosis_names_the_reason_a_pod_waits_and_no_opaque_text(monkeypatch):
     out = guest.diagnose()
     assert out["compute"] == ["Pending", "delivery-agent", "ContainersNotReady", "ErrImageNeverPull::restarts=0"]
     assert out["pvc"] == "Pending" and secret not in json.dumps(out)
+
+
+def test_agent_reports_a_missing_image_archive(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(guest.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(guest.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    listed = [""]
+
+    def cmd(*args, **_):
+        return "Importing images from /x\nother" if args[0] == "journalctl" else listed[0]
+
+    monkeypatch.setattr(guest, "cmd", cmd)
+    result = {}
+    with pytest.raises(RuntimeError, match="not imported"):
+        guest.wait_images(result)
+    assert result["images"]["present"] is False and result["images"]["log"] == ["Importing images from /x"]
+    listed[0] = guest.BUSYBOX
+    guest.wait_images(result)
+    assert result["images"]["present"] is True
+
+
+def test_service_retries_do_not_pollute_the_answer():
+    script = guest.workload_objects("layer")["items"][-1]["spec"]["containers"][0]["command"][2]
+    assert "/numbers 2>/dev/null; then" in script
