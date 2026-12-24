@@ -24,6 +24,27 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-24 OCI-root guest review recheck (local unit tests only)
+
+- Rechecked the guest dispositions from `2bcc803`. Selected regression tests failed as
+  expected against those exported guest modules (10 failed, 105 deselected). No independent
+  Astra/Sol review was available here.
+- `e77f629` rejects EOF before the `fstat` size in `authorized_keys` or the Nova key ledger.
+  On `de597ea` the new `-k early_eof --tb=short` cases reproduced three failures (46 deselected);
+  a complete-looking prefix could hide revocation or discard user keys. The final SSH unit
+  file passed all 49 tests with a fake server launch.
+- Serial `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **378 passed**, 3 warnings
+  (two macOS fork deprecations and one DNS fixture thread reporting EBADF on teardown).
+- Repository-wide `ruff check .` and `ruff format --check .` passed using **0.16.0**, pinned
+  in `uv.lock` (802 files already formatted). Invoked via `~/.local/bin/uv run --offline
+  --no-project --python 3.12 --with ruff==0.16.0 ruff`. This supersedes the lint failure below,
+  which used 0.17.8; no out-of-scope lint fixes or exclusions were needed.
+- `python3 scripts/check_architecture.py --staged` and the working-tree check both passed
+  (868 files). The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) list the
+  deferred TCG reruns and additions and the OpenStack prerequisites. No carrier build, TCG,
+  KVM, Nova, SSH or live Hub action ran. The new carrier bytes are not qualified for enablement.
+
 ## 2026-12-24 OCI-root guest review closeout (local unit tests only)
 
 - Started at `2bcc803` in the isolated review worktree. Guest fixes: `05b559c` (group
