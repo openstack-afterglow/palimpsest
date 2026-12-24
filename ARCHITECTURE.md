@@ -4906,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "1893c2c44aec01fed1718e9cdc0a9ca408209fdc511456432083c327aae43c47",
-  "reviewed_at": "2026-12-24T11:56:04Z",
-  "summary": "Emulation driver expects the home-bound Nova key record"
+  "source_sha256": "fafbfa5e6f978dc2edf5c1fd5627dee6905e56759015545faedb9dbfd349b95e",
+  "reviewed_at": "2026-12-24T12:28:36Z",
+  "summary": "Withdrawn Nova keys are found by their characters, not by parsing the line as Dropbear might"
 }
 ```
 <!-- architecture-review:end -->

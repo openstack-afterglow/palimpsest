@@ -5,7 +5,9 @@ option list; that it works is shown only by a carrier boot.
 """
 
 import base64
+import errno
 import os
+import re
 import shutil
 import socket
 import stat
@@ -424,7 +426,7 @@ def test_a_withdrawn_key_is_overwritten_in_place_when_no_new_file_can_be_written
     with open(target, "wb") as stream:
         stream.write((OLD + "\r\n" + ADDED[2] + "\n  " + OLD).encode())
     ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
-    assert entries(target) == ["#" * (len(OLD) + 1), ADDED[2], "#" * (len(OLD) + 2)]
+    assert entries(target) == ["#" * len(OLD), ADDED[2], "#" * (len(OLD) + 2)]
 
 
 def test_ssh_is_not_started_when_a_withdrawn_key_cannot_be_proven_removed(carrier, tmp_path, monkeypatch):
@@ -578,3 +580,65 @@ def test_early_eof_is_not_a_complete_ssh_file(carrier, tmp_path, monkeypatch, sh
     else:
         assert result == 4321 and len(spawned) == 2
     assert target.read_bytes() == before_keys and record.read_bytes() == before_record
+
+
+KIND, TOKEN = OLD.split()[:2]
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["writable", "full-disk"])
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        f"# a note\r{OLD}",
+        f"{ADDED[2]}\r{OLD}\r",
+        "#" * 4200 + OLD,
+        "x" * 4199 + " " + OLD,
+        f"{KIND} {TOKEN[:20]}\t{TOKEN[20:]}",
+        f"{KIND} {TOKEN[:20]}={TOKEN[20:]}",
+        f"{KIND} {TOKEN[:20]}\x0b\x0c\xff{TOKEN[20:]} me",
+        f'command="a\\"b c",no-pty {KIND}   {TOKEN}',
+    ],
+    ids=["cr-after-comment", "cr-only", "past-the-buffer", "past-the-buffer-2", "tab", "equals", "controls", "options"],
+)
+def test_a_withdrawn_key_is_removed_however_dropbear_can_still_read_it(tmp_path, monkeypatch, hidden, full):
+    """The parser of the pinned Dropbear accepted the withdrawn key from each of these lines."""
+    image, record, target = booted(tmp_path)
+    with open(target, "wb") as stream:
+        stream.write((ADDED[0] + "\n").encode() + hidden.encode("latin-1") + ("\n" + ADDED[2] + "\n").encode())
+    if full:
+
+        def refuse(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "full")
+
+        monkeypatch.setattr(init, "write_private", refuse)
+    ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+    left = open(target, "rb").read()
+    assert TOKEN.encode() not in re.sub(rb"[^A-Za-z0-9+/]", b"", left)
+    assert ADDED[0].encode() in left and ADDED[2].encode() in left
+
+
+def test_ssh_stays_off_when_the_overwrite_of_a_withdrawn_key_may_not_be_on_the_disk(tmp_path, monkeypatch):
+    image, record, target = booted(tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "full")
+
+    def lost(fd):
+        raise OSError(errno.EIO, "fsync")
+
+    monkeypatch.setattr(init, "write_private", refuse)
+    monkeypatch.setattr(ssh.os, "fsync", lost)
+    with pytest.raises(init.BootError, match="revoked_key_not_removed"):
+        ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
+
+
+def test_a_directory_with_the_right_mode_is_not_changed_again(tmp_path, monkeypatch):
+    image, record, target = booted(tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EROFS, "read-only")
+
+    monkeypatch.setattr(ssh.os, "chmod", refuse)
+    monkeypatch.setattr(init, "write_private", refuse)
+    ssh.install_keys("/root", [OLD], prefix=str(image), record=str(record))
+    assert entries(target)[0] == OLD

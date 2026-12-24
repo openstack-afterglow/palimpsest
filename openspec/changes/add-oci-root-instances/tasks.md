@@ -284,11 +284,19 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
       logs recognized phrases from the last 2 KiB to the guest journal (`palimpsest-instance.service`),
       not to the Hub. It emits no raw stderr or environment values and keeps the existing Hub error
       codes. Local subprocess and golden tests passed; no real GPU guest was booted in this follow-up.
-- [ ] The `oci-chroot` runner discards vendor stderr, so the Hub shows only
-      `gpu_vendor_command_failed`. Not applicable to this guest review; keep open for that runner.
 
 GPU qualification passed (2026-12-24, OpenStack, disposable test Hub, PyTorch 2.8.0+cu126, driver 535.309.01), one VM at a time:
 - [x] `oci-chroot` and `oci-root`, each on an RTX 3060 and a GTX 1080 Ti: exact 2048x2048 matmul and cuDNN convolution, autograd
       error 2.5e-16, every tensor on `cuda:0`, CPU fallback refused
 - [x] `oci-root` on both cards: the same check run again over SSH, the image is `/`, and all of it again after a hard reboot
 - [ ] not covered: other cards, more than one GPU, the production Hub, runtimes longer than the check
+
+Independent review of the closeout (2026-12-24), which ran the key parser of the pinned Dropbear on 300000 generated lines:
+- [x] P1: Dropbear reads a key out of lines this code did not recognise (a single carriage return ends a line, a line past 4200
+      bytes continues as a new one, characters outside the alphabet and `=` are skipped), so a key Nova had withdrawn stayed
+      usable. 4120 of the 73563 accepted lines were missed. A line now goes when the key's characters are in it at all: 0 missed
+- [x] an overwrite whose `fsync` failed was believed after a reread; SSH now stays off. A correct mode is no longer set again,
+      so an unchanged key set works on a read-only volume
+- [x] accepted and documented: the whole process group ends with the command's leader, as in a container
+- [x] accepted: a changed home of root keeps SSH off even without a withdrawn key
+- [ ] not run on Linux: `waitid` as PID 1 beyond the emulation cases, `chattr +i`, a power cut with a discarded page cache

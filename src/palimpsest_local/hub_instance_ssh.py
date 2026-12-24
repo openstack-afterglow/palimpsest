@@ -152,6 +152,23 @@ def _key_blob(line: bytes) -> bytes | None:
         return None
 
 
+def _lines(content: bytes) -> list[bytes]:
+    """Dropbear ends a line at a carriage return too, also a single one."""
+    return re.split(rb"[\r\n]", content)
+
+
+def _names(line: bytes, identities: set[bytes]) -> bool:
+    """Whether Dropbear could read any of these keys out of `line`, whatever surrounds or interrupts it.
+
+    Dropbear drops every character outside the base64 alphabet, `=` included, and starts a new line
+    in the middle of one longer than its buffer. So this does not parse: it looks for the key's own
+    characters. It also finds a key that is only mentioned in a comment, and that line goes as well.
+    """
+    letters = re.sub(rb"[^A-Za-z0-9+/]", b"", line)
+    # Without the last, partial group, whose unused bits can be written in several ways.
+    return any(base64.b64encode(blob[: len(blob) // 3 * 3]) in letters for blob in identities)
+
+
 def _read_regular(fd: int, limit: int) -> bytes:
     information = os.fstat(fd)
     if not stat.S_ISREG(information.st_mode):
@@ -187,8 +204,8 @@ def _blank(path: str, revoked: set[bytes]) -> None:
     try:
         content = _read_regular(fd, KEYS_LIMIT)
         offset = 0
-        for line in content.split(b"\n"):
-            if _key_blob(line) in revoked:
+        for line in _lines(content):
+            if _names(line, revoked):
                 view, position = memoryview(b"#" * len(line)), offset
                 while view:
                     count = os.pwrite(fd, view, position)
@@ -256,7 +273,8 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | 
     for path in (directory or "/", directory + "/.ssh"):
         mode = os.stat(path).st_mode & 0o7777
         if path.endswith("/.ssh"):
-            os.chmod(path, 0o700)
+            if mode != 0o700:  # Not needed is not attempted: the volume can be read-only.
+                os.chmod(path, 0o700)
         elif mode & 0o022:
             os.chmod(path, mode & ~0o022)
     if written is None:
@@ -287,24 +305,23 @@ def install_keys(home: str, keys: list[str], *, prefix: str = "", record: str | 
     lines = [line for line in current if _key_blob(line) in known]
     lines += [
         line
-        for line in (content or b"").split(b"\n")
-        if line.strip() and _key_blob(line) not in known and not _blanked(line.strip())
+        for line in _lines(content or b"")
+        if line.strip() and _key_blob(line) not in known and not _names(line, revoked) and not _blanked(line.strip())
     ]
     try:
         root.write_private(target, _text(lines))
     except OSError:
         if not os.path.isfile(target):
             raise
-        if revoked:
+        if any(_names(line, revoked) for line in _lines(content or b"")):
             try:
+                # An overwrite that is not known to be on the disk can be undone by the next boot,
+                # and reading it back would only show the page cache.
                 _blank(target, revoked)
-            except OSError:
-                pass
-            try:
                 left = _read_complete(target, KEYS_LIMIT)
             except OSError:
                 root.fail(REVOKED_UNPROVEN)
-            if left is None or any(_key_blob(line) in revoked for line in left.split(b"\n")):
+            if left is None or any(_names(line, revoked) for line in _lines(left)):
                 root.fail(REVOKED_UNPROVEN)
         warn("ssh-keys", updated=0, **({"revoked": "removed"} if revoked else {}))
         return target

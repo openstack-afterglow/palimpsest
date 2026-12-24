@@ -127,6 +127,10 @@ volume. If the volume is full the workload keeps running and the console says
   reaped directly (`command-stopped reason=supervision_failed`), and PID 1 holds. A held PID 1
   never leaves a workload running that nobody reads, restarts or reports.
 
+
+**The command has to stay in the foreground.** When its first process exits, the rest of its process group is
+killed, as in a container: `server &` followed by `exit 0` ends the server too.
+
 ## SSH keys when Nova lists other keys
 
 PID 1 writes the instance's Nova keys to root's `authorized_keys` and records the normalized
@@ -136,7 +140,7 @@ keys the user added stay. An old record without a home is bound to the current h
 an already bound home changes, restore the recorded home before rebooting for SSH: the guest does
 not migrate keys or forget possible revocations in the old home.
 
-A reboot records the union of old and new keys, replaces `authorized_keys`, then shrinks the
+A line that contains a withdrawn key goes as a whole, also when it is a comment or has other text around the key. A reboot records the union of old and new keys, replaces `authorized_keys`, then shrinks the
 record. The private writer removes stale temporary names before exclusively opening a new file;
 it never opens an image's FIFO or hard link as its temporary file. If the volume is full or
 read-only, or a read fails:
