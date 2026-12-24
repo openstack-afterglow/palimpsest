@@ -1257,8 +1257,17 @@ disposition and automatic settlement depend on the recorded phase:
 - `claimed` / `executing`: restart never re-executes a recorded job. Preserve
   the tree while the cleanup helper verifies exact process groups and loops;
   a parent-death fence and `builder.pid` / `helper-UUID.pid` records bind
-  PID/start ticks/boot ID. Stale records matching the current helper PID are
+  PID/PID namespace/start ticks/boot ID. Stale records matching the current helper PID are
   previous lifetimes, not authority to kill that helper.
+- Image scratch requires non-CoW ext4 or XFS. `tmpfs` is refused before reservation
+  with the private executor code `image_scratch_tmpfs_unsupported`; formatting
+  there can release preallocated blocks. Image cleanup has a separate 600 s wall
+  limit and up to 300 s per exact loop detach. After a container restart, a new
+  private cgroup root is not proof of cleanup: the executor needs evidence of a
+  changed boot or an `ESTALE` lookup of the old worker-root inode on cgroup v2
+  (global `CAP_DAC_READ_SEARCH`). A still-live or unverifiable old root, including
+  a legacy ledger at an unbound nested delegation, requires operator disposition.
+  Do not move worker processes between cgroups to make this check pass.
 - Recipe `output_pending` and all `fail_pending` records settle through exact-
   lease status, not blind mutation replay. Image `output_pending` additionally
   uses a private authoritative publication receipt: bind the complete descriptor,

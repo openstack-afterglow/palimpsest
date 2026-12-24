@@ -747,6 +747,16 @@ with b._scratch(job, 256 * 1024**2, 64 * 1024**2, time.monotonic() + 90) as (roo
         shutil.rmtree(job)
 
 
+def test_tmpfs_scratch_is_refused_before_reservation_with_a_private_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder, "_command", lambda *args, **kwargs: b"tmpfs\n")
+    with pytest.raises(RuntimeError, match="image_scratch_tmpfs_unsupported") as error:
+        with builder._scratch(tmp_path, 256 * 1024**2, 64 * 1024**2, time.monotonic() + 30):
+            pytest.fail("tmpfs must never be mounted as image scratch")
+    assert not list(tmp_path.iterdir())
+    summary = json.loads(builder._failure_summary(error.value, "execution"))
+    assert (summary["stage"], summary["code"]) == ("scratch", "image_scratch_tmpfs_unsupported")
+
+
 def test_scratch_rejects_copy_on_write_or_overlay_storage_before_allocating(tmp_path, monkeypatch):
     monkeypatch.setattr(builder, "_command", lambda *args, **kwargs: b"overlay\n")
     with (
@@ -814,7 +824,8 @@ def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_remova
 
     monkeypatch.setattr(Path, "rmdir", rmdir)
 
-    def cleanup(directory):
+    def cleanup(directory, *, processes_gone, loop_timeout):
+        assert not processes_gone and loop_timeout == 300
         assert directory == job
         assert not group.exists()
         assert missing or events == ["empty"]
@@ -824,6 +835,64 @@ def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_remova
     builder.cleanup_image(job)
     assert events[-1] == "loops"
     assert not (job / "image-resources.json").exists()
+
+
+@pytest.mark.parametrize("inode", [None, 1])
+def test_cleanup_does_not_signal_or_remove_group_without_exact_inode(tmp_path, inode):
+    group = tmp_path / "palimpsest-image-test"
+    group.mkdir()
+    kill = group / "cgroup.kill"
+    kill.write_text("")
+    with pytest.raises(RuntimeError, match="ownership changed"):
+        builder._remove_image_cgroup(group, inode)
+    assert group.is_dir() and kill.read_text() == ""
+
+
+@pytest.mark.parametrize("proof", ["reboot", "stale", "legacy-stale", "live", "unavailable", "unbound"])
+def test_image_cleanup_reconciles_only_a_provably_gone_worker_root(tmp_path, monkeypatch, proof):
+    job = tmp_path / "job"
+    job.mkdir()
+    root = tmp_path / "cgroup"
+    old_root = tmp_path / "old-root"
+    root.mkdir()
+    old_root.mkdir()
+    name = "palimpsest-image-" + "a" * 32
+    replacement = root / name
+    replacement.mkdir()
+    kill = replacement / "cgroup.kill"
+    kill.write_text("")
+    marker = job / "image-resources.json"
+    boot = "a4f2da69-31e9-4dee-9191-a6589ca12201"
+    record = {"root": str(root), "root_inode": old_root.stat().st_ino, "name": name, "inode": 12345}
+    if proof == "unbound":
+        record["root"] = str(root / "unbound")
+        (root / "unbound").mkdir()
+    elif proof != "legacy-stale":
+        record["worker_root_inode"] = record["root_inode"]
+        record["boot_id"] = "79110549-40cd-4eb3-8335-f9632f0caef2" if proof == "reboot" else boot
+    builder._save(marker, record)
+    monkeypatch.setattr(builder, "Path", lambda value: root if str(value) == "/sys/fs/cgroup" else Path(value))
+    monkeypatch.setattr(builder, "_boot_id", lambda: boot, raising=False)
+    calls = []
+
+    def absent(path, identity):
+        assert path == root and identity == old_root.stat().st_ino
+        if proof == "unavailable":
+            raise OSError("cgroup handle lookup unavailable")
+        assert proof in ("live", "stale", "legacy-stale")
+        return proof != "live"
+
+    monkeypatch.setattr(builder, "_cgroup_inode_missing", absent, raising=False)
+    monkeypatch.setattr(builder, "cleanup_build", lambda path, **kwargs: calls.append((path, kwargs)))
+    if proof in ("stale", "reboot", "legacy-stale"):
+        builder.cleanup_image(job)
+        assert calls == [(job, {"processes_gone": True, "loop_timeout": 300})]
+        assert not marker.exists()
+    else:
+        with pytest.raises((RuntimeError, OSError), match="cgroup"):
+            builder.cleanup_image(job)
+        assert not calls and marker.exists()
+    assert kill.read_text() == "" and replacement.is_dir()
 
 
 def test_private_tool_drain_keeps_final_failure_tail_outside_scratch(tmp_path):

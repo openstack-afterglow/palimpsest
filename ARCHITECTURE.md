@@ -2113,15 +2113,23 @@ proved by image-import or portable tests.
 
 `BuildWorkerSettings.palimpsest_hub_image_scratch_bytes` and the packaged Kolla
 worker setting default to4GiB (256MiB–64GiB). Real `posix_fallocate` on a
-non-CoW ext4/xfs/tmpfs backing filesystem reserves the complete data capacity;
-unsupported allocation, sparse files, overlay and btrfs fail closed. One quarter
+non-CoW ext4/xfs backing filesystem reserves the complete data capacity;
+unsupported allocation, sparse files, overlay and btrfs fail closed. `tmpfs` is
+refused before allocation (`image_scratch_tmpfs_unsupported`): formatting can
+release its reserved blocks despite `nodiscard`. One quarter
 (capped by maximum output bytes) is a fixed packed-output reserve, the remainder
 a private ext4 loop workspace formatted/mounted without discard. A transient
 8MiB reserve leaves outer journal/cleanup metadata headroom. BuildKit snapshots,
 acquisition, conversion, CNI state and Python/tool temporary files stay inside
 the workspace. Existing durable exact loop identities are reused with read-only
-recipe defaults unchanged. Image cleanup proves its recorded cgroup empty before
-detaching loops. Packed range readers preserve individual layer EOF and validate
+recipe defaults unchanged. Image cleanup proves its exact cgroup empty or gone before
+checking owned loop identities. New ledgers bind the boot and worker-root inode.
+After a same-boot private-root replacement, only a global cgroup-v2 kernfs `ESTALE`
+for the old root proves absence (also supported for legacy ledgers at the default
+root). Live or unverifiable old roots halt recovery; absence of a job name in a new
+root proves nothing. A proven old boot/root is never used for PID signaling.
+Image cleanup gets 600s independently of the build, with up to 300s per exact loop
+detach; recipe limits are unchanged. Packed range readers preserve individual layer EOF and validate
 file identity/size; output hash checks and cleanup still precede any upload.
 
 
@@ -4894,9 +4902,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "6778197ae22c5ca9ccd12615f7cdc0509384252beb649a08c307094bfb7774c2",
-  "reviewed_at": "2026-12-23T22:42:22Z",
-  "summary": "GPU library cache of oci-chroot images uses ldconfig.real behind the Ubuntu shell wrapper"
+  "source_sha256": "50f70f0b4c1ed55ab96f42490c28c1403ed6fc598971343e03e7c8702914659c",
+  "reviewed_at": "2026-12-24T10:16:03Z",
+  "summary": "Image worker cleanup proves old cgroup root absence before recovery and refuses tmpfs scratch before allocation"
 }
 ```
 <!-- architecture-review:end -->
