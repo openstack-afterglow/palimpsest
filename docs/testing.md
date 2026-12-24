@@ -1348,7 +1348,7 @@ and absence checked. Evidence remains private under
 The permanent Linux scratch regression is opt-in via
 `PALIMPSEST_IMAGE_SCRATCH_LINUX_SMOKE=1`; it requires a separately authorized
 disposable root Linux environment with mount/loop permissions and non-CoW
-ext4/xfs/tmpfs backing. Do not enable it on a shared host implicitly. Existing
+ext4/xfs backing. Do not enable it on a shared host implicitly. Existing
 detached-session cgroup cleanup tests need their separate delegated-cgroup
 prerequisites and were not newly qualified by the scratch proof. No cloud VM,
 GPU, production schema, Manila grant/revocation or deployment proof is claimed.

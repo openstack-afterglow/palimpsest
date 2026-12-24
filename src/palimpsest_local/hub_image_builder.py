@@ -7,6 +7,8 @@ separate cleanup invocation must prove that cgroup empty before publication.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import re
 import resource
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -62,11 +65,20 @@ LOG_TAIL_BYTES = 65536
 # Graceful exit lets BuildKit run CNI DEL and unmount its pooled namespaces.
 BUILDKIT_STOP_SECONDS = 30
 MOUNTINFO = "/proc/self/mountinfo"
+IMAGE_CGROUP_DRAIN_SECONDS = 240
+IMAGE_LOOP_DETACH_SECONDS = 300
+_BOOT_ID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+
+
+class ImageScratchTmpfsError(RuntimeError):
+    code = "image_scratch_tmpfs_unsupported"
+
 
 # Never accept arbitrary exception codes, even from a known exception class.
 # These literals are diagnostic identifiers, not exception text or source data.
 _FAILURE_CODES = {
     **OCI_WORKER_EXCEPTION_CODES,
+    ImageScratchTmpfsError: frozenset({ImageScratchTmpfsError.code}),
     OCIHardWorkerError: frozenset(
         "oci-image-receipt oci-worker-input oci-worker-protocol oci-worker-resource "
         "oci-worker-interrupted "
@@ -110,7 +122,9 @@ def _scratch(directory: Path, capacity: int, maximum: int, deadline: float):
     if type(capacity) is not int or not 256 * 1024**2 <= capacity <= 64 * 1024**3:
         raise ValueError("invalid image scratch capacity")
     filesystem = _command(["findmnt", "-n", "-o", "FSTYPE", "-T", str(directory)], deadline, capture=True).strip()
-    if filesystem not in {b"ext4", b"xfs", b"tmpfs"}:
+    if filesystem == b"tmpfs":
+        raise ImageScratchTmpfsError(ImageScratchTmpfsError.code)
+    if filesystem not in {b"ext4", b"xfs"}:
         raise RuntimeError("image scratch requires non-CoW preallocated local storage")
     output_bytes = min(maximum, capacity // 4)
     image = directory / "scratch.ext4"
@@ -322,6 +336,47 @@ def _worker_limits(root: Path) -> None:
         raise RuntimeError("finite worker memory CPU and PID limits required")
 
 
+def _boot_id() -> str:
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(_BOOT_ID_PATTERN, value):
+        raise RuntimeError("invalid kernel boot ID")
+    return value
+
+
+def _cgroup_inode_missing(hierarchy: Path, inode: int) -> bool:
+    # cgroup v2 has one global kernfs hierarchy per boot. On 64-bit Linux its
+    # directory inode is the full kernfs ID (including generation), also used
+    # in FILEID_KERNFS handles. Verify the ABI and mount type on the pinned
+    # current mount before using this format, including for legacy ledgers.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = os.open(hierarchy, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = ctypes.create_string_buffer(struct.pack("=IiQ", 8, 0, 0), 16)
+        mount_id = ctypes.c_int()
+        if libc.name_to_handle_at(fd, b"", current, ctypes.byref(mount_id), 0x1000) != 0:  # AT_EMPTY_PATH
+            raise OSError(ctypes.get_errno(), "cannot identify image cgroup mount")
+        with open(MOUNTINFO, encoding="ascii", errors="surrogateescape") as table:
+            cgroup2 = any(
+                line.startswith(f"{mount_id.value} ") and line.partition(" - ")[2].startswith("cgroup2 ")
+                for line in table
+            )
+        if not cgroup2 or current.raw != struct.pack("=IiQ", 8, 0xFE, os.fstat(fd).st_ino):
+            raise RuntimeError("unsupported image cgroup handle format")
+        target = ctypes.create_string_buffer(struct.pack("=IiQ", 8, 0xFE, inode), 16)
+        # O_DIRECTORY would permit a subtree-scoped lookup on newer kernels;
+        # force global CAP_DAC_READ_SEARCH. Never operate on a resolved handle.
+        found = libc.open_by_handle_at(fd, target, os.O_PATH | os.O_CLOEXEC)
+        if found >= 0:
+            os.close(found)
+            return False
+        error = ctypes.get_errno()
+        if error == errno.ESTALE:
+            return True
+        raise OSError(error, "cannot verify stale image cgroup")
+    finally:
+        os.close(fd)
+
+
 def _cgroup(directory: Path, root: Path) -> tuple[Path, dict]:
     if not root.is_absolute() or root.resolve(strict=True) != root or not (root / "cgroup.controllers").is_file():
         raise RuntimeError("delegated cgroup v2 root required")
@@ -332,7 +387,21 @@ def _cgroup(directory: Path, root: Path) -> tuple[Path, dict]:
     group = root / name
     # Intent precedes creation. An interrupted mkdir is reconciled by this exact
     # random basename, never by enumerating or killing a shared subtree.
-    record = {"root": str(root), "root_inode": root.stat().st_ino, "name": name, "inode": None}
+    worker_root = Path("/sys/fs/cgroup")
+    # 0::/ is namespace-relative; also verify that this mount's visible root
+    # is the cgroup containing the worker, not an overmounted host hierarchy.
+    if str(os.getpid()) not in (worker_root / "cgroup.procs").read_text(encoding="ascii").splitlines():
+        raise RuntimeError("private worker cgroup mount required")
+    if worker_root.stat().st_dev != root.stat().st_dev:
+        raise RuntimeError("delegated cgroup root is outside the worker hierarchy")
+    record = {
+        "root": str(root),
+        "root_inode": root.stat().st_ino,
+        "worker_root_inode": worker_root.stat().st_ino,
+        "boot_id": _boot_id(),
+        "name": name,
+        "inode": None,
+    }
     _save(directory / "image-resources.json", record)
     group.mkdir(mode=0o700)
     record["inode"] = group.stat().st_ino
@@ -347,39 +416,88 @@ def cleanup_image(directory: Path) -> None:
     # Fence those before cleanup_build attempts any exact owned loop detach.
     marker = directory / "image-resources.json"
     if not marker.exists():
-        cleanup_build(directory)
+        cleanup_build(directory, loop_timeout=IMAGE_LOOP_DETACH_SECONDS)
         return
-    record = json.loads(marker.read_text())
-    root = Path(record["root"])
+    record = strict_json_object(marker.read_bytes(), "image cgroup ledger")
+    legacy = {"root", "root_inode", "name", "inode"}
+    hierarchy = Path("/sys/fs/cgroup")
     if (
-        not re.fullmatch(r"palimpsest-image-[0-9a-f]{32}", record["name"])
-        or not root.is_relative_to(Path("/sys/fs/cgroup"))
-        or root.resolve(strict=True) != root
-        or root.stat().st_ino != record["root_inode"]
+        record.keys() not in (legacy, legacy | {"boot_id", "worker_root_inode"})
+        or type(record["root"]) is not str
+        or type(record["name"]) is not str
+        or not re.fullmatch(r"palimpsest-image-[0-9a-f]{32}", record["name"])
     ):
         raise RuntimeError("invalid image cgroup ledger")
-    group = root / record["name"]
-    try:
-        info = group.lstat()
-    except FileNotFoundError:
-        cleanup_build(directory)
-        marker.unlink()
-        return
-    if not stat.S_ISDIR(info.st_mode) or (record["inode"] is not None and info.st_ino != record["inode"]):
-        raise RuntimeError("image cgroup ownership changed")
-    (group / "cgroup.kill").write_text("1")
-    deadline = time.monotonic() + 15
-    while "populated 1" in (group / "cgroup.events").read_text():
-        if time.monotonic() >= deadline:
-            raise RuntimeError("image cgroup cleanup uncertain")
-        time.sleep(0.05)
-    # runc creates nested cgroups; remove deepest only after kernel emptiness.
-    for child in sorted(group.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if child.is_dir():
-            child.rmdir()
-    group.rmdir()
-    cleanup_build(directory)
+    root = Path(record["root"])
+    if not root.is_relative_to(hierarchy) or str(root) != record["root"] or ".." in root.parts:
+        raise RuntimeError("invalid image cgroup ledger")
+    root_inode, inode = record["root_inode"], record["inode"]
+    worker_inode = record.get("worker_root_inode", root_inode if root == hierarchy else None)
+    boot = record.get("boot_id")
+    if (
+        type(root_inode) is not int
+        or not 0 < root_inode < 2**64
+        or (inode is not None and (type(inode) is not int or not 0 < inode < 2**64))
+        or (worker_inode is not None and (type(worker_inode) is not int or not 0 < worker_inode < 2**64))
+        or (
+            "boot_id" in record
+            and (
+                type(boot) is not str
+                or not re.fullmatch(_BOOT_ID_PATTERN, boot)
+                or worker_inode is None
+                or (root == hierarchy and worker_inode != root_inode)
+            )
+        )
+    ):
+        raise RuntimeError("invalid image cgroup ledger")
+    # Missing names in a NEW namespace are not evidence. A reboot destroyed
+    # the old hierarchy, or the old worker root must itself be stale in kernfs.
+    # This also proves its helpers (outside the job cgroup) no longer exist.
+    processes_gone = boot is not None and boot != _boot_id()
+    if not processes_gone and worker_inode is not None and hierarchy.stat().st_ino != worker_inode:
+        if not _cgroup_inode_missing(hierarchy, worker_inode):
+            raise RuntimeError("recorded image cgroup root still exists")
+        processes_gone = True
+    if not processes_gone:
+        if root.resolve(strict=True) != root or root.stat().st_ino != root_inode:
+            raise RuntimeError("invalid image cgroup ledger")
+        _remove_image_cgroup(root / record["name"], inode)
+    cleanup_build(directory, processes_gone=processes_gone, loop_timeout=IMAGE_LOOP_DETACH_SECONDS)
     marker.unlink()
+
+
+def _remove_image_cgroup(group: Path, inode: int | None) -> None:
+    try:
+        fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        if os.fstat(fd).st_ino != inode:
+            raise RuntimeError("image cgroup ownership changed")
+        # Pin the exact directory for the signal and emptiness proof; never
+        # resolve either control file through a replaceable cgroup pathname.
+        kill = os.open("cgroup.kill", os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
+        with os.fdopen(kill, "w", encoding="ascii") as stream:
+            stream.write("1")
+        deadline = time.monotonic() + IMAGE_CGROUP_DRAIN_SECONDS
+        while True:
+            events = os.open("cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
+            with os.fdopen(events, encoding="ascii") as stream:
+                if "populated 0" in stream.read().splitlines():
+                    break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("image cgroup cleanup uncertain")
+            time.sleep(0.05)
+        if group.lstat().st_ino != inode:
+            raise RuntimeError("image cgroup ownership changed")
+        # In the private serialized worker, only runc's now-dead descendants
+        # can have created nested cgroups. Remove deepest after kernel emptiness.
+        for child in sorted(group.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            if stat.S_ISDIR(child.lstat().st_mode):
+                child.rmdir()
+        group.rmdir()
+    finally:
+        os.close(fd)
 
 
 def _mount_path(field: str) -> str:
@@ -1044,7 +1162,7 @@ def main() -> None:
             _release_journal_reserve(directory)
             marker = _mark_helper(directory, int(sys.argv[3]))
             cleanup_image(directory)
-            marker.unlink()
+            marker.unlink(missing_ok=True)
             return
         if len(sys.argv) != 3:
             raise ValueError("expected private manifest and parent")

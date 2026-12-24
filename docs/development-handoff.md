@@ -24,6 +24,57 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-24 image worker recovery and GPU diagnostics (local only)
+
+Source verified at `b5e173b5f1da9676af461831b6e1c9323f557c41`, from `2bcc803`:
+
+- `751c993386d970abbc9eb26eef9908ed6b921f8e`: recover after proven worker-root removal;
+  refuse tmpfs before scratch allocation without weakening full allocation.
+- `89fcee99d4f8da37c8c8bdf76035e59a5fee9bf3`: keep an allowlisted vendor stderr tail in
+  the `oci-chroot` GPU guest journal (`journalctl -u palimpsest-instance.service`).
+  Compared the full golden recording: only `create/gpu` user data and `render` GPU
+  user data and runner changed. API error codes and other `oci-chroot` bytes stayed the same.
+- `b5e173b5f1da9676af461831b6e1c9323f557c41`: 240 s cgroup drain within the 600 s
+  image cleanup budget (up to 300 s per exact loop detach); a stuck cgroup still halts.
+
+Regression-first results: the initial builder selection had 3 failures and 3 passes;
+worker/GPU selection had 3 failures. The added slow-drain case failed against the
+previous 15 s drain bound. An initial combined run hit the 180 s tool timeout; the
+longer serial rerun and the final source run completed. On the final source, from
+this worktree (both locked `uv sync --frozen --extra dev` environments):
+
+```sh
+.venv/bin/python -m pytest -q tests/unit/test_hub_builder.py tests/unit/test_hub_image_builder.py tests/unit/test_hub_contract.py
+(cd hub && .venv/bin/python -m pytest -q tests/test_build_worker.py tests/test_image_executor.py tests/test_instances.py tests/test_instance_oci_root.py tests/test_oci_chroot_compat.py)
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+(cd hub && .venv/bin/ruff check . && .venv/bin/ruff format --check .)
+.venv/bin/python scripts/check_architecture.py
+.venv/bin/python scripts/check_architecture.py --staged
+```
+
+Root: **207 passed, 4 skipped**; Hub: **617 passed, 17 skipped**. Ruff lint passed
+in both environments; format checked 802 and 177 files respectively. Both architecture
+modes checked 868 source files.
+
+Exact tmpfs reproduction in a cached disposable Docker container, Linux
+`7.0.14-linuxkit` / `mke2fs 1.47.0` (393216 → 335760 blocks of 512 bytes):
+
+```sh
+docker run --rm --pull=never --network none --tmpfs /scratch:size=272m,mode=0700 ubuntu:24.04 sh -ec 'uname -r; mke2fs -V; stat -f -c %T /scratch; fallocate -l 201326592 /scratch/scratch.ext4; stat -c "before: %s bytes, %b blocks of %B" /scratch/scratch.ext4; mke2fs -q -t ext4 -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /scratch/scratch.ext4; stat -c "after: %s bytes, %b blocks of %B" /scratch/scratch.ext4; test "$(stat -c %b /scratch/scratch.ext4)" -lt 393216'
+```
+
+Local probe: `.venv/bin/python .venv/build-worker-evidence/restart.py` (script
+retained in the ignored local venv). The application removed a same-root cgroup;
+separate private cgroup roots refused both ledger formats while the old container
+was live, then accepted both after Docker removed that root. In all four cross-root
+cases the same-name replacements were untouched. The probe attached no loop devices.
+
+Pending separately authorized checks: exact loop detachment and terminal Hub job
+settlement after a restart during slow-volume I/O on a real worker, and diagnostic
+readback on a real GPU guest. No OpenStack, SSH, live Hub, upload or rollout was run.
+Astra/Sol and independent review were not available in this isolated session.
+
 ## 2026-12-23 OCI-root third review follow-up, `0bda88c` (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`. A third independent review, of

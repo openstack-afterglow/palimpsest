@@ -1784,6 +1784,50 @@ def gpu_helper_namespace():
     return namespace
 
 
+@pytest.mark.parametrize("injected", [False, True])
+def test_gpu_vendor_failure_keeps_bounded_sanitized_guest_stderr(injected, capfd):
+    import sys
+
+    namespace = gpu_helper_namespace()
+    environment = {"PRIVATE_SETTING": "do-not-record-this-value"} if injected else None
+    child = """
+import os
+os.write(2, b'old stderr should not appear\\n' + b'x' * 64000 + b'\\n')
+os.write(2, b'\\x1b[31mlibnvidia-container: initialization error: driver error: '
+            b'failed to load libnvidia-ml.so.1\\x00\\xff\\n')
+os.write(2, b'PRIVATE_SETTING=' + os.environ.get('PRIVATE_SETTING', '').encode() + b'\\n')
+raise SystemExit(3)
+"""
+    with pytest.raises(RuntimeError, match="^gpu_vendor_command_failed$"):
+        namespace["gpu_capture"]([sys.executable, "-I", "-c", child], environment=environment)
+    stdout, stderr = capfd.readouterr()
+    assert not stdout
+    assert "failed to load libnvidia-ml.so.1" in stderr
+    assert "old stderr" not in stderr and "do-not-record-this-value" not in stderr
+    assert "PRIVATE_SETTING" not in stderr
+    assert len(stderr) <= 1024 and all(ch.isprintable() or ch == "\n" for ch in stderr)
+
+
+@pytest.mark.parametrize("output_size", [2, 16385])
+def test_gpu_vendor_stderr_does_not_change_stdout_or_its_limit(output_size, capfd):
+    import sys
+
+    capture = gpu_helper_namespace()["gpu_capture"]
+    child = [
+        sys.executable,
+        "-I",
+        "-c",
+        f"import os; os.write(2, b'x' * 64000 + b'ldcache error'); os.write(1, b'x' * {output_size})",
+    ]
+    if output_size == 2:
+        assert capture(child) == "xx"
+        assert capfd.readouterr().err == "gpu vendor stderr: ldcache error\n"
+    else:
+        with pytest.raises(RuntimeError, match="^gpu_vendor_output_limit$"):
+            capture(child)
+        assert "xxxxx" not in capfd.readouterr().err
+
+
 @pytest.mark.parametrize(
     "version,observation,error",
     [

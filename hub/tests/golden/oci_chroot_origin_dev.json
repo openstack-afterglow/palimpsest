@@ -725,8 +725,8 @@
     "status": "booting"
    },
    "user_data": {
-    "bytes": 41386,
-    "sha256": "786e6acfb55781b4b622f84f8d3ed2f6d9d29e42745eb399810ee98a37f94d4b"
+    "bytes": 43210,
+    "sha256": "a5c688fb44fba2d6367dc3aeff4ad63b0ac9a702d0cf0d5092f6e50a3c83de42"
    }
   },
   "create/oci-job-key-ca-restart-no": {
@@ -1099,7 +1099,7 @@
    "runner": {
     "cluster": "ce2fd1dc556e6e5b26ecceb5c7417f0a6db1e2a9d0424855e0ec550c5e95b68f",
     "default": "186b74849af3d405c2070e86cb82e39c6d5dbab7c0f888d75ef0d5dfbb218941",
-    "gpu": "b05c833525dad134fdeadf441b3f69d48a52d1076bf7b0d06e5056ec3237aab6",
+    "gpu": "c0e864915984688c41392d5774491f86de235cfa81631fc12b4b3615bda60455",
     "session_reporter": "9d8118e717200976cce2a471a2676a7c5b2654697f4081ff74b14e67aad0242f"
    },
    "user_data": {
@@ -1120,8 +1120,8 @@
      "sha256": "67f9efa3c03e453a9b4345b82f5b3709c0ddb13e13dc2a8df954efef7b2b608e"
     },
     "gpu": {
-     "bytes": 41614,
-     "sha256": "9be66a73c9b924f3c00d26e400f2a2fa2b61d6e945838898271213c0bf14fc5e"
+     "bytes": 43438,
+     "sha256": "e346575e64fe613ceb534d83be6f81f09ec989b3c307c6902fc1b00ea853ab91"
     },
     "plain": {
      "bytes": 25750,

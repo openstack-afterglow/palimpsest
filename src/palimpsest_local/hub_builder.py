@@ -62,6 +62,7 @@ def _identity(pid: int) -> dict[str, Any]:
     text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
     return {
         "pid": pid,
+        "pid_namespace": Path("/proc/self/ns/pid").stat().st_ino,
         "start_ticks": text.rsplit(") ", 1)[1].split()[19],
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
     }
@@ -176,7 +177,7 @@ def _loop_identity(device: str) -> tuple[int, int] | None:
         os.close(fd)
 
 
-def _detach_owned(record: dict[str, Any], job_dir: Path) -> None:
+def _detach_owned(record: dict[str, Any], job_dir: Path, *, timeout: float = 15) -> None:
     if not Path(record["path"]).is_relative_to(job_dir):
         raise RuntimeError("owned loop record is outside its job")
     current = _loop_identity(record["device"])
@@ -184,7 +185,7 @@ def _detach_owned(record: dict[str, Any], job_dir: Path) -> None:
         return
     if current != (record["dev"], record["ino"]):
         raise RuntimeError("owned loop mapping changed; refusing detach")
-    _command(["losetup", "--detach", record["device"]], time.monotonic() + 15)
+    _command(["losetup", "--detach", record["device"]], time.monotonic() + timeout)
     if _loop_identity(record["device"]) is not None:
         raise RuntimeError("owned loop remains attached")
 
@@ -605,18 +606,26 @@ def _mark_helper(directory: Path, expected_parent: int) -> Path:
     return marker
 
 
-def cleanup_build(job_dir: Path) -> None:
-    """Reconcile only this journal's exact process identity and loop backing files."""
+def cleanup_build(job_dir: Path, *, processes_gone: bool = False, loop_timeout: float = 15) -> None:
+    """Reconcile only this journal's exact process identity and loop backing files.
+
+    processes_gone requires an independent proof that the old worker root or
+    boot is gone. In that case old PID numbers must not be used at all.
+    """
     job_dir = job_dir.resolve(strict=True)
     marker = job_dir / "builder.pid"
-    if marker.exists():
-        _stop_recorded(json.loads(marker.read_text(encoding="ascii")))
-    _stop_helpers(job_dir)
+    if not processes_gone:
+        if marker.exists():
+            _stop_recorded(json.loads(marker.read_text(encoding="ascii")))
+        _stop_helpers(job_dir)
     journal = job_dir / "resources.json"
     if journal.exists():
         for record in reversed(json.loads(journal.read_text(encoding="ascii"))["loops"]):
-            _detach_owned(record, job_dir)
+            _detach_owned(record, job_dir, timeout=loop_timeout)
         journal.unlink()
+    if processes_gone:
+        for helper in job_dir.glob("helper-*.pid"):
+            helper.unlink()
     marker.unlink(missing_ok=True)
 
 

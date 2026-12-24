@@ -1796,6 +1796,10 @@ It does not install/reset drivers, reassign host GPUs, run Docker, install Palim
 in the workload VM, or build layers there. The image UID/GID is preserved. Vendor
 mount IDs, subreaped children and normal unmount/loop cleanup are fenced; unowned
 overmounts are never peeled off. GPU failures share the API's bounded result vocabulary.
+The `oci-chroot` GPU runner drains vendor stderr separately and retains at most 2 KiB
+in memory per command. Only fixed, recognized diagnostic phrases (up to 512 bytes)
+go to the guest runner's systemd journal; unknown stderr, raw environment values
+and diagnostic lines are not forwarded to the Hub.
 
 Independent admission and namespace reviews closed grouped-resource admission,
 post-provider authority, callback-vocabulary and pinned-mount cleanup defects.
@@ -2113,15 +2117,23 @@ proved by image-import or portable tests.
 
 `BuildWorkerSettings.palimpsest_hub_image_scratch_bytes` and the packaged Kolla
 worker setting default to4GiB (256MiB–64GiB). Real `posix_fallocate` on a
-non-CoW ext4/xfs/tmpfs backing filesystem reserves the complete data capacity;
-unsupported allocation, sparse files, overlay and btrfs fail closed. One quarter
+non-CoW ext4/xfs backing filesystem reserves the complete data capacity;
+unsupported allocation, sparse files, overlay and btrfs fail closed. `tmpfs` is
+refused before allocation (`image_scratch_tmpfs_unsupported`): formatting can
+release its reserved blocks despite `nodiscard`. One quarter
 (capped by maximum output bytes) is a fixed packed-output reserve, the remainder
 a private ext4 loop workspace formatted/mounted without discard. A transient
 8MiB reserve leaves outer journal/cleanup metadata headroom. BuildKit snapshots,
 acquisition, conversion, CNI state and Python/tool temporary files stay inside
 the workspace. Existing durable exact loop identities are reused with read-only
-recipe defaults unchanged. Image cleanup proves its recorded cgroup empty before
-detaching loops. Packed range readers preserve individual layer EOF and validate
+recipe defaults unchanged. Image cleanup proves its exact cgroup empty or gone before
+checking owned loop identities. New ledgers bind the boot and worker-root inode.
+After a same-boot private-root replacement, only a global cgroup-v2 kernfs `ESTALE`
+for the old root proves absence (also supported for legacy ledgers at the default
+root). Live or unverifiable old roots halt recovery; absence of a job name in a new
+root proves nothing. A proven old boot/root is never used for PID signaling.
+Image cleanup gets 600s independently of the build, with up to 240s for the cgroup
+to drain and up to 300s per exact loop detach; recipe limits are unchanged. Packed range readers preserve individual layer EOF and validate
 file identity/size; output hash checks and cleanup still precede any upload.
 
 
@@ -4894,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "6778197ae22c5ca9ccd12615f7cdc0509384252beb649a08c307094bfb7774c2",
-  "reviewed_at": "2026-12-23T22:42:22Z",
-  "summary": "GPU library cache of oci-chroot images uses ldconfig.real behind the Ubuntu shell wrapper"
+  "source_sha256": "2b1d8cfc66f68bc76330886d92b0475d0bd39fd62cee7660f63d330b8ecc8c4f",
+  "reviewed_at": "2026-12-24T10:22:41Z",
+  "summary": "Bound image worker recovery during slow cgroup drain while retaining exact ownership and loop verification"
 }
 ```
 <!-- architecture-review:end -->

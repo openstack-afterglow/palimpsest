@@ -209,16 +209,26 @@ It also needs more scratch than the worker's 4 GiB default: 24 GiB was too small
 Attempt 4 with both fixes reached layer conversion and ran into the 3600 s build limit (the code maximum): the worker
 waited for its Ceph-backed scratch volume about 80 % of the time (`/proc/pressure/io`) and used 2 min 41 s of CPU in 24 min.
 
-Build worker defect found there (2026-12-24, reproduced, not fixed; affects the released worker too, not only `oci-root`):
-- [ ] cleanup after the timeout exceeded its own 60 s because unmounting waited for the storage, the worker halted and its
+Build worker defects found there (2026-12-24; affect the released worker too, not only `oci-root`):
+- [x] cleanup after the timeout exceeded its own 60 s because unmounting waited for the storage, the worker halted and its
       container restarted. The restarted container has another private cgroup root, so `cleanup_image` refuses the ledger
       (`root_inode` differs: "invalid image cgroup ledger") at every start. The worker loops, the loop device stays attached,
       and the Hub job stays `building`. Accept a ledger whose cgroup provably no longer exists (for example by boot id and
-      container identity), and give cleanup a limit that fits slow storage
+      container identity), and give cleanup a limit that fits slow storage. Implemented locally:
+      changed boot or global cgroup-v2 `ESTALE` for the exact old worker-root inode; live or
+      unverifiable roots halt, and a proven dead worker's PID records are never used for signaling.
+      Cleanup has a separate 600 s budget (240 s for cgroup drain, 300 s per exact loop detach).
+      A disposable Linux Docker test
+      exercised same-root cleanup, refusal while the old private root was still live, and acceptance
+      after its removal (new and legacy default-root ledgers); same-name replacements stayed untouched.
+      No real worker, slow-volume loop detach, or live Hub job settlement was tested.
 
-- [ ] `tmpfs` is on the builder's list of scratch filesystems but can never work: `mke2fs` punches holes there, so the
+- [x] `tmpfs` is on the builder's list of scratch filesystems but can never work: `mke2fs` punches holes there, so the
       reserved-block test fails ("scratch formatting released reserved blocks", 16383888 of 16777216 blocks left; reproduced
-      2026-12-24 on kernel 6.8 with mke2fs 1.47). Allocate again after formatting, or take `tmpfs` off the list
+      2026-12-24 on kernel 6.8 with mke2fs 1.47). Reproduced in local Docker (Linux 7.0.14-linuxkit,
+      mke2fs 1.47.0, 393216 → 335760 512-byte blocks for a 192 MiB file with `nodiscard`). The builder
+      now refuses it before allocation with `image_scratch_tmpfs_unsupported`; ext4/XFS full-allocation
+      checks are unchanged.
 
 First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): driver loaded, `gpu ready=1`, then
 `state_grow: command_failed` on both cards.
@@ -230,7 +240,10 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
 - [x] On an Ubuntu base `/sbin/ldconfig` is a shell wrapper. `nvidia-container-cli configure` cannot start it inside the image
       root, exits 0, and the image has no library cache: `nvidia-smi` there does not find `libnvidia-ml.so` and the boot ends
       with `gpu_vendor_command_failed`. The runner now passes `/sbin/ldconfig.real` where it exists
-- [ ] the runner discards the stderr of every vendor command, so the Hub shows only `gpu_vendor_command_failed`
+- [x] the runner discarded the stderr of every vendor command. It now drains it separately and
+      logs recognized phrases from the last 2 KiB to the guest journal (`palimpsest-instance.service`),
+      not to the Hub. It emits no raw stderr or environment values and keeps the existing Hub error
+      codes. Local subprocess and golden tests passed; no real GPU guest was booted in this follow-up.
 
 GPU qualification passed (2026-12-24, OpenStack, disposable test Hub, PyTorch 2.8.0+cu126, driver 535.309.01), one VM at a time:
 - [x] `oci-chroot` and `oci-root`, each on an RTX 3060 and a GTX 1080 Ti: exact 2048x2048 matmul and cuDNN convolution, autograd
