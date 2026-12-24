@@ -540,3 +540,52 @@ def test_agent_tells_a_stored_image_from_one_kubelet_can_use(monkeypatch):
 def test_service_retries_do_not_pollute_the_answer():
     script = guest.workload_objects("layer")["items"][-1]["spec"]["containers"][0]["command"][2]
     assert "/numbers 2>/dev/null; then" in script
+
+
+@pytest.mark.parametrize("status,found,creates", [(500, True, 1), (500, False, 1), (403, True, 1)])
+def test_a_failed_create_is_looked_up_and_never_sent_twice(monkeypatch, status, found, creates):
+    sent, looked = [], []
+
+    class Refused(Exception):
+        status_code = status
+
+    def create_server(**kwargs):
+        sent.append(kwargs["name"])
+        raise Refused
+
+    sid = "00000000-0000-4000-8000-000000000001"
+    server = SimpleNamespace(
+        project_id="project",
+        name="m-r01-layer-server",
+        metadata={"palimpsest_proof": "m"},
+        attached_volumes=[{"id": "v"}],
+        addresses={"net": [{"addr": "192.0.2.1", "OS-EXT-IPS:type": "fixed"}]},
+        host_id="host",
+    )
+    cloud = object.__new__(k3s.Cloud)
+    cloud.marker = "m"
+    compute = SimpleNamespace(create_server=create_server, get_server=lambda _: server)
+    cloud.local = SimpleNamespace(conn=SimpleNamespace(compute=compute))
+    cloud.bench = SimpleNamespace(PROJECT="project", NETWORK="net", until=lambda read, state, seconds: read())
+    monkeypatch.setattr(k3s.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cloud, "find", lambda kind, key: looked.append(key) or (sid if found else None), raising=False)
+    if status == 500 and found:
+        assert cloud.launch("r01-layer-server", "data", ["v"], 60) == (sid, "host", "192.0.2.1")
+    else:
+        with pytest.raises(Refused):
+            cloud.launch("r01-layer-server", "data", ["v"], 60)
+    assert len(sent) == creates and bool(looked) == (status == 500)
+
+
+def test_registry_pulls_come_from_kubelet_events_and_pods_use_the_helper_image_name(monkeypatch):
+    events = {
+        "items": [
+            {"message": 'Successfully pulled image "rancher/x:1" in 2s (2s including waiting)'},
+            {"message": 'Container image "rancher/y:1" already present on machine'},
+            {"message": None},
+        ]
+    }
+    monkeypatch.setattr(guest, "kubectl", lambda *args: json.dumps(events))
+    assert guest.registry_pulls() == ["rancher/x:1"]
+    pods = [o for o in guest.workload_objects("golden")["items"] if o["kind"] == "Pod"]
+    assert {p["spec"]["containers"][0]["image"] for p in pods} == {"rancher/mirrored-library-busybox:1.37.0"}

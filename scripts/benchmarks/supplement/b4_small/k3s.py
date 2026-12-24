@@ -234,15 +234,23 @@ class Cloud(cond.Cloud):
         ]
         c = self.c.compute
         name = f"{self.marker}-{key}"
-        s = c.create_server(
-            name=name,
-            networks=[{"uuid": self.bench.NETWORK}],
-            flavor_id=BUILD_FLAVOR if builder else CONSUMER_FLAVOR,
-            user_data=data,
-            block_device_mapping=mapping,
-            metadata={"palimpsest_proof": self.marker},
-        )
-        sid = str(uuid.UUID(s.id))
+        try:
+            sid = c.create_server(
+                name=name,
+                networks=[{"uuid": self.bench.NETWORK}],
+                flavor_id=BUILD_FLAVOR if builder else CONSUMER_FLAVOR,
+                user_data=data,
+                block_device_mapping=mapping,
+                metadata={"palimpsest_proof": self.marker},
+            ).id
+        except Exception as error:
+            # The request may have been accepted all the same. It is never sent twice: that could make two servers.
+            if (getattr(error, "status_code", None) or 500) < 500:
+                raise
+            sid = self.accepted(key)
+            if sid is None:
+                raise
+        sid = str(uuid.UUID(sid))
         s = self.bench.until(lambda: c.get_server(sid), "active", seconds)
         if (
             s.project_id != self.bench.PROJECT
@@ -259,6 +267,25 @@ class Cloud(cond.Cloud):
         )
         ip = next(ip for ip in ips if ip.version == 4)
         return sid, s.host_id, str(ip)
+
+    def accepted(self, key, tries=6, pause=5):
+        for _ in range(tries):
+            time.sleep(pause)
+            try:
+                if sid := self.find("server", key):
+                    return sid
+            except Exception:  # noqa: S112 - the same outage; looked for again
+                continue
+        return None
+
+    def fault(self, key):
+        """Why Nova put a server into ERROR, without addresses or identifiers."""
+        try:
+            sid = self.find("server", key)
+            message = ((self.c.compute.get_server(sid).fault or {}).get("message") or "") if sid else ""
+        except Exception:
+            return None
+        return re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d+\.\d+\.\d+\.\d+", "[id]", message)[:200] or None
 
     def console(self, sid):
         return self.c.compute.get_server_console_output(sid, length=1000)["output"]
@@ -617,6 +644,8 @@ class Campaign(rounds.Rounds):
         ):
             raise RuntimeError("cluster proof mismatch")
         out = dict(answer=ANSWER, dns_http=True, pvc=True, pods=list(ROLES), ready=list(ROLES))
+        out["registry_pulls"] = s.get("registry_pulls")
+        out["agent_images"] = {k: v for k, v in (rows["agent"].get("images") or {}).items() if k != "log"}
         if cfgs["server"]["method"] == "layer":
             if any(type(row.get("attached_ro")) is not bool for row in rows.values()):
                 raise RuntimeError("missing read-only evidence")
@@ -629,6 +658,7 @@ class Campaign(rounds.Rounds):
         limit = begin + self.deadline(CASE_S)
         phases = dict.fromkeys(["volume_s", "server_active_s", "agent_active_s", *(s + "_s" for s in STAGES)])
         hosts, samples, proof, failed, failure_phase = dict.fromkeys(ROLES), [], None, None, "admission"
+        status = fault = None
         stop = threading.Event()
         watch = cond.Watch(self.watch.probe, self.monotonic, self.sleep)
 
@@ -667,8 +697,11 @@ class Campaign(rounds.Rounds):
             raise
         except Exception as error:
             failed = type(error).__name__
+            status = getattr(error, "status_code", None)
             if isinstance(error, GuestFailure):
                 failure_phase = str(error)
+            elif failure_phase.endswith("_active"):
+                fault = self.cloud.fault(f"{key}-{failure_phase.removesuffix('_active')}")
         finally:
             total = self.monotonic() - begin
             stop.set()
@@ -680,6 +713,8 @@ class Campaign(rounds.Rounds):
             ok=failed is None,
             error=failed,
             failure_phase=failure_phase if failed else None,
+            http_status=status,
+            server_fault=fault,
             hosts=hosts,
             **phases,
             total_s=total,

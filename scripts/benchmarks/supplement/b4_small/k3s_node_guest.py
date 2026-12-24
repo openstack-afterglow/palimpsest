@@ -15,6 +15,9 @@ BIN = Path("/usr/local/bin/k3s")
 IMAGES = Path("/var/lib/rancher/k3s/agent/images")
 AIRGAP = "k3s-airgap-images-amd64.tar.zst"
 BUSYBOX = "docker.io/rancher/mirrored-library-busybox:1.37.0"
+# The same image under the name k3s's own volume helper uses. When that helper runs before the archive is imported, kubelet
+# pulls the image and remembers it by this exact name; a pod that spells it differently is then refused for ever.
+POD_IMAGE = "rancher/mirrored-library-busybox:1.37.0"
 ROLES = ("server", "agent")
 ANSWER = 338350  # sum of the squares of the integers 1 through 100
 
@@ -265,7 +268,7 @@ def workload_objects(method):
                 "containers": [
                     {
                         "name": name,
-                        "image": BUSYBOX,
+                        "image": POD_IMAGE,
                         "imagePullPolicy": "IfNotPresent" if method == "install" else "Never",
                         "command": ["/bin/sh", "-ec", script],
                         **settings,
@@ -332,6 +335,13 @@ def steady(end, *args, stdin=None):
 
 def item(end, kind, name):
     return json.loads(steady(end, "get", kind, name, "-o", "json"))
+
+
+def registry_pulls():
+    """Images kubelet fetched from a registry on either node, by its own events."""
+    events = json.loads(kubectl("get", "events", "-A", "-o", "json"))["items"]
+    found = [re.match(r'Successfully pulled image "([^"]{1,120})"', e.get("message") or "") for e in events]
+    return sorted(m[1] for m in found if m)
 
 
 def diagnose():
@@ -411,6 +421,10 @@ def workload(result, stage, method):
     ):
         raise RuntimeError("placement, readiness or PVC mismatch")
     result.update(answer=ANSWER, dns_http=True, pvc=True, pods=["server", "agent"], ready=list(ROLES))
+    try:
+        result["registry_pulls"] = registry_pulls()
+    except (subprocess.SubprocessError, ValueError):
+        result["registry_pulls"] = None  # Not observed; the case is not judged by it.
 
 
 def main(config):
