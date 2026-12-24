@@ -231,3 +231,9 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
       root, exits 0, and the image has no library cache: `nvidia-smi` there does not find `libnvidia-ml.so` and the boot ends
       with `gpu_vendor_command_failed`. The runner now passes `/sbin/ldconfig.real` where it exists
 - [ ] the runner discards the stderr of every vendor command, so the Hub shows only `gpu_vendor_command_failed`
+
+GPU qualification passed (2026-12-24, OpenStack, disposable test Hub, PyTorch 2.8.0+cu126, driver 535.309.01), one VM at a time:
+- [x] `oci-chroot` and `oci-root`, each on an RTX 3060 and a GTX 1080 Ti: exact 2048x2048 matmul and cuDNN convolution, autograd
+      error 2.5e-16, every tensor on `cuda:0`, CPU fallback refused
+- [x] `oci-root` on both cards: the same check run again over SSH, the image is `/`, and all of it again after a hard reboot
+- [ ] not covered: other cards, more than one GPU, the production Hub, runtimes longer than the check
