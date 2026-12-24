@@ -2132,8 +2132,8 @@ After a same-boot private-root replacement, only a global cgroup-v2 kernfs `ESTA
 for the old root proves absence (also supported for legacy ledgers at the default
 root). Live or unverifiable old roots halt recovery; absence of a job name in a new
 root proves nothing. A proven old boot/root is never used for PID signaling.
-Image cleanup gets 600s independently of the build, with up to 300s per exact loop
-detach; recipe limits are unchanged. Packed range readers preserve individual layer EOF and validate
+Image cleanup gets 600s independently of the build, with up to 240s for the cgroup
+to drain and up to 300s per exact loop detach; recipe limits are unchanged. Packed range readers preserve individual layer EOF and validate
 file identity/size; output hash checks and cleanup still precede any upload.
 
 
@@ -4906,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "ff9498022e1d839fc623b152aef847b56d66ed708cc91c0e58626f4e847072c5",
-  "reviewed_at": "2026-12-24T10:17:25Z",
-  "summary": "Image cleanup and scratch admission fail closed; oci-chroot GPU adds bounded sanitized guest-only vendor stderr"
+  "source_sha256": "2b1d8cfc66f68bc76330886d92b0475d0bd39fd62cee7660f63d330b8ecc8c4f",
+  "reviewed_at": "2026-12-24T10:22:41Z",
+  "summary": "Bound image worker recovery during slow cgroup drain while retaining exact ownership and loop verification"
 }
 ```
 <!-- architecture-review:end -->

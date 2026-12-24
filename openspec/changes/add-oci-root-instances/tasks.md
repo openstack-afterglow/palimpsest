@@ -217,7 +217,8 @@ Build worker defects found there (2026-12-24; affect the released worker too, no
       container identity), and give cleanup a limit that fits slow storage. Implemented locally:
       changed boot or global cgroup-v2 `ESTALE` for the exact old worker-root inode; live or
       unverifiable roots halt, and a proven dead worker's PID records are never used for signaling.
-      Cleanup has a separate 600 s budget (300 s per exact loop detach). A disposable Linux Docker test
+      Cleanup has a separate 600 s budget (240 s for cgroup drain, 300 s per exact loop detach).
+      A disposable Linux Docker test
       exercised same-root cleanup, refusal while the old private root was still live, and acceptance
       after its removal (new and legacy default-root ledgers); same-name replacements stayed untouched.
       No real worker, slow-volume loop detach, or live Hub job settlement was tested.

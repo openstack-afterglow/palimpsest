@@ -781,8 +781,9 @@ def test_cleanup_reclaims_interrupted_setup_reserve_without_following_links(tmp_
     assert not (tmp_path / "journal.reserve").exists()
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_removal(tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize("state", ["missing", "active", "slow", "stuck"])
+def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_removal(tmp_path, monkeypatch, state):
+    missing = state == "missing"
     job = tmp_path / "job"
     job.mkdir()
     root = tmp_path / "cgroup"
@@ -808,12 +809,19 @@ def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_remova
     # Map only the kernel policy root to our private simulated cgroup files.
     monkeypatch.setattr(builder, "Path", lambda value: root if str(value) == "/sys/fs/cgroup" else Path(value))
 
+    elapsed = 0
+
     def wait(_):
+        nonlocal elapsed
         assert (group / "cgroup.kill").read_text() == "1"
+        elapsed += 60
+        if state == "stuck" or (state == "slow" and elapsed < 120):
+            return
         events.append("empty")
         (group / "cgroup.events").write_text("populated 0\n")
 
     monkeypatch.setattr(builder.time, "sleep", wait)
+    monkeypatch.setattr(builder.time, "monotonic", lambda: elapsed)
     original_rmdir = Path.rmdir
 
     def rmdir(path):
@@ -832,6 +840,12 @@ def test_cleanup_fences_cgroup_before_exact_loop_cleanup_even_after_group_remova
         events.append("loops")
 
     monkeypatch.setattr(builder, "cleanup_build", cleanup)
+    if state == "stuck":
+        with pytest.raises(RuntimeError, match="cleanup uncertain"):
+            builder.cleanup_image(job)
+        assert elapsed == 240 and not events
+        assert group.is_dir() and (job / "image-resources.json").exists()
+        return
     builder.cleanup_image(job)
     assert events[-1] == "loops"
     assert not (job / "image-resources.json").exists()

@@ -65,6 +65,7 @@ LOG_TAIL_BYTES = 65536
 # Graceful exit lets BuildKit run CNI DEL and unmount its pooled namespaces.
 BUILDKIT_STOP_SECONDS = 30
 MOUNTINFO = "/proc/self/mountinfo"
+IMAGE_CGROUP_DRAIN_SECONDS = 240
 IMAGE_LOOP_DETACH_SECONDS = 300
 _BOOT_ID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
@@ -478,7 +479,7 @@ def _remove_image_cgroup(group: Path, inode: int | None) -> None:
         kill = os.open("cgroup.kill", os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
         with os.fdopen(kill, "w", encoding="ascii") as stream:
             stream.write("1")
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + IMAGE_CGROUP_DRAIN_SECONDS
         while True:
             events = os.open("cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
             with os.fdopen(events, encoding="ascii") as stream:
