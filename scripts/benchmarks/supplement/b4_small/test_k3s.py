@@ -438,9 +438,17 @@ def test_guest_client_checks_pvc_and_known_answer(tmp_path, last, passed):
     fixture = " ".join(map(str, [*range(1, 100), last]))
     stubs = f"""wget() {{ test "$6" = http://fixture.default.svc.cluster.local:8080/numbers || exit 9;
         printf '%s\\n' {fixture} > "$5"; }}
-    sync() {{ test -s "$1"; }}
+    sync() {{ test "$#" -eq 0 || echo "sync: ignoring all arguments"; }}
     """
-    run = subprocess.run([shell, flags, stubs + script], text=True, capture_output=True, timeout=10, check=False)
+    # kubectl logs returns stdout and stderr together: a warning there makes a right answer look wrong.
+    run = subprocess.run(
+        [shell, flags, stubs + script],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=10,
+        check=False,
+    )
     assert (run.returncode == 0) == passed
     assert (data / "numbers").is_file()
     assert run.stdout.strip() == (f"dns-http=ok pvc=ok answer={guest.ANSWER}" if passed else "")
@@ -469,3 +477,36 @@ def test_guest_asks_the_api_again_after_a_transient_failure_but_not_for_ever(mon
     with pytest.raises(subprocess.CalledProcessError):
         guest.steady(now[0] + 10, "get", "pod")
     assert now[0] < 60
+
+
+def test_diagnosis_names_the_reason_a_pod_waits_and_no_opaque_text(monkeypatch):
+    secret = "K10" + "a" * 60
+    pods = {
+        "items": [
+            {
+                "metadata": {"name": "compute"},
+                "spec": {"nodeName": "delivery-agent"},
+                "status": {
+                    "phase": "Pending",
+                    "conditions": [{"status": "False", "reason": "ContainersNotReady"}],
+                    "containerStatuses": [{"restartCount": 0, "state": {"waiting": {"reason": "ErrImageNeverPull"}}}],
+                },
+            }
+        ]
+    }
+    events = {
+        "items": [
+            {
+                "type": "Warning",
+                "reason": "Failed",
+                "message": "token " + secret,
+                "involvedObject": {"kind": "Pod", "name": "compute"},
+            },
+            {"type": "Normal"},
+        ]
+    }
+    answers = {"pods": pods, "events": events, "pvc": {"status": {"phase": "Pending"}}}
+    monkeypatch.setattr(guest, "kubectl", lambda verb, kind, *rest: json.dumps(answers[kind]))
+    out = guest.diagnose()
+    assert out["compute"] == ["Pending", "delivery-agent", "ContainersNotReady", "ErrImageNeverPull::restarts=0"]
+    assert out["pvc"] == "Pending" and secret not in json.dumps(out)

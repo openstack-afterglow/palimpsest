@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -262,7 +263,7 @@ def workload_objects(method):
     test "$downloaded" = yes
     test "$(wc -l < /tmp/numbers)" -eq 100
     cp /tmp/numbers /data/numbers
-    sync /data/numbers
+    sync
     cmp /tmp/numbers /data/numbers
     answer=$(awk '{s+=$1*$1} END {print s}' /data/numbers)
     test "$answer" = 338350
@@ -286,6 +287,36 @@ def steady(end, *args, stdin=None):
 
 def item(end, kind, name):
     return json.loads(steady(end, "get", kind, name, "-o", "json"))
+
+
+def diagnose():
+    """Pod phases, waiting reasons and warning reasons of every namespace: names Kubernetes defines, never log text."""
+    out = {}
+    try:
+        for pod in json.loads(kubectl("get", "pods", "-A", "-o", "json"))["items"]:
+            state = pod["status"]
+            why = [c.get("reason") for c in state.get("conditions", []) if c["status"] != "True" and c.get("reason")]
+            for c in state.get("containerStatuses", []) + state.get("initContainerStatuses", []):
+                for kind in ("waiting", "terminated"):
+                    detail = c.get("state", {}).get(kind)
+                    if detail:
+                        why.append(f"{detail.get('reason')}:{detail.get('exitCode', '')}:restarts={c['restartCount']}")
+            out[pod["metadata"]["name"][:40]] = [state["phase"], pod["spec"].get("nodeName"), *why][:7]
+        events = json.loads(kubectl("get", "events", "-A", "-o", "json"))["items"]
+        warned = {}
+        for e in events:
+            if e.get("type") == "Warning":
+                key = f"{e['involvedObject']['kind']}/{e['involvedObject'].get('name', '')[:32]}:{e.get('reason')}"
+                warned[key] = [
+                    e.get("count") or 1,
+                    re.sub(r"[^ -~]|[A-Za-z0-9+/=]{40,}", "", e.get("message", ""))[:160],
+                ]
+        out["warnings"] = dict(list(warned.items())[-10:])
+        claim = json.loads(kubectl("get", "pvc", "scratch", "-o", "json"))
+        out["pvc"] = claim["status"].get("phase")
+    except Exception as error:
+        out["diagnose_error"] = type(error).__name__
+    return out
 
 
 def workload(result, stage, method):
@@ -366,6 +397,8 @@ def main(config):
     except Exception as error:
         # Do not forward tracebacks, subprocess argv, stdout/stderr, or Kubernetes logs.
         result.update(ok=False, error=type(error).__name__, phase=phase)
+        if cfg["role"] == "server" and phase in ("workload", "first_result"):
+            result["why"] = diagnose()
     repeat("B1RESULT", base64.b64encode(zlib.compress(json.dumps(result).encode())).decode())
 
 

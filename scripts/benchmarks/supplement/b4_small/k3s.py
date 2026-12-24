@@ -88,7 +88,7 @@ def proofs(text):
         try:
             data = base64.b64decode(match[1], validate=True)
             decoder = zlib.decompressobj()
-            raw = decoder.decompress(data, 8192)
+            raw = decoder.decompress(data, 65536)
             if not decoder.eof:
                 continue
             row = json.loads(raw)
@@ -120,6 +120,7 @@ def console_evidence(text, secret, *payloads):
                         "version",
                         "attached_ro",
                         "blob_bytes",
+                        "why",
                     )
                     if k in row
                 }
