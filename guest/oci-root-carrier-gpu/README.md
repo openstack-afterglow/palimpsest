@@ -94,6 +94,9 @@ Then, in the composed root:
   the workload's find the libraries. An image without `ldconfig` (musl) has only the next item.
 - The workload's `PATH` and `LD_LIBRARY_PATH` get `/usr/local/nvidia/bin` and `/usr/local/nvidia/lib`
   appended after the image's own entries. NVIDIA's CUDA images name these directories already.
+- SSH inherits the image's login environment, not the workload's `PATH`. Use
+  `/usr/local/nvidia/bin/nvidia-smi`, not a bare `nvidia-smi` or an image-owned link. The library
+  cache note above still applies.
 
 Console lines: `gpu-assets device=… verified=1`, `gpu-request count=… driver=… pci=…`,
 `gpu-module name=… loaded=1`, `gpu ready=1 count=… driver=… kernel=… persistence=…`,
@@ -156,6 +159,22 @@ A request then names `runtime_mode: "oci-root"`, that `image_id`, that `flavor_i
 `boot_gib` must hold the layers, `writable_gib`, 256 MiB, 4 % of the volume, another 256 MiB and the
 102 MiB driver partition; the refusal names the smallest sufficient value.
 
+## Pin maintenance and reboot diagnosis
+
+Review Ubuntu kernel/module and NVIDIA driver advisories before enabling this carrier, at least
+monthly while it is offered, and promptly when a relevant advisory or end-of-support notice lands.
+Do not update one pin in isolation: select a supported Ubuntu kernel ABI, signed modules and
+matching NVIDIA user space as a set. Verify package provenance, signatures, published hashes and
+reproducible carrier bytes. Requalify the ordinary boot and fail-closed paths in TCG, then real
+Nova CPU-only boot, CUDA, SSH/non-root use and reboot on **both** supported cards. Promote only the
+new digest with a matching carrier/profile after explicit authorization. If no patched compatible
+set is available for an applicable security fix, withhold new launches instead of silently moving
+one pin or falling back to CPU.
+
+If a GPU disappears on a reboot after the first result was acknowledged, the guest does not run
+the workload and reports the failure on the serial console only. The bootstrap channel is not a
+long-lived health API; do not treat the previously acknowledged Hub result as reboot health.
+
 ## What local emulation showed, and what it did not
 
 Shown in QEMU TCG with this disk: the ordinary boot cases of the CPU carrier's suite without a GPU
@@ -166,7 +185,7 @@ complaint) and the driver says `NVRM: No NVIDIA GPU found`, and the boot fails c
 anything is mounted; and, in an ordinary Ubuntu boot, root can mount the partition over SSH and the
 image's own loader, `ldconfig` and another user can use its tool and libraries.
 
-Not shown anywhere: `nvidia` and `nvidia_uvm` initialising a device, the device numbers of a loaded
+Not shown by TCG: `nvidia` and `nvidia_uvm` initialising a device, the device numbers of a loaded
 driver, the `nvidia-smi` query, the read-only bind and `ldconfig` as PID 1 performs them, CUDA in a
 workload, an SSH session or as another user, a reboot of a GPU instance, KVM and Nova passthrough
 with this kernel. The GSP firmware (`nvidia-firmware-535-535.309.01`) is not on the disk; whether

@@ -128,23 +128,51 @@ the rotation with a writable and with a full volume ran in TCG; the `revoked_key
 branch, the cut points of a rotation, S2, S3 and S4 are unit-tested only. Author-reviewed, no
 independent signoff yet. Nothing was run on Nova or under KVM: 2.6 and section 3 stay open.
 
-### Fourth review, `0bda88c..869deb1` (2026-12-23): open P3 items
+### Fourth review, `0bda88c..869deb1` (2026-12-23): P3 guest dispositions
 
-No P1 or P2. A supervised, disposable CPU canary and a merge with the feature off are not blocked.
-The code and the qualified disk of `869deb1` stay frozen for the canary; these are fixed after it,
-together with what the canary finds, and before users can select `oci-root`:
+No P1 or P2. The qualified disk of `869deb1` stays frozen for the canary. The changes below
+have local unit-test evidence only. They do not qualify a rebuilt carrier for user enablement.
 
-- [ ] N1 terminate a command's process group before the command is collected (`waitid`, `WNOWAIT`),
-      once; today the group number is signalled after collection
-- [ ] N2 (regression) a full volume and an `authorized_keys` over 1 MiB refuse SSH although no key
-      was withdrawn
-- [ ] N3 (decision) one certificate error ends a first boot; accept it or allow a few retries
-- [ ] N4 (regression) a truncated DNS answer is discarded; retry over TCP or document
-- [ ] N5 (decision) a Nova key line the user edited is no longer recognised as the Nova key
-- [ ] N6 record the home directory with the key record
-- [ ] N7 a FIFO at `authorized_keys.tmp` in the image blocks PID 1; unlink, then `O_EXCL`
-- [ ] N8 one failed read of the key file or record must not discard the user's keys
-- [ ] one unexplained single unit-test failure; suspected 0.35 s upper bound in the power-key test
+- [x] N1 **Fixed.** The Linux supervisor observes exits with `waitid(WNOWAIT)` and sends the
+      group's final signal once while the leader is still an uncollected child. Neither shutdown
+      nor restart backoff signals a reaped leader's group number.
+- [x] N2 **Fixed.** A complete key record with no revoked identities permits SSH while leaving an
+      oversized `authorized_keys` untouched, even on ENOSPC. With a revocation it stays off unless
+      removal can be proved; the guest never replaces the file with a truncated prefix.
+- [x] N3 **Accepted.** TLS certificate verification failure stays final on first boot. A bad trust
+      root, hostname or clock needs operator correction; do not spend the bootstrap lifetime
+      retrying a misconfigured trusted origin. Connection and transient HTTP failures still retry.
+- [x] N4 **Accepted, documented.** The DHCP resolver path for the Hub is UDP-only, as already
+      specified by the DNS stub. TC replies are never used in part. The operator must supply a
+      resolver/origin whose A/AAAA chain fits in UDP; TCP-only resolution is not supported.
+- [x] N5 **Fixed.** Match the Nova public key identity even on lines with comments, options or
+      changed spacing; remove those lines on rotation, including the in-place full-disk path.
+- [x] N6 **Fixed.** The record binds the normalized root home; legacy bare records acquire a home
+      on a successful update. A mismatch disables SSH without touching either home's keys.
+- [x] N7 **Fixed.** Unlink a stale temporary name and open with `O_EXCL`; a guest image's FIFO
+      cannot block the writer and its hard link is not truncated.
+- [x] N8 **Fixed.** Missing, unreadable, unsafe and oversized files are distinct. An incomplete
+      read never discards user keys. An untrusted record or unreadable file with a revocation
+      prevents SSH from starting; the workload is independent.
+- [x] Intermittent power-key test: **Fixed test fragility.** Drive the timeout with a controlled
+      clock and real pipe events, including a simulated late timeout return. The old single
+      failure was not diagnosed; its suspected 0.35 s scheduler dependency is now gone.
+
+Follow-up with separate approval (not run for this review):
+
+- TCG rerun `alpine-lifecycle`, `early-exit`, `power-button-metadata-outage`, `full-state-disk`,
+  `ssh-key-rotation`, `ssh-key-rotation-full-disk`, `ubuntu-ready`, and `no-shell` on rebuilt
+  carrier bytes. For the GPU variant also rerun `gpu-requested`, `gpu-wrong-driver`,
+  `gpu-driver-userspace` and `gpu-exposure-code`.
+- Add TCG coverage for a leader exiting with a live same-group child on stop and restart, a
+  >1 MiB `authorized_keys` with and without rotation on a full disk, decorated revoked keys on
+  both disk paths, a changed home, a legacy record, a preseeded `.tmp` FIFO and read fault
+  injection. Check real Dropbear denies the old key (or never listens) before asserting the new
+  key and unrelated user keys work. Exercise the UDP truncation limit and final TLS rejection.
+- OpenStack: the CPU-only boot of the GPU carrier below, then section 3 (real Nova key changes,
+  Cinder ENOSPC, hard reboot and ACPI stop) and the relevant GPU boot/reboot checks against the
+  new disk, including the missing-device diagnostic and absolute tool path. No new KVM, TCG or
+  cloud result is implied by the unit pass.
 
 ## 3. First OpenStack qualification, CPU
 - [ ] 3.1 Upload one private carrier image
@@ -190,16 +218,24 @@ Hub code for that run. **No GPU was used and nothing was computed.**
       on the disk); the SquashFS size and the `/usr/local/nvidia` use of a real CUDA image
 - [ ] Hub `resume` after `stop` stays refused for GPU rows (`restorable` excludes them, as for
       `oci-chroot`); a Nova reboot is what the guest supports. Decide whether to allow it for `oci-root`
-- [ ] A GPU that is missing at a reboot is a console line only; decide on a report channel
+- [x] **Accepted guest limit:** a missing GPU on an acknowledged reboot is console-only. The
+      guest fails closed before the workload and cannot send a second bootstrap result. A
+      durable Hub status channel needs a separate capability and Hub contract; no guest-only
+      change fakes that state. Operators must use the serial console for this diagnosis.
 
 Evidence: `~/.cache/palimpsest-oci-root/evidence/gpu/` (`final`, `final-cpu`, `checks.log`,
 `regression-before-change.log`); disk `~/.cache/palimpsest-oci-root/out/gpu-final/`.; `exposure1`.
 
 Independent review of these commits (2026-12-23): no P1. Open before users can select it, besides the above:
-- [ ] boot the GPU carrier once without a GPU request on Nova before the first GPU run (kernel 6.8.0-134)
-- [ ] SSH sessions may not have `/usr/local/bin` on `PATH`; use absolute paths until checked
+- [ ] Live gate (not a guest code change): boot the GPU carrier without a GPU request on Nova
+      (kernel 6.8.0-134). Keep open: TCG and the later CUDA runs do not prove this Nova path.
+- [x] **Accepted guest limit:** the image owns the SSH session's `PATH`. The GPU README now
+      documents `/usr/local/nvidia/bin/nvidia-smi` as the stable absolute invocation; no promised
+      bare command or change to the image's shell policy. Check the absolute path in TCG and Nova.
 - [ ] `granted` in `instance_oci_root.py` also counts audio aliases; refuse a GPU carrier image that is not raw
-- [ ] update policy for the pinned kernel and driver
+- [x] **Fixed in documentation:** the GPU README defines review triggers, moving the kernel and
+      driver as a pinned set, qualification before promotion, and when to withhold the carrier.
+      No pin, artifact or deployment changed.
 
 Building a CUDA image in the Hub worker (2026-12-23) met two limits of the layer intake, both fixed: 300 s per
 layer including the replay of the layers below it (`9c5db9a`), and metadata counted three times (`ffe9dcd`).
@@ -230,7 +266,8 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
 - [x] On an Ubuntu base `/sbin/ldconfig` is a shell wrapper. `nvidia-container-cli configure` cannot start it inside the image
       root, exits 0, and the image has no library cache: `nvidia-smi` there does not find `libnvidia-ml.so` and the boot ends
       with `gpu_vendor_command_failed`. The runner now passes `/sbin/ldconfig.real` where it exists
-- [ ] the runner discards the stderr of every vendor command, so the Hub shows only `gpu_vendor_command_failed`
+- [ ] The `oci-chroot` runner discards vendor stderr, so the Hub shows only
+      `gpu_vendor_command_failed`. Not applicable to this guest review; keep open for that runner.
 
 GPU qualification passed (2026-12-24, OpenStack, disposable test Hub, PyTorch 2.8.0+cu126, driver 535.309.01), one VM at a time:
 - [x] `oci-chroot` and `oci-root`, each on an RTX 3060 and a GTX 1080 Ti: exact 2048x2048 matmul and cuDNN convolution, autograd

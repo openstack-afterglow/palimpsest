@@ -24,6 +24,28 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-24 OCI-root guest review closeout (local unit tests only)
+
+- Started at `2bcc803` in the isolated review worktree. Guest fixes: `05b559c` (group
+  signalled before reaping; deterministic power-key test) and `e4b351d` (complete, home-bound SSH
+  key record; identity-based revocation; exclusive temporary files). Author review only; the
+  independent review role was unavailable in this run.
+- Regression tests first reproduced three group-signal failures and seven SSH failure cases
+  (oversized file, two edited-key paths, changed home, FIFO and two read faults). For the
+  oversized case a too-small fixture was corrected before observing the expected failure.
+- Serial on macOS: `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **375 passed, 11 fork
+  deprecation warnings**. The process-order test uses a test-only kqueue exit observation on
+  this host; it does not exercise Linux PID 1 or kernel `waitid` here.
+- Ruff 0.17.8 check and format passed for all 14 `hub_instance_*.py` source/test files; whole
+  repository format passed (802 files). Whole-repository lint failed with four baseline
+  violations reproduced directly from `2bcc803`: two `F402` in `hub/tests/test_image_jobs.py`
+  and two `B012` in `src/palimpsest_local/oci_monitor_ipc.py`. Neither file was changed.
+- The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) record dispositions and
+  the exact TCG cases to rerun or add. No disk build, TCG, KVM, Nova, SSH or live Hub action ran.
+  Real Dropbear behavior, Linux PID 1, Nova metadata/ACPI/Cinder, and GPU compatibility on new
+  carrier bytes still need qualification and separate approval before enablement.
+
 ## 2026-12-23 OCI-root third review follow-up, `0bda88c` (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`. A third independent review, of
