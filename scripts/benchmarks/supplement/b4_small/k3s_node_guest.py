@@ -214,18 +214,38 @@ def import_log():
     return [re.sub(r"[^ -~]|[A-Za-z0-9+/=]{40,}", "", line)[:240] for line in lines[-6:]]
 
 
+def containerd_log():
+    """What containerd said about the workload image; image names and errors only."""
+    path = Path("/var/lib/rancher/k3s/agent/containerd/containerd.log")
+    try:
+        lines = [line for line in path.read_text(errors="replace").splitlines() if "busybox" in line]
+    except OSError:
+        return ["log unavailable"]
+    return [re.sub(r"[^ -~]|[A-Za-z0-9+/=]{40,}", "", line)[:260] for line in lines[-6:]]
+
+
 def wait_images(result, seconds=300):
-    """k3s can report a node Ready before its image archive is imported, and does not retry a failed import."""
-    begin, present = time.monotonic(), False
-    while not present and time.monotonic() - begin < seconds:
-        try:
-            present = BUSYBOX in cmd(BIN, "ctr", "-n", "k8s.io", "images", "ls", "-q").splitlines()
-        except subprocess.SubprocessError:
-            pass  # containerd is not up yet
-        if not present:
-            time.sleep(2)
-    result["images"] = {"present": present, "wait_s": round(time.monotonic() - begin, 1), "log": import_log()}
-    if not present:
+    """k3s can report a node Ready before its image archive is imported, and does not retry a failed import.
+
+    `stored`: containerd has the image; `usable`: the CRI, which kubelet asks, has it too; `finished`: k3s ended the import.
+    """
+    begin, seen = time.monotonic(), dict.fromkeys(("stored", "usable", "finished"))
+    checks = {
+        "stored": lambda: BUSYBOX in cmd(BIN, "ctr", "-n", "k8s.io", "images", "ls", "-q").splitlines(),
+        "usable": lambda: bool(cmd(BIN, "crictl", "inspecti", "-q", BUSYBOX)),
+        "finished": lambda: any(re.search(r"Imported \d+ images from", line) for line in import_log()),
+    }
+    while None in seen.values() and time.monotonic() - begin < seconds:
+        for name, check in checks.items():
+            try:
+                if seen[name] is None and check():
+                    seen[name] = round(time.monotonic() - begin, 1)
+            except subprocess.SubprocessError:
+                pass  # containerd is not up yet, or the CRI does not have the image
+        time.sleep(2)
+    result["images"] = {**seen, "log": import_log()}
+    if None in seen.values():
+        result["images"]["containerd"] = containerd_log()
         raise RuntimeError("image archive was not imported")
 
 

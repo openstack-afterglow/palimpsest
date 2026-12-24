@@ -512,23 +512,29 @@ def test_diagnosis_names_the_reason_a_pod_waits_and_no_opaque_text(monkeypatch):
     assert out["pvc"] == "Pending" and secret not in json.dumps(out)
 
 
-def test_agent_reports_a_missing_image_archive(monkeypatch):
+def test_agent_tells_a_stored_image_from_one_kubelet_can_use(monkeypatch):
     now = [0.0]
     monkeypatch.setattr(guest.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(guest.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
-    listed = [""]
+    usable = [False]
 
     def cmd(*args, **_):
-        return "Importing images from /x\nother" if args[0] == "journalctl" else listed[0]
+        if args[0] == "journalctl":
+            return "Importing images from /x\nImported 8 images from /x in 9s\nother"
+        if "crictl" in args and not usable[0]:
+            raise subprocess.CalledProcessError(1, "crictl")
+        return guest.BUSYBOX
 
     monkeypatch.setattr(guest, "cmd", cmd)
     result = {}
     with pytest.raises(RuntimeError, match="not imported"):
         guest.wait_images(result)
-    assert result["images"]["present"] is False and result["images"]["log"] == ["Importing images from /x"]
-    listed[0] = guest.BUSYBOX
+    images = result["images"]
+    assert images["stored"] is not None and images["finished"] is not None and images["usable"] is None
+    assert images["containerd"] == ["log unavailable"] and "other" not in images["log"]
+    usable[0] = True
     guest.wait_images(result)
-    assert result["images"]["present"] is True
+    assert result["images"]["usable"] is not None and "containerd" not in result["images"]
 
 
 def test_service_retries_do_not_pollute_the_answer():
