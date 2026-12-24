@@ -101,6 +101,10 @@ volume. If the volume is full the workload keeps running and the console says
   unknown issuer, another name, expired, or a guest clock outside its validity) fail the boot at
   once. Each attempt runs in a child of PID 1 that is killed when the capability expires, however
   slowly the Hub sends (`layer_download_deadline`).
+- **Truncated DNS replies.** For Hub lookups the guest asks the DHCP name servers for A/AAAA over
+  UDP, including after the root switch. It discards replies marked truncated and does not retry
+  over TCP. Use a resolver and Hub name whose address/CNAME answers fit in UDP; a name that only
+  resolves over TCP will not work on this path. The image's own resolver is not changed by this limit.
 - **Power button while booting.** Between retries of DHCP, metadata, the Hub's name and layers PID 1
   reads the power button: `power-button pressed=1 stage=…`, remount read-only, power off. It is
   also read while a layer is downloaded (the download is stopped and its partial file removed). A
@@ -125,30 +129,32 @@ volume. If the volume is full the workload keeps running and the console says
 
 ## SSH keys when Nova lists other keys
 
-PID 1 writes the instance's Nova keys to root's `authorized_keys` at every boot and records the
-lines it wrote in `/.palimpsest/state/ssh/nova_keys`. Lines that are not in that record are the
-user's and stay. Only a line exactly as PID 1 wrote it (`type base64`) is managed: the same key
-with options or a comment is the user's line and is not removed.
+PID 1 writes the instance's Nova keys to root's `authorized_keys` and records the normalized
+root home and managed keys in `/.palimpsest/state/ssh/nova_keys`. The decoded public key identifies
+managed entries, including lines edited to have options, comments or different whitespace. Other
+keys the user added stay. An old record without a home is bound to the current home on update. If
+an already bound home changes, restore the recorded home before rebooting for SSH: the guest does
+not migrate keys or forget possible revocations in the old home.
 
-When the keys in the metadata changed, a key that is no longer listed must not log in. The change
-is made so that it can be finished after a failure or a power loss at any point (the record first
-names old and new keys, then the file is replaced, then the record shrinks). If the boot volume is
-full or read-only:
+A reboot records the union of old and new keys, replaces `authorized_keys`, then shrinks the
+record. The private writer removes stale temporary names before exclusively opening a new file;
+it never opens an image's FIFO or hard link as its temporary file. If the volume is full or
+read-only, or a read fails:
 
-- **Same keys as at the last boot**: nothing has to be removed; SSH starts with the keys of the
-  last boot (`ssh-keys updated=0`).
-- **A key was withdrawn**: its line is overwritten in place with `#` characters, which needs no
-  free block (`ssh-keys updated=0 revoked=removed`), and SSH starts. A **new** Nova key is not
-  added in that boot, because the record that would name it cannot be written: until space is
-  freed only keys the user added themselves (and Nova keys that stayed) log in. Free space, reboot,
-  and the new key is installed.
-- **The withdrawn line cannot be removed or the file cannot be read completely** (read-only file
-  system, a file over 1 MiB): `ssh available=0 reason=revoked_key_not_removed`. SSH is not started
-  in that boot. The workload runs and is supervised as usual. Make the volume writable (extend it,
-  or free space from the workload) and reboot.
+- With a trustworthy record and no revoked keys, the guest can start SSH with the existing file
+  (`ssh-keys updated=0`), even if it exceeds 1 MiB. It does not replace an incompletely read file,
+  including an early EOF before the stated size even if the last line appears complete.
+- With a revoked key and no space for a replacement, the guest tries to turn each matching line
+  into a comment in place. It starts SSH only after a complete reread proves the revoked identities
+  are absent (`ssh-keys updated=0 revoked=removed`). It cannot install a new identity without
+  first recording it; free space and reboot to finish the update.
+- A revoked identity that might remain, a home mismatch or an untrustworthy record leaves SSH off
+  (`ssh available=0 reason=revoked_key_not_removed`). The workload still runs. Make the state
+  writable, repair the affected path or restore the recorded home before retrying. The guest never
+  uses an unreadable record as a first-boot signal.
 
-`ssh-keys updated=1 record=0` means the file is right and only the record still names an old key
-as well; the next boot corrects that.
+`ssh-keys updated=1 record=0` means the file was updated and the record still includes an old key;
+the next boot can finish shrinking the record.
 
 ## When the Hub refuses a pending result
 

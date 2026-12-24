@@ -971,7 +971,13 @@ def download_bounded(call, *, seconds: float, target: str, pressed=None, reap: f
 
 def write_private(path: str, data: bytes, mode: int = 0o600) -> None:
     temporary = path + ".tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    # This name can come from the image or a cut-short boot. Never open its old inode:
+    # a FIFO can block PID 1 and a hard link can make O_TRUNC affect another file.
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     try:
         view = memoryview(data)
         while view:

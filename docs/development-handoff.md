@@ -75,6 +75,49 @@ settlement after a restart during slow-volume I/O on a real worker, and diagnost
 readback on a real GPU guest. No OpenStack, SSH, live Hub, upload or rollout was run.
 Astra/Sol and independent review were not available in this isolated session.
 
+## 2026-12-24 OCI-root guest review recheck (local unit tests only)
+
+- Rechecked the guest dispositions from `2bcc803`. Selected regression tests failed as
+  expected against those exported guest modules (10 failed, 105 deselected). No independent
+  Astra/Sol review was available here.
+- `e77f629` rejects EOF before the `fstat` size in `authorized_keys` or the Nova key ledger.
+  On `de597ea` the new `-k early_eof --tb=short` cases reproduced three failures (46 deselected);
+  a complete-looking prefix could hide revocation or discard user keys. The final SSH unit
+  file passed all 49 tests with a fake server launch.
+- Serial `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **378 passed**, 3 warnings
+  (two macOS fork deprecations and one DNS fixture thread reporting EBADF on teardown).
+- Repository-wide `ruff check .` and `ruff format --check .` passed using **0.16.0**, pinned
+  in `uv.lock` (802 files already formatted). Invoked via `~/.local/bin/uv run --offline
+  --no-project --python 3.12 --with ruff==0.16.0 ruff`. This supersedes the lint failure below,
+  which used 0.17.8; no out-of-scope lint fixes or exclusions were needed.
+- `python3 scripts/check_architecture.py --staged` and the working-tree check both passed
+  (868 files). The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) list the
+  deferred TCG reruns and additions and the OpenStack prerequisites. No carrier build, TCG,
+  KVM, Nova, SSH or live Hub action ran. The new carrier bytes are not qualified for enablement.
+
+## 2026-12-24 OCI-root guest review closeout (local unit tests only)
+
+- Started at `2bcc803` in the isolated review worktree. Guest fixes: `05b559c` (group
+  signalled before reaping; deterministic power-key test) and `e4b351d` (complete, home-bound SSH
+  key record; identity-based revocation; exclusive temporary files). Author review only; the
+  independent review role was unavailable in this run.
+- Regression tests first reproduced three group-signal failures and seven SSH failure cases
+  (oversized file, two edited-key paths, changed home, FIFO and two read faults). For the
+  oversized case a too-small fixture was corrected before observing the expected failure.
+- Serial on macOS: `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **375 passed, 11 fork
+  deprecation warnings**. The process-order test uses a test-only kqueue exit observation on
+  this host; it does not exercise Linux PID 1 or kernel `waitid` here.
+- Ruff 0.17.8 check and format passed for all 14 `hub_instance_*.py` source/test files; whole
+  repository format passed (802 files). Whole-repository lint failed with four baseline
+  violations reproduced directly from `2bcc803`: two `F402` in `hub/tests/test_image_jobs.py`
+  and two `B012` in `src/palimpsest_local/oci_monitor_ipc.py`. Neither file was changed.
+- The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) record dispositions and
+  the exact TCG cases to rerun or add. No disk build, TCG, KVM, Nova, SSH or live Hub action ran.
+  Real Dropbear behavior, Linux PID 1, Nova metadata/ACPI/Cinder, and GPU compatibility on new
+  carrier bytes still need qualification and separate approval before enablement.
+
 ## 2026-12-23 OCI-root third review follow-up, `0bda88c` (local commits only; TCG, not KVM)
 
 - Worktree `feat-oci-root`, branch `feat/oci-root-instances`. A third independent review, of

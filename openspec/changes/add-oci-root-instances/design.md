@@ -27,7 +27,7 @@ Both modes share image jobs, published layers, quota, instance rows, readiness/r
 4. It mounts SquashFS layers read-only and composes OverlayFS with the upper on the boot volume.
 5. It moves the pseudo-filesystems and switches the actual root (`switch_actual_root` in `nova_ceph_boot.py` is the reviewed precedent).
 6. It validates the workload identity, starts SSH and the workload, and checks liveness after the readiness probe before reporting. Assembly, pending result, and acknowledged result are separate durable states.
-7. It stays as PID 1: reaps children, writes workload output to a bounded rotating log on the state partition (`/.palimpsest/state/log/workload.log`, 16 MiB plus one rotated file), applies the restart policy, handles ACPI shutdown. The console carries only the carrier's own diagnostics, never workload output. There is no option to send workload output to the console.
+7. It stays as PID 1: signals the workload group before reaping its leader (`waitid(WNOWAIT)`), reaps other children, writes workload output to a bounded rotating log on the state partition (`/.palimpsest/state/log/workload.log`, 16 MiB plus one rotated file), applies the restart policy, handles ACPI shutdown. The console carries only the carrier's own diagnostics, never workload output. There is no option to send workload output to the console.
 
 Failure before step 6 reports `error` through the existing result endpoint and prints a bounded reason on the console. It never falls back to `oci-chroot`.
 
@@ -39,13 +39,20 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 
 **SSH.** The carrier supplies Ubuntu's dynamically linked Dropbear and `dropbearkey` under the reserved view. At build time their ELF interpreters and transitive RPATH are set to the carrier runtime, so that both direct exec and Dropbear's per-connection `fexecve` use it. No `LD_LIBRARY_PATH` or carrier system library is injected into the image environment. In the earlier build, the explicit loader command reached the listener only; the child used the image interpreter (Ubuntu: missing `libtomcrypt.so.1`; Alpine: interpreter absent, `fexecve` returned ENOENT and Dropbear used the fork fallback).
 - Key: the Nova key pair only. No passwords.
+  On reboot the private record binds the root home and identifies Nova keys by their public key,
+  not the spelling of the line. User additions of other identities stay. The record is widened
+  before replacement and shrunk only afterwards. A failed, oversized (>1 MiB), or incomplete
+  read is not input to a rewrite. A bounded read must reach EOF at the file's reported size;
+  with no revocation and a trusted record, the key file can be left unchanged. With an outstanding
+  revocation SSH stays off unless removal is proved. A changed home or unreadable record also
+  keeps SSH off.
 - User: the image's root, because arbitrary images have no `ubuntu` account. An explicit image user can be allowed later.
 - Shell: the image's own executable, listed root shell. Without a root account or suitable shell, SSH is disabled with a console reason; the workload can still run. No carrier-shell fallback.
 - Host keys: generated at first boot, kept in instance state, printed on the console so clients can pin them.
 
 **Internal files.** Tools and state live under one reserved directory. An image that already contains that path is rejected before any allocation, not silently hidden.
 
-**DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only. Each is a new file renamed over the name: a symbolic link there (from the image, or made later in the retained root, as systemd-resolved does) is replaced and never followed. A reboot that cannot write one of them warns on the console and continues.
+**DNS and identity.** PID 1 writes `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` in the upper layer only. Each is a new file renamed over the name: a symbolic link there (from the image, or made later in the retained root, as systemd-resolved does) is replaced and never followed. A reboot that cannot write one of them warns on the console and continues. Hub lookups use DHCP DNS over UDP only: truncated replies are discarded and there is no TCP fallback. An invalid Hub TLS certificate is final on first boot, not a transient retry.
 
 **Reboot.** Nova reboot must return to the same upper. The retained spec excludes the bootstrap capability. Layers are re-verified from disk. A pending first result is the exception: replay the same body using the metadata capability, without fetching the layers again or deciding a new result. The replay continues after the capability expired, because the Hub may hold the result while only its 204 was lost: for an `oci-root` row the Hub then acknowledges the identical body and nothing else. The guest stops the workload (`result_undelivered`) only when replays are refused repeatedly after the expiry: five refusals in a row, the first and the last at least 300 s apart, with any other outcome starting the count again. One refusal is not enough because the Hub's 404 carries no mark of its own and a proxy in front of it can answer the same. The alternative, a Hub-specific marker on the refusal, would be exact but changes the guest-facing contract and was not chosen.
 
