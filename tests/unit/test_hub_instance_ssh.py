@@ -541,8 +541,40 @@ def test_eio_reading_ssh_state_does_not_discard_user_keys(tmp_path, monkeypatch,
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", fail_once)
-    try:
+    with pytest.raises(init.BootError) as error:
         ssh.install_keys("/root", [NEW], prefix=str(image), record=str(record))
-    except init.BootError as error:
-        assert error.code == ssh.REVOKED_UNPROVEN and record.read_bytes() == before
-    assert failed and entries(target)[1:] == ADDED
+    assert error.value.code == ssh.REVOKED_UNPROVEN and record.read_bytes() == before
+    assert failed and entries(target) == [OLD, *ADDED]
+
+
+@pytest.mark.parametrize(
+    ("short_file", "revoke"),
+    [("record", True), ("keys", True), ("keys", False)],
+    ids=["record-hides-revocation", "keys-with-revocation", "keys-without-revocation"],
+)
+def test_early_eof_is_not_a_complete_ssh_file(carrier, tmp_path, monkeypatch, short_file, revoke):
+    directory, _, lines, spawned, run, common = carrier
+    assert ssh.start([KEY, OLD], run=run, check=lambda pid: None, **common) == 4321
+    target, record = tmp_path / "image/root/.ssh/authorized_keys", directory / ssh.NOVA_KEYS
+    before_keys = (KEY + "\n" + OLD + "\n" + ADDED[-1] + "\n").encode()
+    target.write_bytes(before_keys)
+    before_record = record.read_bytes()
+    watched = (record if short_file == "record" else target).stat()
+    # A complete-looking prefix ending in a newline, but EOF before the reported size.
+    cutoff = len(("home=/root\n" if short_file == "record" else "") + KEY + "\n")
+    read = os.read
+
+    def short_read(fd, count):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (watched.st_dev, watched.st_ino):
+            count = min(count, max(0, cutoff - os.lseek(fd, 0, os.SEEK_CUR)))
+        return read(fd, count)
+
+    monkeypatch.setattr(os, "read", short_read)
+    result = ssh.start([KEY] if revoke else [KEY, OLD], run=run, check=lambda pid: None, **common)
+    if revoke:
+        assert result is None and len(spawned) == 1
+        assert lines[-1] == ("ssh", {"available": 0, "reason": ssh.REVOKED_UNPROVEN})
+    else:
+        assert result == 4321 and len(spawned) == 2
+    assert target.read_bytes() == before_keys and record.read_bytes() == before_record

@@ -41,10 +41,11 @@ Failure before step 6 reports `error` through the existing result endpoint and p
 - Key: the Nova key pair only. No passwords.
   On reboot the private record binds the root home and identifies Nova keys by their public key,
   not the spelling of the line. User additions of other identities stay. The record is widened
-  before replacement and shrunk only afterwards. A read failure or >1 MiB file never becomes an
-  empty input to a rewrite; with no revocation and a trusted record it can be left unchanged.
-  With an outstanding revocation SSH stays off unless removal is proved. A changed home or
-  unreadable record also keeps SSH off.
+  before replacement and shrunk only afterwards. A failed, oversized (>1 MiB), or incomplete
+  read is not input to a rewrite. A bounded read must reach EOF at the file's reported size;
+  with no revocation and a trusted record, the key file can be left unchanged. With an outstanding
+  revocation SSH stays off unless removal is proved. A changed home or unreadable record also
+  keeps SSH off.
 - User: the image's root, because arbitrary images have no `ubuntu` account. An explicit image user can be allowed later.
 - Shell: the image's own executable, listed root shell. Without a root account or suitable shell, SSH is disabled with a console reason; the workload can still run. No carrier-shell fallback.
 - Host keys: generated at first boot, kept in instance state, printed on the console so clients can pin them.

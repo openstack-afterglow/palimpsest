@@ -142,7 +142,8 @@ it never opens an image's FIFO or hard link as its temporary file. If the volume
 read-only, or a read fails:
 
 - With a trustworthy record and no revoked keys, the guest can start SSH with the existing file
-  (`ssh-keys updated=0`), even if it exceeds 1 MiB. It does not replace an incompletely read file.
+  (`ssh-keys updated=0`), even if it exceeds 1 MiB. It does not replace an incompletely read file,
+  including an early EOF before the stated size even if the last line appears complete.
 - With a revoked key and no space for a replacement, the guest tries to turn each matching line
   into a comment in place. It starts SSH only after a complete reread proves the revoked identities
   are absent (`ssh-keys updated=0 revoked=removed`). It cannot install a new identity without

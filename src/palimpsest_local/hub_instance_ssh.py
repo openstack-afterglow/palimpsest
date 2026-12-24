@@ -162,6 +162,8 @@ def _read_regular(fd: int, limit: int) -> bytes:
     while len(data) <= limit:
         chunk = os.read(fd, min(65536, limit + 1 - len(data)))
         if not chunk:
+            if len(data) != information.st_size or len(data) != os.fstat(fd).st_size:
+                raise OSError(errno.EIO, "incomplete or changing SSH file")
             return bytes(data)
         data += chunk
     raise OSError(errno.EFBIG, "SSH file exceeds read limit")

@@ -151,9 +151,10 @@ have local unit-test evidence only. They do not qualify a rebuilt carrier for us
       on a successful update. A mismatch disables SSH without touching either home's keys.
 - [x] N7 **Fixed.** Unlink a stale temporary name and open with `O_EXCL`; a guest image's FIFO
       cannot block the writer and its hard link is not truncated.
-- [x] N8 **Fixed.** Missing, unreadable, unsafe and oversized files are distinct. An incomplete
-      read never discards user keys. An untrusted record or unreadable file with a revocation
-      prevents SSH from starting; the workload is independent.
+- [x] N8 **Fixed.** Missing, unreadable, unsafe and oversized files are distinct. Early EOF
+      relative to the reported file size is a read error, even if the prefix ends in a complete
+      line. Incomplete reads never discard user keys. An untrusted record or unreadable key file
+      with a revocation prevents SSH from starting; the workload is independent.
 - [x] Intermittent power-key test: **Fixed test fragility.** Drive the timeout with a controlled
       clock and real pipe events, including a simulated late timeout return. The old single
       failure was not diagnosed; its suspected 0.35 s scheduler dependency is now gone.
@@ -167,8 +168,9 @@ Follow-up with separate approval (not run for this review):
 - Add TCG coverage for a leader exiting with a live same-group child on stop and restart, a
   >1 MiB `authorized_keys` with and without rotation on a full disk, decorated revoked keys on
   both disk paths, a changed home, a legacy record, a preseeded `.tmp` FIFO and read fault
-  injection. Check real Dropbear denies the old key (or never listens) before asserting the new
-  key and unrelated user keys work. Exercise the UDP truncation limit and final TLS rejection.
+  injection (EIO and early EOF on each SSH file). Check real Dropbear denies the old key (or
+  never listens) before asserting the new key and unrelated user keys work. Exercise the UDP
+  truncation limit and final TLS rejection.
 - OpenStack: the CPU-only boot of the GPU carrier below, then section 3 (real Nova key changes,
   Cinder ENOSPC, hard reboot and ACPI stop) and the relevant GPU boot/reboot checks against the
   new disk, including the missing-device diagnostic and absolute tool path. No new KVM, TCG or
@@ -217,7 +219,8 @@ Hub code for that run. **No GPU was used and nothing was computed.**
       Nova passthrough with kernel 6.8.0-134; whether 535 wants the GSP firmware on the RTX 3060 (not
       on the disk); the SquashFS size and the `/usr/local/nvidia` use of a real CUDA image
 - [ ] Hub `resume` after `stop` stays refused for GPU rows (`restorable` excludes them, as for
-      `oci-chroot`); a Nova reboot is what the guest supports. Decide whether to allow it for `oci-root`
+      `oci-chroot`); a Nova reboot is what the guest supports. The `resume` decision is not
+      applicable to this guest review; it remains open for Hub lifecycle handling.
 - [x] **Accepted guest limit:** a missing GPU on an acknowledged reboot is console-only. The
       guest fails closed before the workload and cannot send a second bootstrap result. A
       durable Hub status channel needs a separate capability and Hub contract; no guest-only
@@ -232,7 +235,8 @@ Independent review of these commits (2026-12-23): no P1. Open before users can s
 - [x] **Accepted guest limit:** the image owns the SSH session's `PATH`. The GPU README now
       documents `/usr/local/nvidia/bin/nvidia-smi` as the stable absolute invocation; no promised
       bare command or change to the image's shell policy. Check the absolute path in TCG and Nova.
-- [ ] `granted` in `instance_oci_root.py` also counts audio aliases; refuse a GPU carrier image that is not raw
+- [ ] `granted` in `instance_oci_root.py` also counts audio aliases; refuse a GPU carrier image
+      that is not raw. Not applicable to this guest review: both are Hub admission checks.
 - [x] **Fixed in documentation:** the GPU README defines review triggers, moving the kernel and
       driver as a pinned set, qualification before promotion, and when to withhold the carrier.
       No pin, artifact or deployment changed.
