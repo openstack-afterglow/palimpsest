@@ -239,7 +239,10 @@ First boot with a real GPU (2026-12-24, OpenStack, RTX 3060 and GTX 1080 Ti): dr
 - [x] On an Ubuntu base `/sbin/ldconfig` is a shell wrapper. `nvidia-container-cli configure` cannot start it inside the image
       root, exits 0, and the image has no library cache: `nvidia-smi` there does not find `libnvidia-ml.so` and the boot ends
       with `gpu_vendor_command_failed`. The runner now passes `/sbin/ldconfig.real` where it exists
-- [ ] the runner discards the stderr of every vendor command, so the Hub shows only `gpu_vendor_command_failed`
+- [x] the runner discarded the stderr of every vendor command. It now drains it separately and
+      logs recognized phrases from the last 2 KiB to the guest journal (`palimpsest-instance.service`),
+      not to the Hub. It emits no raw stderr or environment values and keeps the existing Hub error
+      codes. Local subprocess and golden tests passed; no real GPU guest was booted in this follow-up.
 
 GPU qualification passed (2026-12-24, OpenStack, disposable test Hub, PyTorch 2.8.0+cu126, driver 535.309.01), one VM at a time:
 - [x] `oci-chroot` and `oci-root`, each on an RTX 3060 and a GTX 1080 Ti: exact 2048x2048 matmul and cuDNN convolution, autograd

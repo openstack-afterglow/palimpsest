@@ -1796,6 +1796,10 @@ It does not install/reset drivers, reassign host GPUs, run Docker, install Palim
 in the workload VM, or build layers there. The image UID/GID is preserved. Vendor
 mount IDs, subreaped children and normal unmount/loop cleanup are fenced; unowned
 overmounts are never peeled off. GPU failures share the API's bounded result vocabulary.
+The `oci-chroot` GPU runner drains vendor stderr separately and retains at most 2 KiB
+in memory per command. Only fixed, recognized diagnostic phrases (up to 512 bytes)
+go to the guest runner's systemd journal; unknown stderr, raw environment values
+and diagnostic lines are not forwarded to the Hub.
 
 Independent admission and namespace reviews closed grouped-resource admission,
 post-provider authority, callback-vocabulary and pinned-mount cleanup defects.
@@ -4902,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "50f70f0b4c1ed55ab96f42490c28c1403ed6fc598971343e03e7c8702914659c",
-  "reviewed_at": "2026-12-24T10:16:03Z",
-  "summary": "Image worker cleanup proves old cgroup root absence before recovery and refuses tmpfs scratch before allocation"
+  "source_sha256": "ff9498022e1d839fc623b152aef847b56d66ed708cc91c0e58626f4e847072c5",
+  "reviewed_at": "2026-12-24T10:17:25Z",
+  "summary": "Image cleanup and scratch admission fail closed; oci-chroot GPU adds bounded sanitized guest-only vendor stderr"
 }
 ```
 <!-- architecture-review:end -->
