@@ -444,3 +444,28 @@ def test_guest_client_checks_pvc_and_known_answer(tmp_path, last, passed):
     assert (run.returncode == 0) == passed
     assert (data / "numbers").is_file()
     assert run.stdout.strip() == (f"dns-http=ok pvc=ok answer={guest.ANSWER}" if passed else "")
+
+
+def test_guest_asks_the_api_again_after_a_transient_failure_but_not_for_ever(monkeypatch):
+    import subprocess
+
+    now, calls = [0.0], []
+    monkeypatch.setattr(guest.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(guest.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+
+    def flaky(*args, stdin=None):
+        calls.append(args)
+        if len(calls) < 3:
+            raise subprocess.TimeoutExpired("k3s", 15)
+        return "answer"
+
+    monkeypatch.setattr(guest, "kubectl", flaky)
+    assert guest.steady(100, "get", "pod") == "answer" and len(calls) == 3
+
+    def dead(*args, stdin=None):
+        raise subprocess.CalledProcessError(1, "k3s")
+
+    monkeypatch.setattr(guest, "kubectl", dead)
+    with pytest.raises(subprocess.CalledProcessError):
+        guest.steady(now[0] + 10, "get", "pod")
+    assert now[0] < 60

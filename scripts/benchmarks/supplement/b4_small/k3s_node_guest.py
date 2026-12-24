@@ -273,8 +273,19 @@ def workload_objects(method):
     return {"apiVersion": "v1", "kind": "List", "items": [web, service, pvc, client]}
 
 
-def item(kind, name):
-    return json.loads(kubectl("get", kind, name, "-o", "json"))
+def steady(end, *args, stdin=None):
+    """One slow or refused API answer is not an outcome of the delivery method: ask again until the deadline."""
+    while True:
+        try:
+            return kubectl(*args, stdin=stdin)
+        except subprocess.SubprocessError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(2)
+
+
+def item(end, kind, name):
+    return json.loads(steady(end, "get", kind, name, "-o", "json"))
 
 
 def workload(result, stage, method):
@@ -300,9 +311,9 @@ def workload(result, stage, method):
     else:
         raise TimeoutError("two Ready nodes not observed")
     stage("workload")
-    kubectl("apply", "-f", "-", stdin=json.dumps(workload_objects(method)))
+    steady(end, "apply", "-f", "-", stdin=json.dumps(workload_objects(method)))
     while time.monotonic() < end:
-        client = item("pod", "compute")
+        client = item(end, "pod", "compute")
         phase = client["status"]["phase"]
         if phase == "Failed":
             raise RuntimeError("computation failed")
@@ -311,11 +322,11 @@ def workload(result, stage, method):
         time.sleep(2)
     else:
         raise TimeoutError("computation did not finish")
-    if kubectl("logs", "compute") != f"dns-http=ok pvc=ok answer={ANSWER}":
+    if steady(end, "logs", "compute") != f"dns-http=ok pvc=ok answer={ANSWER}":
         raise RuntimeError("wrong computation or I/O")
     stage("first_result")
-    web = item("pod", "fixture")
-    pvc = item("pvc", "scratch")
+    web = item(end, "pod", "fixture")
+    pvc = item(end, "pvc", "scratch")
     if (
         web["spec"]["nodeName"] != "delivery-server"
         or client["spec"]["nodeName"] != "delivery-agent"
