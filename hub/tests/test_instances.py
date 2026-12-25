@@ -1229,6 +1229,28 @@ async def test_deleted_server_retains_capacity_until_bound_volume_disappears(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["never_attached", "building", "held_by_another_server", "foreign_marker"])
+async def test_a_server_nova_failed_to_build_can_be_deleted_with_its_detached_boot_volume(instance_hub, case):
+    """Nova detaches the volume when every host fails, but the ERROR server still lists it (seen live 2026-12-26)."""
+    h = instance_hub
+    item = (await create_and_advance(h, json=request_body())).json()
+    server = h.provider.servers_by_id[item["server_id"]]
+    volume = h.provider.volumes_by_id[server["volume_id"]]
+    server["status"] = "BUILD" if case == "building" else "ERROR"
+    volume["status"], volume["attachments"] = "available", []
+    if case == "held_by_another_server":
+        volume["status"], volume["attachments"] = "in-use", [{"server_id": str(uuid4())}]
+    elif case == "foreign_marker":
+        volume["metadata"]["palimpsest_volume_role"] = "unrelated-data"
+    response = await h.client.delete("/v1/instances/" + item["id"])
+    if case == "never_attached":
+        assert response.status_code == 202 and response.json()["status"] == "deleting", response.text
+        assert h.provider.deletes == [item["server_id"]]
+    else:
+        assert response.status_code == 409 and h.provider.deletes == [], response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("via", ["observe", "delete"])
 @pytest.mark.parametrize("root_observation", ["unbound", "none", "404"])
 async def test_legacy_missing_server_requires_bound_root_actual_404(instance_hub, monkeypatch, via, root_observation):

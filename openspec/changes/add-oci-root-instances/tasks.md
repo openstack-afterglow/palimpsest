@@ -300,3 +300,12 @@ Independent review of the closeout (2026-12-24), which ran the key parser of the
 - [x] accepted and documented: the whole process group ends with the command's leader, as in a container
 - [x] accepted: a changed home of root keeps SSH off even without a withdrawn key
 - [ ] not run on Linux: `waitid` as PID 1 beyond the emulation cases, `chattr +i`, a power cut with a discarded page cache
+
+Carriers of 0a0d90e on OpenStack (2026-12-26, disposable test Hub; the disks are byte-identical to the ones that passed the local suite):
+- [x] first boot of both carriers without a GPU; `oci-root` on an RTX 3060: exact PyTorch results, again after a hard reboot
+- [x] a key withdrawn from Nova (rebuild with another key pair, same boot volume) is refused after that boot and after a hard reboot,
+      also where the file held it after a lone CR, behind an option and split by a tab; the new Nova key and the user's key work
+- [ ] GTX 1080 Ti: Nova could not build the server, another VM holds one function of each of the two cards. Nothing of ours failed
+- [x] such a server (`ERROR`, boot volume detached by Nova) could not be deleted through the Hub (409 for ever; released code too).
+      Deletion now accepts the prepared, owned, `available` and unattached volume of an `ERROR` server
+- not covered: the test Hub admits one application credential, so the rule that only people's tokens are accepted is not exercised

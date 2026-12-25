@@ -4906,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "fafbfa5e6f978dc2edf5c1fd5627dee6905e56759015545faedb9dbfd349b95e",
-  "reviewed_at": "2026-12-24T12:28:36Z",
-  "summary": "Withdrawn Nova keys are found by their characters, not by parsing the line as Dropbear might"
+  "source_sha256": "401d3a4bf640248ef52ef7529938301c47191b0ffb2c452cffd2ac8385d4aa71",
+  "reviewed_at": "2026-12-25T16:36:28Z",
+  "summary": "Deleting an instance whose server Nova failed to build accepts its detached, owned prepared volume"
 }
 ```
 <!-- architecture-review:end -->

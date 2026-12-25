@@ -1320,6 +1320,14 @@ def inspect_boot_volume(conn, row, server, *, deleting=False):
                         str(value(server, "status", "")).upper().startswith("SHELVED")
                         and all(value(item, "server_id") in (None, value(server, "id")) for item in attached)
                     )
+                    # Nova detaches the prepared volume when no host could build the server, yet still lists it there.
+                    or (
+                        deleting
+                        and preparation(row)
+                        and str(value(server, "status", "")).upper() == "ERROR"
+                        and str(value(volume, "status", "")).lower() == "available"
+                        and not attached
+                    )
                 )
                 or value(volume, "bootable", value(volume, "is_bootable")) not in (True, "true")
             ):
