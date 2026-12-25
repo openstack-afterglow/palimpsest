@@ -12,6 +12,7 @@ from pathlib import Path
 
 RUNS = ("stage4", "stage10", "stage20", "main5", "rounds10", "rounds10b", "rounds10c")
 SLOW = {"SLOW_OPS", "MDS_SLOW_METADATA_IO", "PG_AVAILABILITY", "OSD_DOWN", "PG_DEGRADED"}
+CEPH_TOOL_ERRORS = []  # ceph 상태 수집 실패 시각 목록 (보고용)
 
 
 def rows(path):
@@ -32,6 +33,9 @@ def write(path, table):
 def ceph(src):
     out = []
     for r in rows(src / "ceph-disk-state.jsonl"):
+        if "pgs" not in r:  # 측정 도구 실패 행(error만 있음): Ceph 상태가 아니므로 제외하고 세기만 함
+            CEPH_TOOL_ERRORS.append(r.get("t"))
+            continue
         pgs = r["pgs"]
         laggy = sum(n for s, n in pgs.items() if "laggy" in s or "active" not in s)
         out.append({"t": epoch(r["t"]), "slow": int(bool(SLOW & set(r["checks"])) or laggy > 0), "laggy_pgs": laggy,

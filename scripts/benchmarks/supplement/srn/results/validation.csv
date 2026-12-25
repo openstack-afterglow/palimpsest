@@ -3,8 +3,8 @@ test,path,vms,measured_s,srn_s,srn_p5_s,srn_p95_s,error_pct
 20 VMs from a linear fit on 1-10 VMs,golden,20,247.3076,234.5111,,,-5.1743
 20 VMs from a knee fit on 1-10 VMs,layer,20,200.8219,165.8559,,,-17.4114
 20 VMs from a linear fit on 1-10 VMs,layer,20,200.8219,158.5697,,,-21.0396
-replayed Ceph stall rounds10/r0-g20,golden,20,415.039,355.9375,311.9417,398.9299,-14.24
-replayed Ceph stall rounds10/r2-l1,layer,1,429.514,278.094,68.8546,430.09,-35.2538
-replayed Ceph stall rounds10c/r7-l1,layer,1,513.525,174.1464,65.2691,472.5282,-66.088
-replayed Ceph stall rounds10c/r8-g2,golden,2,162.711,134.3425,77.8351,200.9192,-17.4349
-replayed Ceph stall rounds10c/r8-l20,layer,20,648.776,493.1495,449.4617,535.9874,-23.9877
+replayed Ceph stall rounds10/r0-g20,golden,20,415.039,354.0348,311.1994,396.1604,-14.6984
+replayed Ceph stall rounds10/r2-l1,layer,1,429.514,264.8829,68.8546,425.4376,-38.3296
+replayed Ceph stall rounds10c/r7-l1,layer,1,513.525,160.9616,65.2691,431.9035,-68.6555
+replayed Ceph stall rounds10c/r8-g2,golden,2,162.711,133.2986,77.8351,199.8167,-18.0765
+replayed Ceph stall rounds10c/r8-l20,layer,20,648.776,488.1463,445.3522,530.8574,-24.7589
