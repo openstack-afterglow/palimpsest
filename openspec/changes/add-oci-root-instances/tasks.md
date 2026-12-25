@@ -321,9 +321,10 @@ Final carriers of `0a0d90e` on OpenStack (2026-12-26, disposable test Hub):
       ran on one host. With the Hub on SQLite it was 7 of 10: its single writer also serialises different instances and all
       three failures were lock timeouts
 
-Hub defect found there (not specific to `oci-root`; open):
-- [ ] `preparation_refence` runs after the commit of `volume_create_uncertain` and before the Cinder call. When the lock wait times
-      out there, the request answers 500 and the row stays `volume_create_uncertain` although no volume was requested; a delete then
-      stays in `delete_volume_pending` and the row keeps counting towards the project's instance limit. The other
-      callers of `preparation_refence` also answer 500 instead of the 503 with `Retry-After` of `sql_mutex`
-
+Hub defect found there (not specific to `oci-root`):
+- [x] `preparation_refence` runs after the commit of an intent (`volume_create_uncertain`, `nova_create_uncertain`, ...) and before
+      its provider call. A lock timeout there answered 500 and stranded the row: no volume was requested, yet a delete stays in
+      `delete_volume_pending` and the row keeps counting towards the project's instance limit. The lock is now asked for
+      three times, then the answer is the 503 with `Retry-After` of `sql_mutex`. Checked against a real MariaDB lock
+- [ ] a lock held longer than all three waits still strands the row in that window. It is not reverted: a concurrent holder may
+      have read the intent already. An operator has to settle such a row

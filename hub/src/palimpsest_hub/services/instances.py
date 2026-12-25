@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import HTTPException
 from palimpsest_local.hub_volume_selectors import VolumeSelectorError
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 
 from palimpsest_hub.auth import package_target_project_id
 from palimpsest_hub.config import InstanceGpuProfile, Settings
@@ -33,10 +34,11 @@ from palimpsest_hub.services.instance_cluster_runtime import (
     require_cluster_source,
     server_address,
 )
-from palimpsest_hub.services.worker_leases import MutexBusy, run_blocking, sql_mutex
+from palimpsest_hub.services.worker_leases import MutexBusy, mutex_timeout, run_blocking, sql_mutex
 
 MARKER = "palimpsest_instance_id"
 INSTANCE_MUTEX_WAIT_SECONDS = 2
+REFENCE_ATTEMPTS = 3
 INSTANCE_LIFECYCLE_RETRY_SECONDS = 10
 
 
@@ -794,11 +796,23 @@ def preparation_update(row, **changes):
 async def preparation_refence(session, row):
     # A durable intent commit releases sql_mutex's transaction lock. Retake the
     # SAME mutex and refresh before continuing, never trust the pre-commit row.
-    await session.execute(
-        update(PalimpsestWorkerLease)
-        .where(PalimpsestWorkerLease.name == "build-api:instance:" + row.id)
-        .values(token=uuid.uuid4().hex, expires_at=datetime.now(UTC))
-    )
+    # A lock timeout here comes before the effect of the committed intent. Giving up
+    # leaves that intent uncertain for good, so ask for the lock again a few times.
+    name = "build-api:instance:" + row.id  # A rollback expires the row.
+    for attempt in range(REFENCE_ATTEMPTS):
+        try:
+            await session.execute(
+                update(PalimpsestWorkerLease)
+                .where(PalimpsestWorkerLease.name == name)
+                .values(token=uuid.uuid4().hex, expires_at=datetime.now(UTC))
+            )
+            break
+        except OperationalError as exc:
+            await session.rollback()
+            if not mutex_timeout(exc):
+                raise
+            if attempt == REFENCE_ATTEMPTS - 1:
+                raise MutexBusy("Resource is busy with another operation") from None
     await session.refresh(row)
 
 

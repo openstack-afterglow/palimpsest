@@ -38,7 +38,7 @@ class MutexBusy(RuntimeError):
     """The caller's API mutex acquisition could not obtain the SQL fence."""
 
 
-def _mutex_timeout(exc: OperationalError) -> bool:
+def mutex_timeout(exc: OperationalError) -> bool:
     original = exc.orig
     code = getattr(original, "errno", None)
     if code is None:
@@ -229,7 +229,7 @@ async def sql_mutex(factory, name: str, *, wait_seconds: int | None = None):
             exists = await session.get(PalimpsestWorkerLease, name)
         except OperationalError as exc:
             await session.rollback()
-            if _mutex_timeout(exc):
+            if mutex_timeout(exc):
                 raise MutexBusy("Resource is busy with another operation") from None
             raise
     if exists is None:
@@ -241,7 +241,7 @@ async def sql_mutex(factory, name: str, *, wait_seconds: int | None = None):
                 pass  # Another API initialized the same mutex first.
             except OperationalError as exc:
                 await session.rollback()
-                if _mutex_timeout(exc):
+                if mutex_timeout(exc):
                     raise MutexBusy("Resource is busy with another operation") from None
                 raise
     async with factory() as session:
@@ -262,7 +262,7 @@ async def sql_mutex(factory, name: str, *, wait_seconds: int | None = None):
         except OperationalError as exc:
             # A provider operation may hold this fence longer than the database's lock wait.
             await session.rollback()
-            if _mutex_timeout(exc):
+            if mutex_timeout(exc):
                 raise MutexBusy("Resource is busy with another operation") from None
             raise
         yield session

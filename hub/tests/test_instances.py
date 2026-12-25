@@ -733,6 +733,60 @@ async def test_quota_exhausted_after_uncertain_commit_sends_no_provider_post(ins
     assert len(h.provider.volumes_by_id) == 1
 
 
+def busy_refences(monkeypatch, h, *, at, timeouts):
+    """Let refence number `at` of each request run into `timeouts` lock timeouts; returns the attempts seen there."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    session_type, refence = h.factory.class_, service.preparation_refence
+    execute, entered, attempts = session_type.execute, [], []
+
+    async def counted(session, row):
+        entered.append(row.id)
+        if len(entered) != at:
+            return await refence(session, row)
+
+        async def contended(this, statement, *args, **kwargs):
+            if this is session and getattr(statement, "is_update", False):
+                attempts.append(1)
+                if len(attempts) <= timeouts:
+                    raise OperationalError("UPDATE", {}, sqlite3.OperationalError("database is locked"))
+            return await execute(this, statement, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session_type, "execute", contended)
+            return await refence(session, row)
+
+    monkeypatch.setattr(service, "preparation_refence", counted)
+    return attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at", [1, 2])
+async def test_a_short_lock_timeout_after_a_durable_intent_does_not_strand_the_instance(instance_hub, monkeypatch, at):
+    h = instance_hub
+    attempts = busy_refences(monkeypatch, h, at=at, timeouts=2)
+    created = await create_and_advance(h, json=request_body())
+    assert created.status_code == 202, created.text
+    assert len(attempts) == 3
+    assert len(h.provider.volume_creates) == len(h.provider.creates) == 1
+    assert created.json()["boot_volume_id"] and created.json()["server_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_lock_timeout_after_a_durable_intent_answers_busy_and_sends_nothing(instance_hub, monkeypatch):
+    h = instance_hub
+    attempts = busy_refences(monkeypatch, h, at=1, timeouts=99)
+    body = request_body()
+    response = await h.client.post("/v1/instances", json=body)
+    assert response.status_code == 503 and response.headers["Retry-After"] == "1", response.text
+    assert len(attempts) == 3
+    again = await h.client.post("/v1/instances", json=body)
+    assert again.status_code == 202 and again.json()["status"] == "uncertain", again.text
+    assert h.provider.volume_creates == h.provider.creates == []
+
+
 @pytest.mark.asyncio
 async def test_replay_of_an_existing_request_survives_a_later_quota_exhaustion(instance_hub):
     h = instance_hub

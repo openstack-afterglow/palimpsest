@@ -4906,9 +4906,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "401d3a4bf640248ef52ef7529938301c47191b0ffb2c452cffd2ac8385d4aa71",
-  "reviewed_at": "2026-12-25T16:36:28Z",
-  "summary": "Deleting an instance whose server Nova failed to build accepts its detached, owned prepared volume"
+  "source_sha256": "362281956cbc537e1543466b3d69a0d9403c30c3782c511fe645e24fab61ba52",
+  "reviewed_at": "2026-12-25T18:59:07Z",
+  "summary": "Hub instance preparation retries its lock after a durable intent and answers 503 when it stays busy"
 }
 ```
 <!-- architecture-review:end -->
