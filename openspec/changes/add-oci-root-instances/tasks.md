@@ -316,6 +316,8 @@ Final carriers of `0a0d90e` on OpenStack (2026-12-26, disposable test Hub):
       and a key the user added are accepted
 - [x] GPU carrier on an RTX 3060: exact PyTorch results before and after a hard reboot, 19 checks
 - [ ] GTX 1080 Ti: Nova found no host while another VM held functions of both free cards; repeat when one is free
+      (Nova gave a one-GPU VM 03:00.0 of one card and the audio function 04:00.1 of the other, so it blocks both)
+- [x] an instance whose server Nova could not build is deleted through the Hub with its volume (`811cf3a`; was HTTP 409)
 - [x] four instances at once: all computed. An earlier run failed because the driver did not follow `Retry-After` on a 503
 - [x] ten at once with the Hub on MariaDB, as in production: 10 of 10 computed, ready after 198-273 s, no refused request; all ten
       ran on one host. With the Hub on SQLite it was 7 of 10: its single writer also serialises different instances and all
