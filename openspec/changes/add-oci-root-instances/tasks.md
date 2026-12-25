@@ -309,3 +309,21 @@ Carriers of 0a0d90e on OpenStack (2026-12-26, disposable test Hub; the disks are
 - [x] such a server (`ERROR`, boot volume detached by Nova) could not be deleted through the Hub (409 for ever; released code too).
       Deletion now accepts the prepared, owned, `available` and unattached volume of an `ERROR` server
 - not covered: the test Hub admits one application credential, so the rule that only people's tokens are accepted is not exercised
+
+Final carriers of `0a0d90e` on OpenStack (2026-12-26, disposable test Hub):
+- [x] CPU carrier: first boot, and the GPU carrier on a flavor without a GPU
+- [x] Nova key rotation on one server: the withdrawn key is denied after the rotation and after another reboot, the new key
+      and a key the user added are accepted
+- [x] GPU carrier on an RTX 3060: exact PyTorch results before and after a hard reboot, 19 checks
+- [ ] GTX 1080 Ti: Nova found no host while another VM held functions of both free cards; repeat when one is free
+- [x] four instances at once: all computed. An earlier run failed because the driver did not follow `Retry-After` on a 503
+- [x] ten at once with the Hub on MariaDB, as in production: 10 of 10 computed, ready after 198-273 s, no refused request; all ten
+      ran on one host. With the Hub on SQLite it was 7 of 10: its single writer also serialises different instances and all
+      three failures were lock timeouts
+
+Hub defect found there (not specific to `oci-root`; open):
+- [ ] `preparation_refence` runs after the commit of `volume_create_uncertain` and before the Cinder call. When the lock wait times
+      out there, the request answers 500 and the row stays `volume_create_uncertain` although no volume was requested; a delete then
+      stays in `delete_volume_pending` and the row keeps counting towards the project's instance limit. The other
+      callers of `preparation_refence` also answer 500 instead of the 503 with `Retry-After` of `sql_mutex`
+
