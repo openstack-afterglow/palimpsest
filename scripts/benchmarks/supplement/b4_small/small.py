@@ -50,7 +50,11 @@ def lock():
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
         raise SystemExit("unsafe cohort lock")
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if another campaign runs
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if another campaign runs
+    except BaseException:
+        os.close(fd)  # a caller that polls would otherwise run out of file descriptors
+        raise
     return fd
 
 
