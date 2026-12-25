@@ -1,29 +1,29 @@
 path,vms,change,makespan_s,change_pct
-golden,4,base,134.813,0.0
-golden,20,base,264.0857,0.0
-golden,4,guest bottleneck demand S -50%,121.0987,-10.1728
-golden,20,guest bottleneck demand S -50%,200.2816,-24.1604
-golden,4,uncontended guest time D -50%,102.1859,-24.2017
-golden,20,uncontended guest time D -50%,227.8628,-13.7163
-golden,4,Nova time -50%,122.8023,-8.9091
-golden,20,Nova time -50%,243.2724,-7.8813
-golden,4,volume time -50%,130.9923,-2.834
-golden,20,volume time -50%,261.0167,-1.1621
-golden,4,stall duration -50%,120.8252,-10.3757
-golden,20,stall duration -50%,248.1688,-6.0272
-golden,4,stall frequency -50%,124.2198,-7.8577
-golden,20,stall frequency -50%,251.7032,-4.6888
-layer,4,base,122.7477,0.0
-layer,20,base,215.1714,0.0
-layer,4,guest bottleneck demand S -50%,122.7477,0.0
-layer,20,guest bottleneck demand S -50%,160.4206,-25.4452
-layer,4,uncontended guest time D -50%,84.5263,-31.1382
-layer,20,uncontended guest time D -50%,200.8336,-6.6634
-layer,4,Nova time -50%,107.8599,-12.1287
-layer,20,Nova time -50%,197.1833,-8.3599
-layer,4,volume time -50%,117.2585,-4.472
-layer,20,volume time -50%,211.4402,-1.7341
-layer,4,stall duration -50%,108.9517,-11.2393
-layer,20,stall duration -50%,200.099,-7.0048
-layer,4,stall frequency -50%,112.2184,-8.578
-layer,20,stall frequency -50%,204.4237,-4.9949
+golden,4,base,136.2817,0.0
+golden,20,base,267.3556,0.0
+golden,4,guest bottleneck demand S -50%,122.8629,-9.8464
+golden,20,guest bottleneck demand S -50%,204.1996,-23.6225
+golden,4,uncontended guest time D -50%,102.8709,-24.516
+golden,20,uncontended guest time D -50%,230.2497,-13.8789
+golden,4,Nova time -50%,124.3029,-8.7898
+golden,20,Nova time -50%,246.1418,-7.9347
+golden,4,volume time -50%,132.5189,-2.761
+golden,20,volume time -50%,264.6156,-1.0249
+golden,4,stall duration -50%,121.1345,-11.1146
+golden,20,stall duration -50%,248.5807,-7.0225
+golden,4,stall frequency -50%,125.4752,-7.9296
+golden,20,stall frequency -50%,252.9167,-5.4006
+layer,4,base,123.687,0.0
+layer,20,base,218.9596,0.0
+layer,4,guest bottleneck demand S -50%,123.687,0.0
+layer,20,guest bottleneck demand S -50%,163.2685,-25.4344
+layer,4,uncontended guest time D -50%,85.5201,-30.8577
+layer,20,uncontended guest time D -50%,204.152,-6.7627
+layer,4,Nova time -50%,108.7779,-12.0539
+layer,20,Nova time -50%,200.4841,-8.4378
+layer,4,volume time -50%,118.0221,-4.58
+layer,20,volume time -50%,215.2767,-1.682
+layer,4,stall duration -50%,109.5338,-11.4427
+layer,20,stall duration -50%,200.1898,-8.5723
+layer,4,stall frequency -50%,112.5963,-8.9667
+layer,20,stall frequency -50%,205.6062,-6.0985
