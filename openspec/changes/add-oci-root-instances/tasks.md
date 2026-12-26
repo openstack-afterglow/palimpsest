@@ -177,14 +177,14 @@ Follow-up with separate approval (not run for this review):
   cloud result is implied by the unit pass.
 
 ## 3. First OpenStack qualification, CPU
-- [ ] 3.1 Upload one private carrier image
+- [x] 3.1 Upload one private carrier image (final CPU and GPU carriers, 2026-12-26)
 - [ ] 3.2 Run the acceptance list for one image in both modes
 - [ ] 3.3 Python, PostgreSQL, Grafana and WordPress in `oci-root`
-- [ ] 3.4 Concurrent deployment, both modes
+- [ ] 3.4 Concurrent deployment, both modes: `oci-root` 4 and 10 at once done 2026-12-26; not compared with `oci-chroot` under the same conditions
 
 ## 4. Extensions
 - [x] 4.1a GPU carrier variant, guest GPU step and Hub admission (offline and local TCG without a GPU; below)
-- [ ] 4.1b One-card CUDA qualification on an RTX 3060 and on a GTX 1080 Ti (nothing run)
+- [x] 4.1b One-card CUDA qualification on an RTX 3060 and on a GTX 1080 Ti; done 2026-12-24 on both cards, final GPU carrier so far on the RTX 3060 only
 - [ ] 4.2 Cinder snapshot clones as layer transport
 - [ ] 4.3 Common acceptance test for KVM, Apple Silicon and OpenStack
 - [ ] 4.4 Kolla settings, documentation, release
@@ -230,7 +230,7 @@ Evidence: `~/.cache/palimpsest-oci-root/evidence/gpu/` (`final`, `final-cpu`, `c
 `regression-before-change.log`); disk `~/.cache/palimpsest-oci-root/out/gpu-final/`.; `exposure1`.
 
 Independent review of these commits (2026-12-23): no P1. Open before users can select it, besides the above:
-- [ ] Live gate (not a guest code change): boot the GPU carrier without a GPU request on Nova
+- [x] Live gate (not a guest code change): boot the GPU carrier without a GPU request on Nova [done 2026-12-26, final GPU carrier]
       (kernel 6.8.0-134). Keep open: TCG and the later CUDA runs do not prove this Nova path.
 - [x] **Accepted guest limit:** the image owns the SSH session's `PATH`. The GPU README now
       documents `/usr/local/nvidia/bin/nvidia-smi` as the stable absolute invocation; no promised
