@@ -4926,8 +4926,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "6209d0721a82dc2099f7da1eb9ef7058e61b8c4a0ed929b7c6300500f9b0be41",
-  "reviewed_at": "2026-12-26T11:06:57Z",
+  "source_sha256": "04097813176123d7a45121cd24ee2ac28081a958f4cb2e00380bb5391896796f",
+  "reviewed_at": "2026-12-26T11:36:19Z",
   "summary": "Creators can delete a directly published image; checks shared with image-job deletion"
 }
 ```
