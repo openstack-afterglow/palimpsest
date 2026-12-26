@@ -4916,9 +4916,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "ed668a1e52fc4119f56eac573212fe403347cdc7f107c13e477db2e07870d598",
-  "reviewed_at": "2026-12-26T05:40:26Z",
-  "summary": "Unsent Hub instance intents are taken back after a bounded lock wait; GPU profiles accept listed reduced PCI alias forms"
+  "source_sha256": "85c09e59b8220482ce43b226964fb79884abdc4320f840af82f67646e75a6454",
+  "reviewed_at": "2026-12-26T08:10:49Z",
+  "summary": "Test-only: Linux fakes, supervisor restart timing and no leaked threads in the guest root tests"
 }
 ```
 <!-- architecture-review:end -->
