@@ -437,6 +437,12 @@ driver is installed. The tested CUDA12.6 devel image supplied nvcc12.6.85 and no
 `nvidia-container-cli`. Do not install drivers/toolkits during measured workload
 bootstrap; use a separately approved base-creation worker and immutable result.
 
+`palimpsest_instance_oci_root_carriers` (empty by default) enables `runtime_mode=oci-root`.
+Each key is the Glance UUID of a carrier boot disk; the value pins `architecture`, `os_type`,
+`os_hash_algo`, `os_hash_value` and `contract`, plus `gpu_driver_version` and `disk_bytes` for a
+GPU carrier. Every project that may use it must be able to read the image. Removing an entry
+refuses new instances of that carrier.
+
 Cluster entries pin image, permitted CPU flavor IDs and original projects. Only
 the fixed two-node `cluster_profile` grants the whole-VM root/writable-cgroup
 exception; normal CPU/GPU policy remains unchanged. Runtime inputs require the

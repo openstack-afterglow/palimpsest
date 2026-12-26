@@ -3297,6 +3297,10 @@ credential merge, barrier record) are covered by
 `tests/test_kolla_native_tls_rotation.py`. It lives outside `palimpsest_local`,
 so it does not change the worker package hash.
 
+2026-12-26 Kolla oci-root switch: `palimpsest_instance_oci_root_carriers` (default empty)
+is passed to the Hub API as `PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS`; the Hub validates
+the pins at start. Empty keeps `runtime_mode=oci-root` refused.
+
 2026-12-26 direct publication deletion (Hub and client): an image published without an
 image job had no delete route. `services/image_jobs.delete_published_image`, behind
 `DELETE /v1/published-images/{image_id}` (`_legacy_writer`, 30/minute; no image key),
@@ -4926,9 +4930,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "04097813176123d7a45121cd24ee2ac28081a958f4cb2e00380bb5391896796f",
-  "reviewed_at": "2026-12-26T11:36:19Z",
-  "summary": "Creators can delete a directly published image; checks shared with image-job deletion"
+  "source_sha256": "41f00cb6be771113915e92beba15639d74ef582eb9f7b6c509b45a3f50202d8d",
+  "reviewed_at": "2026-12-26T14:12:45Z",
+  "summary": "Kolla role passes the content-pinned oci-root carriers; empty default keeps the mode off"
 }
 ```
 <!-- architecture-review:end -->

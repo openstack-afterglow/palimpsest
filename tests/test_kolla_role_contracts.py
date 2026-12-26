@@ -345,6 +345,15 @@ def test_ansible_haproxy_only_guard_rejects_invalid_explicit_origin(tmp_path):
     assert rendered["guards_ok"] == [False, False]
 
 
+def test_oci_root_carriers_reach_the_api_as_json_and_default_to_off():
+    defaults = yaml.safe_load(defaults_text)
+    environment = defaults["palimpsest_hub_api_service"]["environment"]
+    assert defaults["palimpsest_instance_oci_root_carriers"] == {}
+    assert environment["PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS"] == (
+        "{{ palimpsest_instance_oci_root_carriers | to_json }}"
+    )
+
+
 def _execute_git_allow_list(tmp_path, variables):
     guard = next(task for task in yaml.safe_load(precheck_text) if "Git source host allow-list" in task["name"])
     output = tmp_path / "rendered.json"
