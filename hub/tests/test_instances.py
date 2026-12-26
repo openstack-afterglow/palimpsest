@@ -742,10 +742,10 @@ def busy_refences(monkeypatch, h, *, at, timeouts):
     session_type, refence = h.factory.class_, service.preparation_refence
     execute, entered, attempts = session_type.execute, [], []
 
-    async def counted(session, row):
+    async def counted(session, row, **unsent):
         entered.append(row.id)
         if len(entered) != at:
-            return await refence(session, row)
+            return await refence(session, row, **unsent)
 
         async def contended(this, statement, *args, **kwargs):
             if this is session and getattr(statement, "is_update", False):
@@ -756,7 +756,7 @@ def busy_refences(monkeypatch, h, *, at, timeouts):
 
         with monkeypatch.context() as patch:
             patch.setattr(session_type, "execute", contended)
-            return await refence(session, row)
+            return await refence(session, row, **unsent)
 
     monkeypatch.setattr(service, "preparation_refence", counted)
     return attempts
@@ -775,16 +775,120 @@ async def test_a_short_lock_timeout_after_a_durable_intent_does_not_strand_the_i
 
 
 @pytest.mark.asyncio
-async def test_a_lasting_lock_timeout_after_a_durable_intent_answers_busy_and_sends_nothing(instance_hub, monkeypatch):
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+async def test_a_lasting_lock_timeout_after_a_durable_intent_can_be_retried_or_deleted(instance_hub, monkeypatch, at):
     h = instance_hub
-    attempts = busy_refences(monkeypatch, h, at=1, timeouts=99)
-    body = request_body()
-    response = await h.client.post("/v1/instances", json=body)
-    assert response.status_code == 503 and response.headers["Retry-After"] == "1", response.text
-    assert len(attempts) == 3
-    again = await h.client.post("/v1/instances", json=body)
-    assert again.status_code == 202 and again.json()["status"] == "uncertain", again.text
+    with monkeypatch.context() as patched:
+        attempts = busy_refences(patched, h, at=at, timeouts=99)
+        body = request_body()
+        response = await create_and_advance(h, json=body)
+        assert response.status_code == 503 and response.headers["Retry-After"] == "1", response.text
+        assert len(attempts) >= 3 and h.provider.creates == []
+    sent = len(h.provider.volume_creates)
+    again = await create_and_advance(h, json=body)
+    if at == 2:  # The volume was created and bound: observing it is enough to go on.
+        observed = await h.client.get("/v1/instances/" + again.json()["id"])
+        assert observed.json()["provider_phase"] == "volume_ready", observed.text
+        again = await advance_instance(h, observed.json())
+    assert again.status_code == 202 and again.json()["server_id"], again.text
+    # Exactly one of each, whichever intent was given up: nothing was lost and nothing is sent twice.
+    assert sent <= 1 and len(h.provider.volume_creates) == len(h.provider.creates) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_instance_whose_volume_was_never_requested_is_deleted_at_once(instance_hub, monkeypatch):
+    h = instance_hub
+    with monkeypatch.context() as patched:
+        busy_refences(patched, h, at=1, timeouts=99)
+        body = request_body()
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 503
+    item = (await h.client.get("/v1/instances")).json()
+    item = (item["items"] if isinstance(item, dict) else item)[0]
+    assert (await h.client.delete("/v1/instances/" + item["id"])).json()["status"] == "deleted"
     assert h.provider.volume_creates == h.provider.creates == []
+
+
+@pytest.mark.asyncio
+async def test_a_replay_that_starts_an_unstarted_create_is_authorised_again(instance_hub, monkeypatch):
+    h = instance_hub
+    body = request_body()
+    with monkeypatch.context() as patched:
+        busy_refences(patched, h, at=1, timeouts=99)
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 503
+    from fastapi import HTTPException
+
+    def refuse(*args, **kwargs):
+        raise HTTPException(409, {"code": "preflight_failed", "failures": []})
+
+    with monkeypatch.context() as patched:
+        patched.setattr(service.preflight, "require", refuse)
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 409
+    # The refusal is final, as for a first create: the terminal row is replayed, never started.
+    again = await h.client.post("/v1/instances", json=body)
+    assert again.status_code == 202 and again.json()["error_code"] == "preflight_failed", again.text
+    assert h.provider.volume_creates == h.provider.creates == []
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_lock_timeout_before_the_volume_delete_can_be_retried(instance_hub, monkeypatch):
+    h = instance_hub
+    item = (await h.client.post("/v1/instances", json=request_body())).json()
+    assert item["provider_phase"] == "volume_ready"
+    path = "/v1/instances/" + item["id"]
+    assert (await h.client.delete(path)).json()["provider_phase"] == "delete_volume_ready"
+    with monkeypatch.context() as patched:
+        attempts = busy_refences(patched, h, at=1, timeouts=99)
+        assert (await advance_instance(h, item, operation="delete-volume")).status_code == 503
+        assert len(attempts) >= 3 and h.provider.volume_deletes == []
+    assert (await h.client.get(path)).json()["provider_phase"] == "delete_volume_ready"
+    assert (await advance_instance(h, item, operation="delete-volume")).status_code == 202
+    assert len(h.provider.volume_deletes) == 1
+    assert (await h.client.get(path)).json()["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_mariadb", [True, False])
+async def test_the_wait_for_the_lock_after_an_intent_is_bounded_on_mariadb(is_mariadb):
+    from sqlalchemy.exc import OperationalError
+
+    statements = []
+
+    class Session:
+        async def connection(self):
+            return SimpleNamespace(dialect=SimpleNamespace(is_mariadb=is_mariadb))
+
+        async def execute(self, statement, parameters=None):
+            statements.append(str(statement))
+            raise OperationalError("SELECT", {}, Exception(1205, "Lock wait timeout exceeded"))
+
+        async def rollback(self):
+            pass
+
+    with pytest.raises(service.MutexBusy):
+        await service.preparation_refence(Session(), SimpleNamespace(id=str(uuid4())))
+    assert len(statements) == service.REFENCE_ATTEMPTS
+    # Below the usual 60 s of a proxy; the server default is 50 s for every attempt.
+    assert service.REFENCE_ATTEMPTS * service.REFENCE_WAIT_SECONDS < 60
+    waits = [f"FOR UPDATE WAIT {service.REFENCE_WAIT_SECONDS}" in statement for statement in statements]
+    assert all(waits) if is_mariadb else not any(waits)
+
+
+@pytest.mark.asyncio
+async def test_an_intent_changed_by_another_holder_is_not_reverted(instance_hub):
+    h = instance_hub
+    created = (await h.client.post("/v1/instances", json=request_body())).json()
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, created["id"])
+        before = service.intent_snapshot(row)
+        service.preparation_update(row, phase="nova_create_uncertain", server_create_attempted=True)
+        row.status, row.error_code = "uncertain", "provider_create_uncertain"
+        intent = service.intent_snapshot(row)
+        row.status = "deleting"
+        await session.commit()
+        await service.revert_unsent_intent(session, created["id"], intent, before)
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, created["id"])
+        assert row.status == "deleting" and service.preparation(row)["phase"] == "nova_create_uncertain"
 
 
 @pytest.mark.asyncio
@@ -1812,6 +1916,41 @@ async def test_cpu_default_needs_no_gpu_profile_or_guest_tools(instance_hub):
 
 
 @pytest.mark.parametrize(
+    "alternatives,flavor,accepted",
+    [
+        ([], "gpu:1,audio:1", True),
+        ([], "gpu:1", False),
+        (["gpu:1"], "gpu:1", True),
+        (["gpu:1"], "gpu:1,audio:1", True),
+        (["gpu:1"], "gpu:2", False),
+        (["gpu:1"], "audio:1", False),
+        (["gpu:1"], "other:1", False),
+        (["gpu:1"], None, False),
+    ],
+)
+def test_gpu_flavor_must_declare_one_of_the_qualified_alias_forms(alternatives, flavor, accepted):
+    gpu = {"pci_alias": "gpu:1,audio:1", **({"pci_alias_alternatives": alternatives} if alternatives else {})}
+    assert service.gpu_flavor_qualified(gpu, {"pci_passthrough:alias": flavor} if flavor else {}) is accepted
+
+
+def test_gpu_profile_without_alternatives_keeps_its_stored_form():
+    from palimpsest_hub.config import InstanceGpuProfile
+
+    profile = {
+        "image_id": str(uuid4()),
+        "flavor_id": "gpu",
+        "pci_alias": "gpu:1,audio:1",
+        "driver_version": "580.95.05",
+        "device_count": 1,
+        "project_ids": [PROJECT],
+    }
+    # Rows stored before this field existed are compared with the configuration of today.
+    assert InstanceGpuProfile.model_validate(profile).model_dump() == profile
+    wider = {**profile, "pci_alias_alternatives": ["gpu:1"]}
+    assert InstanceGpuProfile.model_validate(wider).model_dump() == wider
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"device_count": 0},
@@ -1823,6 +1962,12 @@ async def test_cpu_default_needs_no_gpu_profile_or_guest_tools(instance_hub):
         {"pci_alias": "gpu:0"},
         {"pci_alias": "gpu:1,gpu:1"},
         {"pci_alias": "gpu:1, audio:1"},
+        {"pci_alias_alternatives": ["gpu:2"]},
+        {"pci_alias_alternatives": ["other:1"]},
+        {"pci_alias_alternatives": ["gpu:1,audio:1"]},
+        {"pci_alias_alternatives": ["gpu:1", "gpu:1"]},
+        {"pci_alias_alternatives": [""]},
+        {"pci_alias_alternatives": "gpu:1"},
         {"project_ids": []},
         {"project_ids": [PROJECT, PROJECT]},
         {"project_ids": ["not-a-project"]},

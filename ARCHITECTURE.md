@@ -2216,6 +2216,15 @@ failures atomically record terminal no-call evidence; a crash or unknown COMMIT
 after a possible effect never resets that evidence or licenses replay. No raw
 caller token or bootstrap capability is stored, and no SQL schema is added.
 
+Between an intent COMMIT (volume create, server create, volume delete) and its
+provider call the request must retake the SQL fence. It asks three times (15 s each
+on MariaDB, whose default is 50 s), then answers 503 with `Retry-After` and makes no call. Because only that request could
+have called, it then takes its intent back (`revert_unsent_intent`): under the row
+lock and only if the row is unchanged, else the intent stays uncertain. A replay of
+an identical create starts only a row whose volume intent was taken back this way
+(`unsent`, `create_unstarted`), with all authority and quota checks repeated; after
+an unproven COMMIT a replay still starts nothing.
+
 Lost Cinder replies recover only after a complete bounded original-project
 inventory (at most1000 entries), using the original project-scoped connection
 without a provider-side `project_id` filter: actual Cinder rejects that query400.
@@ -2230,7 +2239,8 @@ intent discovery without replay. Public `provider_phase` is one of
 `delete_volume_ready`, `deleted`, `uncertain`, `legacy`.
 `server_create_attempted=false` is emitted only for a recognized strict private
 version and literal false history; legacy/unknown/malformed history is null,
-not absence evidence. Identical create requests return the retained intent;
+not absence evidence. Identical create requests return the retained intent (and start one
+never sent, above);
 descriptor conflicts return409. Legacy server-backed rows are observation/
 lifecycle-only and never enter new preparation.
 
@@ -4906,9 +4916,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "362281956cbc537e1543466b3d69a0d9403c30c3782c511fe645e24fab61ba52",
-  "reviewed_at": "2026-12-25T18:59:07Z",
-  "summary": "Hub instance preparation retries its lock after a durable intent and answers 503 when it stays busy"
+  "source_sha256": "ed668a1e52fc4119f56eac573212fe403347cdc7f107c13e477db2e07870d598",
+  "reviewed_at": "2026-12-26T05:40:26Z",
+  "summary": "Unsent Hub instance intents are taken back after a bounded lock wait; GPU profiles accept listed reduced PCI alias forms"
 }
 ```
 <!-- architecture-review:end -->

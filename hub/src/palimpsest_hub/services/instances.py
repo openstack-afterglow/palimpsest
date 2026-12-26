@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 from palimpsest_local.hub_volume_selectors import VolumeSelectorError
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from palimpsest_hub.auth import package_target_project_id
@@ -39,6 +39,7 @@ from palimpsest_hub.services.worker_leases import MutexBusy, mutex_timeout, run_
 MARKER = "palimpsest_instance_id"
 INSTANCE_MUTEX_WAIT_SECONDS = 2
 REFENCE_ATTEMPTS = 3
+REFENCE_WAIT_SECONDS = 15
 INSTANCE_LIFECYCLE_RETRY_SECONDS = 10
 
 
@@ -303,6 +304,12 @@ def qualified_gpu(spec, project, settings):
     return {**profile.model_dump(exclude={"project_ids"}), "project_id": project, "base_image": dict(qualification)}
 
 
+def gpu_flavor_qualified(gpu, extra):
+    """The flavor declares the qualified PCI aliases, or a reduced form the operator listed."""
+    declared = extra.get("pci_passthrough:alias")
+    return declared is not None and declared in (gpu["pci_alias"], *gpu.get("pci_alias_alternatives", ()))
+
+
 def provider_inputs(conn, spec, project, max_boot, base_images=None, gpu=None):
     """No allocation until every explicitly selected provider object is checked."""
     image = conn.image.get_image(spec["image_id"])
@@ -364,7 +371,7 @@ def provider_inputs(conn, spec, project, max_boot, base_images=None, gpu=None):
     fetched = conn.compute.fetch_flavor_extra_specs(flavor)
     extra = value(fetched, "extra_specs", {}) or {}
     if gpu is not None:
-        if extra.get("pci_passthrough:alias") != gpu["pci_alias"]:
+        if not gpu_flavor_qualified(gpu, extra):
             raise HTTPException(422, "GPU flavor must declare the exact qualified PCI aliases")
     elif extra.get("pci_passthrough:alias") or any(
         re.fullmatch(r"resources[A-Za-z0-9_-]*:.+", key) and "GPU" in key.upper() for key in extra
@@ -606,7 +613,14 @@ async def create(factory, store, settings, actor, conn, req):
                 raise HTTPException(404, "Instance not found")
             if old.request_digest != digest:
                 raise HTTPException(409, "request_id is already bound to a different immutable request")
-            return projection(old)
+            if not create_unstarted(old):
+                return projection(old)
+            unstarted = old.id
+        else:
+            unstarted = None
+    if unstarted is not None:
+        return await start_create(factory, settings, actor, conn, project, unstarted)
+    async with factory() as session:
         # Refuse an unavailable runtime before quota reads, admission locks or any allocation.
         oci_root.admit_request(req, settings, project)
         _, digests, _, published = await _snapshot_inputs(session, req, actor, settings)
@@ -728,6 +742,23 @@ async def create(factory, store, settings, actor, conn, req):
                     await asyncio.shield(lifecycle.discard_trust(actor, delegation))
             raise
         instance_id = row.id
+    return await start_create(factory, settings, actor, conn, project, instance_id)
+
+
+def create_unstarted(row):
+    """The Hub itself took the volume intent back unsent: only then may a replay start the create."""
+    state = preparation(row)
+    return bool(
+        state
+        and state.get("unsent") is True
+        and state["phase"] == "volume_not_attempted"
+        and not state.get("terminal")
+        and row.status == "uncertain"
+    )
+
+
+async def start_create(factory, settings, actor, conn, project, instance_id):
+    # Under the mutex the phase is read again, and authority and quota are checked again.
     async with sql_mutex(factory, "build-api:instance:" + instance_id) as session:
         row = await owned(session, instance_id, project, actor["user_id"])
         await advance_prepared_boot(session, row, actor, conn, settings, allocate=True)
@@ -793,14 +824,50 @@ def preparation_update(row, **changes):
     row.updated_at = datetime.now(UTC)
 
 
-async def preparation_refence(session, row):
+def intent_snapshot(row):
+    return {
+        key: getattr(row, key)
+        for key in ("spec_json", "status", "error_code", "capability_hash", "boot_volume_id", "server_id")
+    }
+
+
+async def revert_unsent_intent(session, instance_id, intent, before):
+    """Take back a committed intent whose provider call was never made.
+
+    Only the request that committed the intent may call, and only after it holds the mutex
+    again; it gives up instead. The mutex is held by someone else here, so the row lock and
+    an unchanged row decide: a holder that already wrote wins and the intent stays uncertain.
+    """
+    row = await session.get(
+        PalimpsestHubInstance, instance_id, with_for_update={"nowait": True}, populate_existing=True
+    )
+    if row is None or intent_snapshot(row) != intent:
+        await session.rollback()
+        return
+    for key, item in before.items():
+        setattr(row, key, item)
+    row.updated_at = datetime.now(UTC)
+    await session.commit()
+
+
+async def preparation_refence(session, row, *, unsent=None):
     # A durable intent commit releases sql_mutex's transaction lock. Retake the
     # SAME mutex and refresh before continuing, never trust the pre-commit row.
-    # A lock timeout here comes before the effect of the committed intent. Giving up
-    # leaves that intent uncertain for good, so ask for the lock again a few times.
+    # A lock timeout here comes before the effect of the committed intent, so ask for the
+    # lock again a few times. `unsent` is (intent, state before it) to take back on giving up.
+    identity = row.id
     name = "build-api:instance:" + row.id  # A rollback expires the row.
     for attempt in range(REFENCE_ATTEMPTS):
         try:
+            if getattr((await session.connection()).dialect, "is_mariadb", False):
+                # The server default (50 s) for each attempt would outlast the client and its proxy.
+                await session.execute(
+                    text(
+                        "SELECT name FROM palimpsest_worker_leases WHERE name = :name "
+                        f"FOR UPDATE WAIT {REFENCE_WAIT_SECONDS}"
+                    ),
+                    {"name": name},
+                )
             await session.execute(
                 update(PalimpsestWorkerLease)
                 .where(PalimpsestWorkerLease.name == name)
@@ -812,6 +879,9 @@ async def preparation_refence(session, row):
             if not mutex_timeout(exc):
                 raise
             if attempt == REFENCE_ATTEMPTS - 1:
+                if unsent is not None:
+                    with suppress(Exception):  # Best effort: the uncertain intent is safe, only stuck.
+                        await revert_unsent_intent(session, identity, *unsent)
                 raise MutexBusy("Resource is busy with another operation") from None
     await session.refresh(row)
 
@@ -1011,10 +1081,13 @@ async def advance_prepared_boot(session, row, actor, conn, settings, *, allocate
             session, row, actor, conn, settings, no_call="volume", preflight_phase="volume"
         ):
             return
+        before = intent_snapshot(row)
+        before["spec_json"] = {**row.spec_json, "_boot_prepare": {**state, "unsent": True}}
         preparation_update(row, phase="volume_create_uncertain", volume_create_attempted=True)
         row.status, row.error_code = "uncertain", "provider_volume_create_uncertain"
+        intent = intent_snapshot(row)
         await session.commit()  # Crash after this commit MUST NOT replay Cinder POST.
-        await preparation_refence(session, row)
+        await preparation_refence(session, row, unsent=(intent, before))
         if not can_continue_preparation(row, "volume_create_uncertain"):
             if preparation(row)["phase"] == "volume_create_uncertain":
                 preparation_update(row, phase="volume_not_attempted", volume_create_attempted=False, terminal=True)
@@ -1172,10 +1245,12 @@ async def advance_prepared_boot(session, row, actor, conn, settings, *, allocate
             # Stamp the runner actually sent, not the version that only prepared the boot volume.
             row.spec_json = {**row.spec_json, "resume_without_probe": True}
         await lifecycle.bind_capability(session, row.id, session_hash)
+    before = {**intent_snapshot(row), "capability_hash": None}
     preparation_update(row, phase="nova_create_uncertain", server_create_attempted=True)
     row.status, row.error_code = "uncertain", "provider_create_uncertain"
+    intent = intent_snapshot(row)
     await session.commit()  # Only this request holds raw token; never replay Nova POST.
-    await preparation_refence(session, row)
+    await preparation_refence(session, row, unsent=(intent, before))
     if (
         not can_continue_preparation(row, "nova_create_uncertain")
         or row.capability_hash != hashlib.sha256(token.encode()).hexdigest()
@@ -1414,10 +1489,12 @@ async def dispose_prepared_volume(session, row, actor, conn, *, allow_delete=Fal
         await session.commit()
         return
     await fresh_instance_controller(actor, conn, row)  # Fresh ownership/action fence after the slow read.
+    before = {**intent_snapshot(row), "error_code": "provider_boot_volume_pending"}
     preparation_update(row, delete_phase="uncertain")
     row.error_code = "provider_volume_delete_uncertain"
+    intent = intent_snapshot(row)
     await session.commit()
-    await preparation_refence(session, row)
+    await preparation_refence(session, row, unsent=(intent, before))
     if row.status != "deleting" or preparation(row).get("delete_phase") != "uncertain":
         return
     volume = await run_blocking(get_prepared_volume, conn, row)

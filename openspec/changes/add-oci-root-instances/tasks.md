@@ -328,5 +328,13 @@ Hub defect found there (not specific to `oci-root`):
       its provider call. A lock timeout there answered 500 and stranded the row: no volume was requested, yet a delete stays in
       `delete_volume_pending` and the row keeps counting towards the project's instance limit. The lock is now asked for
       three times, then the answer is the 503 with `Retry-After` of `sql_mutex`. Checked against a real MariaDB lock
-- [ ] a lock held longer than all three waits still strands the row in that window. It is not reverted: a concurrent holder may
-      have read the intent already. An operator has to settle such a row
+- [x] a lock held longer than all three waits: the request takes its own unsent intent back when the row is unchanged, for the
+      volume create, the server create and the volume delete. A replay of the create then starts it; a delete settles at once
+- [x] the three waits of `ba2c483` could take 150 s on MariaDB (server default 50 s each), longer than a client or proxy waits.
+      They are now `FOR UPDATE WAIT 15`; measured on MariaDB with the mutex held throughout
+- [ ] still uncertain by design: the Hub process dies in that window, or another holder wrote to the row meanwhile
+
+GPU and audio function (found with the GTX 1080 Ti, 2026-12-26):
+- [x] cloud side, by the Afterglow work: the 1080 Ti flavors no longer ask for the audio function. Two one-GPU VMs run on the host
+      with two cards, where one VM blocked both before
+- [x] a GPU profile may list reduced alias forms (`pci_alias_alternatives`); without it the Hub refused the changed flavor (422)

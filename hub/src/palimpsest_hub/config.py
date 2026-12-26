@@ -12,7 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_serializer, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis.asyncio.connection import SSLConnection, parse_url
 
@@ -102,6 +102,8 @@ class InstanceGpuProfile(BaseModel):
     image_id: str
     flavor_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
     pci_alias: str = Field(min_length=3, max_length=575)
+    # Reduced forms of `pci_alias` that the flavor may declare instead, e.g. without the audio function.
+    pci_alias_alternatives: list[str] = Field(default_factory=list, max_length=8)
     driver_version: str = Field(pattern=r"^[0-9]{3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?$")
     device_count: int = Field(ge=1, le=16)
     project_ids: list[str] = Field(min_length=1, max_length=64)
@@ -117,11 +119,24 @@ class InstanceGpuProfile(BaseModel):
             or len({item.split(":", 1)[0] for item in aliases}) != len(aliases)
         ):
             raise ValueError("GPU PCI aliases must be distinct exact alias:count pairs")
+        forms = [form.split(",") for form in self.pci_alias_alternatives]
+        if len({frozenset(form) for form in forms}) != len(forms) or any(
+            len(set(form)) != len(form) or not set(form) < set(aliases) for form in forms
+        ):
+            raise ValueError("GPU PCI alias alternatives must be distinct proper subsets of pci_alias")
         if len(set(self.project_ids)) != len(self.project_ids) or any(
             UUID(identity).hex != identity for identity in self.project_ids
         ):
             raise ValueError("GPU project_ids must be distinct canonical OpenStack UUID hex identifiers")
         return self
+
+    @model_serializer(mode="wrap")
+    def stored_form(self, handler):
+        # Stored rows are compared with this: an unused field must not change them.
+        data = handler(self)
+        if not data.get("pci_alias_alternatives"):
+            data.pop("pci_alias_alternatives", None)
+        return data
 
 
 class InstanceClusterProfile(BaseModel):

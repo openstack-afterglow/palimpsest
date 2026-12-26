@@ -142,7 +142,8 @@ def gpu_binding_error(profile: dict, record) -> str | None:
         return "GPU profile names an oci-root carrier that ships no GPU driver"
     if profile["driver_version"] != shipped:
         return "GPU profile driver_version differs from the driver its oci-root GPU carrier ships"
-    granted = sum(int(item.rsplit(":", 1)[1]) for item in profile["pci_alias"].split(","))
+    forms = [profile["pci_alias"], *profile.get("pci_alias_alternatives", [])]
+    granted = min(sum(int(item.rsplit(":", 1)[1]) for item in form.split(",")) for form in forms)
     if profile["device_count"] > granted:
         return "GPU profile device_count exceeds the devices its PCI aliases pass through"
     return None

@@ -154,6 +154,12 @@ and binds a GPU profile to it in `PALIMPSEST_HUB_INSTANCE_GPU_PROFILES`: `image_
 }
 ```
 
+`pci_alias_alternatives` (optional, also for `oci-chroot` profiles) lists reduced forms of `pci_alias` that
+the flavor may declare instead, for example `["gpu:1"]` next to `"gpu:1,audio:1"`. Asking Nova for the
+audio function lets it pair the GPU of one card with the audio of another, so that one VM blocks two
+cards; with this key an operator can take the audio alias out of a flavor without a gap in service.
+A profile without the key accepts only `pci_alias`, as before.
+
 A request then names `runtime_mode: "oci-root"`, that `image_id`, that `flavor_id` and
 `gpu_profile`. The Hub refuses every other combination before it reads quota: see ARCHITECTURE.md.
 `boot_gib` must hold the layers, `writable_gib`, 256 MiB, 4 % of the volume, another 256 MiB and the
