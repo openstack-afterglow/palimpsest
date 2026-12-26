@@ -311,6 +311,10 @@ def test_unless_stopped_restarts_with_doubling_delays_and_reports_each_step(tmp_
 
     def stop_after_three():
         if len([item for item in client.restarts if item[2] == "running"]) == 3:
+            # "running" is reported right after the spawn: let the command write its line before it is stopped.
+            until = time.monotonic() + 10
+            while (tmp_path / "runs").read_text().count("run") < 4 and time.monotonic() < until:
+                time.sleep(0.01)
             value.request_stop()
 
     client.on_restart = stop_after_three

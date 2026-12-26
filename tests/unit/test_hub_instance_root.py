@@ -200,6 +200,16 @@ def test_metadata_binds_the_user_data_to_the_hubs_instance_marker():
 # --- Hub client -----------------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def no_thread_left():
+    """Other tests of the same process refuse to spawn while a second thread runs."""
+    before = set(threading.enumerate())
+    yield
+    for thread in set(threading.enumerate()) - before:
+        thread.join(10)
+        assert not thread.is_alive(), thread.name
+
+
 @pytest.fixture
 def hub():
     """A local HTTP stand-in for the three instance-bootstrap guest routes."""
@@ -397,12 +407,15 @@ def dns_server(records):
 
     channel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     channel.bind(("127.0.0.1", 0))
+    channel.settimeout(0.1)
     asked = []
 
     def serve():
         while True:
             try:
                 query, sender = channel.recvfrom(4096)
+            except TimeoutError:
+                continue  # Closing the socket does not wake a blocked recvfrom on Linux.
             except OSError:
                 return
             labels, offset = [], 12
@@ -2234,13 +2247,15 @@ def test_a_datagram_that_is_not_the_answer_does_not_end_the_lookup(monkeypatch):
 
     channel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     channel.bind(("127.0.0.1", 0))
-    channel.settimeout(5)
+    channel.settimeout(0.1)
     forged = {"left": 0}
 
     def serve():
         while True:
             try:
                 query, sender = channel.recvfrom(4096)
+            except TimeoutError:
+                continue  # Closing the socket does not wake a blocked recvfrom on Linux.
             except OSError:
                 return
             kind = query[-4:-2]

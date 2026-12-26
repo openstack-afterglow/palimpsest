@@ -686,7 +686,7 @@ def test_worker_sigkill_during_cleanup_fences_helper_before_restart_detach(tmp_p
         "import os,sys,signal\n"
         f"sys.path.insert(0,{str(Path(hub_builder.__file__).parents[1])!r})\n"
         "from pathlib import Path\nfrom palimpsest_local import hub_builder as b\n"
-        "def detach(record,directory):\n"
+        "def detach(record,directory,*,timeout):\n"
         " print(os.getpid(),flush=True)\n signal.pause()\n"
         f" Path({str(leaked)!r}).write_text('unsafe old detach')\n"
         "b._detach_owned=detach\n"
