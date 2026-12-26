@@ -1145,6 +1145,16 @@ palimpsest_build_worker_pids_limit: 512
 palimpsest_build_worker_etc_hosts: {}
 ```
 
+Large images need a larger worker: a CUDA PyTorch import failed with 24 GiB of scratch and, on slow
+network storage, at the 3600 s limit. It passed on a 4 vCPU/64 GiB VM with 50 GiB of scratch in RAM.
+For that layout, stop the worker while its journal is idle, install `deploy/kolla/operator/palimpsest-build-ram`
+to `/usr/local/sbin` and its three units from `deploy/kolla/operator/systemd` on the worker VM, copy the
+idle journal directory to `/mnt/palimpsest-work/worker`, and create the scratch volume over it:
+`docker volume create -d local -o type=none -o o=bind -o device=/mnt/palimpsest-work/worker NAME`.
+Set `palimpsest_build_worker_memory`, `_cpus`, `_pids_limit` (at most 99g, 16, 8192) and
+`palimpsest_image_scratch_bytes`. An idle journal survives a normal reboot; after a crash the worker
+starts a new claim channel and a running job ends at its lease.
+
 `palimpsest_build_worker_scratch_path` is the persistent volume's container mount;
 `palimpsest_build_worker_work_path` selects the actual private journal directory
 inside it and defaults to that mount. Preserve an already qualified subdirectory

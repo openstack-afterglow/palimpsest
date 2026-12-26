@@ -1,0 +1,9 @@
+[Unit]
+Description=Return freed Palimpsest build blocks to RAM
+Requisite=palimpsest-build-ram.service
+After=palimpsest-build-ram.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/palimpsest-build-ram
+ExecStart=/usr/local/sbin/palimpsest-build-ram trim

@@ -1,0 +1,61 @@
+#!/bin/bash
+# RAM-backed work space for the remote build worker, on the worker VM only.
+#   up    ext4 on a sparse loop file on tmpfs (the image builder refuses tmpfs itself), prepared before Docker starts
+#   down  unmount after Docker stopped; the content is disposable
+#   trim  give the blocks of deleted build files back to RAM
+# The worker's journal lives here too. `down` keeps an idle journal on disk and `up` takes it back once.
+# After a crash there is nothing to take back: an older copy would replay a stale claim sequence, so the
+# worker starts a new claim channel and a job that was running ends at its Hub lease.
+# Size and paths come from /etc/default/palimpsest-build-ram.
+set -euo pipefail
+umask 077
+RAM=${PALIMPSEST_BUILD_RAM:-/mnt/palimpsest-ram}
+WORK=${PALIMPSEST_BUILD_WORK:-/mnt/palimpsest-work}
+TMPFS_GIB=${PALIMPSEST_BUILD_TMPFS_GIB:-57}
+IMAGE_GIB=${PALIMPSEST_BUILD_IMAGE_GIB:-56}
+SAVED=${PALIMPSEST_BUILD_JOURNAL:-/var/lib/palimpsest-build-journal}
+
+save_journal() {
+  rm -rf "$SAVED" "$SAVED.new"
+  [ -d "$WORK/worker" ] || return 0
+  # Anything but the journal's own files means an unfinished operation; `idle` is the only settled phase.
+  if find "$WORK/worker" -type f ! -name worker.json ! -name worker.json.new ! -name worker.lock \
+    ! -name last-image-failure.json | grep -q .; then return 0; fi
+  local journal found=
+  while IFS= read -r journal; do
+    found=1
+    grep -q '"phase": "idle"' "$journal" || return 0
+  done < <(find "$WORK/worker" -type f -name worker.json)
+  [ -n "$found" ] || return 0
+  cp -a "$WORK/worker" "$SAVED.new"
+  sync -f "$SAVED.new"
+  mv "$SAVED.new" "$SAVED"
+  sync -f "$(dirname "$SAVED")"
+}
+case "${1:-}" in
+up)
+  mountpoint -q "$WORK" && exit 0
+  total=$(awk '/^MemTotal/{print int($2/1048576)}' /proc/meminfo)
+  [ "$total" -ge "$TMPFS_GIB" ] && [ "$IMAGE_GIB" -lt "$TMPFS_GIB" ] || { echo "not enough RAM: ${total} GiB" >&2; exit 1; }
+  mkdir -p "$RAM" "$WORK"
+  mountpoint -q "$RAM" || mount -t tmpfs -o "size=${TMPFS_GIB}g,mode=0700,nosuid,nodev" tmpfs "$RAM"
+  rm -f "$RAM/work.img"
+  truncate -s "${IMAGE_GIB}G" "$RAM/work.img"
+  mkfs.ext4 -q -m 0 "$RAM/work.img"
+  mount -o loop,nosuid,nodev,nodiscard "$RAM/work.img" "$WORK"
+  chmod 0700 "$WORK"
+  if [ -d "$SAVED" ]; then
+    cp -a "$SAVED" "$WORK/worker"
+    rm -rf "$SAVED"
+    sync -f "$(dirname "$SAVED")"
+  else
+    mkdir -m 0700 "$WORK/worker"
+  fi
+  ;;
+down)
+  if mountpoint -q "$WORK"; then save_journal; umount "$WORK"; fi
+  if mountpoint -q "$RAM"; then umount "$RAM"; fi
+  ;;
+trim) if mountpoint -q "$WORK"; then fstrim "$WORK"; fi ;;
+*) echo "usage: $0 up|down|trim" >&2; exit 2 ;;
+esac

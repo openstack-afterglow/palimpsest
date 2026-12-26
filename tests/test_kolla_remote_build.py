@@ -298,6 +298,9 @@ def test_worker_only_lifecycle_never_templates_controller_credentials(tmp_path, 
         ({"palimpsest_build_worker_cpus": 0}, None),
         ({"palimpsest_build_worker_memory": "0g"}, None),
         ({"palimpsest_build_worker_pids_limit": 0}, None),
+        ({"palimpsest_build_worker_cpus": 17}, None),
+        ({"palimpsest_build_worker_memory": "100g"}, None),
+        ({"palimpsest_build_worker_pids_limit": 8193}, None),
         ({"palimpsest_build_worker_scratch_volume": "palimpsest_hub"}, None),
         ({"palimpsest_build_worker_etc_hosts": {"hub.example.test": "not-an-address"}}, None),
         ({"palimpsest_build_worker_etc_hosts": {"Hub Example": "192.0.2.10"}}, None),
@@ -310,6 +313,15 @@ def test_worker_deploy_fails_closed_before_mutation(tmp_path, override, hosts):
     records, _ = _run_lifecycle(tmp_path, ["deploy"], override, hosts=hosts, expect_success=False)
     assert not records
     assert not list(tmp_path.glob("*/config/*"))
+
+
+def test_large_worker_limits_reach_the_container(tmp_path):
+    limits = {"cpus": 4, "memory": "60g", "pids_limit": 8192}
+    records, _ = _run_lifecycle(
+        tmp_path, ["deploy"], {"palimpsest_build_worker_" + key: value for key, value in limits.items()}
+    )
+    assert records
+    assert "60g" in json.dumps(records)
 
 
 def test_disabled_worker_does_not_require_origin_or_key(tmp_path):

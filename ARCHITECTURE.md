@@ -3297,6 +3297,10 @@ credential merge, barrier record) are covered by
 `tests/test_kolla_native_tls_rotation.py`. It lives outside `palimpsest_local`,
 so it does not change the worker package hash.
 
+2026-12-26 large build worker: role limits raised to 16 CPUs/99 GiB/8192 PIDs with unchanged
+defaults. The optional RAM work space is an ext4 loop file on tmpfs prepared before Docker; an
+idle journal is saved at a clean stop and taken back once, never after a crash.
+
 2026-12-26 Kolla oci-root switch: `palimpsest_instance_oci_root_carriers` (default empty)
 is passed to the Hub API as `PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS`; the Hub validates
 the pins at start. Empty keeps `runtime_mode=oci-root` refused.
@@ -4930,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "41f00cb6be771113915e92beba15639d74ef582eb9f7b6c509b45a3f50202d8d",
-  "reviewed_at": "2026-12-26T14:12:45Z",
-  "summary": "Kolla role passes the content-pinned oci-root carriers; empty default keeps the mode off"
+  "source_sha256": "20068fdcdca65af93c37e12692197ce479e8d8bb58583198b2e1b3c8c5941a83",
+  "reviewed_at": "2026-12-26T14:24:42Z",
+  "summary": "Kolla role passes oci-root carriers and allows a large RAM-backed build worker; defaults unchanged"
 }
 ```
 <!-- architecture-review:end -->
