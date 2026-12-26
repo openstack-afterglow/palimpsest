@@ -1204,6 +1204,46 @@ async def fail(job_id, lease, error_code):
 DELETABLE_IMAGE_KINDS = frozenset({"ordinary", "legacy"})
 
 
+async def _remove_image(session, image) -> None:
+    """Remove one unreferenced publication's metadata; the caller holds the image mutex and has checked ownership."""
+    from sqlalchemy import delete
+
+    from palimpsest_hub.image_models import PalimpsestHubImageMembership, PalimpsestHubImageSourceBlob
+    from palimpsest_hub.migration_models import (
+        CompositionAudit,
+        CompositionRecord,
+        ImageOrigin,
+        MigrationAudit,
+        MigrationRecord,
+    )
+    from palimpsest_hub.models import RuntimeBlobReference
+    from palimpsest_hub.native_models import PalimpsestNativeInstance
+
+    origin = await session.get(ImageOrigin, image.id)
+    if origin is None or origin.kind not in DELETABLE_IMAGE_KINDS:
+        raise HTTPException(status_code=409, detail="managed images cannot be deleted")
+    for column in (
+        ImageOrigin.base_id,
+        PalimpsestNativeInstance.image_id,
+        MigrationRecord.image_id,
+        MigrationAudit.image_id,
+        CompositionRecord.image_id,
+        CompositionAudit.image_id,
+    ):
+        if await session.scalar(select(column).where(column == image.id).limit(1)) is not None:
+            raise HTTPException(status_code=409, detail="image is referenced by another resource")
+    for model in (PalimpsestHubImageMembership, PalimpsestHubImageSourceBlob):
+        await session.execute(delete(model).where(model.image_id == image.id))
+    await session.execute(delete(ImageOrigin).where(ImageOrigin.image_id == image.id))
+    await session.execute(
+        delete(RuntimeBlobReference).where(
+            RuntimeBlobReference.resource_kind == "published-image",
+            RuntimeBlobReference.resource_id == image.id,
+        )
+    )
+    await session.delete(image)
+
+
 async def delete_job(job_id: str, token_info) -> None:
     """Remove an owner's terminal image job and the image it published.
 
@@ -1214,21 +1254,9 @@ async def delete_job(job_id: str, token_info) -> None:
     from sqlalchemy import delete
 
     from palimpsest_hub.devcontainer_volume_models import VolumeLaunch
-    from palimpsest_hub.image_models import (
-        PalimpsestHubImageMembership,
-        PalimpsestHubImageSourceBlob,
-        PalimpsestHubPublishedImage,
-    )
+    from palimpsest_hub.image_models import PalimpsestHubPublishedImage
     from palimpsest_hub.instance_models import PalimpsestHubInstance
-    from palimpsest_hub.migration_models import (
-        CompositionAudit,
-        CompositionRecord,
-        ImageOrigin,
-        MigrationAudit,
-        MigrationRecord,
-    )
     from palimpsest_hub.models import PalimpsestWorkerLease, RuntimeBlobReference
-    from palimpsest_hub.native_models import PalimpsestNativeInstance
 
     project = package_target_project_id(token_info)
     # Match instance admission's blob-before-SQL order even on first launch,
@@ -1268,33 +1296,58 @@ async def delete_job(job_id: str, token_info) -> None:
         if image is not None:
             if (image.created_by, image.project_id, image.request_id) != (job.created_by, project, job.request_id):
                 raise HTTPException(409, "image ownership or request binding differs")
-            origin = await session.get(ImageOrigin, image.id)
-            if origin is None or origin.kind not in DELETABLE_IMAGE_KINDS:
-                raise HTTPException(status_code=409, detail="managed images cannot be deleted")
-            for column in (
-                ImageOrigin.base_id,
-                PalimpsestNativeInstance.image_id,
-                MigrationRecord.image_id,
-                MigrationAudit.image_id,
-                CompositionRecord.image_id,
-                CompositionAudit.image_id,
-            ):
-                if await session.scalar(select(column).where(column == image.id).limit(1)) is not None:
-                    raise HTTPException(status_code=409, detail="image is referenced by another resource")
-            for model in (PalimpsestHubImageMembership, PalimpsestHubImageSourceBlob):
-                await session.execute(delete(model).where(model.image_id == image.id))
-            await session.execute(delete(ImageOrigin).where(ImageOrigin.image_id == image.id))
-            await session.execute(
-                delete(RuntimeBlobReference).where(
-                    RuntimeBlobReference.resource_kind == "published-image",
-                    RuntimeBlobReference.resource_id == image.id,
-                )
-            )
-            await session.delete(image)
+            await _remove_image(session, image)
         await session.execute(
             delete(RuntimeBlobReference).where(
                 RuntimeBlobReference.resource_kind == "image-job", RuntimeBlobReference.resource_id == job.id
             )
         )
         await session.delete(job)
+        await session.commit()
+
+
+async def delete_published_image(image_id: str, token_info) -> None:
+    """Remove an image its creator published directly, i.e. one without an image job.
+
+    The rules are those of `delete_job`: metadata only, creator and project must match, and an
+    image another resource refers to stays. Instances never select such an image by its id (they
+    name a job or layer digests), and the layer rows and bytes they use are kept.
+    """
+    from palimpsest_hub.image_models import (
+        PalimpsestHubImageMembership,
+        PalimpsestHubImageSourceBlob,
+        PalimpsestHubPublishedImage,
+    )
+    from palimpsest_hub.instance_models import PalimpsestHubInstance
+
+    project = package_target_project_id(token_info)
+
+    def owned_image(row):
+        # One answer for absent and foreign rows: the id of someone else's private image is not confirmed.
+        if (
+            row is None
+            or row.project_id != project
+            or row.created_by is None
+            or row.created_by != token_info["user_id"]
+        ):
+            raise HTTPException(404, "published image not found")
+        return row
+
+    async with _factory_or_503()() as lookup:
+        owned_image(await lookup.get(PalimpsestHubPublishedImage, image_id))
+        digests = set()
+        for model in (PalimpsestHubImageMembership, PalimpsestHubImageSourceBlob):
+            digests.update((await lookup.scalars(select(model.blob_digest).where(model.image_id == image_id))).all())
+    async with _locked_blobs(_store_or_503(), sorted(digests)), locked_jobs() as session:
+        image = owned_image(await session.get(PalimpsestHubPublishedImage, image_id, with_for_update=True))
+        await fresh_writer(token_info)
+        if await session.get(PalimpsestHubImageJob, image_id) is not None:
+            raise HTTPException(409, "image belongs to an image job; delete the image job")
+        launched = select(PalimpsestHubInstance.id).where(
+            PalimpsestHubInstance.status != "deleted",
+            PalimpsestHubInstance.spec_json["published_image_id"].as_string() == image_id,
+        )
+        if await session.scalar(launched.limit(1)) is not None:
+            raise HTTPException(409, "image is used by an instance")
+        await _remove_image(session, image)
         await session.commit()

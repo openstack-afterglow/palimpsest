@@ -728,6 +728,10 @@ class HubClient:
         """Delete the caller's finished image job and its published image; payload bytes stay."""
         self._json_request("DELETE", "/image-jobs/" + urllib.parse.quote(job_id, safe=""))
 
+    def delete_published_image(self, image_id: str) -> None:
+        """Delete an image the caller published directly; an image of a job goes with `delete_image_job`."""
+        self._json_request("DELETE", "/published-images/" + urllib.parse.quote(image_id, safe=""))
+
     def create_instance(
         self,
         request: dict[str, Any],

@@ -4,6 +4,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Add `DELETE /v1/published-images/{image_id}` (204) and `HubClient.delete_published_image`
+  for images published directly, i.e. without an image job. The rules are those of
+  `DELETE /v1/image-jobs/{job_id}`: creator and project must match (404), only metadata goes,
+  and referenced or managed images are refused (409). Image API keys cannot delete.
 - `cloud launch-batch` and other Nova consumers no longer attach a shared
   read-only layer store. Each consumer gets its own copy-on-write Cinder clone
   of the sealed volume, recorded in the job receipt's `consumer_clones`; the

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from palimpsest_hub.api import hub
 from palimpsest_hub.api.hub import (
     _factory_or_503,
+    _legacy_writer,
     _locked_blob,
     _run_blocking,
     _store_or_503,
@@ -35,7 +36,8 @@ from palimpsest_hub.image_models import (
     PalimpsestHubPublishedImage,
 )
 from palimpsest_hub.models import PalimpsestHubUpload, exact_identity
-from palimpsest_hub.services import image_keys, image_quota, public_images, staged_payloads
+from palimpsest_hub.rate_limit import limiter
+from palimpsest_hub.services import image_jobs, image_keys, image_quota, public_images, staged_payloads
 from palimpsest_hub.services import published_images as service
 from palimpsest_hub.services.blob_references import retain_blob
 from palimpsest_hub.services.image_jobs import _receive, fresh_writer, now
@@ -391,6 +393,14 @@ async def get_image(image_id: UUID, actor: dict = Depends(image_inventory)):
         if anonymous:
             return await public_images.anonymous_image_value(session, row)
         return await service.image_value(session, row, actor=actor)
+
+
+@router.delete("/published-images/{image_id}", status_code=204, operation_id="delete_published_image")
+@limiter.limit("30/minute")
+async def delete_image(request: Request, image_id: UUID, token_info: dict = Depends(_legacy_writer)) -> Response:
+    """Delete an image the caller published directly; bytes stay. Image keys cannot delete."""
+    await image_jobs.delete_published_image(str(image_id), token_info)
+    return Response(status_code=204)
 
 
 async def _node(session, node_id, actor, *, project_id=None, image_id=None):

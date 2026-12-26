@@ -143,6 +143,7 @@ SPECIAL_FILES = {
             "image_source_closure",
             "staged_payload_limits",
             "public_images",
+            "delete_published_image",
             "image_executor",
             "instances",
             "instance_session_reporter",

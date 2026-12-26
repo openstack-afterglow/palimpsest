@@ -3297,6 +3297,16 @@ credential merge, barrier record) are covered by
 `tests/test_kolla_native_tls_rotation.py`. It lives outside `palimpsest_local`,
 so it does not change the worker package hash.
 
+2026-12-26 direct publication deletion (Hub and client): an image published without an
+image job had no delete route. `services/image_jobs.delete_published_image`, behind
+`DELETE /v1/published-images/{image_id}` (`_legacy_writer`, 30/minute; no image key),
+locks the image's layer and source-closure blobs, takes the global image mutex, requires
+the exact creator and project (404 otherwise, also without a recorded creator),
+revalidates write access, and refuses (409) an image of a job and one named by a
+non-deleted instance of any project. The origin, reference and metadata rules are shared
+with `delete_job` (`_remove_image`). Instances started from its layer digests keep their
+own references and all bytes. No schema change. Tests: `hub/tests/test_delete_published_image.py`.
+
 2026-12-14 0.3.47 image-job deletion (Hub and client): Build & Run users had no
 way to remove a duplicate or unwanted import/build result; the Hub had no delete
 route for image jobs or published images. `services/image_jobs.delete_job`, behind
@@ -4916,9 +4926,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "85c09e59b8220482ce43b226964fb79884abdc4320f840af82f67646e75a6454",
-  "reviewed_at": "2026-12-26T08:10:49Z",
-  "summary": "Test-only: Linux fakes, supervisor restart timing and no leaked threads in the guest root tests"
+  "source_sha256": "04097813176123d7a45121cd24ee2ac28081a958f4cb2e00380bb5391896796f",
+  "reviewed_at": "2026-12-26T11:36:19Z",
+  "summary": "Creators can delete a directly published image; checks shared with image-job deletion"
 }
 ```
 <!-- architecture-review:end -->

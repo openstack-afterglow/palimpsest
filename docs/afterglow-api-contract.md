@@ -55,6 +55,7 @@ Devcontainer imports use `source_mode: "devcontainer"` with optional `devcontain
 | DELETE | `/v1/image-jobs/{job_id}` | Remove the caller's finished (`complete`/`error`) job and the image it published; 204. 404 for another user/project, 409 while running, while a non-deleted instance or devcontainer launch uses it, or when the image is managed or referenced (extension base, native run, migration/composition record). Payload bytes, layer rows and shared logical nodes stay |
 | GET | `/v1/published-images` | Authorized image catalog; `limit` 1–200, `offset` ≥0 |
 | GET | `/v1/published-images/{image_id}` | Image identity, public manifest projection and ordered layers |
+| DELETE | `/v1/published-images/{image_id}` | Remove an image the caller published directly (no image job); 204. Keystone login only, no image key. 404 unless creator and project match; 409 while another resource refers to it, for managed images, and for an image of a job (delete the job). Payload bytes stay |
 | GET | `/v1/published-images/{image_id}/blobs/{digest}` | Authorized immutable payload download |
 | PUT | `/v1/published-images/blobs/{digest}` | Stage local publication bytes; not needed for worker builds |
 | POST | `/v1/published-images` | Publish staged local content; 201; separate from instance creation |
