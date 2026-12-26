@@ -23,6 +23,7 @@ from .oci_materializer import OCIImageMaterializationReceipt, materialize_image_
 from .oci_network import OCI_NETWORK_DEFAULT, OCINetworkConfig
 from .oci_packer import VerifiedSquashFSToolchain
 from .oci_process import OCIProcessSpec, OCIUserSpec
+from .oci_rejection import rejection_phase
 from .oci_source import LocalArchiveSource, LocalLayoutSource, SourceCAS, SourceSnapshot
 from .oci_store import OCIStore
 from .project_volumes import _validate_size
@@ -332,14 +333,15 @@ def materialize_local_oci_run(
         raise UnsupportedPlatformError("local OCI run materialization requires Linux")
     if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ArtifactValidationError("local OCI materialization timeout is invalid")
-    source = (
-        LocalLayoutSource(request.source, request.manifest_digest)
-        if request.source.is_dir()
-        else LocalArchiveSource(request.source, request.manifest_digest)
-    )
-    source_cas = SourceCAS(roots.oci_source_cas)
-    image = source.snapshot(None, source_cas)
-    image.image.config.process.require_bootable()
+    with rejection_phase("pre-worker-image"):
+        source = (
+            LocalLayoutSource(request.source, request.manifest_digest)
+            if request.source.is_dir()
+            else LocalArchiveSource(request.source, request.manifest_digest)
+        )
+        source_cas = SourceCAS(roots.oci_source_cas)
+        image = source.snapshot(None, source_cas)
+        image.image.config.process.require_bootable()
     receipt = materialize_image_hard(
         image,
         source_cas_root=roots.oci_source_cas,
