@@ -2478,6 +2478,7 @@ def test_cumulative_prefix_deadline_interrupts_second_real_stage_before_local_ti
     scratch.mkdir(mode=0o700)
     monkeypatch.chdir(scratch)
     clock = SimpleNamespace(now=0.0)
+    limit = worker.DEFAULT_LAYER_CONVERSION_LIMITS.timeout_seconds
     timer = SimpleNamespace(monotonic=lambda: clock.now)
     original_lease = worker.SourceCAS.lease_layer
     original_chunks = LeasedSourceLayer.chunks
@@ -2488,14 +2489,14 @@ def test_cumulative_prefix_deadline_interrupts_second_real_stage_before_local_ti
     def lease(cas, snapshot, ordinal):
         with original_lease(cas, snapshot, ordinal) as source:
             if ordinal == 1:
-                clock.now = 200.0
+                clock.now = limit - 100
             yield source
 
     def chunks(source, *args, **kwargs):
         for chunk in original_chunks(source, *args, **kwargs):
             streamed.append(source._ordinal)
             if source._ordinal == 1:
-                clock.now = 301.0
+                clock.now = limit + 1
             yield chunk
         exhausted.append(source._ordinal)
 

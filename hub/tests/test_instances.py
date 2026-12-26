@@ -733,6 +733,164 @@ async def test_quota_exhausted_after_uncertain_commit_sends_no_provider_post(ins
     assert len(h.provider.volumes_by_id) == 1
 
 
+def busy_refences(monkeypatch, h, *, at, timeouts):
+    """Let refence number `at` of each request run into `timeouts` lock timeouts; returns the attempts seen there."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    session_type, refence = h.factory.class_, service.preparation_refence
+    execute, entered, attempts = session_type.execute, [], []
+
+    async def counted(session, row, **unsent):
+        entered.append(row.id)
+        if len(entered) != at:
+            return await refence(session, row, **unsent)
+
+        async def contended(this, statement, *args, **kwargs):
+            if this is session and getattr(statement, "is_update", False):
+                attempts.append(1)
+                if len(attempts) <= timeouts:
+                    raise OperationalError("UPDATE", {}, sqlite3.OperationalError("database is locked"))
+            return await execute(this, statement, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session_type, "execute", contended)
+            return await refence(session, row, **unsent)
+
+    monkeypatch.setattr(service, "preparation_refence", counted)
+    return attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at", [1, 2])
+async def test_a_short_lock_timeout_after_a_durable_intent_does_not_strand_the_instance(instance_hub, monkeypatch, at):
+    h = instance_hub
+    attempts = busy_refences(monkeypatch, h, at=at, timeouts=2)
+    created = await create_and_advance(h, json=request_body())
+    assert created.status_code == 202, created.text
+    assert len(attempts) == 3
+    assert len(h.provider.volume_creates) == len(h.provider.creates) == 1
+    assert created.json()["boot_volume_id"] and created.json()["server_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+async def test_a_lasting_lock_timeout_after_a_durable_intent_can_be_retried_or_deleted(instance_hub, monkeypatch, at):
+    h = instance_hub
+    with monkeypatch.context() as patched:
+        attempts = busy_refences(patched, h, at=at, timeouts=99)
+        body = request_body()
+        response = await create_and_advance(h, json=body)
+        assert response.status_code == 503 and response.headers["Retry-After"] == "1", response.text
+        assert len(attempts) >= 3 and h.provider.creates == []
+    sent = len(h.provider.volume_creates)
+    again = await create_and_advance(h, json=body)
+    if at == 2:  # The volume was created and bound: observing it is enough to go on.
+        observed = await h.client.get("/v1/instances/" + again.json()["id"])
+        assert observed.json()["provider_phase"] == "volume_ready", observed.text
+        again = await advance_instance(h, observed.json())
+    assert again.status_code == 202 and again.json()["server_id"], again.text
+    # Exactly one of each, whichever intent was given up: nothing was lost and nothing is sent twice.
+    assert sent <= 1 and len(h.provider.volume_creates) == len(h.provider.creates) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_instance_whose_volume_was_never_requested_is_deleted_at_once(instance_hub, monkeypatch):
+    h = instance_hub
+    with monkeypatch.context() as patched:
+        busy_refences(patched, h, at=1, timeouts=99)
+        body = request_body()
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 503
+    item = (await h.client.get("/v1/instances")).json()
+    item = (item["items"] if isinstance(item, dict) else item)[0]
+    assert (await h.client.delete("/v1/instances/" + item["id"])).json()["status"] == "deleted"
+    assert h.provider.volume_creates == h.provider.creates == []
+
+
+@pytest.mark.asyncio
+async def test_a_replay_that_starts_an_unstarted_create_is_authorised_again(instance_hub, monkeypatch):
+    h = instance_hub
+    body = request_body()
+    with monkeypatch.context() as patched:
+        busy_refences(patched, h, at=1, timeouts=99)
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 503
+    from fastapi import HTTPException
+
+    def refuse(*args, **kwargs):
+        raise HTTPException(409, {"code": "preflight_failed", "failures": []})
+
+    with monkeypatch.context() as patched:
+        patched.setattr(service.preflight, "require", refuse)
+        assert (await h.client.post("/v1/instances", json=body)).status_code == 409
+    # The refusal is final, as for a first create: the terminal row is replayed, never started.
+    again = await h.client.post("/v1/instances", json=body)
+    assert again.status_code == 202 and again.json()["error_code"] == "preflight_failed", again.text
+    assert h.provider.volume_creates == h.provider.creates == []
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_lock_timeout_before_the_volume_delete_can_be_retried(instance_hub, monkeypatch):
+    h = instance_hub
+    item = (await h.client.post("/v1/instances", json=request_body())).json()
+    assert item["provider_phase"] == "volume_ready"
+    path = "/v1/instances/" + item["id"]
+    assert (await h.client.delete(path)).json()["provider_phase"] == "delete_volume_ready"
+    with monkeypatch.context() as patched:
+        attempts = busy_refences(patched, h, at=1, timeouts=99)
+        assert (await advance_instance(h, item, operation="delete-volume")).status_code == 503
+        assert len(attempts) >= 3 and h.provider.volume_deletes == []
+    assert (await h.client.get(path)).json()["provider_phase"] == "delete_volume_ready"
+    assert (await advance_instance(h, item, operation="delete-volume")).status_code == 202
+    assert len(h.provider.volume_deletes) == 1
+    assert (await h.client.get(path)).json()["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_mariadb", [True, False])
+async def test_the_wait_for_the_lock_after_an_intent_is_bounded_on_mariadb(is_mariadb):
+    from sqlalchemy.exc import OperationalError
+
+    statements = []
+
+    class Session:
+        async def connection(self):
+            return SimpleNamespace(dialect=SimpleNamespace(is_mariadb=is_mariadb))
+
+        async def execute(self, statement, parameters=None):
+            statements.append(str(statement))
+            raise OperationalError("SELECT", {}, Exception(1205, "Lock wait timeout exceeded"))
+
+        async def rollback(self):
+            pass
+
+    with pytest.raises(service.MutexBusy):
+        await service.preparation_refence(Session(), SimpleNamespace(id=str(uuid4())))
+    assert len(statements) == service.REFENCE_ATTEMPTS
+    # Below the usual 60 s of a proxy; the server default is 50 s for every attempt.
+    assert service.REFENCE_ATTEMPTS * service.REFENCE_WAIT_SECONDS < 60
+    waits = [f"FOR UPDATE WAIT {service.REFENCE_WAIT_SECONDS}" in statement for statement in statements]
+    assert all(waits) if is_mariadb else not any(waits)
+
+
+@pytest.mark.asyncio
+async def test_an_intent_changed_by_another_holder_is_not_reverted(instance_hub):
+    h = instance_hub
+    created = (await h.client.post("/v1/instances", json=request_body())).json()
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, created["id"])
+        before = service.intent_snapshot(row)
+        service.preparation_update(row, phase="nova_create_uncertain", server_create_attempted=True)
+        row.status, row.error_code = "uncertain", "provider_create_uncertain"
+        intent = service.intent_snapshot(row)
+        row.status = "deleting"
+        await session.commit()
+        await service.revert_unsent_intent(session, created["id"], intent, before)
+    async with h.factory() as session:
+        row = await session.get(PalimpsestHubInstance, created["id"])
+        assert row.status == "deleting" and service.preparation(row)["phase"] == "nova_create_uncertain"
+
+
 @pytest.mark.asyncio
 async def test_replay_of_an_existing_request_survives_a_later_quota_exhaustion(instance_hub):
     h = instance_hub
@@ -1226,6 +1384,28 @@ async def test_deleted_server_retains_capacity_until_bound_volume_disappears(
     assert (await h.client.delete(path)).json()["status"] == "deleted"
     assert len(h.provider.deletes) == (0 if missing_before_delete else 1)
     assert (await create_and_advance(h, json=request_body())).status_code == 202
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["never_attached", "building", "held_by_another_server", "foreign_marker"])
+async def test_a_server_nova_failed_to_build_can_be_deleted_with_its_detached_boot_volume(instance_hub, case):
+    """Nova detaches the volume when every host fails, but the ERROR server still lists it (seen live 2026-12-26)."""
+    h = instance_hub
+    item = (await create_and_advance(h, json=request_body())).json()
+    server = h.provider.servers_by_id[item["server_id"]]
+    volume = h.provider.volumes_by_id[server["volume_id"]]
+    server["status"] = "BUILD" if case == "building" else "ERROR"
+    volume["status"], volume["attachments"] = "available", []
+    if case == "held_by_another_server":
+        volume["status"], volume["attachments"] = "in-use", [{"server_id": str(uuid4())}]
+    elif case == "foreign_marker":
+        volume["metadata"]["palimpsest_volume_role"] = "unrelated-data"
+    response = await h.client.delete("/v1/instances/" + item["id"])
+    if case == "never_attached":
+        assert response.status_code == 202 and response.json()["status"] == "deleting", response.text
+        assert h.provider.deletes == [item["server_id"]]
+    else:
+        assert response.status_code == 409 and h.provider.deletes == [], response.text
 
 
 @pytest.mark.asyncio
@@ -1736,6 +1916,41 @@ async def test_cpu_default_needs_no_gpu_profile_or_guest_tools(instance_hub):
 
 
 @pytest.mark.parametrize(
+    "alternatives,flavor,accepted",
+    [
+        ([], "gpu:1,audio:1", True),
+        ([], "gpu:1", False),
+        (["gpu:1"], "gpu:1", True),
+        (["gpu:1"], "gpu:1,audio:1", True),
+        (["gpu:1"], "gpu:2", False),
+        (["gpu:1"], "audio:1", False),
+        (["gpu:1"], "other:1", False),
+        (["gpu:1"], None, False),
+    ],
+)
+def test_gpu_flavor_must_declare_one_of_the_qualified_alias_forms(alternatives, flavor, accepted):
+    gpu = {"pci_alias": "gpu:1,audio:1", **({"pci_alias_alternatives": alternatives} if alternatives else {})}
+    assert service.gpu_flavor_qualified(gpu, {"pci_passthrough:alias": flavor} if flavor else {}) is accepted
+
+
+def test_gpu_profile_without_alternatives_keeps_its_stored_form():
+    from palimpsest_hub.config import InstanceGpuProfile
+
+    profile = {
+        "image_id": str(uuid4()),
+        "flavor_id": "gpu",
+        "pci_alias": "gpu:1,audio:1",
+        "driver_version": "580.95.05",
+        "device_count": 1,
+        "project_ids": [PROJECT],
+    }
+    # Rows stored before this field existed are compared with the configuration of today.
+    assert InstanceGpuProfile.model_validate(profile).model_dump() == profile
+    wider = {**profile, "pci_alias_alternatives": ["gpu:1"]}
+    assert InstanceGpuProfile.model_validate(wider).model_dump() == wider
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"device_count": 0},
@@ -1747,6 +1962,12 @@ async def test_cpu_default_needs_no_gpu_profile_or_guest_tools(instance_hub):
         {"pci_alias": "gpu:0"},
         {"pci_alias": "gpu:1,gpu:1"},
         {"pci_alias": "gpu:1, audio:1"},
+        {"pci_alias_alternatives": ["gpu:2"]},
+        {"pci_alias_alternatives": ["other:1"]},
+        {"pci_alias_alternatives": ["gpu:1,audio:1"]},
+        {"pci_alias_alternatives": ["gpu:1", "gpu:1"]},
+        {"pci_alias_alternatives": [""]},
+        {"pci_alias_alternatives": "gpu:1"},
         {"project_ids": []},
         {"project_ids": [PROJECT, PROJECT]},
         {"project_ids": ["not-a-project"]},
@@ -1784,6 +2005,50 @@ def gpu_helper_namespace():
     return namespace
 
 
+@pytest.mark.parametrize("injected", [False, True])
+def test_gpu_vendor_failure_keeps_bounded_sanitized_guest_stderr(injected, capfd):
+    import sys
+
+    namespace = gpu_helper_namespace()
+    environment = {"PRIVATE_SETTING": "do-not-record-this-value"} if injected else None
+    child = """
+import os
+os.write(2, b'old stderr should not appear\\n' + b'x' * 64000 + b'\\n')
+os.write(2, b'\\x1b[31mlibnvidia-container: initialization error: driver error: '
+            b'failed to load libnvidia-ml.so.1\\x00\\xff\\n')
+os.write(2, b'PRIVATE_SETTING=' + os.environ.get('PRIVATE_SETTING', '').encode() + b'\\n')
+raise SystemExit(3)
+"""
+    with pytest.raises(RuntimeError, match="^gpu_vendor_command_failed$"):
+        namespace["gpu_capture"]([sys.executable, "-I", "-c", child], environment=environment)
+    stdout, stderr = capfd.readouterr()
+    assert not stdout
+    assert "failed to load libnvidia-ml.so.1" in stderr
+    assert "old stderr" not in stderr and "do-not-record-this-value" not in stderr
+    assert "PRIVATE_SETTING" not in stderr
+    assert len(stderr) <= 1024 and all(ch.isprintable() or ch == "\n" for ch in stderr)
+
+
+@pytest.mark.parametrize("output_size", [2, 16385])
+def test_gpu_vendor_stderr_does_not_change_stdout_or_its_limit(output_size, capfd):
+    import sys
+
+    capture = gpu_helper_namespace()["gpu_capture"]
+    child = [
+        sys.executable,
+        "-I",
+        "-c",
+        f"import os; os.write(2, b'x' * 64000 + b'ldcache error'); os.write(1, b'x' * {output_size})",
+    ]
+    if output_size == 2:
+        assert capture(child) == "xx"
+        assert capfd.readouterr().err == "gpu vendor stderr: ldcache error\n"
+    else:
+        with pytest.raises(RuntimeError, match="^gpu_vendor_output_limit$"):
+            capture(child)
+        assert "xxxxx" not in capfd.readouterr().err
+
+
 @pytest.mark.parametrize(
     "version,observation,error",
     [
@@ -1799,7 +2064,9 @@ def test_gpu_prerequisite_boundary_fails_closed_without_driver_install(version, 
 
     namespace = gpu_helper_namespace()
     trusted = SimpleNamespace(
-        resolve=lambda **kwargs: trusted, stat=lambda: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+        resolve=lambda **kwargs: trusted,
+        stat=lambda: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0),
+        exists=lambda: True,
     )
     namespace["pathlib"] = SimpleNamespace(Path=lambda tool: trusted)
     namespace["os"] = SimpleNamespace(access=lambda path, permission: True, X_OK=1)
@@ -1821,6 +2088,29 @@ def test_gpu_prerequisite_boundary_fails_closed_without_driver_install(version, 
     assert all(argv[0] in {"/usr/bin/nvidia-smi", "/usr/bin/nvidia-container-cli"} for argv in commands)
 
 
+@pytest.mark.parametrize("wrapper", [True, False])
+def test_gpu_library_cache_uses_the_real_ldconfig_behind_ubuntus_shell_wrapper(tmp_path, wrapper):
+    """The wrapper cannot start inside the image root, and the vendor tool still exits 0 without a cache."""
+    namespace = gpu_helper_namespace()
+    merged = tmp_path / "merged"
+    for name in ("dev", "proc", "sys", "etc"):
+        (merged / name).mkdir(parents=True)
+    real = namespace["pathlib"].Path
+
+    class Path(type(real())):
+        def exists(self, **kwargs):
+            return wrapper if str(self) == "/sbin/ldconfig.real" else super().exists(**kwargs)
+
+    namespace["pathlib"] = SimpleNamespace(Path=Path)
+    tables = iter([{1: merged.parent}, {1: merged.parent, 10: merged / "dev/nvidia0"}])
+    namespace["gpu_mount_table"] = lambda: next(tables)
+    commands = []
+    namespace["gpu_capture"] = commands.append
+    namespace["gpu_configure"]({}, ["GPU-fixture"], merged, {})
+    expected = "/sbin/ldconfig.real" if wrapper else "/sbin/ldconfig"
+    assert f"--ldconfig=@{expected}" in commands[0]
+
+
 @pytest.mark.parametrize("partial_failure", [False, True])
 def test_gpu_vendor_mounts_tracked_even_on_partial_failure_and_cleaned_in_reverse(tmp_path, partial_failure):
     namespace = gpu_helper_namespace()
@@ -1831,6 +2121,7 @@ def test_gpu_vendor_mounts_tracked_even_on_partial_failure_and_cleaned_in_revers
     current = {1: merged.parent}
     commands = []
     owned = {}
+    namespace["gpu_ldconfig"] = lambda: "/sbin/ldconfig"
 
     def capture(argv):
         commands.append(argv)
@@ -1943,6 +2234,7 @@ async def test_cpu_request_digest_is_compatible_with_pre_gpu_api(instance_hub):
     assert expected.pop("lifecycle") == "service"
     assert expected.pop("key_name") is None
     assert expected.pop("restart") is None
+    assert expected.pop("runtime_mode") == "oci-chroot"
     response = await create_and_advance(h, json=body)
     assert response.status_code == 202, response.text
     async with h.factory() as session:

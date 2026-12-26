@@ -11,6 +11,7 @@ from itertools import islice
 
 from fastapi import HTTPException
 
+from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services.instances import request_project, value
 
 MAX_CHOICES = 200
@@ -107,12 +108,35 @@ def choices(conn, actor, settings):
     except Exception:
         raise HTTPException(502, "Provider choices are unavailable") from None
     qualified = settings.palimpsest_hub_instance_base_images
+    # A carrier boots only `runtime_mode="oci-root"`; it is listed apart and never as a base image.
+    carriers = {
+        identity: {key: item for key, item in record.items() if key != "contract"}
+        for identity, record in oci_root.carriers(settings).items()
+    }
     return {
         "project_id": project,
         "images": sorted(
-            (item for item in (_image(image, qualified) for image in images) if item is not None),
+            (
+                item
+                for item in (_image(image, qualified) for image in images if value(image, "id") not in carriers)
+                if item is not None
+            ),
             key=lambda item: (item["name"], item["id"]),
         ),
+        "runtime_modes": {
+            oci_root.OCI_CHROOT: {"default": True},
+            oci_root.OCI_ROOT: {
+                # Empty when the operator configured no carrier: a create request would be refused.
+                "carrier_images": sorted(
+                    (
+                        item
+                        for item in (_image(image, carriers) for image in images if value(image, "id") in carriers)
+                        if item is not None
+                    ),
+                    key=lambda item: (item["name"], item["id"]),
+                ),
+            },
+        },
         "flavors": sorted(
             (item for item in (_flavor(flavor) for flavor in flavors) if item is not None),
             key=lambda item: (item["ram_mib"], item["vcpus"], item["name"], item["id"]),

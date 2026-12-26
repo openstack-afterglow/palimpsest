@@ -513,6 +513,39 @@ def test_pull_blob_drops_partial_for_malformed_content_range(tmp_path: Path, mon
     assert not sidecar.exists()
 
 
+@pytest.mark.parametrize("runtime_mode", [None, "oci-chroot", "oci-root"])
+def test_instance_create_sends_runtime_mode_only_when_selected(monkeypatch, runtime_mode):
+    client = HubClient("https://hub.example", "token")
+    calls = []
+    request = {"request_id": "one"}
+
+    def opened(method, path, **kwargs):
+        calls.append((method, path, kwargs["body"]))
+        return _Response({"id": "instance"})
+
+    monkeypatch.setattr(client, "_open", opened)
+    kwargs = {} if runtime_mode is None else {"runtime_mode": runtime_mode}
+    assert client.create_instance(request, **kwargs) == {"id": "instance"}
+    expected = {"request_id": "one"}
+    if runtime_mode is not None:
+        expected["runtime_mode"] = runtime_mode
+    # Without the option the body is byte-identical to what the client sent before the option existed.
+    assert calls == [("POST", "/instances", json.dumps(expected).encode("utf-8"))]
+    assert request == {"request_id": "one"}
+
+
+def test_instance_create_refuses_an_unknown_or_contradictory_runtime_mode_before_sending(monkeypatch):
+    from palimpsest_local.hub import INSTANCE_RUNTIME_MODES
+
+    client = HubClient("https://hub.example", "token")
+    monkeypatch.setattr(client, "_open", lambda *args, **kwargs: pytest.fail("request was sent"))
+    assert INSTANCE_RUNTIME_MODES == ("oci-chroot", "oci-root")
+    with pytest.raises(HubError, match="runtime_mode must be one of: oci-chroot, oci-root"):
+        client.create_instance({"request_id": "one"}, runtime_mode="application")
+    with pytest.raises(HubError, match="only once"):
+        client.create_instance({"request_id": "one", "runtime_mode": "oci-chroot"}, runtime_mode="oci-root")
+
+
 @pytest.mark.parametrize("restart", [None, "no", "unless-stopped"])
 def test_instance_create_sends_restart_only_when_selected(monkeypatch, restart):
     client = HubClient("https://hub.example", "token")

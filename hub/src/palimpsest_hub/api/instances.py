@@ -26,6 +26,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import exact_identity
 from palimpsest_hub.services import instance_lifecycle as lifecycle
+from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services import instance_options
 from palimpsest_hub.services import instances as service
 from palimpsest_hub.services.devcontainer_binding import refuse_selector
@@ -47,6 +48,10 @@ class InstanceRequest(BaseModel):
     request_id: UUID
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
     lifecycle: Literal["service", "dev"] = "service"
+    # How the guest runs the layer stack. Omitted or `oci-chroot`: an Ubuntu base runs it in a chroot
+    # (unchanged). `oci-root`: `image_id` names an operator-qualified carrier whose PID 1 makes the
+    # composed image the VM's `/`. Refused when no carrier is configured; never substituted.
+    runtime_mode: Literal["oci-chroot", "oci-root"] = "oci-chroot"
     # None lets the Hub choose: unless-stopped for a service instance with a readiness probe, else no.
     restart: Literal["no", "unless-stopped"] | None = None
     key_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_. @-]{0,254}$")
@@ -115,6 +120,18 @@ class InstanceRequest(BaseModel):
             raise ValueError("cluster_profile excludes GPU and caller-selected execution")
         if self.restart == "unless-stopped" and (not self.readiness_argv or self.gpu_profile or self.cluster_profile):
             raise ValueError("restart=unless-stopped needs a readiness probe and excludes GPU and cluster profiles")
+        reason = oci_root.refuse_combination(
+            {
+                "runtime_mode": self.runtime_mode,
+                "gpu_profile": self.gpu_profile,
+                "cluster_profile": self.cluster_profile,
+                "cluster_server_id": self.cluster_server_id,
+                "lifecycle": self.lifecycle,
+                **({"volumes": True} if "volumes" in self.model_fields_set else {}),
+            }
+        )
+        if reason is not None:
+            raise ValueError(reason)
         return self
 
 
@@ -397,12 +414,21 @@ async def bootstrap_result(instance_id: UUID, request: Request):
         row = await session.get(PalimpsestHubInstance, str(instance_id))
         if row is None:
             raise HTTPException(404, "Bootstrap capability not found or expired")
-        service.capability(row, bearer(request))
-        if row.status in ("stopping", "stopped"):
+        replay_only = service.result_capability(row, bearer(request))
+        # An expired oci-root replay is decided below, also for a stopped row: it reports nothing
+        # new. A guest that was stopped before it saw the 204 replays when it is started again,
+        # and a 409 here would make it stop a workload whose result the Hub holds.
+        if row.status in ("stopping", "stopped") and not replay_only:
             raise HTTPException(409, "Stopped instance cannot report new readiness")
         payload = result.model_dump(mode="json")
         for channel in ("stdout", "stderr"):
             payload[channel] = payload[channel].replace(bearer(request), "[redacted bootstrap capability]")
+        if replay_only:
+            # Expired capability of an oci-root row that already holds a result: the same result
+            # again is acknowledged and nothing is written; anything else stays not found.
+            if row.result_json != payload:
+                raise HTTPException(404, "Bootstrap capability not found or expired")
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         if row.spec_json.get("cluster"):
             settings = get_settings()
             token = cluster_join_token(row, settings)

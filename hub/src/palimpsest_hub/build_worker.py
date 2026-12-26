@@ -48,6 +48,8 @@ RECIPE_LIMIT = 1024 * 1024
 JSON_LIMIT = 6 * RECIPE_LIMIT + 65536
 STDOUT_LIMIT = 1024
 LOG_LIMIT = 65536
+# Recovery is independent of the build deadline and can wait on backing storage.
+IMAGE_CLEANUP_SECONDS = 600
 CHUNK = 65536
 TERMINAL = {"complete", "error"}
 EXECUTOR_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8"}
@@ -698,7 +700,7 @@ class BuildWorker:
         try:
             arguments = ["cleanup", str(directory), str(os.getpid())]
             if record.get("protocol") == "image":
-                run_executor(arguments, 60, module="palimpsest_local.hub_image_builder")
+                run_executor(arguments, IMAGE_CLEANUP_SECONDS, module="palimpsest_local.hub_image_builder")
             else:
                 run_executor(arguments, 30)
         except Exception as exc:

@@ -286,6 +286,35 @@ def test_restart_does_not_signal_reused_pid(tmp_path, monkeypatch):
     assert not (tmp_path / "builder.pid").exists()
 
 
+def test_restart_does_not_signal_same_pid_and_ticks_from_another_namespace(tmp_path, monkeypatch):
+    identity = {"pid": 34567, "start_ticks": "10", "boot_id": "boot", "pid_namespace": 42}
+    (tmp_path / "builder.pid").write_text(json.dumps(identity))
+    monkeypatch.setattr(hub_builder, "_identity", lambda pid: {**identity, "pid_namespace": 43})
+    monkeypatch.setattr(hub_builder, "_group_live", lambda pid: True)
+    monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("signalled unrelated process"))
+    with pytest.raises(RuntimeError, match="ownership is uncertain"):
+        hub_builder.cleanup_build(tmp_path)
+    assert (tmp_path / "builder.pid").exists()
+
+
+def test_cleanup_with_dead_worker_proof_skips_old_pids_but_still_verifies_loop(tmp_path, monkeypatch):
+    builder = tmp_path / "builder.pid"
+    helper = tmp_path / "helper-old.pid"
+    builder.write_text("unused PID")
+    helper.write_text("unused PID")
+    record = {"device": "/dev/loop7"}
+    (tmp_path / "resources.json").write_text(json.dumps({"loops": [record]}))
+    monkeypatch.setattr(hub_builder, "_stop_recorded", lambda *args: pytest.fail("used an old PID"))
+
+    def detach(loop, directory, *, timeout):
+        assert loop == record and directory == tmp_path.resolve() and timeout == 300
+        assert builder.exists() and helper.exists()
+
+    monkeypatch.setattr(hub_builder, "_detach_owned", detach)
+    hub_builder.cleanup_build(tmp_path, processes_gone=True, loop_timeout=300)
+    assert not list(tmp_path.iterdir())
+
+
 def test_loop_identity_reads_kernel_backing_device_and_inode(monkeypatch):
     calls = []
     monkeypatch.setattr(hub_builder.os, "open", lambda path, flags: calls.append(path) or 99)
@@ -491,7 +520,7 @@ def test_cleanup_stops_original_and_recovery_groups_before_detach(tmp_path, monk
     monkeypatch.setattr(hub_builder, "_stop_recorded", stopped.append)
     monkeypatch.setattr(hub_builder, "_identity", lambda pid: {"pid": pid})
 
-    def detach(record, directory):
+    def detach(record, directory, *, timeout):
         assert stopped == [original, recovery]
         assert record["device"] == "/dev/loop7"
 
@@ -657,7 +686,7 @@ def test_worker_sigkill_during_cleanup_fences_helper_before_restart_detach(tmp_p
         "import os,sys,signal\n"
         f"sys.path.insert(0,{str(Path(hub_builder.__file__).parents[1])!r})\n"
         "from pathlib import Path\nfrom palimpsest_local import hub_builder as b\n"
-        "def detach(record,directory):\n"
+        "def detach(record,directory,*,timeout):\n"
         " print(os.getpid(),flush=True)\n signal.pause()\n"
         f" Path({str(leaked)!r}).write_text('unsafe old detach')\n"
         "b._detach_owned=detach\n"
@@ -685,7 +714,7 @@ def test_worker_sigkill_during_cleanup_fences_helper_before_restart_detach(tmp_p
         assert not hub_builder._group_live(helper_pid)
         assert not leaked.exists()
 
-        def restart_detach(record, directory):
+        def restart_detach(record, directory, *, timeout):
             assert not hub_builder._group_live(helper_pid)
             assert not leaked.exists()
 

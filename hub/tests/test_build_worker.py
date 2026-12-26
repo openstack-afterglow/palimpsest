@@ -519,6 +519,30 @@ def test_restart_interrupts_without_recipe_reexecution(harness, phase):
     assert harness.journal.load() is None
 
 
+def test_restarted_image_worker_gives_slow_cleanup_a_separate_bounded_budget(harness, monkeypatch):
+    record = {"phase": "executing", "id": BUILD_ID, "lease": LEASE, "protocol": "image"}
+    harness.journal.save(record)
+    directory = harness.journal.job_dir(record)
+    directory.mkdir(mode=0o700)
+    instance, transport = harness.make([Response(200, terminal()), Response(200, terminal())])
+
+    def cleanup(args, timeout, *, module):
+        assert args == ["cleanup", str(directory), str(os.getpid())]
+        assert module == "palimpsest_local.hub_image_builder"
+        if timeout < 180:
+            raise worker.BuildTimeout("slow storage")
+        assert timeout <= 600
+        assert not transport.calls
+
+    monkeypatch.setattr(worker, "run_executor", cleanup)
+    instance.reconcile()
+    assert [(method, path) for method, path, *_ in transport.calls] == [
+        ("POST", f"/v1/image-worker/jobs/{BUILD_ID}/fail"),
+        ("GET", f"/v1/image-worker/jobs/{BUILD_ID}"),
+    ]
+    assert harness.journal.load() is None
+
+
 def test_uncertain_failure_is_not_reposted_on_restart(harness):
     record = {"phase": "executing", "id": BUILD_ID, "lease": LEASE}
     harness.journal.save(record)

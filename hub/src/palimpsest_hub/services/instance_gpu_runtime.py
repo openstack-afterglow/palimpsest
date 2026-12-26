@@ -69,16 +69,43 @@ def gpu_reap_children():
     raise RuntimeError('gpu_children_not_quiescent')
 
 
+def gpu_log_vendor_stderr(tail):
+    import sys
+    if not tail:
+        return
+    # The injected probe runs an image binary with the workload environment.
+    # Literal redaction cannot handle transformed values or a cut at the tail
+    # boundary. Map only recognized diagnostics to fixed guest journal text;
+    # never emit raw stderr, environment, paths, or arguments.
+    known = (
+        b'initialization error', b'failed to initialize nvml', b'error while loading shared libraries',
+        b'failed to load libnvidia-ml.so.1', b'libnvidia-ml.so.1', b'libcuda.so.1',
+        b'driver/library version mismatch', b'driver not loaded', b'no devices were found',
+        b'cannot open shared object file', b'no such file or directory', b'permission denied',
+        b'operation not permitted', b'device or resource busy', b'mount error', b'file creation failed',
+        b'file exists', b'ldconfig failed', b'ldcache error', b'driver error', b'unknown error',
+    )
+    tail = tail.lower()
+    matches = sorted((tail.rfind(text), text) for text in known)
+    text = '; '.join(item.decode('ascii') for index, item in matches if index >= 0)
+    try:
+        print('gpu vendor stderr: ' + (text[-512:] or '[unrecognized output omitted]'), file=sys.stderr, flush=True)
+    except OSError:
+        pass  # Guest journal failures must not change the reported vendor code.
+
+
 def gpu_capture(argv, enter=None, environment=None):
     import selectors
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=enter,
+                             stderr=subprocess.PIPE, start_new_session=True, preexec_fn=enter,
                              env=environment or {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
     selected = selectors.DefaultSelector()
-    selected.register(child.stdout, selectors.EVENT_READ)
     result = bytearray()
+    tail = bytearray()
     until = time.monotonic() + 30
     try:
+        selected.register(child.stdout, selectors.EVENT_READ, 'stdout')
+        selected.register(child.stderr, selectors.EVENT_READ, 'stderr')
         while selected.get_map():
             if time.monotonic() >= until:
                 raise RuntimeError('gpu_vendor_command_timeout')
@@ -86,6 +113,9 @@ def gpu_capture(argv, enter=None, environment=None):
                 chunk = os.read(key.fileobj.fileno(), 4096)
                 if not chunk:
                     selected.unregister(key.fileobj)
+                elif key.data == 'stderr':
+                    tail.extend(chunk)
+                    del tail[:-2048]
                 else:
                     result.extend(chunk)
                     if len(result) > 16384:
@@ -101,12 +131,21 @@ def gpu_capture(argv, enter=None, environment=None):
             pass
         child.wait()
         child.stdout.close()
+        child.stderr.close()
         selected.close()
+        gpu_log_vendor_stderr(tail)
+
+
+def gpu_ldconfig():
+    # Ubuntu's /sbin/ldconfig is a shell wrapper. nvidia-container-cli starts the host file by descriptor
+    # inside the image root, where a script cannot run: it then exits 0 without a library cache.
+    real = '/sbin/ldconfig.real'
+    return real if pathlib.Path(real).exists() else '/sbin/ldconfig'
 
 
 def gpu_prerequisites(gpu):
     import re, stat
-    for tool in ('/usr/bin/nvidia-smi', '/usr/bin/nvidia-container-cli', '/sbin/ldconfig'):
+    for tool in ('/usr/bin/nvidia-smi', '/usr/bin/nvidia-container-cli', gpu_ldconfig()):
         try:
             target = pathlib.Path(tool).resolve(strict=True)
             mode = target.stat()
@@ -181,7 +220,7 @@ def gpu_configure(gpu, uuids, merged, owned):
     before = gpu_mount_table()
     try:
         gpu_capture(['/usr/bin/nvidia-container-cli', 'configure', '--no-cgroups', '--compute', '--utility',
-                     '--no-persistenced', '--no-fabricmanager', '--ldconfig=@/sbin/ldconfig',
+                     '--no-persistenced', '--no-fabricmanager', '--ldconfig=@' + gpu_ldconfig(),
                      '--device=' + ','.join(uuids), str(merged)])
     finally:
         # Partial vendor failure must retain the exact newly owned mount IDs too.

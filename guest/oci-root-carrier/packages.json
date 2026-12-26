@@ -1,0 +1,17 @@
+{
+ "builder_image": "ubuntu:24.04",
+ "snapshot": "20261220T000000Z",
+ "kernel_release": "6.8.0-147-generic",
+ "builder": [
+  "python3.12-minimal", "libpython3.12-stdlib", "kmod", "fdisk", "grub-common", "grub-pc-bin", "patchelf"
+ ],
+ "runtime": [
+  "linux-image-6.8.0-147-generic", "linux-modules-6.8.0-147-generic",
+  "python3.12-minimal", "libpython3.12-minimal", "libpython3.12-stdlib",
+  "busybox-static", "kmod", "e2fsprogs", "util-linux", "mount", "fdisk", "dropbear-bin", "ca-certificates",
+  "libc6", "zlib1g", "libexpat1", "libffi8", "libssl3t64", "libzstd1", "liblzma5", "libbz2-1.0",
+  "libext2fs2t64", "libcom-err2", "libblkid1", "libuuid1", "libsmartcols1", "libfdisk1", "libmount1",
+  "libselinux1", "libpcre2-8-0", "libtomcrypt1", "libtommath1", "libgmp10", "libcrypt1",
+  "libreadline8t64", "libtinfo6", "libncursesw6"
+ ]
+}

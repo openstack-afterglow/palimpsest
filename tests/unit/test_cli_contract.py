@@ -3575,6 +3575,56 @@ def test_cli_instance_create_posts_only_the_selected_fields(monkeypatch: pytest.
     assert _INSTANCE_ID in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("mode", ["oci-chroot", "oci-root"])
+def test_cli_instance_create_sends_runtime_mode_only_when_the_flag_is_given(monkeypatch: pytest.MonkeyPatch, mode):
+    _instance_env(monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        "palimpsest_local.cli.HubClient.create_instance",
+        lambda self, request, **kwargs: sent.append((request, kwargs)) or {"id": _INSTANCE_ID},
+    )
+    assert cli.main(_instance_create_argv()) == 0
+    assert cli.main(_instance_create_argv(**{"--runtime-mode": mode})) == 0
+    (default, default_options), (chosen, chosen_options) = sent
+    assert "runtime_mode" not in default and default_options == chosen_options == {"restart": None}
+    assert chosen == {**default, "runtime_mode": mode}
+
+
+def test_cli_sends_a_gpu_profile_with_oci_root_and_leaves_the_binding_to_the_hub(monkeypatch: pytest.MonkeyPatch):
+    """Whether the profile is bound to a GPU carrier is the operator's configuration: only the Hub knows."""
+    _instance_env(monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        "palimpsest_local.cli.HubClient.create_instance",
+        lambda self, request, **kwargs: sent.append(request) or {"id": _INSTANCE_ID},
+    )
+    assert cli.main(_instance_create_argv(**{"--runtime-mode": "oci-root", "--gpu-profile": "rtx"})) == 0
+    assert (sent[0]["runtime_mode"], sent[0]["gpu_profile"]) == ("oci-root", "rtx")
+
+
+@pytest.mark.parametrize(
+    ("extra", "named"),
+    [
+        ({"--cluster-profile": "k3s-agent"}, "--cluster-profile"),
+        ({"--cluster-server-id": "77777777-7777-4777-8777-777777777777"}, "--cluster-server-id"),
+        ({"--lifecycle": "dev"}, "--lifecycle dev"),
+    ],
+)
+def test_cli_refuses_oci_root_combinations_the_hub_excludes_before_credentials(monkeypatch, capsys, extra, named):
+    monkeypatch.setattr(cli, "hub_client", lambda *args: pytest.fail("invalid local args reached credential lookup"))
+    assert cli.main(_instance_create_argv(**{"--runtime-mode": "oci-root", **extra})) != 0
+    assert "--runtime-mode oci-root excludes " + named in capsys.readouterr().err
+
+
+def test_cli_rejects_an_unknown_runtime_mode(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "hub_client", lambda *args: pytest.fail("invalid local args reached credential lookup"))
+    try:
+        assert cli.main(_instance_create_argv(**{"--runtime-mode": "application"})) != 0
+    except SystemExit as exc:
+        assert exc.code == 2
+    assert "invalid choice: 'application'" in capsys.readouterr().err
+
+
 def test_cli_instance_create_sends_every_optional_field_under_the_hub_names(monkeypatch: pytest.MonkeyPatch):
     _instance_env(monkeypatch)
     sent = []

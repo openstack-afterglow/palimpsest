@@ -140,6 +140,10 @@ class LocalPayloadIntegrityError(HubError):
     """A local payload failed re-verification before or during staging; not a Hub outcome."""
 
 
+# How a Hub instance runs its layer stack. The first is the default; the Hub decides availability.
+INSTANCE_RUNTIME_MODES = ("oci-chroot", "oci-root")
+
+
 class HubClient:
     """Talks to a single Palimpsest Hub instance over ``urllib`` — no third-party deps."""
 
@@ -730,11 +734,23 @@ class HubClient:
         *,
         restart: str | None = None,
         volumes: dict[str, Any] | None = None,
+        runtime_mode: str | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Create through the Hub API with optional exact aliases (these volumes have no backup)."""
+        """Create through the Hub API with optional exact aliases (these volumes have no backup).
+
+        `runtime_mode` is opt-in: `oci-chroot` is the Hub's default and what an absent value means;
+        `oci-root` asks for a VM whose `/` is the composed image and needs an operator-qualified
+        carrier `image_id`. Nothing is sent unless it is given.
+        """
         if restart is not None:
             request = {**request, "restart": restart}
+        if runtime_mode is not None:
+            if runtime_mode not in INSTANCE_RUNTIME_MODES:
+                raise HubError("runtime_mode must be one of: " + ", ".join(INSTANCE_RUNTIME_MODES))
+            if request.get("runtime_mode", runtime_mode) != runtime_mode:
+                raise HubError("Specify runtime_mode only once")
+            request = {**request, "runtime_mode": runtime_mode}
         if volumes is not None and "volumes" in request:
             raise VolumeSelectorError("Specify volumes only once")
         if volumes is not None or "volumes" in request:

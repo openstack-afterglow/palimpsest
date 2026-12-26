@@ -120,6 +120,29 @@ Creation also requires name, boot `image_id`, flavor/network IDs, `boot_gib` and
 arrays use argv, not shell text. The console gets provider choices through
 `/instance-options`; its truncated choices are not a full provider inventory.
 
+Unreleased (2026-12-22 source): the create request also takes optional
+`runtime_mode`. Omit it or send `oci-chroot` for the behaviour above: its request
+digests, stored specs and guest and provider inputs are unchanged. What did
+change for every instance is the response, which now carries `runtime_mode`
+(and `/instance-options` carries `runtime_modes`). `oci-root` asks for a VM whose `/` is the composed image
+and needs `image_id` to be one of the operator-qualified carrier images listed in
+`/instance-options` under `runtime_modes["oci-root"].carrier_images`. That list
+is empty on a Hub without a carrier and the request is then refused with 422
+before anything is allocated; the Hub never substitutes `oci-chroot`. `oci-root`
+excludes `gpu_profile`, `cluster_profile`, `lifecycle: "dev"` and `volumes`.
+Instance responses carry `runtime_mode`; `mode` keeps its layer-provenance
+meaning. Guest-facing only: for an `oci-root` instance the first-result
+endpoint answers 204 to an identical replay of the result it already stored,
+also after the bootstrap capability expired and then also for a `stopping` or
+`stopped` instance, whose row it leaves unchanged; it accepts no new or
+different result then. While the capability is valid a stopped instance still
+gets 409, and `oci-chroot` instances are unchanged. An `oci-root` instance's
+Nova console log holds carrier diagnostics only; workload output is in
+`/.palimpsest/state/log/workload.log` on the instance (bounded, rotating,
+readable over SSH), and its first 8192 bytes per stream are in `result`. No deployed Hub offers `oci-root` yet. The carrier has been booted only in local
+QEMU full emulation (TCG) against stand-in metadata and Hub services; it has
+not been booted on Nova or under KVM.
+
 ### Layer composition
 
 | Method | Path | Purpose |

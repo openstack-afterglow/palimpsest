@@ -24,6 +24,370 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-24 image worker recovery and GPU diagnostics (local only)
+
+Source verified at `b5e173b5f1da9676af461831b6e1c9323f557c41`, from `2bcc803`:
+
+- `751c993386d970abbc9eb26eef9908ed6b921f8e`: recover after proven worker-root removal;
+  refuse tmpfs before scratch allocation without weakening full allocation.
+- `89fcee99d4f8da37c8c8bdf76035e59a5fee9bf3`: keep an allowlisted vendor stderr tail in
+  the `oci-chroot` GPU guest journal (`journalctl -u palimpsest-instance.service`).
+  Compared the full golden recording: only `create/gpu` user data and `render` GPU
+  user data and runner changed. API error codes and other `oci-chroot` bytes stayed the same.
+- `b5e173b5f1da9676af461831b6e1c9323f557c41`: 240 s cgroup drain within the 600 s
+  image cleanup budget (up to 300 s per exact loop detach); a stuck cgroup still halts.
+
+Regression-first results: the initial builder selection had 3 failures and 3 passes;
+worker/GPU selection had 3 failures. The added slow-drain case failed against the
+previous 15 s drain bound. An initial combined run hit the 180 s tool timeout; the
+longer serial rerun and the final source run completed. On the final source, from
+this worktree (both locked `uv sync --frozen --extra dev` environments):
+
+```sh
+.venv/bin/python -m pytest -q tests/unit/test_hub_builder.py tests/unit/test_hub_image_builder.py tests/unit/test_hub_contract.py
+(cd hub && .venv/bin/python -m pytest -q tests/test_build_worker.py tests/test_image_executor.py tests/test_instances.py tests/test_instance_oci_root.py tests/test_oci_chroot_compat.py)
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+(cd hub && .venv/bin/ruff check . && .venv/bin/ruff format --check .)
+.venv/bin/python scripts/check_architecture.py
+.venv/bin/python scripts/check_architecture.py --staged
+```
+
+Root: **207 passed, 4 skipped**; Hub: **617 passed, 17 skipped**. Ruff lint passed
+in both environments; format checked 802 and 177 files respectively. Both architecture
+modes checked 868 source files.
+
+Exact tmpfs reproduction in a cached disposable Docker container, Linux
+`7.0.14-linuxkit` / `mke2fs 1.47.0` (393216 → 335760 blocks of 512 bytes):
+
+```sh
+docker run --rm --pull=never --network none --tmpfs /scratch:size=272m,mode=0700 ubuntu:24.04 sh -ec 'uname -r; mke2fs -V; stat -f -c %T /scratch; fallocate -l 201326592 /scratch/scratch.ext4; stat -c "before: %s bytes, %b blocks of %B" /scratch/scratch.ext4; mke2fs -q -t ext4 -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /scratch/scratch.ext4; stat -c "after: %s bytes, %b blocks of %B" /scratch/scratch.ext4; test "$(stat -c %b /scratch/scratch.ext4)" -lt 393216'
+```
+
+Local probe: `.venv/bin/python .venv/build-worker-evidence/restart.py` (script
+retained in the ignored local venv). The application removed a same-root cgroup;
+separate private cgroup roots refused both ledger formats while the old container
+was live, then accepted both after Docker removed that root. In all four cross-root
+cases the same-name replacements were untouched. The probe attached no loop devices.
+
+Pending separately authorized checks: exact loop detachment and terminal Hub job
+settlement after a restart during slow-volume I/O on a real worker, and diagnostic
+readback on a real GPU guest. No OpenStack, SSH, live Hub, upload or rollout was run.
+Astra/Sol and independent review were not available in this isolated session.
+
+## 2026-12-24 OCI-root guest review recheck (local unit tests only)
+
+- Rechecked the guest dispositions from `2bcc803`. Selected regression tests failed as
+  expected against those exported guest modules (10 failed, 105 deselected). No independent
+  Astra/Sol review was available here.
+- `e77f629` rejects EOF before the `fstat` size in `authorized_keys` or the Nova key ledger.
+  On `de597ea` the new `-k early_eof --tb=short` cases reproduced three failures (46 deselected);
+  a complete-looking prefix could hide revocation or discard user keys. The final SSH unit
+  file passed all 49 tests with a fake server launch.
+- Serial `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **378 passed**, 3 warnings
+  (two macOS fork deprecations and one DNS fixture thread reporting EBADF on teardown).
+- Repository-wide `ruff check .` and `ruff format --check .` passed using **0.16.0**, pinned
+  in `uv.lock` (802 files already formatted). Invoked via `~/.local/bin/uv run --offline
+  --no-project --python 3.12 --with ruff==0.16.0 ruff`. This supersedes the lint failure below,
+  which used 0.17.8; no out-of-scope lint fixes or exclusions were needed.
+- `python3 scripts/check_architecture.py --staged` and the working-tree check both passed
+  (868 files). The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) list the
+  deferred TCG reruns and additions and the OpenStack prerequisites. No carrier build, TCG,
+  KVM, Nova, SSH or live Hub action ran. The new carrier bytes are not qualified for enablement.
+
+## 2026-12-24 OCI-root guest review closeout (local unit tests only)
+
+- Started at `2bcc803` in the isolated review worktree. Guest fixes: `05b559c` (group
+  signalled before reaping; deterministic power-key test) and `e4b351d` (complete, home-bound SSH
+  key record; identity-based revocation; exclusive temporary files). Author review only; the
+  independent review role was unavailable in this run.
+- Regression tests first reproduced three group-signal failures and seven SSH failure cases
+  (oversized file, two edited-key paths, changed home, FIFO and two read faults). For the
+  oversized case a too-small fixture was corrected before observing the expected failure.
+- Serial on macOS: `~/.local/bin/uv run --offline --no-project --python 3.12 --with pytest
+  --with-editable . pytest -q tests/unit/test_hub_instance_*.py`: **375 passed, 11 fork
+  deprecation warnings**. The process-order test uses a test-only kqueue exit observation on
+  this host; it does not exercise Linux PID 1 or kernel `waitid` here.
+- Ruff 0.17.8 check and format passed for all 14 `hub_instance_*.py` source/test files; whole
+  repository format passed (802 files). Whole-repository lint failed with four baseline
+  violations reproduced directly from `2bcc803`: two `F402` in `hub/tests/test_image_jobs.py`
+  and two `B012` in `src/palimpsest_local/oci_monitor_ipc.py`. Neither file was changed.
+- The [change tasks](../openspec/changes/add-oci-root-instances/tasks.md) record dispositions and
+  the exact TCG cases to rerun or add. No disk build, TCG, KVM, Nova, SSH or live Hub action ran.
+  Real Dropbear behavior, Linux PID 1, Nova metadata/ACPI/Cinder, and GPU compatibility on new
+  carrier bytes still need qualification and separate approval before enablement.
+
+## 2026-12-23 OCI-root third review follow-up, `0bda88c` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. A third independent review, of
+  `0bda88c`, listed S1 to S4 below. **Nothing here was run on Nova or under KVM**: unit tests and
+  local QEMU TCG with stand-in metadata, DHCP/DNS and Hub only. No push, PR, merge, deployment,
+  image upload, OpenStack or Hub call, or remote SSH. The fixes are reviewed by their author only;
+  there is no independent signoff of `0bda88c..869deb1` yet.
+- The implementing session was cancelled while the last TCG run was going; the run itself finished. The
+  counts below were then read from the evidence files, and the unit, Hub and Ruff checks were run again
+  at `869deb1`, by the coordinating session.
+- Commits, one finding each, each with a regression test that failed on the source before it
+  (`~/.cache/palimpsest-oci-root/evidence/s-review/regression-before-fix.log`; the S1 tests were run
+  once more against an export of `0bda88c`: 12 failed, 26 passed):
+  - S1 `a724c56` (P2, security): a Nova key that the metadata no longer lists is out of root's
+    `authorized_keys` before the SSH server starts, or the server is not started. The change of the
+    two files can be finished after a failure or a power loss at any point: the record
+    (`state/ssh/nova_keys`) first becomes old and new keys, then `authorized_keys` is replaced, then
+    the record shrinks. A record that could not grow means no new key is added in that boot, so a
+    key is never taken for one the user added. When no new `authorized_keys` can be written, the
+    withdrawn line is overwritten in place with `#` (no free block needed) and the file is read
+    again: `ssh-keys updated=0 revoked=removed` and SSH starts; if the line is still there or the
+    file cannot be read completely, `ssh available=0 reason=revoked_key_not_removed`, no SSH in
+    that boot, the workload runs as usual. A full volume with **unchanged** Nova keys still gets
+    SSH (`ssh-keys updated=0`), and lines the user added stay. Unit tests stop the rotation at
+    each of the three writes as a full volume, a power loss before the rename and one after it,
+    each followed by a reboot with the same keys and by one with yet another key.
+  - S2 `d961e8e`, follow-up `a31f7aa` (P3): a Hub certificate that does not verify during a layer
+    download is `hub_certificate_invalid`, final, never retried. A layer download attempt runs in a
+    child of PID 1 that is killed at the capability's expiry on the monotonic clock
+    (`layer_download_deadline`, final), whatever the Hub sends and however slowly; the body is read
+    one socket read at a time, so the attempt itself also notices the deadline between reads.
+    PID 1 reads the power button every 50 ms while the child runs (child killed, partial file
+    removed, read-only remount, power off). The follow-up: the bounded download refuses a target
+    that already exists (what it removes after a failure is only what the attempt wrote) and
+    sleeps between looks when there is no power-button source.
+  - S3 `9e6d5ec` (P3): the stub resolver uses a reply only if it answers the question that was sent
+    (transaction id, QR, opcode, exactly one question with that name, type and class IN); other
+    datagrams are skipped (at most 8 per query, 3 s in total). Compression pointers must point
+    strictly backwards; CNAME records are followed from the asked name for at most 8 hops and
+    addresses are taken only from class IN records owned by the name the chain ends at. A
+    truncated (TC), error or malformed reply gives no address at all. After three Hub calls or
+    layer attempts in a row without an answer the cached addresses are given up: each later call
+    asks the DHCP name servers once, within its own deadline, and falls back to the former
+    addresses if they say nothing. TLS verification of the Hub's name is unchanged.
+  - S4 `f4346f0` (P3): `_abandon()` sends its forced SIGKILL to the command's pid and process
+    group only when the orderly stop broke off and the command is still an uncollected child; a
+    number whose leader was already reaped is not signalled.
+  - Harness `18cec8b`: TCG cases `ssh-key-rotation` (the metadata lists another key pair at the
+    reboot: old key refused, new key accepted, the user's own line kept and accepted) and
+    `ssh-key-rotation-full-disk` (the same with a full boot volume: the withdrawn key is refused,
+    the workload runs, the new key is not installed until space is freed with the user's key; the
+    third boot installs it).
+  - Harness `a7d53b8` and `869deb1`, both in the existing case `unresponsive-hub`, no guest source
+    change. Two complete runs failed in that case and are kept, not counted:
+    `evidence/s-review/final-attempt1` (disk from `a31f7aa`; harness exception: a read of the
+    workload's heartbeat file met it empty between truncation and write; the read is now repeated)
+    and `final-attempt2` (disk from `a7d53b8`; 271 of 272 checks: the console was read between the
+    `hub-call timeout` line and the `result … delivered=0` line that PID 1 prints one loop step
+    later; the check now waits up to 10 s for the second line and requires it after the first).
+    What both checks require is unchanged; the guest printed both lines in the failed run
+    (`final-attempt2/unresponsive-hub/console-boot1.log`). The three disks are byte-identical.
+- Behaviour to know: after a key rotation on a full volume nobody may be able to log in until
+  space is freed from the workload or the volume is extended (old key removed, new key not
+  recorded, no key of the user's); and in the `revoked_key_not_removed` case there is no SSH at
+  all in that boot. Both are chosen over a login with a withdrawn key. Operator text is in
+  [`guest/oci-root-carrier/README.md`](../guest/oci-root-carrier/README.md).
+- Verified at `869deb1`, clean tree (`evidence/s-review/unit-tests.log`, `repo-checks.log`):
+  `tests/unit/test_hub_instance_*.py`, `test_cli_contract.py`, `test_hub_contract.py` with
+  `uv run --no-project --python 3.12 --with pytest --with-editable .` **657 passed, 18 skipped** (the
+  `hub_instance_*` files alone: 274 passed); Hub `.venv` `test_instance_oci_root`,
+  `test_oci_chroot_compat`, `test_instances` **363 passed, 17 skipped**; Ruff check and format check
+  (794 files), lane manifest, working and staged architecture guard passed. `hub/` and
+  `hub/tests/golden` have no diff against `0bda88c`; `oci-chroot` is not touched. One earlier run
+  of the first selection at `a7d53b8`, made while two carrier builds ran, reported 1 failed of 657
+  and only its last line was kept; eight later runs of the same selection passed
+  (`unit-repeat.log`), so that failure is unexplained, not reproduced.
+- Carrier: built twice from `869deb1` (`source.json`: clean) into `out/s-final3-a` and
+  `out/s-final3-b`, `disk.raw` and `initrd.img` byte-identical (`cmp`;
+  `evidence/s-review/final-reproducibility.log`).
+  `~/.cache/palimpsest-oci-root/out/s-final3-a/disk.raw`, SHA-256
+  `b643a41c837bbc7d5ae5aa58cc600fe380bc426a4713d0377361d07b637dacea` (`disk.raw.sha256` next to it), 235929600
+  bytes.
+- TCG on that disk, one complete run: **22/22 cases, 272/272 checks, 39 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/s-review/final` (every case records the same disk digest).
+  Checks per case: `alpine-lifecycle` 60, `alpine-scsi` 20, `bad-user` 8, `corrupt-layer` 8, `dns-outage-reboot` 12, `dns-outage-reboot-pending` 10, `early-exit` 3, `full-state-disk` 11, `hub-refused` 9, `hub-unresolvable` 9, `lost-report-expired` 9, `lost-report-reboot` 7, `lost-report-same-boot` 6, `nginx-stdout` 8, `no-shell` 4, `power-button-metadata-outage` 8, `slow-metadata` 7, `ssh-key-rotation` 13, `ssh-key-rotation-full-disk` 19, `stdout-as-user` 8, `ubuntu-ready` 21, `unresponsive-hub` 12.
+- Not changed, by decision or scope: a certificate failure when a **result or restart report** is
+  sent is still "no answer" and is repeated (nothing is sent to the unverified peer; the workload
+  keeps running); while a downloaded layer is hashed and during one DHCP helper attempt (up to
+  25 s) the power button is handled at the next wait; after the addresses were given up they are
+  looked up once per call and not cached again in PID 1; the one-fork-wide reuse window of a
+  process group number in the ordinary reap path is documented, not closed; the earlier limits
+  (stalled storage, unguarded `_spawn`) stand.
+- Not verified: anything on Nova or under KVM (task 2.6, section 3). No TCG case covers the
+  `revoked_key_not_removed` branch (it needs a volume that cannot even be overwritten in place), a
+  power loss between the writes of a rotation, S2 (certificate failure, the download deadline, a
+  trickling Hub, the power button during a download), S3 (forged, truncated or malformed DNS
+  replies, the repeated lookup) or S4: those are unit-tested only. The TCG key rotation uses the
+  stand-in metadata service; whether Nova's metadata really lists the new key pair after a change
+  on a real cloud (Nova fixes `key_name` at creation for most operations) was not examined, nor
+  ENOSPC behaviour on a Ceph-backed volume. Enabling the mode for users needs separate approval.
+
+## 2026-12-23 OCI-root second review follow-up, `73792e9..2a313a4` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of
+  `73792e9..2a313a4` confirmed R1 to R7 below. **Nothing here was run on Nova or under KVM**: unit
+  tests and local QEMU TCG with stand-in metadata, DHCP/DNS and Hub only. No push, PR, merge,
+  deployment, image upload, OpenStack or Hub call, or remote SSH.
+- Commits, one finding each, each with a regression test that failed before the fix
+  (`~/.cache/palimpsest-oci-root/evidence/r-review/regression-before-fix.log`):
+  - R1 `16faacf` (P2): a Hub acknowledgement that cannot be written to `result.json` (full or
+    read-only state partition) no longer ends supervision or fails the boot. It is kept in memory,
+    only the local write is repeated (2 s doubling to 60 s; `result-state recorded=0`, then
+    `recorded=1`), the Hub is not asked again. A reboot with a full volume serves the verified
+    workload and keeps the SSH keys of the last boot (`ssh-keys updated=0`). If supervision ends
+    with an exception the command's session is stopped, if need be killed and reaped directly.
+  - R2 `ca3b8ce` (P2): the Hub's name is no longer resolved in the client's constructor. First
+    boot: retried until `expires_at`. Reboot: one failed lookup prints `origin resolved=0
+    deferred=1`, the workload starts, later Hub calls ask the DHCP name servers themselves
+    (`dns_lookup`, A/AAAA over UDP, no search list, no TCP fallback). Layer downloads:
+    `layer_download_unavailable` is retried until the expiry; a 4xx, a wrong declared size and a
+    wrong digest stay final.
+  - R3 `5b4e597` (P3): the waits between boot retries read the power button
+    (`power-button pressed=1 stage=…`, read-only remount, power off).
+  - R4 `61ebfa9` (P3, Hub): an expired identical replay of the stored `oci-root` result gets 204 for
+    `stopping`/`stopped` rows too, row unchanged. `oci-chroot` unchanged; `hub/tests/golden` has no
+    diff against `73792e9`.
+  - R5 `972e904` (P3): the replay at boot and the error report of a failed boot run in a child with
+    a 30 s total deadline (`call_bounded`, the same fork as the supervisor's).
+  - R6 `dac9014` (P3): a Hub call that cannot be forked is one unanswered attempt
+    (`hub-call started=0`), retried with the redelivery delay.
+  - R7 `980fb48` (P3): a `ready` workload is stopped for a refused replay only after five refusals
+    in a row spanning at least 300 s after the expiry; the boot sequence no longer decides it. Not
+    chosen: a Hub-specific marker (changes the guest contract). Documented known limit: storage
+    that neither answers nor fails stalls PID 1's blocking writes.
+  - Harness `869418a`: four TCG cases (`dns-outage-reboot`, `dns-outage-reboot-pending`,
+    `full-state-disk`, `power-button-metadata-outage`); `hub-unresolvable` and `hub-refused` now
+    expire after 150 s and expect the failure at the expiry.
+- Behaviour to know: a first boot whose Hub name never resolves or whose Hub never serves a layer
+  now fails at the expiry of the bootstrap capability, not at once, and `hub-refused`-like failures
+  are `layer_download_unavailable`. The workload of an instance the Hub really failed runs about
+  five minutes longer, also after a reboot. Details for operators are in
+  [`guest/oci-root-carrier/README.md`](../guest/oci-root-carrier/README.md).
+- Verified at `869418a`, clean tree (`evidence/r-review/unit-tests.log`, `repo-checks.log`):
+  `tests/unit/test_hub_instance_*.py`, `test_cli_contract.py`, `test_hub_contract.py` with
+  `uv run --no-project --python 3.12 --with pytest --with-editable .` **625 passed, 18 skipped**
+  (the `hub_instance_*` files alone: 242 passed); Hub `.venv` `test_instance_oci_root`,
+  `test_oci_chroot_compat`, `test_instances` **363 passed, 17 skipped** (the 13 golden compat tests
+  pass, golden files unchanged); Ruff check and format check (794 files), lane manifest, working
+  and staged architecture guard passed.
+- Carrier: built from `869418a` (`source.json`: clean), second build byte-identical
+  (`--check-reproducible`). `~/.cache/palimpsest-oci-root/out/r-final/disk.raw`, SHA-256
+  `a208086a033e19b9d0563099af29b47d8311b01f8795a5023a5935d53359e36d`, 235929600 bytes.
+- TCG on that disk, one complete run: **20/20 cases, 240/240 checks, 34 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/r-review/final` (every case records the same disk digest).
+  Checks per case: `alpine-lifecycle` 60, `ubuntu-ready` 21, `alpine-scsi` 20, `dns-outage-reboot`
+  12, `unresponsive-hub` 12, `full-state-disk` 11, `dns-outage-reboot-pending` 10, `hub-refused` 9,
+  `hub-unresolvable` 9, `lost-report-expired` 9, `bad-user` 8, `corrupt-layer` 8, `nginx-stdout` 8,
+  `power-button-metadata-outage` 8, `stdout-as-user` 8, `lost-report-reboot` 7, `slow-metadata` 7,
+  `lost-report-same-boot` 6, `no-shell` 4, `early-exit` 3. A development run of the six new or
+  changed cases on a working-tree build is in `evidence/r-review/dev1` (all passed; that disk has
+  the same digest).
+- Not fixed, by decision or scope: the fork that starts the command or its probe (`_spawn`) is still
+  unguarded (supervision then ends, the command is terminated, PID 1 holds); layer downloads still
+  run in PID 1 (30 s per socket operation, `expires_at` in total); a first `ready` result still
+  needs a writable state partition; on a full volume a reboot cannot rewrite `/etc/resolv.conf`,
+  `hosts`, `hostname` (console `identity-files written=0 code=unsafe_runtime_network_file`, the code
+  name predates this and is misleading for "no space"); the stalled-storage limit above.
+- Not verified: anything on Nova or under KVM (task 2.6, section 3). In particular the real
+  metadata proxy and DNS of a Neutron network, whether Nova delivers the ACPI button early in boot,
+  the Hub behind its real proxy for R4/R5/R7 (which statuses a proxy really returns), ENOSPC on a
+  Ceph-backed volume, and no TCG case covers R4 (the stand-in Hub has no stopped rows; Hub tests only), the
+  30 s deadline of R5 at boot (the bounded child is used by every TCG replay, its timeout is
+  not), R6 (fork failure), R7 (refusals after the expiry) or a failing supervision loop: those
+  are unit-tested only. The R7 thresholds (5 refusals, 300 s) are
+  a judgement, not a measurement. Enabling the mode for users needs separate approval.
+
+## 2026-12-23 OCI-root review follow-up of `73792e9` (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`. An independent review of `73792e9`
+  found no blocker for a supervised canary and listed N1 to N7 (P2) and smaller P3 items to fix
+  before `oci-root` is enabled for users. No push, PR, merge, deployment, OpenStack/Glance call or
+  remote SSH. The work was interrupted twice (run time limit, AgentOS restart) and resumed from the
+  commits and evidence on disk; all counts below were re-read or re-run after the last resume.
+- Commits, one finding each, with a regression test that failed before the fix
+  (`~/.cache/palimpsest-oci-root/evidence/n-review/regression-before-fix.log`): N1 `a1a522e`
+  DHCP/metadata retry, N2 `da5441c` identity files by rename, N3 `928f8ba` `/dev` stream links,
+  N4 `3355f61` Hub admission equals the guest's capacity sum, N5 `6707fc3` Hub calls in a child of
+  PID 1 with a 30 s total deadline, N6 `aed34f0` identical result replay acknowledged after the
+  expiry (`oci-root` rows only), N7 `f1629bd` workload output in a bounded log on the state disk;
+  P3 `4b64f69`, `b13061c`, `2e78f3a`, `31cc841`, `ac1a775`; harness `40d99d2`. Per-item detail is in
+  [tasks.md](../openspec/changes/add-oci-root-instances/tasks.md) and the commit messages.
+- Behaviour to know: workload output is no longer in the Nova console. Read
+  `/.palimpsest/state/log/workload.log` (and `.1`, 16 MiB each) over SSH; there is no switch back.
+  A first boot waits up to 600 s for DHCP/metadata, then until `expires_at`; a reboot never gives up.
+  A recorded one-shot command is not run again on a reboot without a restart policy. The guest stops
+  a ready workload with `result_undelivered` only when the Hub refuses a replay after the expiry.
+- Not changed, with reason: the bootstrap capability was already absent from `boot.json`; the
+  restart-status capability stays because each later restart report needs it. N3's pipe ownership
+  for a non-root user has no unit test (needs root) and is covered only by TCG `stdout-as-user`.
+- Verified at `40d99d2`, clean tree: `tests/unit/test_hub_instance_*.py` **218 passed**; Hub
+  `test_instance_oci_root`, `test_oci_chroot_compat`, `test_instances` **360 passed, 17 skipped**;
+  `git diff 73792e9 -- hub/tests/golden` is empty; Ruff check/format (794 files), lane manifest and
+  working/staged architecture guard passed. The unit tests need `PYTHONPATH=src` with the Hub venv.
+- Carrier: two fresh builds from `40d99d2` (`source.json` says clean) are byte-identical in every
+  output file: `~/.cache/palimpsest-oci-root/out/n-final-a` and `n-final-b`, `disk.raw` SHA-256
+  `796d3c2b939be9fd8558c9771ce6fbc1cb8d07184967f7bf8298898816d9c106`, 235929600 bytes. The
+  credential scan of raw disk and 636 initramfs paths found nothing (a backstop, not a guarantee).
+- TCG on `n-final-a/disk.raw`: **16/16 cases, 197/197 checks, 25 boots**, evidence
+  `~/.cache/palimpsest-oci-root/evidence/n-review/final`. Checks per case: `alpine-lifecycle` 60,
+  `ubuntu-ready` 21, `alpine-scsi` 20, `unresponsive-hub` 12, `lost-report-expired` 9, `bad-user` 8,
+  `corrupt-layer` 8, `hub-refused` 8, `hub-unresolvable` 8, `nginx-stdout` 8, `stdout-as-user` 8,
+  `lost-report-reboot` 7, `slow-metadata` 7, `lost-report-same-boot` 6, `no-shell` 4, `early-exit` 3.
+- Unsuccessful and partial runs are kept beside it: `smoke1` (earlier disk, 1 failed check in
+  `lost-report-reboot`), `dev2` (2 failed checks in `unresponsive-hub`; its disk has the final digest,
+  so the fix was in the harness; `dev3` reran that case 12/12), and two final runs cut off by the run
+  time limit with no failed check (`final-interrupted-by-timeout*`).
+- Still unproven: everything on Nova and under KVM (task 2.6 and section 3): real metadata proxy
+  503s and late ports, `resize2fs` free space on Ceph-backed volumes against the 4 % rule, Hub
+  behind its real proxy for N5/N6, console content on Nova, log growth over days, GPU, performance.
+  The N4 free-block table was measured with the carrier's `mke2fs`/`resize2fs` locally for 2 to
+  64 GiB; larger volumes rely on the formula. Enabling the mode for users needs separate approval.
+
+## 2026-12-23 OCI-root Hub instances, phase 1 (local commits only; TCG, not KVM)
+
+- Worktree `feat-oci-root`, branch `feat/oci-root-instances`, based on dev `33bff17`, resumed at
+  `bd2cdf2` plus CLI/TCG work in progress. No push, PR, release, deployment, cloud call, remote SSH
+  or image upload. Astra/Sol independent review was unavailable; source was self-reviewed locally.
+- `runtime_mode=oci-root` is an explicit API/client/CLI opt-in; `oci-chroot` remains the default.
+  The golden checks still match the `33bff17` reference for stored spec, request digest, provider
+  arguments, user-data and runner bytes. API/CLI details are in [ARCHITECTURE.md](../ARCHITECTURE.md).
+- The dev5 Ubuntu console shows the Dropbear listener started, but each loopback-banner connection
+  child re-executed using the image ELF interpreter, losing the listener's explicit loader arguments.
+  Ubuntu's loader ran and could not find `libtomcrypt.so.1`; Alpine lacked that interpreter and
+  `fexecve` returned ENOENT, causing Dropbear's built-in fork fallback. Both binaries now carry the
+  reserved carrier interpreter and transitive RPATH. No loader environment is exported to SSH
+  commands or workload. Ubuntu logs show successful re-exec and its forced Bash command mapped
+  image libc. This is runtime separation, not a boundary against a hostile image running as root.
+- The dev5 Alpine boot2 root mismatch was a test bug: all listed roots were `28:2`; that snapshot
+  happened not to contain `sleep`. The checker now identifies PID 1, the workload, the Dropbear
+  listener, the connection handler and the image shell by PID/ancestry, and checks every readable
+  userspace `/proc/<pid>/root`; a different root or an unreadable root for a live userspace command
+  fails. Kernel threads can retain an initramfs root; the checker exempts only `Kthread: 1` in procfs.
+- The fresh disk build comparison exposed copied boot-file inode `ctime`; the builder normalizes
+  those three times and reads them back. `~/.cache/palimpsest-oci-root/evidence/reproducibility.log`
+  records identical `disk.raw`, `initrd.img`, `vmlinuz`, `pins.json` and `manifest.json` from two
+  fresh builds. `credential-scan.log` records no filename/marker hit across 636 initramfs entries
+  and raw disk, confirms the boot `initrd.img` matches the scanned archive, and shows an empty state
+  filesystem apart from `lost+found`. The pinned public inputs and scan are not a forensic guarantee.
+- TCG uses QEMU x86_64 in one isolated local Docker container at a time. After Docker Hub
+  rate-limited a repeat, the final runs used digest/size-verified fixtures in
+  `~/.cache/palimpsest-oci-root/final-fixtures`: retained Alpine/Ubuntu layers, plus a derived Alpine
+  image config naming `nosuchuser` and an Alpine passwd overlay with no usable root shell.
+- An interim root scan incorrectly counted a kernel thread with the initramfs root. An interim
+  orphan check caught one transient zombie while a workload was creating orphans. Final checks
+  explicitly identify kernel threads and track a particular orphan from PID 1 adoption through
+  bounded reap. The unsuccessful runs are preserved under `evidence/preflight-*`.
+- Verified source: `1a96700` (SSH/ELF and reproducible disk), `854515c` (CLI/client), `a5b7609`
+  (TCG harness). Both final suites passed 11/11 cases, 138/138 checks and 18 boots each. Roots:
+  `~/.cache/palimpsest-oci-root/evidence/final1` and `final2`; read each `<case>/summary.json`
+  and `console-boot*.log`. Both used carrier disk SHA-256 `2eae215f2239a87fe33e3eee29a71f58ca8fb419c885e3fcd4fbabf022f9c27c`.
+  Passed in both (checks per run): `alpine-lifecycle` 53, `alpine-scsi` 18, `bad-user` 7, `corrupt-layer` 7, `early-exit` 3, `hub-refused` 7, `hub-unresolvable` 7, `lost-report-reboot` 7, `lost-report-same-boot` 6, `no-shell` 4, `ubuntu-ready` 19.
+- Tests: root guest, CLI/client and architecture guard unit tests **602 passed**; targeted Hub suite
+  **357 passed, 17 skipped** (including **13** `oci-chroot` golden checks). Ruff lint/format, staged and working architecture, lanes,
+  generated CLI reference and OCI fixture checks passed. The Hub test fixture now attaches PID 1's
+  result ledger, substituting only the read of the root-owned file on the unprivileged test host.
+- Still unproven: actual OpenStack instance configuration, metadata and lifecycle/quota cleanup,
+  virtio on Nova, native KVM (task 2.6 stays open), GPU, uptime beyond 3600 seconds and performance.
+  TCG wall times and the guest's PID 1 RSS are observations, not comparisons or performance claims.
+  Deployment, cloud qualification, and any Kolla/carrier-map rollout need separate approval.
+
 ## 2026-12-19 Claim deadline follow-up: transport phase verified locally (not released)
 
 - Source `32768e75b78cc9e099c7380059bedf4ff6309b2d` on `fix/worker-claim-uncertain`

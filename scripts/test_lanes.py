@@ -34,6 +34,7 @@ PORTABLE_FILES = {
         afterglow_tracking architecture_guard bundle_unpack cli_contract cli_project cli_reference cli_registry completion
         cli_volumes native_root_source_cli
         development_package_workflow native_kvm_openstack openstack_system_runner package_native_afterglow publish_development_package
+        qualify_oci_root_openstack
         host_journal host_inventory inventory local_catalog linux_install log_stream metrics packaging refs runtime_dispatch runtime_facade
         registry_intake run_source sandbox_policy state test_lanes ui console web_job_client web_operations
     """)
@@ -51,6 +52,8 @@ PORTABLE_FILES = {
         named_volumes retained_instances oci_volume_policy nova_build nova_metrics
         cloud_env cloud_layers cloud_layer_worker
         nova_bootstrap_service nova_boot_carrier nova_ceph_boot nova_cuda_probe nova_native_cloud native_worker_rotation
+        hub_instance_carrier hub_instance_carrier_build hub_instance_root hub_instance_ssh hub_instance_supervisor
+        hub_instance_carrier_gpu hub_instance_gpu
         environment_benchmark benchmark_workflow benchmark_openstack benchmark_reporting
         benchmark_scenarios benchmark_scenario_cloud benchmark_scenario_peer benchmark_scenario_workloads
         benchmark_tensorflow_context
@@ -163,6 +166,8 @@ SPECIAL_FILES = {
             "git_context",
             "git_staging",
             "instance_options",
+            "instance_oci_root",
+            "oci_chroot_compat",
             "base_migrations",
             "devcontainer",
             "devcontainer_snapshot",
@@ -539,6 +544,11 @@ def select_changed(paths: tuple[str, ...]) -> Selection:
             selected.update(("core-cli", "qualification"))
             reasons.append(
                 f"{path}: runner/workflow contracts; all-portable CI collection and shard validation also recommended"
+            )
+        elif path == "scripts/qualify_oci_root_openstack.py":
+            selected.add("core-cli")
+            reasons.append(
+                f"{path}: offline record/driver contracts; a real qualification requires scoped cloud approval"
             )
         elif path in {"scripts/package_native_afterglow.py", "scripts/run_openstack_system.py"}:
             selected.add("core-cli")

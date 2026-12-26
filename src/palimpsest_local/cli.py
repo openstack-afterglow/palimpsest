@@ -51,6 +51,7 @@ from .errors import ArtifactValidationError, HubError, PalimpsestError
 from .hub import (
     DEFAULT_HUB_URL,
     DISK_FORMAT_MEDIA_TYPES,
+    INSTANCE_RUNTIME_MODES,
     KIND_CLOUD_IMAGE,
     MEDIA_TYPE_LAYER_SQUASHFS,
     HubClient,
@@ -1353,6 +1354,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--lifecycle", choices=("service", "dev"), help="service (default), or dev with idle auto-shelve"
     )
     instance_create.add_argument("--key-name", help="existing Nova SSH keypair name owned by the caller")
+    instance_create.add_argument(
+        "--runtime-mode",
+        choices=INSTANCE_RUNTIME_MODES,
+        help=(
+            "how the guest runs the image: oci-chroot (the Hub default: Ubuntu base, workload in a chroot) or "
+            "oci-root (opt-in: the image is the VM's /; --image-id must be an operator-qualified carrier image; "
+            "--gpu-profile needs an operator profile bound to a GPU carrier; cluster, dev lifecycle and volumes "
+            "are excluded)"
+        ),
+    )
     instance_create.add_argument(
         "--restart",
         choices=("no", "unless-stopped"),
@@ -3184,6 +3195,22 @@ def _instance_create_request(args: argparse.Namespace) -> dict:
     for flag in ("gpu_profile", "cluster_profile", "lifecycle", "key_name"):
         if getattr(args, flag) is not None:
             request[flag] = getattr(args, flag)
+    if args.runtime_mode is not None:
+        # Sent only when chosen: without the flag the request is what it always was.
+        request["runtime_mode"] = args.runtime_mode
+        excluded = [
+            flag
+            for flag, given in (
+                ("--cluster-profile", args.cluster_profile is not None),
+                ("--cluster-server-id", args.cluster_server_id is not None),
+                ("--lifecycle dev", args.lifecycle == "dev"),
+                ("--volumes-json", args.volumes_json is not None),
+                ("--volume", bool(args.volume_intents)),
+            )
+            if given
+        ]
+        if args.runtime_mode == "oci-root" and excluded:
+            raise PalimpsestError("--runtime-mode oci-root excludes " + ", ".join(excluded))
     if args.command_json is not None:
         request["command"] = _json_argv(args.command_json, "--command-json")
     if args.readiness_json is not None:
