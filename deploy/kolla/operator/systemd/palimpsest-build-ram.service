@@ -1,0 +1,15 @@
+[Unit]
+Description=RAM-backed work space of the Palimpsest build worker
+Before=docker.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/palimpsest-build-ram
+ExecStart=/usr/local/sbin/palimpsest-build-ram up
+ExecStop=/usr/local/sbin/palimpsest-build-ram down
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

@@ -4,6 +4,11 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Kolla: the remote build worker may use up to 16 CPUs, 99 GiB and 8192 PIDs (was 2, 6 GiB, 512; the
+  defaults are unchanged). `deploy/kolla/operator/palimpsest-build-ram` and its systemd units provide
+  RAM-backed scratch for images too large for slow network storage.
+- Kolla: `palimpsest_instance_oci_root_carriers` passes content-pinned oci-root boot disks to the
+  Hub API. The default is empty, which keeps `runtime_mode=oci-root` refused.
 - Add `DELETE /v1/published-images/{image_id}` (204) and `HubClient.delete_published_image`
   for images published directly, i.e. without an image job. The rules are those of
   `DELETE /v1/image-jobs/{job_id}`: creator and project must match (404), only metadata goes,

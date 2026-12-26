@@ -35,10 +35,10 @@
       - palimpsest_build_worker_max_blob_bytes | string is match('^[0-9]+$')
       - palimpsest_build_worker_max_blob_bytes | int > 0
       - palimpsest_build_worker_cpus | string is match('^[0-9]+(?:\.[0-9]+)?$')
-      - 0 < (palimpsest_build_worker_cpus | float) <= 2
-      - palimpsest_build_worker_memory is match('^[1-6]g$')
+      - 0 < (palimpsest_build_worker_cpus | float) <= 16
+      - palimpsest_build_worker_memory is match('^[1-9][0-9]?g$')
       - palimpsest_build_worker_pids_limit | string is match('^[0-9]+$')
-      - 1 <= (palimpsest_build_worker_pids_limit | int) <= 512
+      - 1 <= (palimpsest_build_worker_pids_limit | int) <= 8192
       - palimpsest_build_worker_key_path is match('^/[^:\s]+$')
       - palimpsest_build_worker_key_path is not search('(^|/)\.{1,2}(/|$)')
       - (palimpsest_build_worker_key_path | dirname) == palimpsest_config_dir
@@ -50,7 +50,7 @@
       - not palimpsest_build_worker_container_key_path.startswith(palimpsest_build_worker_scratch_path.rstrip('/') ~ '/')
       - palimpsest_build_worker_scratch_volume is match('^[A-Za-z0-9][A-Za-z0-9_.-]+$')
       - palimpsest_build_worker_scratch_volume != palimpsest_hub_volume
-    fail_msg: "Remote worker needs private absolute paths, a dedicated scratch volume, timeout 60-3600s, positive byte limit and at most 2 CPUs/6GiB/512 PIDs"
+    fail_msg: "Remote worker needs private absolute paths, a dedicated scratch volume, timeout 60-3600s, positive byte limit and at most 16 CPUs/99GiB/8192 PIDs"
     quiet: true
 
 - name: Precheck | Validate bounded image execution policy

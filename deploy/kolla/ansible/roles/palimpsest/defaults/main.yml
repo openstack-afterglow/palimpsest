@@ -64,6 +64,9 @@ palimpsest_instance_base_images: {}
 # Explicit runtime opt-in, bound to qualified base content and an exact GPU flavor.
 # Empty until the operator qualifies driver/Container Toolkit and PCI assignment.
 palimpsest_instance_gpu_profiles: {}
+# Content-pinned oci-root boot disks, keyed by Glance UUID. Empty refuses runtime_mode=oci-root (422).
+# The image must be readable by every project that may start such an instance.
+palimpsest_instance_oci_root_carriers: {}
 # Separately admitted whole-VM cluster privilege; normal CPU/GPU paths stay unchanged.
 palimpsest_instance_cluster_profiles: {}
 palimpsest_instance_ca_certificates: []
@@ -324,6 +327,7 @@ palimpsest_hub_api_service:
     PALIMPSEST_HUB_INSTANCE_MAX_WRITABLE_GIB: "{{ palimpsest_instance_max_writable_gib | string }}"
     PALIMPSEST_HUB_INSTANCE_BASE_IMAGES: "{{ palimpsest_instance_base_images | to_json }}"
     PALIMPSEST_HUB_INSTANCE_GPU_PROFILES: "{{ palimpsest_instance_gpu_profiles | to_json }}"
+    PALIMPSEST_HUB_INSTANCE_OCI_ROOT_CARRIERS: "{{ palimpsest_instance_oci_root_carriers | to_json }}"
     PALIMPSEST_HUB_INSTANCE_CLUSTER_PROFILES: "{{ palimpsest_instance_cluster_profiles | to_json }}"
     PALIMPSEST_HUB_INSTANCE_CA_CERTIFICATES: "{{ palimpsest_instance_ca_certificates | to_json }}"
     PALIMPSEST_HUB_PUBLICATION_MANILA_SHARE_ID: "{{ palimpsest_publication_manila_share_id }}"
