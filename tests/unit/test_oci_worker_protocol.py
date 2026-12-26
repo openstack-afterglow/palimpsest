@@ -64,6 +64,7 @@ from palimpsest_local.oci_store import (
 )
 from palimpsest_local.oci_worker_protocol import (
     MAX_OCI_WORKER_MESSAGE_BYTES,
+    OCI_WORKER_ERROR_CATEGORIES,
     OCI_WORKER_REQUEST_SCHEMA,
     OCI_WORKER_RESPONSE_SCHEMA,
     OCIWorkerProtocolError,
@@ -1780,7 +1781,8 @@ def test_parent_worker_boundary_kills_a_term_ignoring_child_after_leader_exit(tm
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group signals require POSIX")
-def test_parent_worker_boundary_rejects_success_with_a_live_descendant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rc,code", [(0, "oci-worker-protocol"), (17, "oci-worker-exit")])
+def test_parent_worker_boundary_rejects_exit_with_a_live_descendant(tmp_path: Path, rc: int, code: str) -> None:
     request = _request()
     child_pid_file = tmp_path / "successful-child.pid"
     child_script = (
@@ -1794,9 +1796,10 @@ def test_parent_worker_boundary_rejects_success_with_a_live_descendant(tmp_path:
         f"subprocess.Popen([sys.executable, '-c', {child_script!r}])\n"
         "sys.stdin.buffer.read()\n"
         "sys.stdout.write('{}')\n"
+        f"sys.exit({rc})\n"
     )
 
-    with pytest.raises(OCIHardWorkerError, match="left a live descendant"):
+    with pytest.raises(OCIHardWorkerError, match="left a live descendant") as failed:
         materializer._spawn_and_exchange(
             request,
             scratch=tmp_path,
@@ -1806,6 +1809,9 @@ def test_parent_worker_boundary_rejects_success_with_a_live_descendant(tmp_path:
             register_worker=lambda process: _wait_for_descendant_ready(process, child_pid_file),
         )
 
+    assert failed.value.code == code
+    if rc:
+        assert failed.value.diagnostic.returncode == rc
     child_pid = int(child_pid_file.read_text(encoding="utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, signal.SIGCONT)
@@ -2283,7 +2289,7 @@ def test_service_profile_parent_wait_and_cpu_remain_capped_by_attempt(tmp_path, 
 
     monkeypatch.setattr(materializer.tempfile, "mkdtemp", setup)
     monkeypatch.setattr(materializer, "_spawn_and_exchange", exchange)
-    with pytest.raises(OCIHardWorkerError, match="late materializer success"):
+    with pytest.raises(OCIHardWorkerError, match="late materializer response"):
         materializer.materialize_layer_hard(
             fixture.image,
             0,
@@ -2670,3 +2676,171 @@ def test_vz_transaction_preserves_marker_and_private_child_failure_without_retry
         for _, rootfd, lockfd in retained:
             os.close(lockfd)
             os.close(rootfd)
+
+
+@pytest.mark.parametrize("category", sorted(OCI_WORKER_ERROR_CATEGORIES))
+def test_parent_records_bound_failure_category(tmp_path, monkeypatch, category):
+    from palimpsest_local.oci_worker_protocol import OCI_WORKER_CATEGORY_CODES
+
+    fixture = _materialization_fixture(tmp_path)
+    monkeypatch.setattr(materializer.sys, "platform", "linux")
+    nested = next(iter(sorted(OCI_WORKER_CATEGORY_CODES.get(category, ()))), None)
+
+    def exchange(request, **kwargs):
+        response = OCIWorkerResponse(
+            request.nonce, request.digest, "failed", None, category, failure_code=nested, operation_stage="staging"
+        )
+        return response.to_json_bytes(), 0, SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(materializer, "_spawn_and_exchange", exchange)
+    with pytest.raises(OCIHardWorkerError) as failed:
+        materializer.materialize_layer_hard(
+            fixture.image,
+            0,
+            source_cas_root=fixture.source_cas_root,
+            roots=fixture.roots,
+            store=fixture.store,
+            packer_path=fixture.packer,
+            toolchain=fixture.toolchain,
+        )
+    record = failed.value.diagnostic.record()
+    assert record["error_category"] == category
+    assert record["failure_code"] == nested
+    assert record["code"] == (nested or "oci-worker-" + category)
+    assert "operation_stage=staging" in str(failed.value)
+
+
+@pytest.mark.parametrize(
+    "program,category,rc",
+    [
+        ("os.kill(os.getpid(),9)", "signal", -9),
+        ("sys.exit(17)", "exit", 17),
+        ("sys.stdout.close()", "empty-response", 0),
+        ('print("PRIVATE GARBAGE")', "protocol", None),
+        ("time.sleep(60)", "timeout", -15),
+    ],
+)
+def test_child_outcome_reaches_parent_error(tmp_path, monkeypatch, program, category, rc):
+    fixture = _materialization_fixture(tmp_path)
+    monkeypatch.setattr(materializer.sys, "platform", "linux")
+    original = materializer._spawn_and_exchange
+
+    def exchange(request, **kwargs):
+        return original(
+            request,
+            **kwargs,
+            command=(
+                sys.executable,
+                "-c",
+                'import os,sys,time; sys.stdin.buffer.read(); print("PRIVATE STDERR", file=sys.stderr); ' + program,
+            ),
+        )
+
+    monkeypatch.setattr(materializer, "_spawn_and_exchange", exchange)
+    with pytest.raises(OCIHardWorkerError) as failed:
+        materializer.materialize_layer_hard(
+            fixture.image,
+            0,
+            source_cas_root=fixture.source_cas_root,
+            roots=fixture.roots,
+            store=fixture.store,
+            packer_path=fixture.packer,
+            toolchain=fixture.toolchain,
+            timeout_seconds=1 if category == "timeout" else 10,
+        )
+    record = failed.value.diagnostic.record()
+    assert record["code"] == "oci-worker-" + category
+    assert record["returncode"] == rc
+    assert "PRIVATE" not in str(failed.value)
+
+
+def test_rejection_history_bounds_and_read_only(tmp_path):
+    from palimpsest_local.errors import PalimpsestError
+    from palimpsest_local.oci_rejection import Diagnostic, recent_rejections, record_rejection
+
+    assert recent_rejections(tmp_path / "absent") == []
+    assert not list(tmp_path.iterdir())
+    for i in range(1, 36):
+        assert record_rejection(tmp_path, Diagnostic("exit", returncode=i))
+    assert [r["returncode"] for r in recent_rejections(tmp_path)] == list(range(35, 3, -1))
+    (file,) = tmp_path.iterdir()
+    assert file.stat().st_mode & 0o777 == 0o600
+    file.write_text('[{"error_category":"PRIVATE"}]')
+    with pytest.raises(PalimpsestError, match="history unavailable"):
+        recent_rejections(tmp_path)
+    file.unlink()
+    file.symlink_to(tmp_path / "absent")
+    assert not record_rejection(tmp_path, Diagnostic("timeout"))
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_public_rejection_cli(tmp_path, monkeypatch, capsys, as_json):
+    from palimpsest_local import cli
+    from palimpsest_local.oci_rejection import recent_rejections
+
+    def reject(args):
+        args.rejection_directory = tmp_path
+        raise OCIHardWorkerError(
+            "oci-worker-resource",
+            "resource limit",
+            failure_code="oci-packer-resource",
+            operation_stage="packing",
+            failure_stage="packing",
+            failure_errno=errno.ENOMEM,
+        )
+
+    monkeypatch.setattr(cli, "dispatch_args", reject)
+    assert cli.main(["run", *(["--json-errors"] if as_json else []), "ubuntu"]) == 1
+    out, err = capsys.readouterr()
+    assert not out
+    (row,) = recent_rejections(tmp_path)
+    if as_json:
+        assert json.loads(err) == {"recorded": True, "version": 1, "rejection": row}
+    else:
+        assert "failure_code=oci-packer-resource" in err
+    assert row["failure_stage"] == row["operation_stage"] == "packing"
+    assert row["failure_errno"] == errno.ENOMEM
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_public_rejection_cli_reports_unrecorded_history(tmp_path, monkeypatch, capsys, as_json):
+    from palimpsest_local import cli
+
+    (tmp_path / "state").symlink_to(tmp_path / "absent")
+
+    def reject(args):
+        args.rejection_directory = tmp_path / "state"
+        raise OCIHardWorkerError("oci-worker-timeout", "deadline")
+
+    monkeypatch.setattr(cli, "dispatch_args", reject)
+    assert cli.main(["run", *(["--json-errors"] if as_json else []), "ubuntu"]) == 1
+    err = capsys.readouterr().err
+    if as_json:
+        assert json.loads(err)["recorded"] is False
+    else:
+        assert "OCI rejection history unavailable" in err
+        assert "OCI launch rejected:" in err
+
+
+def test_rejection_lock_waits_then_gives_up(monkeypatch):
+    import fcntl
+
+    from palimpsest_local import oci_rejection
+
+    calls = []
+
+    def flock(fd, how):
+        calls.append(how)
+        if len(calls) < 4:
+            raise BlockingIOError
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    oci_rejection._lock(7, seconds=1)  # succeeds on the 4th try instead of failing at once
+    assert len(calls) == 4
+
+    def busy(fd, how):
+        raise BlockingIOError
+
+    monkeypatch.setattr(fcntl, "flock", busy)
+    with pytest.raises(BlockingIOError):
+        oci_rejection._lock(7, seconds=0.02)  # bounded: gives up and the caller reports recorded=false

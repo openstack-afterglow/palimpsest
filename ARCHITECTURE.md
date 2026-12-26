@@ -3265,6 +3265,14 @@ coverage. Independent review of `5778947..6ac536b` returned READY (open P2/P3
 follow-ups are in the handoff); the snapshot was stamped on 2026-12-20 after
 merging dev `5673eb5`. Unit-tested, not live-verified.
 
+2026-12-20 — Public OCI materializer rejection evidence. `oci_rejection.Diagnostic`
+projects only worker-protocol enums, approved errnos and bounded process status. The CLI
+publishes it independently of the host command journal and of the later run reservation:
+`STATE/diagnostics/oci-launch-rejections-v1.json` is an owner-private, 32-record diagnostic
+history, never launch, lease, or cleanup authority. Read-only `oci rejections` does not
+initialize state. No lifecycle/coordinator, guest, admission, Hub API or DB protocol change.
+See the [source hop table and v1 operator contract](docs/oci-launch-rejections.md).
+
 2026-12-19 per-consumer copy-on-write store clones (`nova_build.py`,
 `external_layers.py`, `nova_runtime.py`, `cloud_cli.py`): structural change to how
 Nova consumers receive a sealed layer store. Live A/B on DMS Lab showed that Cinder's
@@ -4934,9 +4942,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "20068fdcdca65af93c37e12692197ce479e8d8bb58583198b2e1b3c8c5941a83",
-  "reviewed_at": "2026-12-26T14:24:42Z",
-  "summary": "Kolla role passes oci-root carriers and allows a large RAM-backed build worker; defaults unchanged"
+  "source_sha256": "3807de44397c1baeea553bf28182a44bc47a823345fc697fedc0d1d3d0b9f874",
+  "reviewed_at": "2026-12-26T19:05:57Z",
+  "summary": "Merge OCI launch rejection diagnostics onto dev 627dee0; local request-check messages shown on human stderr only; no guest, coordinator, admission, Hub API/DB or cleanup authority change"
 }
 ```
 <!-- architecture-review:end -->

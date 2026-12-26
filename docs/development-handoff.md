@@ -450,6 +450,55 @@ Astra/Sol and independent review were not available in this isolated session.
   Review the revised snapshot before stamping or integration. No MariaDB/process or live
   qualification, release, deployment, C8 result or M4-10 status change.
 
+## 2026-12-27 — Rejection diagnostics merged onto dev `627dee0` (local, not pushed)
+
+- Branch `rescue/oci-failure-codes` merges `feat/oci-failure-code-visibility` (`c185874`, PR #194) into
+  dev `627dee0`. Conflicts were in documents only (architecture notes and stamp, CLI reference count, this file).
+- PR #194 also failed both cases of `test_native_run_cannot_replace_retained_package_root`: the message of a
+  local request check was hidden behind `code=pre-worker-request`. Human stderr now prints that local message
+  before the code line, for `pre-worker-request` only. Registry, worker, host and image messages stay hidden;
+  `--json-errors` and the history never contain a message. The test now also checks the JSON form.
+- macOS, CPython 3.12.13: 14 focused modules (the 13 below plus `test_cli_registry.py`) 1,511 passed, 7 skipped,
+  1 failed (`test_buildkit_netns_release_fails_closed_when_bind_remains`, also failing on `627dee0`).
+  All portable lanes: 12,441 passed, 296 skipped, 205 failed. Rerunning those 205 on `627dee0` and on this
+  tree gave the same result on both: 203 failed, 2 passed. The run had no `ansible-playbook` on `PATH` and ran in a
+  sandbox. Linux, native KVM, a live registry and the Hub suite were not run. No push, release or C6 rerun.
+
+## 2026-12-20 — Local OCI launch rejection diagnostics (not released)
+
+- Product `473d88a` on `feat/oci-failure-code-visibility`, based on `5778947`.
+  [Runbook and file:line hop table](oci-launch-rejections.md). `run --json-errors` preserves
+  the bound worker code or the observed host/process outcome, even without a host journal;
+  `oci rejections` reads up to 32 private records. No fake failed run, guest/ELF change,
+  Hub API/DB migration, or admission/cleanup policy change. The 10/31 historical C6
+  rejections still have **no established nested cause**. No C6 run was repeated.
+- Same final 13-module selection (`tests/unit/test_{oci_worker_protocol,oci_source,hub_image_builder,run_source,oci_run_request,oci_run_adapter,oci_public_cli,cli_reference,cli_contract,runtime_dispatch,host_journal,oci_docker_hub_cli_live_contract,architecture_guard}.py`):
+  macOS `.venv/bin/python -m pytest -q -rs` **1,422 passed, 8 skipped** (54.71 s);
+  Docker `--rm --init --platform linux/amd64`, Python 3.12, read-only bind copied into
+  `/work`, **1,426 passed, 4 skipped** (96.37 s). Linux skips: kernel openat2 unavailable
+  (1), bounded privileged cgroup (2) and scratch (1). macOS skips: Linux worker/syscall,
+  procfs and full intake path (4), openat2 (1), cgroup/scratch (3). Linux exercised a
+  bound non-resource response through public run, rejection history and private builder
+  summary; no VM was started. These are not full-suite, native KVM or live registry proofs.
+- Interim tests caught host preflight and registry auth collapsing into a generic source
+  rejection; now preflight and typed auth/TLS/network/absence are distinguished without
+  copying messages. Docker `--init` reaps orphaned fixture descendants; no privileged
+  host action. Ruff check and format check (13 Python files), OpenSpec strict validation,
+  generated CLI reference, lane inventory and diff check passed. Architecture narrative
+  and required source stamp updated after source review; working/staged guards passed.
+- Astra/Sol and independent review were unavailable. Next: independent review, then seek
+  explicit owner approval before publishing, deploying, changing the campaign harness or
+  rerunning C6 on a named VM. No push, release, cloud/SSH connection or experiment change.
+- 2026-12-21 integration onto dev `5673eb5` (merge commit): `d039690` (bounded 50 ms history-lock
+  wait; a lock still held after it returns unrecorded, never blocks the launch; unrecorded-history CLI
+  tests) had left the stamp stale. An independent review of this branch had run earlier; its P1
+  (restore raw remote messages) was declined to keep the existing hidden-remote-text contract. The
+  follow-up `d039690` was read by the release engineer, not re-reviewed independently. Stamp refreshed with
+  `python3 scripts/check_architecture.py --stamp --summary ...`; working/staged guards pass (839 files).
+  Same 13 modules: macOS `.venv` **1,419 passed, 7 skipped** (51.30 s); Docker `python:3.12`
+  linux/amd64 (3.12.16, clean copy without `__pycache__`) **1,422 passed, 4 skipped** (97.86 s).
+  Repository-wide Ruff check/format, CLI reference and lane manifest checks pass.
+
 ## 2026-12-19 Docs-only fixes for the 0.3.48 review findings
 
 - Two open findings from the retrospective 0.3.48 review (entry below) are fixed in

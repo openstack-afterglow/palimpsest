@@ -64,6 +64,7 @@ from .oci_materializer import materialize_image_hard
 from .oci_network import OCI_NETWORK_MODES
 from .oci_packer import discover_squashfs_toolchain
 from .oci_process import OCIUserSpec
+from .oci_rejection import Diagnostic, recent_rejections, record_rejection, rejection_phase
 from .oci_run_cleanup import OCIRunRemovalResult
 from .oci_run_request import resolve_local_oci_run_request
 from .oci_source import LocalArchiveSource, LocalLayoutSource, SourceCAS
@@ -1491,6 +1492,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     oci = commands.add_parser("oci", help="acquire/materialize local OCI images and inspect OCI-root runtimes")
     oci_commands = oci.add_subparsers(dest="oci_operation", required=True)
+    oci_commands.add_parser("rejections", help="list recent local OCI launch rejections as JSON")
     oci_init_runtime = oci_commands.add_parser("init-runtime", help="create an explicit private OCI runtime parent")
     oci_init_runtime.add_argument("path", type=Path)
     oci_pull = oci_commands.add_parser("pull", help="download an anonymous Linux amd64 OCI archive without Docker")
@@ -1798,6 +1800,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "image_or_bundle",
         help="cloud-image digest/bundle, local OCI archive/layout, or Docker/registry image reference",
+    )
+    run.add_argument(
+        "--json-errors", action="store_true", help="emit machine-readable OCI preparation errors on stderr"
     )
     run.add_argument("--name", default=None, help="unique local VM/run name (default: auto-generated)")
     run.add_argument("--registry", help="explicit registry alias to search or pull from")
@@ -3356,6 +3361,13 @@ def dispatch_args(args: argparse.Namespace) -> int:
                 raise PalimpsestError(f"cannot write external layer cloud-init: {exc}") from exc
             print(args.output.expanduser().resolve(strict=False))
         return 0
+    if op == "oci" and args.oci_operation == "rejections":
+        print(
+            json.dumps(
+                {"version": 1, "rejections": recent_rejections(resolve_roots().state / "diagnostics")}, sort_keys=True
+            )
+        )
+        return 0
     if op == "oci" and args.oci_operation == "cache":
         from .image_source_policy import load_image_source_policy
         from .layer_cache import LayerCache
@@ -4453,14 +4465,19 @@ def dispatch_args(args: argparse.Namespace) -> int:
     elif op == "run":
         from .web_job_client import cancellable_run_preparation
 
-        if args.name is None:
-            args.name = generate_run_name(args.image_or_bundle, roots=roots)
-        else:
-            validate_run_name(args.name)
+        args.rejection_directory = roots.state / "diagnostics"
+        with rejection_phase("pre-worker-request" if args.runtime_kind == "oci-root" else None):
+            if args.name is None:
+                args.name = generate_run_name(args.image_or_bundle, roots=roots)
+            else:
+                validate_run_name(args.name)
 
         volume_intents = tuple(args.volume_intents)
 
-        with cancellable_run_preparation():
+        with (
+            rejection_phase("pre-worker-source" if args.runtime_kind == "oci-root" else None),
+            cancellable_run_preparation(),
+        ):
             resolved_source = resolve_run_source(
                 roots,
                 args.image_or_bundle,
@@ -4473,45 +4490,46 @@ def dispatch_args(args: argparse.Namespace) -> int:
             )
 
         if resolved_source.is_oci:
-            source = Path(resolved_source.target).resolve()
-            if args.layer:
-                raise PalimpsestError("OCI-root run does not accept cloud --layer attachments")
-            if args.network is not None and args.network not in OCI_NETWORK_MODES:
-                raise PalimpsestError(
-                    "OCI-root run networking accepts --network nat, --network host-only, or --network none"
+            with rejection_phase("pre-worker-request"):
+                source = Path(resolved_source.target).resolve()
+                if args.layer:
+                    raise PalimpsestError("OCI-root run does not accept cloud --layer attachments")
+                if args.network is not None and args.network not in OCI_NETWORK_MODES:
+                    raise PalimpsestError(
+                        "OCI-root run networking accepts --network nat, --network host-only, or --network none"
+                    )
+                explicit_manifest = getattr(args, "manifest", None)
+                manifest_to_use = (
+                    require_digest(explicit_manifest) if explicit_manifest else resolved_source.manifest_digest
                 )
-            explicit_manifest = getattr(args, "manifest", None)
-            manifest_to_use = (
-                require_digest(explicit_manifest) if explicit_manifest else resolved_source.manifest_digest
-            )
-            if (
-                resolved_source.source_type == "package-reference"
-                and manifest_to_use != resolved_source.manifest_digest
-            ):
-                raise PalimpsestError("--manifest cannot override the root of a native package reference")
-            request = resolve_local_oci_run_request(
-                source,
-                name=args.name,
-                manifest_digest=manifest_to_use,
-                user_override=OCIUserSpec.from_override_value(args.user) if args.user is not None else None,
-                command_override=getattr(args, "command_override", None),
-                detached=args.detach,
-                memory_mib=args.memory,
-                vcpus=args.vcpus,
-                root_retention=args.root_retention or "delete",
-                root_volume_id=args.root_volume,
-                network=args.network,
-                published_ports=tuple(args.publish),
-                volume_intents=volume_intents,
-                platform=args.platform,
-                backend=args.backend,
-                force_architecture=args.force_architecture,
-                vm_image=args.vm_image,
-                vm_image_digest=args.vm_image_digest,
-                mode=args.mode,
-                restart=args.restart,
-                host_shares=tuple(args.host_shares),
-            )
+                if (
+                    resolved_source.source_type == "package-reference"
+                    and manifest_to_use != resolved_source.manifest_digest
+                ):
+                    raise PalimpsestError("--manifest cannot override the root of a native package reference")
+                request = resolve_local_oci_run_request(
+                    source,
+                    name=args.name,
+                    manifest_digest=manifest_to_use,
+                    user_override=OCIUserSpec.from_override_value(args.user) if args.user is not None else None,
+                    command_override=getattr(args, "command_override", None),
+                    detached=args.detach,
+                    memory_mib=args.memory,
+                    vcpus=args.vcpus,
+                    root_retention=args.root_retention or "delete",
+                    root_volume_id=args.root_volume,
+                    network=args.network,
+                    published_ports=tuple(args.publish),
+                    volume_intents=volume_intents,
+                    platform=args.platform,
+                    backend=args.backend,
+                    force_architecture=args.force_architecture,
+                    vm_image=args.vm_image,
+                    vm_image_digest=args.vm_image_digest,
+                    mode=args.mode,
+                    restart=args.restart,
+                    host_shares=tuple(args.host_shares),
+                )
             if request.force_architecture:
                 print(
                     "warning: experimental lima-qemu-oci container-in-VM runtime; not native OCI-root; foreign QEMU execution may be slow",
@@ -4835,7 +4853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.operation == "published"
             or (args.operation == "build" and args.executor == "nova")
             or (args.operation == "layer" and args.layer_operation in {"cloud-init", "impact"})
-            or (args.operation == "oci" and args.oci_operation == "cache")
+            or (args.operation == "oci" and args.oci_operation in {"cache", "rejections"})
             or (args.operation == "docker" and _docker_help_requested(args.docker_args))
         ):
             return dispatch_args(args)
@@ -4850,6 +4868,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code)
     except PalimpsestError as exc:
+        diagnostic = getattr(exc, "diagnostic", None)
+        if type(diagnostic) is Diagnostic and getattr(args, "operation", None) == "run":
+            recorded = record_rejection(args.rejection_directory, diagnostic)
+            if args.json_errors:
+                print(
+                    json.dumps({"version": 1, "rejection": diagnostic.record(), "recorded": recorded}, sort_keys=True),
+                    file=sys.stderr,
+                )
+                return 1
+            if not recorded:
+                print("OCI rejection history unavailable", file=sys.stderr)
+            if diagnostic.error_category == "pre-worker-request":
+                # Raised by local argument and request checks before any worker or registry reply.
+                print(str(exc), file=sys.stderr)
+            print(f"OCI launch rejected: {diagnostic.text()}", file=sys.stderr)
+            return 1
         print(str(exc), file=sys.stderr)
         return 1
 

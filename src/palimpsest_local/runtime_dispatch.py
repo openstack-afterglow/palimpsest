@@ -773,12 +773,15 @@ def run_local_oci(request: LocalOCIRunRequest, *, roots: StatePaths) -> Any:
         from . import experimental_oci_vm
 
         return experimental_oci_vm.run(roots, request)
-    adapter = _native_vz_adapter() if request.backend == platforms.BACKEND_LIMA else _oci_adapter()
-    platforms.capability_profile(
-        request.dispatch_key,
-        RuntimeOperation.RUN,
-        network=request.network.mode if request.network.enabled else None,
-    )
+    from .oci_rejection import rejection_phase
+
+    with rejection_phase("pre-worker-host"):
+        adapter = _native_vz_adapter() if request.backend == platforms.BACKEND_LIMA else _oci_adapter()
+        platforms.capability_profile(
+            request.dispatch_key,
+            RuntimeOperation.RUN,
+            network=request.network.mode if request.network.enabled else None,
+        )
     result = adapter.run_local_oci(roots, request)
     if (
         not isinstance(result.record, ExistingRunRecord)
