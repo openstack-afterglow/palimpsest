@@ -27,6 +27,7 @@ from .oci_monitor_ipc import MonitorExecIdentity, _read_preactivation_journal
 from .oci_monitor_launch import prepare_monitor_launch_authority
 from .oci_packer import discover_squashfs_toolchain
 from .oci_process_session import OCIMonitorProcessSession
+from .oci_rejection import rejection_phase
 from .oci_root_access import grant_oci_root_access
 from .oci_root_kvm import build_oci_root_domain_plan, commit_oci_root_domain_plan
 from .oci_root_prepare import prepare_oci_root_run
@@ -99,16 +100,17 @@ def _launch_local_oci(roots, request, host_config, interrupted):
         request.__post_init__()
         if request.backend != "kvm":
             raise StateError("OCI adapter supports only the KVM backend")
-        config = OCIHostConfig.from_environment() if host_config is None else host_config
-        # All readonly host checks and toolchain identity precede state mutation.
-        preflight_oci_host(config, roots, request.name)
-        toolchain = discover_squashfs_toolchain(
-            config.packer, expected_packer_sha256=digest_hex(digest_file(config.packer))
-        )
-        profile = platforms.resolve_domain_profile("kvm", "x86_64")
-        if profile.uri != "qemu:///system":
-            raise StateError("OCI public launch requires the qualified system libvirt profile")
-        init_resolved_roots(roots)
+        with rejection_phase("pre-worker-host"):
+            config = OCIHostConfig.from_environment() if host_config is None else host_config
+            # All readonly host checks and toolchain identity precede state mutation.
+            preflight_oci_host(config, roots, request.name)
+            toolchain = discover_squashfs_toolchain(
+                config.packer, expected_packer_sha256=digest_hex(digest_file(config.packer))
+            )
+            profile = platforms.resolve_domain_profile("kvm", "x86_64")
+            if profile.uri != "qemu:///system":
+                raise StateError("OCI public launch requires the qualified system libvirt profile")
+            init_resolved_roots(roots)
         selected = materialize_local_oci_run(request, roots=roots, packer_path=config.packer, toolchain=toolchain)
         store = OCIStore(roots)
         conn = None

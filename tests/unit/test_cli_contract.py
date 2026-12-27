@@ -2793,8 +2793,12 @@ def test_cli_run_unsupported_host_fails_before_acquisition(
     assert "no kvm" in err or "preflight" in err or "cannot run OCI-root" in err
 
 
+@pytest.mark.parametrize(
+    "exception,code",
+    [("RegistryAuthenticationError", "auth"), ("RegistryTLSError", "tls"), ("RegistryNetworkError", "network")],
+)
 def test_cli_run_auth_tls_network_errors_are_not_masked_as_absence(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    exception, code, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     from palimpsest_local import registry_intake, run_source
     from palimpsest_local.registry import RegistryConfig, RegistryProfile, save_registry_config
@@ -2820,7 +2824,7 @@ def test_cli_run_auth_tls_network_errors_are_not_masked_as_absence(
         alias = profile.alias if profile else "none"
         attempts.append(alias)
         # Auth error on p1
-        raise registry_intake.RegistryAuthenticationError("401 Unauthorized: token expired")
+        raise getattr(registry_intake, exception)("PRIVATE remote message")
 
     monkeypatch.setattr(run_source, "pull_registry_oci_archive", fake_pull)
 
@@ -2829,7 +2833,7 @@ def test_cli_run_auth_tls_network_errors_are_not_masked_as_absence(
     # p2 was NOT queried because p1 failed with auth, which must not masquerade as missing
     assert attempts == ["p1"]
     err = capsys.readouterr().err
-    assert "401 Unauthorized" in err
+    assert f"code=pre-worker-registry-{code}" in err and "PRIVATE" not in err
 
 
 def test_cli_run_docker_credentials_do_not_cross_native_boundary():

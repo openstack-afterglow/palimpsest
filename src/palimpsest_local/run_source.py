@@ -957,38 +957,44 @@ def resolve_run_source(
                         return ResolvedRunSource("cloud-image", record.digest, source_type="cloud-tag")
         if runtime_kind == "cloud-image" and (registry_alias is None or _DIGEST_RE.fullmatch(image_ref)):
             return ResolvedRunSource("cloud-image", image_ref, source_type="cloud-store")
-    # Prefer local build/package bindings to acquired mutable-reference cache entries.
-    built = find_buildkit_oci_source(roots, image_ref, registry_alias=registry_alias)
-    if built is not None:
-        archive, manifest, _ = built
-        return ResolvedRunSource("oci-root", archive, manifest, source_type="build-record")
-    package = find_package_reference_source(roots, image_ref, registry_alias=registry_alias)
-    if package is not None:
-        archive, root, _ = package
-        return ResolvedRunSource("oci-root", archive, root, source_type="package-reference")
-    retained = find_retained_oci_source(roots, image_ref, registry_alias=registry_alias)
-    if retained is not None:
-        try:
-            admit_image_source(retained.canonical_reference, roots)
-        except PalimpsestError as exc:
-            raise RegistryIntakeError(str(exc)) from None
-        return ResolvedRunSource(
-            "oci-root", Path(retained.archive_path), retained.root_digest, source_type="retained-source"
-        )
+    from .oci_rejection import rejection_phase
+
+    with rejection_phase("pre-worker-source"):
+        # Prefer local build/package bindings to acquired mutable-reference cache entries.
+        built = find_buildkit_oci_source(roots, image_ref, registry_alias=registry_alias)
+        if built is not None:
+            archive, manifest, _ = built
+            return ResolvedRunSource("oci-root", archive, manifest, source_type="build-record")
+        package = find_package_reference_source(roots, image_ref, registry_alias=registry_alias)
+        if package is not None:
+            archive, root, _ = package
+            return ResolvedRunSource("oci-root", archive, root, source_type="package-reference")
+        retained = find_retained_oci_source(roots, image_ref, registry_alias=registry_alias)
+        if retained is not None:
+            try:
+                admit_image_source(retained.canonical_reference, roots)
+            except PalimpsestError as exc:
+                raise RegistryIntakeError(str(exc)) from None
+            return ResolvedRunSource(
+                "oci-root", Path(retained.archive_path), retained.root_digest, source_type="retained-source"
+            )
     if _DIGEST_RE.fullmatch(image_ref):
         if runtime_kind is None:
             return ResolvedRunSource("cloud-image", image_ref, source_type="cloud-store")
         raise StateError("local OCI digest is not retained; select an explicit archive path")
     if force_architecture and platform not in ACQUISITION_PLATFORMS:
         raise StateError("force-architecture requires platform linux/amd64 or linux/arm64")
-    with _external_acquisition_scope(
-        platform=platform,
-        backend=backend,
-        force_architecture=force_architecture,
-        timeout_seconds=timeout_seconds,
-        no_force=no_force,
-        network=network,
-    ) as (selected_no_force, remaining, acquisition_deadline):
+    with (
+        rejection_phase("pre-worker-source"),
+        _external_acquisition_scope(
+            platform=platform,
+            backend=backend,
+            force_architecture=force_architecture,
+            timeout_seconds=timeout_seconds,
+            no_force=no_force,
+            network=network,
+        ) as (selected_no_force, remaining, acquisition_deadline),
+    ):
         if not force_architecture:
             preflight_oci_capabilities(
                 network=network,

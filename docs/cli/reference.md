@@ -3,7 +3,7 @@
 
 This file is generated from `palimpsest_local.cli.build_parser`. It inventories every command, positional, option, choice, and parser default. For behavior, examples, and runtime restrictions, read [the usage guide](usage.md). Every command except raw `docker` pass-through accepts automatic `-h`/`--help`.
 
-Coverage: **221 command paths**, **718 positional/option definitions** (excluding automatic `-h/--help`).
+Coverage: **222 command paths**, **719 positional/option definitions** (excluding automatic `-h/--help`).
 
 ## `palimpsest`
 
@@ -2406,10 +2406,20 @@ usage: palimpsest bundle unpack [-h] --output OUTPUT archive
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest oci [-h] {init-runtime,pull,qualify,materialize,cache,root-proof,exec-status,network,exec-record,resource-status,root-volumes,root-volume} ...
+usage: palimpsest oci [-h] {rejections,init-runtime,pull,qualify,materialize,cache,root-proof,exec-status,network,exec-record,resource-status,root-volumes,root-volume} ...
 ```
 
-Subcommands: `init-runtime`, `pull`, `qualify`, `materialize`, `cache`, `root-proof`, `exec-status`, `network`, `exec-record`, `resource-status`, `root-volumes`, `root-volume`.
+Subcommands: `rejections`, `init-runtime`, `pull`, `qualify`, `materialize`, `cache`, `root-proof`, `exec-status`, `network`, `exec-record`, `resource-status`, `root-volumes`, `root-volume`.
+
+### `palimpsest oci rejections`
+
+[Behavior, restrictions, and examples](usage.md#runtime-lifecycle-and-observation).
+
+Automatic `-h`/`--help` prints help for this command and exits.
+
+```text
+usage: palimpsest oci rejections [-h]
+```
 
 ### `palimpsest oci init-runtime`
 
@@ -3038,12 +3048,13 @@ usage: palimpsest docker ...
 Automatic `-h`/`--help` prints help for this command and exits.
 
 ```text
-usage: palimpsest run [-h] [--name NAME] [--registry REGISTRY] [--layer LAYER] [--volume NAME:/guest/path[:ro]] [--memory MEMORY] [--vcpus VCPUS] [--network NETWORK] [-p [HOST_IP:]HOST_PORT:GUEST_PORT[/tcp|/udp]] [--backend {auto,kvm,lima-vz,lima-krunkit,libvirt-hvf,lima-qemu-oci}] [--runtime-kind {cloud-image,oci-root}] [-d] [--manifest MANIFEST] [--user USER] [--platform {linux/amd64,linux/arm64}] [--force-architecture] [--vm-image VM_IMAGE] [--vm-image-digest VM_IMAGE_DIGEST] [--root-retention {delete,retain}] [--root-volume ROOT_VOLUME] [--mode {dev,prod}] [--restart {no,unless-stopped}] [--mount-source DIRECTORY:/guest/path[:ro]] image_or_bundle [-- COMMAND [ARG...]]
+usage: palimpsest run [-h] [--json-errors] [--name NAME] [--registry REGISTRY] [--layer LAYER] [--volume NAME:/guest/path[:ro]] [--memory MEMORY] [--vcpus VCPUS] [--network NETWORK] [-p [HOST_IP:]HOST_PORT:GUEST_PORT[/tcp|/udp]] [--backend {auto,kvm,lima-vz,lima-krunkit,libvirt-hvf,lima-qemu-oci}] [--runtime-kind {cloud-image,oci-root}] [-d] [--manifest MANIFEST] [--user USER] [--platform {linux/amd64,linux/arm64}] [--force-architecture] [--vm-image VM_IMAGE] [--vm-image-digest VM_IMAGE_DIGEST] [--root-retention {delete,retain}] [--root-volume ROOT_VOLUME] [--mode {dev,prod}] [--restart {no,unless-stopped}] [--mount-source DIRECTORY:/guest/path[:ro]] image_or_bundle [-- COMMAND [ARG...]]
 ```
 
 | Argument | Value | Parser default | Description |
 | --- | --- | --- | --- |
 | `image_or_bundle` | string | required | cloud-image digest/bundle, local OCI archive/layout, or Docker/registry image reference |
+| `--json-errors` | flag | `False` | emit machine-readable OCI preparation errors on stderr |
 | `--name` | string | `None` | unique local VM/run name (default: auto-generated) |
 | `--registry` | string | `None` | explicit registry alias to search or pull from |
 | `--layer` | string; repeatable | `[]` | cloud-image SquashFS layer digest (repeatable; not for OCI-root) |

@@ -32,6 +32,7 @@ from .oci_packer import (
 )
 from .oci_process import OCIProcessSpec
 from .oci_provenance import Descriptor, canonical_json_bytes
+from .oci_rejection import Diagnostic
 from .oci_source import SnapshottedOCIArchive, SnapshottedOCIImage
 from .oci_store import DerivedLayerOccurrence, DerivedSquashFSKey, MaterializationResult, OCIStore, parent_chain_digest
 from .oci_worker_limits import OCI_WORKER_NPROC_LIMIT
@@ -88,6 +89,7 @@ class OCIHardWorkerError(ArtifactValidationError):
         failure_errno: int | None = None,
         io_errno: int | None = None,
         operation_stage: str | None = None,
+        returncode: int | None = None,
     ):
         validate_worker_failure_code(code.removeprefix("oci-worker-"), failure_code)
         validate_worker_io_errno(failure_code, io_errno)
@@ -108,7 +110,21 @@ class OCIHardWorkerError(ArtifactValidationError):
         self.failure_stage = failure_stage
         self.failure_errno = failure_errno
         self.io_errno = io_errno
-        super().__init__(f"{code}: {detail}")
+        self.diagnostic = Diagnostic(
+            code.removeprefix("oci-worker-").removeprefix("oci-"),
+            failure_code,
+            operation_stage,
+            failure_stage,
+            failure_errno,
+            io_errno,
+            returncode,
+        )
+        super().__init__(f"{code}: {detail}; {self.diagnostic.text()}")
+
+    @classmethod
+    def terminated(cls, returncode: int, detail: str) -> OCIHardWorkerError:
+        category = "signal" if returncode < 0 else "exit"
+        return cls(f"oci-worker-{category}", detail, returncode=returncode)
 
 
 class _WorkerBoundaryFailure(OCIHardWorkerError):
@@ -124,7 +140,7 @@ class _WorkerBoundaryFailure(OCIHardWorkerError):
     ):
         self.process = process
         self.reaped = reaped
-        super().__init__(code, detail)
+        super().__init__(code, detail, returncode=process.returncode if reaped else None)
 
 
 def _reported_worker_resource_detail(response: OCIWorkerResponse) -> str:
@@ -499,6 +515,8 @@ def _spawn_and_exchange(
             raise subprocess.TimeoutExpired(selected_command, timeout_seconds)
         process.wait(timeout=remaining)
         if _group_exists(process.pid):
+            if process.returncode:
+                raise OCIHardWorkerError.terminated(process.returncode, "materializer worker left a live descendant")
             raise OCIHardWorkerError("oci-worker-protocol", "materializer worker left a live descendant")
         writer.join(timeout=grace_seconds)
         reader.join(timeout=grace_seconds)
@@ -659,9 +677,15 @@ def materialize_layer_hard(
         )
         worker_reaped = True
         if time.monotonic() - started > float(timeout_seconds):
-            raise OCIHardWorkerError("oci-worker-timeout", "late materializer success was discarded")
-        if return_code != 0 or not output:
-            raise OCIHardWorkerError("oci-worker-protocol", "materializer worker returned no valid response")
+            raise OCIHardWorkerError(
+                "oci-worker-timeout", "late materializer response was discarded", returncode=return_code
+            )
+        if return_code != 0:
+            raise OCIHardWorkerError.terminated(return_code, "materializer worker terminated")
+        if not output:
+            raise OCIHardWorkerError(
+                "oci-worker-empty-response", "materializer worker closed output without a response", returncode=0
+            )
         try:
             response = OCIWorkerResponse.from_json_bytes(output)
         except OCIWorkerProtocolError:

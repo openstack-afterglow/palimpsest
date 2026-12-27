@@ -1499,7 +1499,7 @@ def test_materialize_image_hard_stops_after_first_failed_occurrence(
     def fake_materialize(selected, ordinal, **_kwargs):
         calls.append(ordinal)
         if ordinal == 1:
-            raise oci_materializer.OCIHardWorkerError("oci-worker-test", "injected failure")
+            raise oci_materializer.OCIHardWorkerError("oci-worker-internal", "injected failure")
         return _derived_result(selected, ordinal)
 
     monkeypatch.setattr(oci_materializer, "materialize_layer_hard", fake_materialize)

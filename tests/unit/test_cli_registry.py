@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -801,3 +802,9 @@ def test_native_run_cannot_replace_retained_package_root(tmp_path, monkeypatch, 
     monkeypatch.setattr(cli, "resolve_local_oci_run_request", inspect_intake)
     assert cli.main(["run", ref, "--name", "test", "--manifest", arm if override else amd]) == 1
     assert ("--manifest cannot override" if override else "intake reached") in capsys.readouterr().err
+    # The machine-readable form names only the fixed phase code, never the message.
+    argv = ["run", "--json-errors", ref, "--name", "test", "--manifest", arm if override else amd]
+    assert cli.main(argv) == 1
+    (line,) = capsys.readouterr().err.splitlines()
+    assert json.loads(line)["rejection"]["code"] == "pre-worker-request"
+    assert "cannot override" not in line and "intake reached" not in line
