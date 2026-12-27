@@ -293,3 +293,18 @@ machine-readable API contract matches the unchanged consumer routes in this
 source, not that the new console is deployed or that provider operations work.
 Local tests and a synthetic browser exercise do not replace the separately
 approved 0.3.32 console/provider journey.
+
+### Image build size and worker demand
+
+Registry imports, Dockerfile builds and Git builds accept `build_size`: `auto`
+(default), `small`, or `large`. Omission preserves the legacy request digest;
+explicit `auto` is a distinct replay descriptor. Owner job responses include
+`build_size_class` (`small` or `large`) alongside `status`, including while queued.
+
+For new claims, `X-Palimpsest-Worker-Capacity: small` excludes large image jobs
+and all Palimpsestfile recipe jobs. `large` or an absent header allows either
+class. Capacity has no effect on recovery or replay of an already settled claim.
+`GET /v1/image-worker/demand` uses the existing build-worker key and returns only
+`queued_small`, `queued_large`, `running`, and `oldest_queued_large_seconds`
+(null if no large job is queued). Recipe jobs count as large. This endpoint
+is read-only and uses `Cache-Control: no-store`.

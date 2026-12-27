@@ -36,6 +36,7 @@
       - palimpsest_build_worker_max_blob_bytes | int > 0
       - palimpsest_build_worker_cpus | string is match('^[0-9]+(?:\.[0-9]+)?$')
       - 0 < (palimpsest_build_worker_cpus | float) <= 16
+      - palimpsest_build_worker_capacity in ['', 'small', 'large']
       - palimpsest_build_worker_memory is match('^[1-9][0-9]?g$')
       - palimpsest_build_worker_pids_limit | string is match('^[0-9]+$')
       - 1 <= (palimpsest_build_worker_pids_limit | int) <= 8192

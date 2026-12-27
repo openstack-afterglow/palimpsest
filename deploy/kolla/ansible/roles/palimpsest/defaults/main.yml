@@ -30,12 +30,14 @@ palimpsest_build_worker_scratch_volume: palimpsest_build_worker_scratch
 palimpsest_build_worker_scratch_path: /var/lib/palimpsest/build-worker
 # Keep the persistent mount independent from an already-qualified journal subdirectory.
 palimpsest_build_worker_work_path: "{{ palimpsest_build_worker_scratch_path }}"
+palimpsest_build_worker_capacity: ""
 palimpsest_build_worker_memory: 6g
 palimpsest_build_worker_cpus: 2
 palimpsest_build_worker_pids_limit: 512
 palimpsest_build_worker_timeout_seconds: 3600
 palimpsest_build_worker_max_blob_bytes: 107374182400
 # Image import/build inputs are bounded separately from retained result blobs.
+palimpsest_hub_build_large_threshold_bytes: 1073741824
 palimpsest_registry_hosts: ["docker.io", "registry-1.docker.io", "ghcr.io", "quay.io"]
 # HTTPS Git hosts the Hub API may fetch build contexts from (POST /v1/git-builds).
 # Empty keeps the route off (503) and contacts nothing; list exact host names only.
@@ -313,6 +315,7 @@ palimpsest_hub_api_service:
     PALIMPSEST_HUB_STAGED_MAX_BYTES: "{{ palimpsest_hub_staged_max_bytes | string }}"
     PALIMPSEST_HUB_STAGED_TTL_SECONDS: "{{ palimpsest_hub_staged_ttl_seconds | string }}"
     PALIMPSEST_HUB_MAX_BLOCKING_OPERATIONS: "{{ palimpsest_hub_max_blocking_operations | string }}"
+    PALIMPSEST_HUB_BUILD_LARGE_THRESHOLD_BYTES: "{{ palimpsest_hub_build_large_threshold_bytes | string }}"
     PALIMPSEST_HUB_REGISTRY_HOSTS: "{{ palimpsest_registry_hosts | to_json }}"
     PALIMPSEST_HUB_GIT_ALLOWED_HOSTS: "{{ palimpsest_git_allowed_hosts | to_json }}"
     PALIMPSEST_HUB_IMAGE_SOURCE_POLICY: "{{ palimpsest_image_source_policy | to_json }}"
@@ -377,6 +380,7 @@ palimpsest_hub_build_worker_service:
   environment:
     PALIMPSEST_HUB_URL: "{{ palimpsest_build_worker_hub_origin }}"
     PALIMPSEST_HUB_BUILD_WORKER_KEY_FILE: "{{ palimpsest_build_worker_container_key_path }}"
+    PALIMPSEST_HUB_BUILD_WORKER_CAPACITY: "{{ palimpsest_build_worker_capacity }}"
     PALIMPSEST_HUB_BUILD_WORK_PATH: "{{ palimpsest_build_worker_work_path }}"
     PALIMPSEST_HUB_BUILD_TIMEOUT_SECONDS: "{{ palimpsest_build_worker_timeout_seconds | string }}"
     PALIMPSEST_HUB_MAX_BLOB_BYTES: "{{ palimpsest_build_worker_max_blob_bytes | string }}"

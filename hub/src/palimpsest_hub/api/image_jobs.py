@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 
-from palimpsest_hub.api.builds import require_build_lease, require_build_worker, require_claim_identity
+from palimpsest_hub.api.builds import require_build_lease, require_build_worker, require_claim_identity, worker_capacity
 from palimpsest_hub.api.hub import _factory_or_503, _legacy_inventory, _legacy_writer
 from palimpsest_hub.auth import package_target_project_id
 from palimpsest_hub.config import get_settings
@@ -26,6 +26,7 @@ router = APIRouter()
 
 
 class RegistryImportRequest(BaseModel):
+    build_size: Literal["auto", "small", "large"] = "auto"
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
@@ -38,6 +39,7 @@ class RegistryImportRequest(BaseModel):
 
 
 class DockerfileBuildRequest(BaseModel):
+    build_size: Literal["auto", "small", "large"] = "auto"
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
@@ -197,6 +199,12 @@ async def upload_context(request: Request, token_info: dict = Depends(_legacy_wr
     return await service.upload_context(request, token_info, digest, size)
 
 
+def build_payload(req):
+    # Excluding all unset fields would change legacy fingerprints.
+    exclude = set() if "build_size" in req.model_fields_set else {"build_size"}
+    return req.model_dump(mode="json", exclude=exclude)
+
+
 @router.post(
     "/registry-imports",
     status_code=202,
@@ -205,7 +213,7 @@ async def upload_context(request: Request, token_info: dict = Depends(_legacy_wr
 )
 async def registry_import(request: Request, token_info: dict = Depends(_legacy_writer)):
     req = await bounded_json(request, RegistryImportRequest, 8192)
-    payload = req.model_dump(mode="json")
+    payload = build_payload(req)
     payload["reference"] = service.normalize_registry_reference(req.reference)
     return service.serialize_job(await service.admit("registry", payload, token_info))
 
@@ -220,11 +228,13 @@ async def dockerfile_build(request: Request, token_info: dict = Depends(_legacy_
     req = await bounded_json(request, DockerfileBuildRequest, 2 * 1024 * 1024)
     if len(req.dockerfile.encode()) > 1024 * 1024:
         raise HTTPException(status_code=413, detail="Dockerfile exceeds byte limit")
-    return service.serialize_job(await service.admit("dockerfile", req.model_dump(mode="json"), token_info))
+    return service.serialize_job(await service.admit("dockerfile", build_payload(req), token_info))
 
 
 class GitDockerfileBuildRequest(GitBuildRequest):
     """A pinned Git checkout plus the image declarations a Dockerfile job needs."""
+
+    build_size: Literal["auto", "small", "large"] = "auto"
 
     request_id: UUID
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
@@ -317,9 +327,15 @@ async def delete_job(request: Request, job_id: UUID, token_info: dict = Depends(
 @router.post(
     "/image-worker/claim", status_code=202, dependencies=[Depends(require_build_worker)], operation_id="claim_image_job"
 )
-async def claim(identity: tuple[str, int] = Depends(require_claim_identity)):
-    result = await service.claim(*identity)
+async def claim(identity: tuple[str, int] = Depends(require_claim_identity), capacity: str = Depends(worker_capacity)):
+    result = await service.claim(*identity, capacity=capacity)
     return result if result is not None else Response(status_code=204)
+
+
+@router.get("/image-worker/demand", dependencies=[Depends(require_build_worker)], operation_id="get_build_demand")
+async def build_demand(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await service.demand()
 
 
 @router.get("/image-worker/claim", operation_id="recover_image_job_claim")

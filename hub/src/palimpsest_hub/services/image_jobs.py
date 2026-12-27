@@ -16,7 +16,7 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, union_all
 from starlette.responses import StreamingResponse
 
 from palimpsest_hub.api.hub import (
@@ -38,10 +38,10 @@ from palimpsest_hub.auth import (
 from palimpsest_hub.config import configured_image_source_policy, get_settings
 from palimpsest_hub.git_models import GitContext
 from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY, PalimpsestHubBuildContext, PalimpsestHubImageJob
-from palimpsest_hub.models import exact_identity
-from palimpsest_hub.services import claim_recovery, devcontainer, git_links
+from palimpsest_hub.models import PalimpsestHubBuild, exact_identity
+from palimpsest_hub.services import build_size, claim_recovery, devcontainer, git_links
 from palimpsest_hub.services.blob_references import retain_blob
-from palimpsest_hub.services.digest import compute_config_digest
+from palimpsest_hub.services.digest import compute_config_digest, image_request_digest
 from palimpsest_hub.services.git_context import ContextError
 from palimpsest_hub.services.git_context_retention import RetainedContext, fits_project_retention_cap
 from palimpsest_hub.services.git_source import GitSourceError, host_allowed
@@ -139,6 +139,8 @@ def serialize_job(row, *, worker=False, include_linked_git=False, owner_detail=F
         "started_at": iso(row.started_at),
         "completed_at": iso(row.completed_at),
     }
+    if not worker:
+        value["build_size_class"] = build_size.stored_class(getattr(row, "request_json", None))
     provenance = (row.request_json or {}).get("devcontainer") if not worker and row.kind == "dockerfile" else None
     if provenance is not None:
         value["devcontainer"] = {"version": provenance["version"]}
@@ -364,6 +366,28 @@ def _preflight(kind, payload):
     return settings, configured_image_source_policy(settings)
 
 
+async def _replay(session, project, caller, descriptor):
+    existing = await session.scalar(
+        select(PalimpsestHubImageJob).where(
+            exact_identity(PalimpsestHubImageJob.project_id, project),
+            PalimpsestHubImageJob.request_id == descriptor["request_id"],
+        )
+    )
+    if existing is None:
+        return None
+    stored = {"kind": existing.kind, **existing.request_json}
+    caller_fields = {
+        k: v for k, v in stored.items() if k not in ("build_size_class", "source_policy", "source_policy_digest")
+    }
+    if (
+        existing.created_by != caller
+        or existing.request_digest != image_request_digest(existing.kind, existing.request_json)
+        or caller_fields != descriptor
+    ):
+        raise HTTPException(status_code=409, detail="request_id is already bound to another descriptor")
+    return existing
+
+
 async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None = None):
     settings, policy = _preflight(kind, payload)
     if kind == "registry":
@@ -377,33 +401,22 @@ async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None
     caller_descriptor = {"kind": kind, **payload}
     context_digest = payload.get("context_digest")
     store = _store_or_503()
+    async with _factory_or_503()() as session:
+        existing = await _replay(session, project, token_info["user_id"], caller_descriptor)
+    if existing is not None:
+        return existing
+    payload = admit_sources(kind, payload, policy, settings.palimpsest_hub_registry_hosts)
+    size_class = await build_size.classify(kind, payload, settings, policy, normalize_registry_reference)
+    payload = {**payload, "source_policy": policy.to_dict(), "source_policy_digest": policy.digest}
+    fingerprint = image_request_digest(kind, payload)
+    payload["build_size_class"] = size_class
     async with (
         _locked_blobs(store, [context_digest] if context_digest else []),
         sql_mutex(_factory_or_503(), git_links.project_mutex(project)) as session,
     ):
-        existing = await session.scalar(
-            select(PalimpsestHubImageJob).where(
-                exact_identity(PalimpsestHubImageJob.project_id, project),
-                PalimpsestHubImageJob.request_id == payload["request_id"],
-            )
-        )
+        existing = await _replay(session, project, token_info["user_id"], caller_descriptor)
         if existing is not None:
-            stored_descriptor = {"kind": existing.kind, **existing.request_json}
-            stored_caller_descriptor = {
-                key: value
-                for key, value in stored_descriptor.items()
-                if key not in ("source_policy", "source_policy_digest")
-            }
-            if (
-                existing.created_by != token_info["user_id"]
-                or existing.request_digest != compute_config_digest(stored_descriptor)
-                or stored_caller_descriptor != caller_descriptor
-            ):
-                raise HTTPException(status_code=409, detail="request_id is already bound to another descriptor")
             return existing
-        payload = admit_sources(kind, payload, policy, settings.palimpsest_hub_registry_hosts)
-        payload = {**payload, "source_policy": policy.to_dict(), "source_policy_digest": policy.digest}
-        fingerprint = compute_config_digest({"kind": kind, **payload})
         if managed is not None:
             git = payload["git"]
             if "repository_id" in git:
@@ -683,7 +696,9 @@ async def _git_receipt_replay(req, token_info, project, *, repository_id=None):
             if managed and profile is not None
             else git.get("context_subdir") == req.context_subdir and git.get("dockerfile_path") == req.dockerfile_path
         )
-        and existing.request_digest == compute_config_digest({"kind": existing.kind, **stored})
+        and existing.request_digest == image_request_digest(existing.kind, stored)
+        and ("build_size" in stored) == ("build_size" in req.model_fields_set)
+        and stored.get("build_size", "auto") == req.build_size
         and stored.get("name") == req.name
         and stored.get("os_family") == req.os_family
         and stored.get("os_version") == req.os_version
@@ -720,6 +735,8 @@ def _git_payload(req, staged, *, repository_id=None):
         "visibility": req.visibility,
         "git": git,
     }
+    if "build_size" in req.model_fields_set:
+        payload["build_size"] = req.build_size
     if staged.devcontainer is not None:
         plan = staged.plan
         git.update(context_subdir=plan.build.context, dockerfile_path=plan.build.dockerfile)
@@ -888,7 +905,42 @@ async def context_for(session, job):
     return {"digest": context.digest, "size_bytes": context.size_bytes}
 
 
-async def claim(channel: str, sequence: int, *, recover: bool = False):
+async def demand():
+    """One read-only aggregate snapshot across both worker protocols."""
+    from sqlalchemy import case, literal
+
+    image, recipe = PalimpsestHubImageJob, PalimpsestHubBuild
+    rows = union_all(
+        select(
+            image.status.label("status"),
+            image.created_at.label("created"),
+            case((image.request_json["build_size_class"].as_string() == "small", 1), else_=0).label("small"),
+        ).where(image.status.in_(("queued", "building"))),
+        select(recipe.status, recipe.created_at, literal(0)).where(recipe.status.in_(("queued", "building"))),
+    ).subquery()
+    small = (rows.c.status == "queued") & (rows.c.small == 1)
+    large = (rows.c.status == "queued") & (rows.c.small == 0)
+    async with _factory_or_503()() as session:
+        queued_small, queued_large, running, oldest = (
+            await session.execute(
+                select(
+                    func.count(case((small, 1))),
+                    func.count(case((large, 1))),
+                    func.count(case((rows.c.status == "building", 1))),
+                    func.min(case((large, rows.c.created))),
+                )
+            )
+        ).one()
+    age = None if oldest is None else max(0, int((now() - oldest.replace(tzinfo=UTC)).total_seconds()))
+    return {
+        "queued_small": queued_small,
+        "queued_large": queued_large,
+        "running": running,
+        "oldest_queued_large_seconds": age,
+    }
+
+
+async def claim(channel: str, sequence: int, *, recover: bool = False, capacity: str = ""):
     settings = get_settings()
     async with locked_jobs() as session:
         cursor, settled = await claim_recovery.prepare(session, "image", channel, sequence)
@@ -914,11 +966,13 @@ async def claim(channel: str, sequence: int, *, recover: bool = False):
             )
         ).all()
         for job in jobs:
+            if capacity == "small" and build_size.stored_class(job.request_json) != "small":
+                continue
             if not _has_publication_declarations(job):
                 job.status, job.error_code, job.completed_at = "error", "publication_metadata_required", now()
                 continue
             try:
-                if compute_config_digest({"kind": job.kind, **job.request_json}) != job.request_digest:
+                if image_request_digest(job.kind, job.request_json) != job.request_digest:
                     raise HTTPException(status_code=409)
                 if job.request_json.get("visibility", LEGACY_JOB_VISIBILITY) != job.visibility:
                     raise HTTPException(status_code=409)
@@ -942,7 +996,16 @@ async def claim(channel: str, sequence: int, *, recover: bool = False):
                     key: value
                     for key, value in job.request_json.items()
                     if key
-                    not in ("request_id", "name", "platform", "source_policy", "source_policy_digest", "devcontainer")
+                    not in (
+                        "request_id",
+                        "name",
+                        "platform",
+                        "source_policy",
+                        "source_policy_digest",
+                        "devcontainer",
+                        "build_size",
+                        "build_size_class",
+                    )
                     and not (key == "git" and (linked_git_provenance(job) or "devcontainer" in job.request_json))
                 },
                 **({"reject_devcontainer_metadata": True} if "devcontainer" in job.request_json else {}),
@@ -1108,7 +1171,7 @@ async def complete(job_id, lease, descriptor):
         if not _has_publication_declarations(job):
             raise HTTPException(status_code=409, detail="image publication requires proven creator and OS declarations")
         if job.visibility != job.request_json.get("visibility", LEGACY_JOB_VISIBILITY) or (
-            compute_config_digest({"kind": job.kind, **job.request_json}) != job.request_digest
+            image_request_digest(job.kind, job.request_json) != job.request_digest
         ):
             raise HTTPException(status_code=409, detail="image publication visibility or request binding changed")
         if job.status == "complete":

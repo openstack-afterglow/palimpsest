@@ -4,6 +4,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Classify remote image build demand and allow small workers to leave large jobs queued.
+
 - Hub: an instance whose server never got a host (`No valid host was found`) can be deleted.
   Nova leaves its boot volume `reserved` without an attachment, which the Hub refused with 409.
 - Kolla: the remote build worker may use up to 16 CPUs, 99 GiB and 8192 PIDs (was 2, 6 GiB, 512; the

@@ -2624,3 +2624,15 @@ auth-record deletion provides attestation or immediate eviction of a live client
 The operator selected preparation outside this assistant's current read-only
 window. Until it is supplied and the exact deployment/test resources are
 approved, keep profiles inactive and report native warm-start acceptance pending.
+
+### Remote image worker capacity
+
+By default the remote executor sends no capacity header and can claim either
+class. Set `PALIMPSEST_HUB_BUILD_WORKER_CAPACITY` on the executor to `small` or
+`large` to announce its capacity. Set
+`PALIMPSEST_HUB_BUILD_LARGE_THRESHOLD_BYTES` on the Hub API to override the
+1 GiB compressed threshold. The auto estimator can only budget known, literal
+external FROM images on the requested platform (or the registry import source).
+It falls back to `large` if anonymous metadata is unavailable, redirects or
+authentication are required, or inputs are ambiguous. A tag can change and
+compressed bytes are not a RAM guarantee; use `large` for known heavy builds.

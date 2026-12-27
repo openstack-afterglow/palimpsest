@@ -32,6 +32,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.models import PalimpsestHubBuild, exact_identity
 from palimpsest_hub.rate_limit import limiter
 from palimpsest_hub.services import builds as build_service
+from palimpsest_hub.services.build_size import CAPACITY_HEADER
 from palimpsest_hub.services.digest import normalize_digest
 from palimpsest_hub.services.hub_store import KIND_CLOUD_IMAGE, MEDIA_TYPE_LAYER_SQUASHFS
 from palimpsest_hub.services.worker_leases import sql_mutex
@@ -258,11 +259,20 @@ class BuildFailure(BaseModel):
     error_code: Literal["build_failed", "build_timeout", "cleanup_failed"]
 
 
+def worker_capacity(request: Request) -> str:
+    capacity = request.headers.get(CAPACITY_HEADER, "")
+    if capacity not in ("", "small", "large"):
+        raise HTTPException(status_code=422, detail="invalid worker capacity")
+    return capacity
+
+
 @router.post(
     "/build-worker/claim", status_code=202, dependencies=[Depends(require_build_worker)], operation_id="claim_hub_build"
 )
-async def claim_hub_build(identity: tuple[str, int] = Depends(require_claim_identity)) -> Any:
-    claim = await build_service.claim_build(*identity)
+async def claim_hub_build(
+    identity: tuple[str, int] = Depends(require_claim_identity), capacity: str = Depends(worker_capacity)
+) -> Any:
+    claim = await build_service.claim_build(*identity, capacity=capacity)
     return claim if claim is not None else Response(status_code=204)
 
 

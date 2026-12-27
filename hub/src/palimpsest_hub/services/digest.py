@@ -120,6 +120,10 @@ def compute_config_digest(config: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def image_request_digest(kind, payload):
+    return compute_config_digest({"kind": kind, **{k: v for k, v in payload.items() if k != "build_size_class"}})
+
+
 def build_layer_config(
     *,
     name: str,

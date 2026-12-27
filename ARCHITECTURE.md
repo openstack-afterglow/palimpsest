@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "cd669e2c0d82123320f3d9f0c39e39753d07b82f56ec39ce794a45be8748d123",
-  "reviewed_at": "2026-12-27T04:40:13Z",
-  "summary": "Instances whose server was never scheduled can be deleted with their reserved boot volume"
+  "source_sha256": "efaf8d2d40f4039d2368e01e2f695e9652d41704ac836af51535fe1d2d0eb0c6",
+  "reviewed_at": "2026-12-27T06:25:14Z",
+  "summary": "Size-class image admission, capacity-fenced fresh claims and aggregate worker demand"
 }
 ```
 <!-- architecture-review:end -->
@@ -4957,3 +4957,16 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ## Immutable block-layer design proposal (not product code)
 
 `docs/design/immutable-block-layers/` and `examples/immutable-block-layers/` describe a proposed OverlayBD stack shared by local KVM and an OpenStack/Ceph RBD compute path. Nothing in the product imports the reference code. A one-node disposable VM run exposed two block-device hazards when a sparse upper is used as a VM disk: sub-4 KiB writes can lose the rest of a 4 KiB block after reopen, and guest flushes are not delivered to the upper by the default TCMU cache setting. The reference code applies `dm-ebs` alignment and enables flush delivery; timeout settings are also raised. Nova/Cinder, multiple hosts, live migration, GPU and performance were not tested. See the design README for the verification matrix and the unverified alternative (RBD clone chain).
+
+## Remote worker build classes
+
+Admission preserves legacy descriptors when `build_size` is absent and stores
+`build_size_class` in the existing image request JSON, outside its fingerprint.
+Explicit `build_size` participates in replay binding. An anonymous bounded OCI
+metadata estimate runs after source-policy admission and outside SQL transactions
+and claim mutexes; a lookup before estimation avoids probing on replay, and the
+original project-serialized check still arbitrates concurrent admissions.
+Unknown size, missing class, and all recipe builds are large. Capacity filters
+only fresh claims after the channel/sequence settlement check. Within each
+protocol the eligible FIFO order is unchanged. The machine-key demand endpoint
+aggregates both queues without expiring leases or exposing job identities.
