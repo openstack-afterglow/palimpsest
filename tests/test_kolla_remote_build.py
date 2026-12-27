@@ -108,6 +108,7 @@ def _run_lifecycle(
     )
     for path in (role / "tasks").glob("*.yml"):
         tasks = yaml.safe_load(path.read_text()) or []
+        outer = {id(task) for task in tasks}
         for number, task in enumerate(_flat(tasks)):
             for filesystem_module in ("ansible.builtin.file", "ansible.builtin.copy", "ansible.builtin.template"):
                 if filesystem_module in task:
@@ -127,6 +128,9 @@ def _run_lifecycle(
                 "kolla_toolbox",
             ):
                 if module not in task:
+                    continue
+                if module == "ansible.builtin.command" and id(task) not in outer:
+                    # Read-only path and mount queries of the storage gate stay real.
                     continue
                 args = task.pop(module)
                 # Execute the actual image-ref validator; intercept Docker/git only.

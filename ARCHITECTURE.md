@@ -4942,8 +4942,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "9cdcc262f4b746feeb8e64cdada1cf7a2cecfbea5f98ad9c901ae9859f156aa2",
-  "reviewed_at": "2026-12-27T14:01:08Z",
+  "source_sha256": "bd87a914aaad02445072b037830094edca057b366b54988d0389ccc093397eaf",
+  "reviewed_at": "2026-12-27T14:53:53Z",
   "summary": "Build-worker resizing keeps blocked transitions fenced and alerts; image and recipe jobs take turns"
 }
 ```
