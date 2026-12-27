@@ -122,6 +122,11 @@ def _open_directory(root: Path, *, create: bool = False, user_state: bool = Fals
         raise
 
 
+def open_diagnostic_directory(path: Path, *, create: bool) -> int:
+    """Pin the configured owner-state child without following ancestor symlinks."""
+    return _open_directory(path, create=create, user_state=True)
+
+
 def _open_file(directory: int) -> tuple[int, bool]:
     flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
