@@ -303,8 +303,8 @@ field, omits `build_size_class` and ignores the capacity header. A client can re
 
 Registry imports, Dockerfile builds and Git builds accept `build_size`: `auto`
 (default), `small`, or `large`. It is a scheduling hint outside the stored request and
-its digest, so a replay with another hint returns the same job. `large` always counts;
-`small` counts only where the Hub cannot measure the size. Owner job responses include
+its digest, so a replay with another hint returns the same job. `large` always counts.
+`small` is accepted but changes nothing: a job is small only if the Hub measured it so. Owner job responses include
 `build_size_class`: `small`, `large`, or `unknown` while the size has not been measured.
 
 For new claims, `X-Palimpsest-Worker-Capacity: small` excludes large image jobs

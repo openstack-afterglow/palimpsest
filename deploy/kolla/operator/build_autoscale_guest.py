@@ -6,6 +6,8 @@ Files in the control directory, which is on the VM's persistent disk:
   hold                  the worker claims nothing while this exists; names the scaler transition that owns it
   gate.lock             held shared by the worker during each job or probe, exclusively here to stop it
   operation.lock        one run of this helper at a time
+  role.lock             exists while the Kolla role stops, replaces or removes the container; names that run.
+                        Taken and compared with `hold` under operation.lock, so a drain and the role exclude each other
   probe.json            the worker's answer to the challenge in `hold`
   channel, journal/     the worker's claim identity and journal
 
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-from build_autoscale import STORAGE, Unsafe, atomic, storage_line, sync_directory
+from build_autoscale import STORAGE, Blocked, Unsafe, atomic, storage_line, sync_directory
 
 # Remote ends of Ansible modules, with and without pipelining.
 ANSIBLE = re.compile(r"AnsiballZ_|ansible-tmp-|BECOME-SUCCESS-|python[0-9.]* && sleep 0")
@@ -37,6 +39,12 @@ MOVED = "worker.json.moved"
 
 class Busy(Exception):
     pass
+
+
+class RoleBusy(Busy):
+    def __init__(self, receipt):
+        super().__init__(receipt["busy"])
+        self.receipt = receipt
 
 
 class Guest:
@@ -48,10 +56,11 @@ class Guest:
         self.control = Path(config["control_path"])
         self.mode = self.control / "mode"
         self.hold = self.control / "hold"
+        self.role = self.control / "role.lock"
         self.journal = self.control / "journal" / "worker.json"
 
     def cmd(self, *args, timeout=45):
-        result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, text=True)
+        result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, text=True, errors="replace")
         if result.returncode:
             raise Unsafe(f"{Path(args[0]).name} failed on the worker VM")
         return result.stdout
@@ -115,13 +124,91 @@ class Guest:
         except FileNotFoundError:
             return None
         try:
-            return json.loads(value)["transition"]
+            owner = json.loads(value)["transition"]
+            return owner if isinstance(owner, str) else ""
         except (ValueError, KeyError, TypeError):
             return ""
 
     def require_own_hold(self):
         if not self.transition or self.owner() != self.transition:
             raise Unsafe("the worker hold does not belong to this transition")
+
+    def boot_id(self):
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+    def role_record(self):
+        """A blank record denotes a legacy or invalid lock, not permission to remove it."""
+        try:
+            record = json.loads(self.role.read_text())
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return {}
+        if (
+            isinstance(record, dict)
+            and isinstance(record.get("token"), str)
+            and record["token"]
+            and type(record.get("created_at")) is int
+            and record["created_at"] > 0
+            and record.get("boot_id") == self.boot_id()
+        ):
+            return record
+        return {}
+
+    def role_status(self, record):
+        if record is None:
+            return {}
+        if not record:
+            return {
+                "busy": "role.lock is from another boot or has no valid boot record; see docs/install.md",
+                "stale_role_lock": True,
+            }
+        return {
+            "busy": "a Kolla run is working on the worker container",
+            "role_age": max(0, int(time.time()) - record["created_at"]),
+        }
+
+    def require_no_role(self):
+        """Only the abandoned same-boot run of this hold's owner may be displaced (see remote_work())."""
+        record = self.role_record()
+        if record is None:
+            return
+        if record and self.transition and record["token"] == self.transition == self.owner():
+            self.unlock_role(self.transition)
+        else:
+            raise RoleBusy(self.role_status(record))
+
+    def lock_role(self, mode):
+        """For the Kolla role: keep the scaler from draining until unlock_role, or fail because it already has."""
+        owner = self.owner()
+        if owner and owner != self.transition:
+            raise Unsafe(f"A resize holds this build worker: {owner}")
+        token = self.transition if owner else secrets.token_hex(16)
+        record = self.role_record()
+        if record is not None and not record:
+            raise Unsafe(self.role_status(record)["busy"])
+        if record and record["token"] != token:
+            raise Unsafe(
+                "another Kolla run works on this build worker; if it is dead, see role.lock in docs/install.md"
+            )
+        if self.scratch:
+            # A resize may have finished since the run read its variables: they must describe this VM.
+            self.verify_storage(mode)
+            self.verify_control()
+        if record is None:
+            record = {"token": token, "boot_id": self.boot_id(), "created_at": int(time.time())}
+            atomic(self.role, (json.dumps(record) + "\n").encode())
+        return {"lock": token}
+
+    def unlock_role(self, token):
+        """Only the run that took the lock, whose token this is, may drop it. Repeating it is harmless."""
+        record = self.role_record()
+        if record is not None and not record:
+            raise Unsafe(self.role_status(record)["busy"])
+        if record and record["token"] == token:
+            self.role.unlink()
+            sync_directory(self.control)
+        return {"lock": None}
 
     def journal_state(self):
         value = json.loads(self.journal.read_bytes())
@@ -172,6 +259,11 @@ class Guest:
 
     # Actions
 
+    def configure_check(self):
+        self.require_own_hold()
+        self.require_no_role()
+        return {"held": True}
+
     def fenced(self):
         self.require_own_hold()
         stopped, absent = self.stopped()
@@ -179,6 +271,7 @@ class Guest:
 
     def drain(self, mode):
         """Stop new claims at once and the worker as soon as its current job is finished."""
+        self.require_no_role()
         owner = self.owner()
         if owner == "":
             raise Busy("the worker is held by an operator")
@@ -198,6 +291,7 @@ class Guest:
         which a worker settles as empty when it starts again, also after a power loss in the middle of one.
         """
         self.require_own_hold()
+        self.require_no_role()
         fd = os.open(self.control / "gate.lock", os.O_RDONLY | os.O_NOFOLLOW)
         try:
             try:
@@ -250,12 +344,16 @@ class Guest:
         if not self.owner():
             return {"held": False}  # Finished before, or the drain never got as far as the hold.
         self.require_own_hold()
+        self.require_no_role()
         if not self.start():
             return {"held": True, "absent": True}
+        if not self.container_running():
+            raise Blocked("worker container is not running after cancellation start; the hold remains")
         return self.unhold()
 
     def prepare(self, mode):
         self.require_own_hold()
+        self.require_no_role()
         self.verify_control()
         layout = storage_line(mode, *self.ram_sizes)
         # A repeated prepare after a successful reconfigure is read-only.
@@ -273,6 +371,22 @@ class Guest:
         self.cmd("systemctl", "start", self.c["docker_service"], timeout=180)
         return self.verify_storage(mode)
 
+    def health(self):
+        """Observe any hold and the container without challenging readiness or displacing a role lock."""
+        if role := self.role_status(self.role_record()):
+            return role
+        return {"held": self.owner() is not None, "running": self.container_running()}
+
+    def container_running(self):
+        try:
+            container = self.inspect()
+        except Unsafe:
+            state = self.cmd("systemctl", "show", "-p", "ActiveState", "--value", self.c["docker_service"]).strip()
+            if state not in ("inactive", "failed"):
+                raise
+            return False
+        return container is not None and container["State"]["Running"]
+
     def status(self, mode):
         """Describe the worker; `ready` needs an answer to a challenge issued during this call.
 
@@ -283,7 +397,11 @@ class Guest:
         if container is None:
             raise Unsafe("the worker container does not exist")
         held = self.owner()
-        ready = held == self.transition != "" and self.probed(container)
+        if held == self.transition != "":
+            self.require_no_role()
+            ready = self.probed(container)
+        else:
+            ready = False
         env = dict(item.split("=", 1) for item in container["Config"]["Env"])
         return {
             **self.journal_state(),
@@ -320,9 +438,10 @@ class Guest:
         return False
 
     def release(self, mode):
-        if self.owner() is None:
+        if not self.owner():
             return {"held": False}  # A lost receipt: the worker may already have claimed.
         self.require_own_hold()
+        self.require_no_role()
         if not self.status(mode)["ready"]:
             raise Busy("the worker is not ready")
         return self.unhold()
@@ -342,6 +461,7 @@ class Guest:
 
     def move_journal(self, source, target):
         """Leave exactly one usable journal: a worker started on the old side halts instead of claiming."""
+        self.require_no_role()
         if self.owner() is not None:
             raise Unsafe("the worker is held; finish the pending transition first")
         if not self.stopped()[0] or self.worker_alive(source.parent) or self.worker_alive(target.parent):
@@ -366,12 +486,19 @@ class Guest:
     def run(self, action, mode):
         if action == "verify-storage":  # The Kolla role, before it starts the container.
             return {**self.verify_storage(mode), **self.verify_control()}
+        if action == "role-status":  # Read the atomic marker even when a remote helper is busy.
+            return self.role_status(self.role_record())
         actions = {
+            "health": self.health,
+            "held": lambda: {"held": bool(self.transition) and self.owner() == self.transition},
+            "role-lock": lambda: self.lock_role(mode),
+            "role-unlock": lambda: self.unlock_role(self.transition),
             "drain": lambda: self.drain(mode),
             "stop": self.stop,
             "fenced": self.fenced,
             "cancel": self.cancel,
             "prepare": lambda: self.prepare(mode),
+            "configure-check": self.configure_check,
             "status": lambda: self.status(mode),
             "release": lambda: self.release(mode),
             "import-journal": lambda: self.import_journal(Path(mode)),
@@ -385,12 +512,20 @@ class Guest:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                if not action.startswith("role-") and (role := self.role_status(self.role_record())):
+                    return role
                 raise Busy("an earlier operation is still running on the worker VM") from None
-            if self.remote_work():
+            if not action.startswith("role-") and self.remote_work():
+                if role := self.role_status(self.role_record()):
+                    return role
                 raise Busy("an Ansible task is still running on the worker VM")
             return actions[action]()
+        except RoleBusy as exc:
+            return exc.receipt
         except Busy as exc:
             return {"busy": str(exc)}
+        except Blocked as exc:
+            return {"blocked": str(exc)}
         except Unsafe as exc:
             return {"refused": str(exc)}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -414,7 +549,10 @@ def main():
     signal.alarm(config.get("operation_seconds", 900))  # A helper nobody waits for must end, too.
     guest = Guest(config, args.transition, args.scratch_bytes, args.tmpfs_gib, args.image_gib)
     try:
-        print(json.dumps(guest.run(args.action, args.mode)))
+        answer = guest.run(args.action, args.mode)
+        if args.action in ("role-lock", "role-unlock") and "lock" not in answer:
+            raise Unsafe(answer.get("busy") or answer["refused"])  # Ansible looks at the exit status.
+        print(json.dumps(answer))
     except Unsafe as exc:
         raise SystemExit(str(exc)) from None
 

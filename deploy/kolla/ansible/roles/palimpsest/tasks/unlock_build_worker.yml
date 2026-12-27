@@ -1,0 +1,19 @@
+---
+- name: Unlock | Let the scaler drain the worker again
+  become: true
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ palimpsest_build_worker_guest_helper }}"
+      - "{{ palimpsest_build_worker_guest_config }}"
+      - role-unlock
+      - "{{ palimpsest_build_worker_capacity }}"
+      - "0"
+      - "0"
+      - "0"
+      - "{{ (palimpsest_build_worker_lock.stdout | default('{}', true) | from_json).lock | default('') }}"
+  register: palimpsest_build_worker_unlock
+  until: palimpsest_build_worker_unlock.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false

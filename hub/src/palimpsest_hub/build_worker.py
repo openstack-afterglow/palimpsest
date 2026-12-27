@@ -689,6 +689,7 @@ class BuildWorker:
         self.transport = transport
         self.journal = journal
         self.stop = stop
+        self.served = "recipe"  # The queue of the latest job; the other one is asked first. Not worth a journal key.
 
     @staticmethod
     def _route(record, suffix=""):
@@ -831,6 +832,7 @@ class BuildWorker:
             raise WorkerHalted("invalid worker journal phase")
         _uuid(record["id"])
         _uuid(record["lease"])
+        self.served = record.get("protocol", "recipe")
         self._cleanup(record)
         if record["phase"] == "output_pending" and record.get("protocol") == "image":
             from .image_executor import upload
@@ -1008,7 +1010,8 @@ class BuildWorker:
         awaiting_response = False
         accepted = False
         try:
-            for candidate in ("image", "recipe"):
+            # Take turns, so that neither queue starves the other while both have jobs.
+            for candidate in ("recipe", "image") if self.served == "image" else ("image", "recipe"):
                 pending = self.journal.begin_claim(candidate)
                 route = self._claim_route(candidate)
                 awaiting_response = True
@@ -1034,6 +1037,7 @@ class BuildWorker:
                     }
                     self.journal.save(identity)
                     record = identity
+                    self.served = candidate
                     if candidate == "image":
                         claim = image_executor.validate_claim(value, self.settings)
                     else:

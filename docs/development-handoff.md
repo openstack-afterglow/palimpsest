@@ -10611,3 +10611,67 @@ and Docker on a worker VM, the journal hand-over on a real worker, and a build s
 scaler. No cloud call, remote access, publication or production change was made. The final
 tree has had no independent review; no Astra or Sol review was available. Publication, rollout
 and enabling each need separate approval.
+
+### Build-worker autoscaling: fencing after the review of `db8904a` — local source and simulation only (2026-12-27)
+
+Branch `fix/build-autoscale-fencing` from `db8904a`, not pushed. The review approved deploying with
+everything off and refused enabling. What changed, by finding:
+
+1. Ambiguous submission: only a 4xx answer, a client log without a request, or Nova's own action and
+   migration of our request id end the fence. Otherwise the worker stays held, the unit fails, and an
+   operator uses `--resolve` ([install.md](install.md#a-transition-that-needs-a-decision)).
+2. Foreign migration: the identity of our migration is saved and compared before every guest action and
+   again directly before confirm and revert. Remaining gap: Nova's confirm and revert name no migration,
+   so an operation started in the second between the check and the call is not excluded.
+3. Release: phase `unhold` is saved first and asks the guest whether the hold still exists.
+4. Latch: part of the state write that ends the transition.
+5. Queues: the worker alternates between image and recipe jobs. The turn is in memory; a restart without
+   a retained job starts with images again.
+6. Hint: `small` no longer lowers anything. Unbounded: offline `RUN` output and inherited `ONBUILD`.
+7. Lock: `role.lock`, taken by the guest helper in one step with the look at the hold. Remaining gap:
+   unmanaged workers, and anything that touches Docker or the storage without the role.
+
+The interruption test stops the scaler before and after every state write and external call, and loses
+every answer, for a grow, a shrink and a failed grow. Only two points in each direction are undecidable,
+between saving phase `resize` and saving its answer; they end fenced with an alert.
+
+Against the `db8904a` scripts, 69 of these tests failed, among them the late, the foreign and the
+interrupted resize with the worker released. On the final tree (macOS, Python 3.12, Ansible 2.19.14):
+
+- `tests/test_kolla_build_autoscale.py` 169 passed, 1 skipped (the sandbox may not run `ps`);
+  `..._guest.py` 28; `test_kolla_remote_build.py` 76, including the equality of the default containers
+  with `d603d59`; role contracts 81; assets 5.
+- Hub: build size 59, build worker 170, image executor 70, mixed versions 9, image jobs 206, image
+  exports 23, export delegation 56, all passed.
+
+Not tested: a real Nova, `openstack` client, Docker, systemd, `kolla-ansible` run or MariaDB. The log
+format and the column names were compared with the current upstream sources of keystoneauth and
+python-openstackclient, not with the installed versions; an unknown format fails closed. The final tree
+has had no independent review. Enabling still needs one, a live qualification and separate approval.
+
+### Build-worker autoscaling: persistent blocked-state alerts — local verification (2026-12-27)
+
+Source: `d9d38fd` on `fix/build-autoscale-fencing`, based on `a12a0f1`; portable
+Kolla fixture follow-up: `1bb26ed`.
+The latch fails every timer run while present. A blocked deadline, stale role lock, or
+inconsistent Nova/worker state raises an alert without settling Nova or releasing the
+worker. The direct-client timeout and disposition changes keep uncertain submissions
+fenced. The [operator runbook](install.md#a-transition-that-needs-a-decision) documents
+the wait, the read-only Nova diagnostics and the boundaries on manual recovery. No
+old-boot lock is automatically removed.
+
+Local evidence: 19 new regression cases failed before the implementation. On the
+source above, scaler tests passed 195 (one process-cleanup test skipped because the
+sandbox cannot run `ps`), and guest tests passed 35. This includes lost receipts,
+crashes before and after alert/latch publication, readiness fencing and journal
+preservation. Role contracts passed 81. The first complete remote-build run had six
+fixture failures because the local helper lacked Linux boot identity or had a legacy
+lock where the fixture expected a current-boot competitor. After modelling boot identity
+and the current record, remote-build passed all 76; the competing-lock case also passed
+against the final fixture. The lane manifest, repository-wide Ruff lint/format, shell
+syntax for the RAM helper (no shell files changed), and staged architecture guard passed.
+
+No live OpenStack/Placement or CLI compatibility proof, no SSH, no worker VM reboot,
+no live Docker/systemd or Kolla recovery, no push or production change. No independent
+Astra/Sol verification was available. Publication, rollout and enabling remain separate
+approval boundaries.

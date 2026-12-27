@@ -6,14 +6,25 @@ All notable changes to Palimpsest Local are documented here.
 
 - Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build
   worker that reports the capacity `small` gets only image jobs measured below 1 GiB of compressed
-  input; larger, unmeasured and recipe jobs stay queued. Jobs accept the hint `build_size`, and
+  input; larger, unmeasured and recipe jobs stay queued. Jobs accept the hint `build_size`, which can
+  only raise the class, and
   `GET /v1/image-worker/demand` reports queue totals. Classes are stored in the new table
   `palimpsest_hub_image_job_sizes`: run `palimpsest-hub-bootstrap` before enabling the setting.
   The previous Hub version keeps working with the table.
+- Build worker: image and recipe jobs take turns while both are queued. Image jobs used to go first
+  always, so a steady stream of them starved recipe builds. Protocol and journal are unchanged.
 - Kolla: an opt-in scaler on the deployment host (`deploy/kolla/operator/build_autoscale.py`) resizes the
   single build server between a small and a large flavor and finishes or reverts every resize it
   started. The large profile is 64 GiB of RAM, a 62g container and 53687091200 bytes of scratch,
   because 48 GiB failed a CUDA PyTorch import with ENOSPC. Growing on the same host needs 8 + 64 GiB free.
+  It continues only with proof that Nova settled its own request; otherwise the worker stays held, the
+  service unit fails and an operator decides with `--resolve` (docs/install.md).
+- Kolla: the role and the scaler exclude each other with a lock on a managed build worker while the
+  role stops, replaces or removes its container.
+- Kolla: the scaler fails every timer run while its failure latch exists, and alerts on
+  blocked phases, long-held or stale role locks, unexpected Nova states, orphaned holds,
+  and stopped workers. A resize timeout without a logged POST stays fenced; `--resolve`
+  waits from submission and shows Nova's latest action and migration.
 - Build worker: with managed storage the claim journal lives on the persistent disk, and the worker
   halts without the journal that was handed over. The Kolla role refuses every action on a worker
   that a resize holds. With default settings the rendered containers do not change.

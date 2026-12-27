@@ -106,9 +106,11 @@ def test_run_with_a_network_is_not_measured():
         ("auto", "large", "large"),
         ("auto", "unmeasured", "large"),
         ("auto", "unknown", "large"),
-        ("small", "large", "large"),  # A hint never overrides a measured size.
-        ("small", "unmeasured", "small"),
-        ("small", "unknown", "small"),
+        ("small", "small", "small"),
+        ("small", "large", "large"),  # A hint only ever raises the class.
+        ("small", "unmeasured", "large"),
+        ("small", "unknown", "large"),
+        ("large", "unmeasured", "large"),
         ("large", "small", "large"),
     ],
 )
@@ -297,6 +299,10 @@ async def test_unmeasurable_and_recipe_jobs_are_large(scheduling):
     h = scheduling
     job = (await build(h, "FROM alpine\nRUN --mount=type=cache,target=/c true")).json()
     assert job["build_size_class"] == "large" and not h.lookups
+    hinted = (await build(h, "FROM alpine\nRUN --mount=type=cache,target=/c true", build_size="small")).json()
+    assert hinted["build_size_class"] == "large", "nobody measured that it is small"
+    held_back = await h.client.post("/v1/image-worker/claim", headers={**claim_headers(), **SMALL_WORKER})
+    assert held_back.status_code == 204
     recipe = {"id": str(uuid4()), "status": "queued", "created_at": datetime.now(UTC)}
     for column in PalimpsestHubBuild.__table__.columns:
         if not column.nullable and column.name not in recipe:
@@ -305,7 +311,7 @@ async def test_unmeasurable_and_recipe_jobs_are_large(scheduling):
     async with h.factory() as session, session.begin():
         await session.execute(PalimpsestHubBuild.__table__.insert(), [recipe])
     totals = await demand(h)
-    assert (totals["queued_small"], totals["queued_large"], h.lookups) == (0, 2, [])
+    assert (totals["queued_small"], totals["queued_large"], h.lookups) == (0, 3, [])
 
 
 @pytest.fixture

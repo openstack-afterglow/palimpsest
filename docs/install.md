@@ -2636,8 +2636,11 @@ compressed layers of its registry images plus its context stay below
 `palimpsest_hub_build_large_threshold_bytes` (1 GiB). Everything the Hub cannot
 measure counts as large: recipe builds, a failed lookup (repeated while the job is
 queued), registries outside `palimpsest_registry_hosts`, remote `ADD`, and any `RUN`
-with network access. Compressed size is not a RAM guarantee; submit known heavy
-builds with `build_size: large`. A worker that reports the capacity `small` gets only
+with network access. A hint can only raise the class: `small` never lowers a measured
+or unmeasurable `large`. Compressed size is not a RAM guarantee, and two things are not
+bounded at all: what an offline `RUN` generates or unpacks, and `ONBUILD` instructions
+inherited from a base image, which the Hub does not see. Submit such builds with
+`build_size: large`. A worker that reports the capacity `small` gets only
 small jobs, large ones stay queued. A worker that reports nothing gets every job.
 
 #### Database step
@@ -2705,8 +2708,9 @@ Requirements:
   disk, and with disk values that fit the same boot volume. The large one is private.
 - A host aggregate with exactly the property `build_worker=dedicated`, no availability
   zone, and no other use of this key and value.
-- An `openstack` command with the Placement plugin. Its account must see the server's
-  host and migrations (microversion 2.59), provider inventories and usages including
+- An `openstack` command with the Placement plugin that logs through keystoneauth with
+  `--debug` (the normal client does). Its account must see the server's host, migrations
+  and actions (`server migration list`, `server event list`, microversion 2.59), provider inventories and usages including
   nested providers, change this aggregate, and resize, confirm and revert this server.
   Provide its authentication through the service's `EnvironmentFile`, never in the JSON,
   globals, command arguments or the repository.
@@ -2720,7 +2724,8 @@ with these sizes. The runs qualify the sizes, not a resize by this scaler.
 Install `build_autoscale.py`, `build_autoscale_ansible.py` and
 `build_autoscale_guest.yml` on the deployment host, and `build_autoscale.py`,
 `build_autoscale_guest.py`, `palimpsest-build-ram` and its service (optionally the trim
-timer) on the worker VM, at the paths used below. All identifiers are placeholders.
+timer) on the worker VM, at the paths used below. Always install the scripts of one
+version on both; the role of this version needs the guest helper of this version. All identifiers are placeholders.
 
 Deployment host `/etc/palimpsest/build-autoscale.json`:
 
@@ -2766,6 +2771,8 @@ Deployment host `/etc/palimpsest/build-autoscale.json`:
   "transition_timeout": 600,
   "guest_timeout": 240,
   "reconfigure_timeout": 900,
+  "role_lock_alert_seconds": 1800,
+  "resolve_min_seconds": 300,
   "max_failures": 3
 }
 ```
@@ -2783,7 +2790,14 @@ Deployment host `/etc/palimpsest/build-autoscale.json`:
 - `hub_replicas` lists the direct origin of **every** API replica, not the load balancer.
   Without it, or if one does not report `"build_capacity_scheduling": true` at
   `/v1/ready`, the worker stays large.
-- `drain_timeout` must exceed the build timeout.
+- `openstack` must run the direct OpenStack client on the scaler host. Do not use a
+  `docker exec`, `ssh`, shell or other wrapper: the scaler relies on the client's own
+  debug log and process lifetime. Obvious wrappers are rejected at config check; a
+  custom script may not be detectable. A timeout with no resize POST in the log is
+  inconclusive, not proof that Nova never received the request.
+- `drain_timeout` must exceed the build timeout. A role lock blocking the worker for
+  `role_lock_alert_seconds` (default 1800) is an alert. `resolve_min_seconds` (default
+  300) is the minimum wait before a disposition, not proof that a request expired.
 - `reconfigure_command` must reach only the worker, read `globals_file` and pass the
   environment variable `PALIMPSEST_BUILD_AUTOSCALE_TRANSITION` on to Ansible. A wrapper
   that drops it is refused by the role.
@@ -2881,20 +2895,133 @@ on persistent storage.
   no `phase`. No new resize starts; a pending one is cancelled before its submission to
   Nova and finished or reverted after it, because the worker claims nothing until then.
   Then stop the timer. The worker keeps its size: if that is small, large jobs wait.
-- **Latch:** the scaler writes `failure.json` after three failed resizes in a row, when a
-  step that Nova can no longer revert exceeds its time, or when the server, flavor,
-  aggregate or Placement differ from the configuration. It has the same effect as disabling and never
-  stops a recovery. Inspect the log, the server in Nova and `state.json`, correct the
-  cause, then delete the file. Do not edit `state.json` or repeat a resize by hand.
-- **Manual maintenance:** disable as above first. The scaler waits for Kolla or Ansible
-  runs it sees on its own host, but that is not a lock. To stop claims, write any text
-  that is not JSON to `/var/lib/palimpsest-build-control/hold`, wait until the journal is
-  idle, and delete the file afterwards.
+- **Latch:** every scaler run exits 1 while `failure.json` exists, even if a pending
+  recovery makes progress. No new resize starts. Alerting does not remove a hold or
+  issue a resize, confirm or revert. A latched drain stays fenced unless an independent
+  cancellation condition is met; disable scaling to cancel it deliberately. Read the first
+  recorded `reason` in `failure.json`, the latest unit log, and `state.json`. Correct the
+  cause and verify the worker and Nova state before deleting `failure.json`. Do not edit
+  `state.json` or repeat a resize by hand.
+- **Repeated resize failures:** the configured consecutive-failure limit was reached
+  (default three). Fix the underlying failure before clearing the latch. Publishing
+  this latch resets the streak; deleting the file does not carry the old count forward.
+- **Expired phase while Kolla/Ansible is running:** find the hung playbook on the
+  deployment host and its remote tasks. Let it finish or stop it and verify that all
+  relevant tasks are gone. The scaler leaves the phase and worker as they were while
+  the playbook is running. Let recovery finish before clearing the latch.
+- **`role.lock` too old, from a different boot, or unreadable as a current-boot record:**
+  the role may have stopped partway through a change. Follow the lock cleanup below.
+- **Nova `ERROR`, or `VERIFY_RESIZE` without a pending phase:** stop new scaling and
+  inspect the server, action list, migration list and task state. With no phase,
+  settle or repair Nova and verify that the worker matches the resulting flavor before
+  clearing the latch. With a phase, use the isolated recovery procedure below if the
+  scaler cannot continue. Never begin another manual resize or migration to fix this.
+- **Unexpected hold or container not running:** when no transition is active, the
+  scaler checks the worker even with an empty queue. It also checks before reporting
+  a cancellation complete. Find the hold's owner and inspect the worker, Docker and
+  the managed journal. Only remove a known abandoned or manual hold once its owner
+  is quiesced and no transition depends on it. Do not drop a transition hold. Restore
+  the same managed profile using the role; do not recreate or copy the claim journal.
+  If cancellation is stuck, disable scaling and stop the timer, wait for any active
+  scaler run to finish, and prove Nova is `ACTIVE` on the source flavor with no task
+  or outstanding move before running the managed role for that profile. Resume the
+  disabled timer to complete cancellation and inspect the result before clearing the latch.
+- **Unknown/foreign Nova operation, timed-out recovery or configuration mismatch:**
+  compare the alert and `state.json` to Nova and the intended configuration. Fix
+  configuration mismatches with scaling disabled. For a pending phase that cannot
+  proceed, follow [the disposition procedure](#a-transition-that-needs-a-decision).
+- **Manual maintenance:** disable as above first, then the role can run at any time. A
+  run with the scaler enabled is also safe for the container: while the role stops,
+  replaces or removes the container of a *managed* worker it holds `role.lock` in the
+  control directory of the worker VM. The lock and the scaler's hold are taken under one
+  file lock, so either the drain waits (`a Kolla run is working on the worker container`)
+  or the role fails before touching the container. The role also fails if a resize
+  finished since it read its variables; repeat it then. What the lock does not cover:
+  - An unmanaged worker has no lock, exactly as before; the scaler must be off for it.
+  - Only the container step is locked. The role's earlier steps (key file, image pull)
+    may run while the VM is drained or resized and then fail; repeat the run afterwards.
+  - Anything that is not this role does not take the lock: `docker` by hand, another
+    playbook, `docker.service` or the storage service. Disable the scaler first and wait
+    until `state.json` has no `phase`.
+  - `palimpsest_build_worker_scaler_transition` set by hand overrides the hold, and the
+    scaler then treats the lock as its own. Stop the timer before you use it.
+  - `role.lock` records its owning run, the guest boot ID and when it was taken. A
+    lock left by an interrupted role still blocks work after a reboot; a legacy lock
+    without a boot ID is treated the same way. Reboot proves only that the old guest
+    process is gone, not that its controller cannot send another task or that the
+    container and layout are consistent. To clear it, disable scaling, stop the timer
+    and wait for any active scaler run to end. Stop or wait for all relevant playbooks
+    on the deployment host and verify that no relevant Ansible tasks remain on the
+    worker. Check the lock, hold, container, mount layout and persistent claim journal
+    against the pending phase or expected profile. Only after proving the role is
+    abandoned and no task can resume, remove
+    `/var/lib/palimpsest-build-control/role.lock` without touching the hold or journal.
+    Resume the disabled timer to reconcile the phase before allowing new resizes.
+
+  To stop claims intentionally, first disable scaling and wait for the phase to clear,
+  then stop the timer. Write non-JSON text to `/var/lib/palimpsest-build-control/hold`
+  and wait until the journal is idle. Remove that manual hold when done before
+  restarting the timer.
+
 - **Role refusal:** while a resize holds the worker, every role action on it, including
   `stop` and `destroy`, fails with `A resize holds this build worker`; the role checks at
-  the start and again directly before it touches the container. Let the timer finish.
+  the start, again directly before it touches the container, and with managed storage once
+  more when it takes its lock. Let the timer finish.
   Only if it cannot, override with
   `-e palimpsest_build_worker_scaler_transition=ID`, using the ID from the message.
+
+#### A transition that needs a decision
+
+The scaler submits a resize once and goes on only with proof of the outcome: the answer
+to its own request, the request id in Nova's action list, and the one new migration with
+the expected type, source, destination and flavors. It stays held, touches nothing and
+reports `operator needed` when
+
+- it was interrupted between the submission and saving the answer, or the answer was lost
+  without a request id: the request may still take effect at any time;
+- Nova shows another resize, migration or evacuation of this server since the submission.
+
+It never confirms or reverts in these cases. Decide by hand:
+
+1. Disable scaling, stop the timer, and wait for the active scaler service and its
+   Kolla/Ansible tasks to exit. Keep the hold. On the deployment host, make sure that
+   no `openstack ... server resize` for this server is left (`ps -ef | grep resize`).
+2. Look at the server, its actions and its migrations:
+
+   ```sh
+   openstack server show SERVER -c status -c OS-EXT-STS:task_state -c flavor
+   openstack --os-compute-api-version 2.59 server event list --long SERVER
+   openstack --os-compute-api-version 2.59 server migration list --server SERVER
+   ```
+
+   A request that the client sent but Nova has not recorded can wait in a proxy or an
+   overloaded API. If no resize action appears, wait until the API and its proxies have
+   dropped every request of that time (their longest timeout, or a restart).
+3. Settle Nova yourself: confirm or revert a pending resize, or repair the server, until
+   it is `ACTIVE` with one of the two build flavors and without a task.
+4. Tell the scaler that nothing of this transition is under way in Nova any more. The ID
+   is in the message and in `state.json`:
+
+   ```sh
+   python3 /usr/local/sbin/build_autoscale.py /etc/palimpsest/build-autoscale.json --resolve ID
+   ```
+
+   It shows the latest Nova action and migration and refuses an empty ID, an unsettled
+   server, a resize command still running on this host, or a submission younger than
+   `resolve_min_seconds`. The minimum is measured from the recorded submission start
+   or, when recorded, the client exit; for older state with no timestamp, the first
+   resolve attempt starts the wait. This does not replace waiting out the infrastructure
+   timeouts above. A successful recording prints `resolved` even though the process
+   exits 1 while the failure file is present.
+5. Restart the timer with scaling disabled. Let the scaler set up the worker, verify
+   that it has returned to service and `state.json` has no phase, then clear the latch
+   and enable scaling when appropriate.
+
+Nova's confirm and revert do not name a migration. The scaler checks the identity
+directly before them, but an operation that another administrator starts within that
+second is not excluded. Do not take manual Nova action on this server while `state.json`
+has a `phase`, except for the isolated repair above with the scaler stopped. Disable
+scaling and wait for the phase to clear before any manual Docker or storage work.
 
 #### Going back
 
