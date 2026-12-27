@@ -4942,9 +4942,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "3807de44397c1baeea553bf28182a44bc47a823345fc697fedc0d1d3d0b9f874",
-  "reviewed_at": "2026-12-26T19:05:57Z",
-  "summary": "Merge OCI launch rejection diagnostics onto dev 627dee0; local request-check messages shown on human stderr only; no guest, coordinator, admission, Hub API/DB or cleanup authority change"
+  "source_sha256": "bbfa11784de4a948c3d66566e482d4987af8da9bc04442628cd1aa97d877508a",
+  "reviewed_at": "2026-12-27T08:49:45Z",
+  "summary": "Reviewed local OCI preparation rejection diagnostics and CLI contracts against merged dev."
 }
 ```
 <!-- architecture-review:end -->

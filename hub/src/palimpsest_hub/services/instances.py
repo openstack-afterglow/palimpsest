@@ -1414,7 +1414,12 @@ def inspect_boot_volume(conn, row, server, *, deleting=False):
                         deleting
                         and preparation(row)
                         and str(value(server, "status", "")).upper() == "ERROR"
-                        and str(value(volume, "status", "")).lower() == "available"
+                        and (
+                            str(value(volume, "status", "")).lower() == "available"
+                            # Without any valid host the volume stays reserved for the server that never ran.
+                            or str(value(volume, "status", "")).lower() == "reserved"
+                            and value(server, "launched_at", value(server, "OS-SRV-USG:launched_at")) is None
+                        )
                         and not attached
                     )
                 )
