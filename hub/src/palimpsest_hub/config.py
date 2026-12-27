@@ -289,6 +289,8 @@ class Settings(DatabaseSettings):
     # The control plane admits remote builds only when a worker secret is configured.
     palimpsest_hub_build_worker_key: SecretStr = SecretStr("")
     palimpsest_hub_build_timeout_seconds: int = Field(default=3600, ge=60, le=3600)
+    # Off: no size lookup, no scheduling rows, and `build_size` is refused as before the feature existed.
+    palimpsest_hub_build_capacity_scheduling: bool = False
     palimpsest_hub_build_large_threshold_bytes: int = Field(default=1024**3, ge=1)
     palimpsest_hub_registry_hosts: tuple[str, ...] = DEFAULT_REGISTRY_HOSTS
     palimpsest_hub_image_source_policy: dict = Field(default_factory=lambda: dict(EMPTY_IMAGE_SOURCE_POLICY))

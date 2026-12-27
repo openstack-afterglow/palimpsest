@@ -85,12 +85,15 @@ class HealthResponse(BaseModel):
 class ReadinessResponse(BaseModel):
     status: Literal["ready", "not_ready"]
     checks: dict[str, Literal["ok", "error", "timeout"]]
+    # Present only when enabled, so the build-worker scaler can ask every replica.
+    build_capacity_scheduling: Literal[True] | None = None
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(application: FastAPI):
     configure_logging()
     settings = get_settings()
+    application.state.build_capacity_scheduling = settings.palimpsest_hub_build_capacity_scheduling
     configure_blocking_operations(settings.palimpsest_hub_max_blocking_operations)
     init_db(
         settings.database_url,
@@ -418,8 +421,14 @@ async def ready_v1() -> JSONResponse:
             _readiness_timeouts_logged[name] = task
             logger.warning("readiness probe timed out check=%s timeout_seconds=%.1f", name, _READINESS_TIMEOUT_SECONDS)
     ready = all(value == "ok" for value in checks.values())
-    body = ReadinessResponse(status="ready" if ready else "not_ready", checks=checks)
-    return JSONResponse(body.model_dump(), status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})
+    body = ReadinessResponse(
+        status="ready" if ready else "not_ready",
+        checks=checks,
+        build_capacity_scheduling=getattr(app.state, "build_capacity_scheduling", False) or None,
+    )
+    return JSONResponse(
+        body.model_dump(exclude_none=True), status_code=200 if ready else 503, headers={"Cache-Control": "no-store"}
+    )
 
 
 def run() -> None:

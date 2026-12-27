@@ -54,6 +54,7 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_max_context_bytes=16 * 1024 * 1024,
         palimpsest_hub_max_context_expanded_bytes=256 * 1024 * 1024,
         palimpsest_hub_max_context_members=10000,
+        palimpsest_hub_build_capacity_scheduling=False,
     )
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
     monkeypatch.setattr(hub, "get_blob_store", lambda: store)

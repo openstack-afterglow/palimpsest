@@ -158,7 +158,7 @@ async def claim_build(channel: str, sequence: int, *, recover: bool = False, cap
             await session.commit()
             return None
         # Recipe builds have no reliable size bound; classify them as large.
-        if capacity == "small":
+        if capacity == "small" and get_settings().palimpsest_hub_build_capacity_scheduling:
             await session.commit()
             return None
         queued = (

@@ -8,7 +8,7 @@ from palimpsest_hub.config import get_settings
 from palimpsest_hub.image_models import PalimpsestHubImageJob
 from palimpsest_hub.migration_models import ImageOrigin
 from palimpsest_hub.services import devcontainer
-from palimpsest_hub.services.digest import image_request_digest
+from palimpsest_hub.services.digest import compute_config_digest
 
 
 def refuse(code, message, *, status=422):
@@ -58,7 +58,7 @@ async def guard_runtime(
         and job.project_id == package_target_project_id(actor)
         and job.created_by == actor["user_id"]
         and job.visibility == "private"
-        and job.request_digest == image_request_digest(job.kind, job.request_json)
+        and job.request_digest == compute_config_digest({"kind": job.kind, **job.request_json})
         and origin.manifest_digest == manifest_digest
         and isinstance(result.get("manifest"), dict)
         and digest_manifest(result["manifest"]) == manifest_digest

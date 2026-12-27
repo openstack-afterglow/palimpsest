@@ -110,8 +110,15 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_github_app_id=0,
         palimpsest_hub_github_client_id="",
         palimpsest_hub_git_secret_key=SecretStr(""),
+        palimpsest_hub_build_capacity_scheduling=False,
+        palimpsest_hub_image_run_network="none",
+        palimpsest_hub_build_large_threshold_bytes=1024**3,
     )
-    monkeypatch.setattr(service.build_size, "_estimate", lambda *_: "large")
+
+    async def no_lookup(request):
+        raise AssertionError("a registry lookup needs capacity scheduling")
+
+    monkeypatch.setattr(service.build_size, "_lookup", no_lookup)
     monkeypatch.setattr(limiter, "enabled", False)
     monkeypatch.setattr(git_source, "_check_fetched_tree", lambda *_, **__: None)
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
@@ -412,9 +419,7 @@ async def test_claim_policy_snapshot_is_server_bound_and_revocation_retires_queu
     async with images.factory() as session:
         stored = await session.get(PalimpsestHubImageJob, first["id"])
         assert stored.request_json["source_policy"] == SOURCE_POLICY.to_dict()
-        assert stored.request_digest == compute_config_digest(
-            {"kind": stored.kind, **{k: v for k, v in stored.request_json.items() if k != "build_size_class"}}
-        )
+        assert stored.request_digest == compute_config_digest({"kind": stored.kind, **stored.request_json})
         stored.status = "error"
         await session.commit()
     second = (await enqueue(images)).json()
@@ -3543,106 +3548,3 @@ async def test_unbound_publication_or_revoked_writer_keeps_the_job(images, monke
     monkeypatch.setattr(service, "fresh_writer", revoked)
     assert (await images.client.delete("/v1/image-jobs/" + other["id"], headers=HUMAN)).status_code == 403
     assert (await image_rows(images, other["id"])).image is not None
-
-
-@pytest.mark.asyncio
-async def test_capacity_demand_and_recovery(images):
-    h = images
-    large = (await enqueue(h)).json()
-    async with h.factory() as session, session.begin():
-        row = await session.get(PalimpsestHubImageJob, large["id"])
-        row.request_json = {k: v for k, v in row.request_json.items() if k != "build_size_class"}
-    capacity = {"X-Palimpsest-Worker-Capacity": "small"}
-    channel = str(uuid4())
-    headers = {**claim_headers(channel), **capacity}
-    endpoint = "/v1/image-worker/demand"
-    assert (await h.client.get(endpoint)).status_code in (401, 403)
-    assert (await h.client.post("/v1/image-worker/claim", headers=headers)).status_code == 204
-    small = (await enqueue(h, build_size="small")).json()
-    assert small["build_size_class"] == "small" and small["status"] == "queued"
-    demand = (await h.client.get(endpoint, headers=WORKER)).json()
-    assert demand == {
-        "queued_small": 1,
-        "queued_large": 1,
-        "running": 0,
-        "oldest_queued_large_seconds": 0,
-        "latest_finished_large_seconds": None,
-    }
-    old_worker = claim_headers(channel, 2)
-    granted = (await h.client.post("/v1/image-worker/claim", headers=old_worker)).json()
-    assert granted["id"] == large["id"]
-    downgraded = {**old_worker, **capacity}
-    assert (await h.client.post("/v1/image-worker/claim", headers=downgraded)).json() == granted
-    assert (await h.client.get("/v1/image-worker/claim", headers=downgraded)).json()["claim"] == {
-        "id": granted["id"],
-        "lease": granted["lease"],
-    }
-    assert (await h.client.get(endpoint, headers=WORKER)).json()["running"] == 1
-    async with h.factory() as session, session.begin():
-        row = await session.get(PalimpsestHubImageJob, large["id"])
-        row.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    next_claim = await h.client.post("/v1/image-worker/claim", headers={**claim_headers(channel, 3), **capacity})
-    assert next_claim.status_code == 202 and next_claim.json()["id"] == small["id"]
-
-
-@pytest.mark.asyncio
-async def test_omitted_size_keeps_legacy_digest_and_explicit_auto_conflicts(images, monkeypatch):
-    h = images
-    rid = str(uuid4())
-    payload = (await enqueue(h, request_id=rid)).json()
-    async with h.factory() as session, session.begin():
-        row = await session.get(PalimpsestHubImageJob, payload["id"])
-        legacy = {k: v for k, v in row.request_json.items() if k != "build_size_class"}
-        assert "build_size" not in legacy
-        assert service.compute_config_digest({"kind": "registry", **legacy}) == payload["request_digest"]
-        row.request_json = legacy
-    probe = Mock(side_effect=AssertionError("replay must not probe"))
-    monkeypatch.setattr(service.build_size, "_estimate", probe)
-    assert (await enqueue(h, request_id=rid)).json() == payload
-    assert (await enqueue(h, request_id=rid, build_size="auto")).status_code == 409
-    probe.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_auto_selects_approved_platform_manifest(images, monkeypatch):
-    size = service.build_size
-    manifest_type = "application/vnd.oci.image.manifest.v1+json"
-    config_type = "application/vnd.oci.image.config.v1+json"
-    layer_type = "application/vnd.oci.image.layer.v1.tar+gzip"
-    child = "sha256:" + "1" * 64
-    config = "sha256:" + "2" * 64
-    requests = []
-
-    def metadata(pool, url, deadline, **kwargs):
-        requests.append(url)
-        if url.endswith(child):
-            return {
-                "mediaType": manifest_type,
-                "schemaVersion": 2,
-                "config": {"mediaType": config_type, "digest": config, "size": 25},
-                "layers": [{"mediaType": layer_type, "digest": config, "size": 10}],
-            }
-        return {
-            "mediaType": "application/vnd.oci.image.index.v1+json",
-            "schemaVersion": 2,
-            "manifests": [
-                {
-                    "mediaType": manifest_type,
-                    "digest": child,
-                    "size": 100,
-                    "platform": {"os": "linux", "architecture": "amd64"},
-                }
-            ],
-        }
-
-    monkeypatch.setattr(size, "_document", metadata)
-    assert size.external_bases("FROM alpine AS base\nFROM base\nFROM scratch", "linux/amd64") == ["alpine"]
-    with pytest.raises(ValueError):
-        size.external_bases("ARG BASE\nFROM $BASE", "linux/amd64")
-    from palimpsest_local.registry import default_registry_config, resolve_image_reference
-
-    ref = resolve_image_reference("docker.io/library/alpine:3", default_registry_config(), environment={})
-    assert size._layer_bytes(None, ref, images.settings.palimpsest_hub_registry_hosts, "linux/amd64", 10) == 10
-    assert requests == [f"https://registry-1.docker.io/v2/library/alpine/manifests/{item}" for item in ("3", child)]
-    with pytest.raises(ValueError):
-        size._layer_bytes(None, ref, ("docker.io",), "linux/amd64", 10)

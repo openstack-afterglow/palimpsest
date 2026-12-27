@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import math
 import tarfile
 from contextlib import asynccontextmanager
@@ -16,7 +17,7 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from sqlalchemy import func, select, union_all
+from sqlalchemy import case, func, literal, or_, select, union_all
 from starlette.responses import StreamingResponse
 
 from palimpsest_hub.api.hub import (
@@ -37,11 +38,16 @@ from palimpsest_hub.auth import (
 )
 from palimpsest_hub.config import configured_image_source_policy, get_settings
 from palimpsest_hub.git_models import GitContext
-from palimpsest_hub.image_models import LEGACY_JOB_VISIBILITY, PalimpsestHubBuildContext, PalimpsestHubImageJob
+from palimpsest_hub.image_models import (
+    LEGACY_JOB_VISIBILITY,
+    PalimpsestHubBuildContext,
+    PalimpsestHubImageJob,
+    PalimpsestHubImageJobSize,
+)
 from palimpsest_hub.models import PalimpsestHubBuild, exact_identity
 from palimpsest_hub.services import build_size, claim_recovery, devcontainer, git_links
 from palimpsest_hub.services.blob_references import retain_blob
-from palimpsest_hub.services.digest import compute_config_digest, image_request_digest
+from palimpsest_hub.services.digest import compute_config_digest
 from palimpsest_hub.services.git_context import ContextError
 from palimpsest_hub.services.git_context_retention import RetainedContext, fits_project_retention_cap
 from palimpsest_hub.services.git_source import GitSourceError, host_allowed
@@ -54,6 +60,10 @@ from palimpsest_hub.services.git_staging import (
 from palimpsest_hub.services.hub_store import HubStoreError
 from palimpsest_hub.services.published_images import IMAGE_MUTEX
 from palimpsest_hub.services.worker_leases import sql_mutex
+
+logger = logging.getLogger(__name__)
+# An unknown size is looked up again after this time, while its job is still queued.
+REMEASURE_SECONDS = 20
 
 
 def now():
@@ -139,8 +149,6 @@ def serialize_job(row, *, worker=False, include_linked_git=False, owner_detail=F
         "started_at": iso(row.started_at),
         "completed_at": iso(row.completed_at),
     }
-    if not worker:
-        value["build_size_class"] = build_size.stored_class(getattr(row, "request_json", None))
     provenance = (row.request_json or {}).get("devcontainer") if not worker and row.kind == "dockerfile" else None
     if provenance is not None:
         value["devcontainer"] = {"version": provenance["version"]}
@@ -366,29 +374,7 @@ def _preflight(kind, payload):
     return settings, configured_image_source_policy(settings)
 
 
-async def _replay(session, project, caller, descriptor):
-    existing = await session.scalar(
-        select(PalimpsestHubImageJob).where(
-            exact_identity(PalimpsestHubImageJob.project_id, project),
-            PalimpsestHubImageJob.request_id == descriptor["request_id"],
-        )
-    )
-    if existing is None:
-        return None
-    stored = {"kind": existing.kind, **existing.request_json}
-    caller_fields = {
-        k: v for k, v in stored.items() if k not in ("build_size_class", "source_policy", "source_policy_digest")
-    }
-    if (
-        existing.created_by != caller
-        or existing.request_digest != image_request_digest(existing.kind, existing.request_json)
-        or caller_fields != descriptor
-    ):
-        raise HTTPException(status_code=409, detail="request_id is already bound to another descriptor")
-    return existing
-
-
-async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None = None):
+async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None = None, requested_size="auto"):
     settings, policy = _preflight(kind, payload)
     if kind == "registry":
         payload = {**payload, "reference": normalize_registry_reference(payload["reference"])}
@@ -401,22 +387,33 @@ async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None
     caller_descriptor = {"kind": kind, **payload}
     context_digest = payload.get("context_digest")
     store = _store_or_503()
-    async with _factory_or_503()() as session:
-        existing = await _replay(session, project, token_info["user_id"], caller_descriptor)
-    if existing is not None:
-        return existing
-    payload = admit_sources(kind, payload, policy, settings.palimpsest_hub_registry_hosts)
-    size_class = await build_size.classify(kind, payload, settings, policy, normalize_registry_reference)
-    payload = {**payload, "source_policy": policy.to_dict(), "source_policy_digest": policy.digest}
-    fingerprint = image_request_digest(kind, payload)
-    payload["build_size_class"] = size_class
     async with (
         _locked_blobs(store, [context_digest] if context_digest else []),
         sql_mutex(_factory_or_503(), git_links.project_mutex(project)) as session,
     ):
-        existing = await _replay(session, project, token_info["user_id"], caller_descriptor)
+        existing = await session.scalar(
+            select(PalimpsestHubImageJob).where(
+                exact_identity(PalimpsestHubImageJob.project_id, project),
+                PalimpsestHubImageJob.request_id == payload["request_id"],
+            )
+        )
         if existing is not None:
+            stored_descriptor = {"kind": existing.kind, **existing.request_json}
+            stored_caller_descriptor = {
+                key: value
+                for key, value in stored_descriptor.items()
+                if key not in ("source_policy", "source_policy_digest")
+            }
+            if (
+                existing.created_by != token_info["user_id"]
+                or existing.request_digest != compute_config_digest(stored_descriptor)
+                or stored_caller_descriptor != caller_descriptor
+            ):
+                raise HTTPException(status_code=409, detail="request_id is already bound to another descriptor")
             return existing
+        payload = admit_sources(kind, payload, policy, settings.palimpsest_hub_registry_hosts)
+        payload = {**payload, "source_policy": policy.to_dict(), "source_policy_digest": policy.digest}
+        fingerprint = compute_config_digest({"kind": kind, **payload})
         if managed is not None:
             git = payload["git"]
             if "repository_id" in git:
@@ -490,8 +487,75 @@ async def admit(kind, payload, token_info, *, managed: PreparedGitContext | None
             # must leave the blob intact; an older attempt could still own it.
             await session.flush()
             await _run_blocking(store.publish_verified, managed.source, managed.verified)
+        if settings.palimpsest_hub_build_capacity_scheduling:
+            session.add(
+                PalimpsestHubImageJobSize(
+                    job_id=row.id,
+                    requested=requested_size,
+                    measured="unknown",
+                    size_class=build_size.effective(requested_size, "unknown"),
+                    checked_at=now(),
+                )
+            )
         await session.commit()
-        return row
+    if settings.palimpsest_hub_build_capacity_scheduling:
+        await measure_size(row.id)
+    return row
+
+
+async def measure_size(job_id):
+    """Look up a queued job's input size outside every lock and record it, unless the job starts meanwhile.
+
+    The job is already admitted, so nothing here may fail the request; `demand` tries an unknown size again.
+    """
+    settings = get_settings()
+    try:
+        async with _factory_or_503()() as session:
+            job = await session.get(PalimpsestHubImageJob, job_id)
+            if job is None or job.status != "queued":
+                return
+            context = await context_for(session, job)
+        try:
+            measured = await build_size.classify(
+                job.kind,
+                job.request_json,
+                context["size_bytes"] if context else 0,
+                settings,
+                normalize_registry_reference,
+            )
+        except Exception as exc:
+            logger.warning("Image size classification failed: %s", type(exc).__name__)
+            measured = "unknown"
+        async with _factory_or_503()() as session:
+            # The row lock orders this with a claim and with the same measurement by another API replica.
+            job = await session.get(PalimpsestHubImageJob, job_id, with_for_update=True)
+            if job is None or job.status != "queued":
+                return
+            size = await session.get(PalimpsestHubImageJobSize, job_id)
+            if size is None:
+                size = PalimpsestHubImageJobSize(job_id=job_id, requested="auto")
+                session.add(size)
+            size.measured, size.checked_at = measured, now()
+            size.size_class = build_size.effective(size.requested, measured)
+            await session.commit()
+    except Exception as exc:
+        logger.warning("Image size was not recorded: %s", type(exc).__name__)
+
+
+async def with_size_class(value):
+    """Add the scheduling class to owner job responses, only where scheduling is enabled."""
+    if not get_settings().palimpsest_hub_build_capacity_scheduling:
+        return value
+    jobs = value if isinstance(value, list) else [value]
+    async with _factory_or_503()() as session:
+        rows = await session.scalars(
+            select(PalimpsestHubImageJobSize).where(PalimpsestHubImageJobSize.job_id.in_([job["id"] for job in jobs]))
+        )
+        sizes = {row.job_id: row for row in rows}
+    for job in jobs:
+        size = sizes.get(job["id"])
+        job["build_size_class"] = "unknown" if size is None or size.measured == "unknown" else size.size_class
+    return value
 
 
 def validate_context(path):
@@ -696,9 +760,7 @@ async def _git_receipt_replay(req, token_info, project, *, repository_id=None):
             if managed and profile is not None
             else git.get("context_subdir") == req.context_subdir and git.get("dockerfile_path") == req.dockerfile_path
         )
-        and existing.request_digest == image_request_digest(existing.kind, stored)
-        and ("build_size" in stored) == ("build_size" in req.model_fields_set)
-        and stored.get("build_size", "auto") == req.build_size
+        and existing.request_digest == compute_config_digest({"kind": existing.kind, **stored})
         and stored.get("name") == req.name
         and stored.get("os_family") == req.os_family
         and stored.get("os_version") == req.os_version
@@ -735,8 +797,6 @@ def _git_payload(req, staged, *, repository_id=None):
         "visibility": req.visibility,
         "git": git,
     }
-    if "build_size" in req.model_fields_set:
-        payload["build_size"] = req.build_size
     if staged.devcontainer is not None:
         plan = staged.plan
         git.update(context_subdir=plan.build.context, dockerfile_path=plan.build.dockerfile)
@@ -753,7 +813,7 @@ def _refuse_devcontainer(code, pointer, message, *, status=422):
     raise HTTPException(error.status, error.detail)
 
 
-async def admit_git_dockerfile(req, token_info):
+async def admit_git_dockerfile(req, token_info, *, requested_size="auto"):
     """Stage a pinned Git checkout as an owned context, then admit a Dockerfile job for it."""
 
     import_devcontainer = req.source_mode == "devcontainer"
@@ -812,6 +872,7 @@ async def admit_git_dockerfile(req, token_info):
                         _git_payload(req, prepared.context, repository_id=repository_id),
                         token_info,
                         managed=prepared,
+                        requested_size=requested_size,
                     )
 
             async def register(staged, created):
@@ -847,7 +908,7 @@ async def admit_git_dockerfile(req, token_info):
             if import_devcontainer:
                 _refuse_devcontainer("devcontainer_limit", "", "Build context exceeds its byte limit", status=413)
             raise HTTPException(status_code=422, detail="build context exceeds the byte limit") from None
-    return await admit("dockerfile", _git_payload(req, staged), token_info)
+    return await admit("dockerfile", _git_payload(req, staged), token_info, requested_size=requested_size)
 
 
 @asynccontextmanager
@@ -906,19 +967,43 @@ async def context_for(session, job):
 
 
 async def demand():
-    """One read-only aggregate snapshot across both worker protocols."""
-    from sqlalchemy import case, literal
-
-    image, recipe = PalimpsestHubImageJob, PalimpsestHubBuild
-    rows = union_all(
-        select(
+    """Aggregate both queues for the build-worker scaler, after retrying a few unknown sizes."""
+    enabled = get_settings().palimpsest_hub_build_capacity_scheduling
+    image, recipe, size = PalimpsestHubImageJob, PalimpsestHubBuild, PalimpsestHubImageJobSize
+    if enabled:
+        async with _factory_or_503()() as session:
+            unknown = (
+                await session.scalars(
+                    select(image.id)
+                    .outerjoin(size, size.job_id == image.id)
+                    .where(
+                        image.status == "queued",
+                        or_(
+                            size.job_id.is_(None),
+                            (size.measured == "unknown")
+                            & (size.checked_at <= now() - timedelta(seconds=REMEASURE_SECONDS)),
+                        ),
+                    )
+                    .order_by(image.created_at, image.id)
+                    .limit(build_size.LOOKUPS)
+                )
+            ).all()
+        await asyncio.gather(*(measure_size(job_id) for job_id in unknown))
+        images = select(
             image.status.label("status"),
             image.created_at.label("created"),
             image.completed_at.label("finished"),
-            case((image.request_json["build_size_class"].as_string() == "small", 1), else_=0).label("small"),
-        ),
-        select(recipe.status, recipe.created_at, recipe.completed_at, literal(0)),
-    ).subquery()
+            case((size.size_class == "small", 1), else_=0).label("small"),
+        ).outerjoin(size, size.job_id == image.id)
+    else:
+        images = select(
+            image.status.label("status"),
+            image.created_at.label("created"),
+            image.completed_at.label("finished"),
+            literal(0).label("small"),
+        )
+    # Recipe builds have no reliable size bound; count them as large.
+    rows = union_all(images, select(recipe.status, recipe.created_at, recipe.completed_at, literal(0))).subquery()
     small = (rows.c.status == "queued") & (rows.c.small == 1)
     large = (rows.c.status == "queued") & (rows.c.small == 0)
     async with _factory_or_503()() as session:
@@ -939,6 +1024,7 @@ async def demand():
         return None if value is None else max(0, int((snapshot - value.replace(tzinfo=UTC)).total_seconds()))
 
     return {
+        "capacity_scheduling": enabled,
         "queued_small": queued_small,
         "queued_large": queued_large,
         "running": running,
@@ -972,14 +1058,22 @@ async def claim(channel: str, sequence: int, *, recover: bool = False, capacity:
                 .with_for_update()
             )
         ).all()
+        if capacity == "small" and settings.palimpsest_hub_build_capacity_scheduling:
+            size = PalimpsestHubImageJobSize
+            fitting = set(
+                await session.scalars(
+                    select(size.job_id)
+                    .where(size.job_id.in_([job.id for job in jobs]), size.size_class == "small")
+                    .with_for_update()
+                )
+            )
+            jobs = [job for job in jobs if job.id in fitting]
         for job in jobs:
-            if capacity == "small" and build_size.stored_class(job.request_json) != "small":
-                continue
             if not _has_publication_declarations(job):
                 job.status, job.error_code, job.completed_at = "error", "publication_metadata_required", now()
                 continue
             try:
-                if image_request_digest(job.kind, job.request_json) != job.request_digest:
+                if compute_config_digest({"kind": job.kind, **job.request_json}) != job.request_digest:
                     raise HTTPException(status_code=409)
                 if job.request_json.get("visibility", LEGACY_JOB_VISIBILITY) != job.visibility:
                     raise HTTPException(status_code=409)
@@ -1003,16 +1097,7 @@ async def claim(channel: str, sequence: int, *, recover: bool = False, capacity:
                     key: value
                     for key, value in job.request_json.items()
                     if key
-                    not in (
-                        "request_id",
-                        "name",
-                        "platform",
-                        "source_policy",
-                        "source_policy_digest",
-                        "devcontainer",
-                        "build_size",
-                        "build_size_class",
-                    )
+                    not in ("request_id", "name", "platform", "source_policy", "source_policy_digest", "devcontainer")
                     and not (key == "git" and (linked_git_provenance(job) or "devcontainer" in job.request_json))
                 },
                 **({"reject_devcontainer_metadata": True} if "devcontainer" in job.request_json else {}),
@@ -1178,7 +1263,7 @@ async def complete(job_id, lease, descriptor):
         if not _has_publication_declarations(job):
             raise HTTPException(status_code=409, detail="image publication requires proven creator and OS declarations")
         if job.visibility != job.request_json.get("visibility", LEGACY_JOB_VISIBILITY) or (
-            image_request_digest(job.kind, job.request_json) != job.request_digest
+            compute_config_digest({"kind": job.kind, **job.request_json}) != job.request_digest
         ):
             raise HTTPException(status_code=409, detail="image publication visibility or request binding changed")
         if job.status == "complete":
@@ -1372,6 +1457,8 @@ async def delete_job(job_id: str, token_info) -> None:
                 RuntimeBlobReference.resource_kind == "image-job", RuntimeBlobReference.resource_id == job.id
             )
         )
+        if get_settings().palimpsest_hub_build_capacity_scheduling:
+            await session.execute(delete(PalimpsestHubImageJobSize).where(PalimpsestHubImageJobSize.job_id == job.id))
         await session.delete(job)
         await session.commit()
 

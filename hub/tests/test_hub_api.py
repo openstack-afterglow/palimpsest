@@ -1020,6 +1020,13 @@ async def test_readiness_checks_real_sql_store_and_current_redis_ping(ready_depe
     assert ready_dependencies.redis.calls == 1
     assert list(ready_dependencies.root.iterdir()) == []
 
+    # The build-worker scaler asks every replica for this; the default response has no such field.
+    app.state.build_capacity_scheduling = True
+    try:
+        assert (await _get_ready()).json()["build_capacity_scheduling"] is True
+    finally:
+        app.state.build_capacity_scheduling = False
+
     # An initialized Redis client is not evidence that it still answers PING.
     ready_dependencies.redis.result = False
     response = await _get_ready()
