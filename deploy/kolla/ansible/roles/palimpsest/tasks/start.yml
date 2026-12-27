@@ -51,9 +51,25 @@
     pids_limit: "{{ palimpsest_build_worker_pids_limit }}"
     volumes:
       - "{{ palimpsest_build_worker_scratch_volume }}:{{ palimpsest_build_worker_scratch_path }}"
-  when: '"palimpsest-hub-build-worker" in palimpsest_local_services'
+  when:
+    - '"palimpsest-hub-build-worker" in palimpsest_local_services'
+    - not palimpsest_build_worker_managed_storage
   register: palimpsest_build_worker_scratch_init
   failed_when: palimpsest_build_worker_scratch_init.status | default(-1) | int != 0
+
+- name: Start | Verify managed build storage before starting the worker
+  become: true
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ palimpsest_build_worker_guest_helper }}"
+      - "{{ palimpsest_build_worker_guest_config }}"
+      - verify-storage
+      - "{{ palimpsest_build_worker_capacity }}"
+  changed_when: false
+  when:
+    - '"palimpsest-hub-build-worker" in palimpsest_local_services'
+    - palimpsest_build_worker_managed_storage | length > 0
 
 - name: Start | Start enabled local Palimpsest containers
   ansible.builtin.include_tasks: start_container.yml

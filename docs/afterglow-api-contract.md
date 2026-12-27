@@ -305,6 +305,8 @@ For new claims, `X-Palimpsest-Worker-Capacity: small` excludes large image jobs
 and all Palimpsestfile recipe jobs. `large` or an absent header allows either
 class. Capacity has no effect on recovery or replay of an already settled claim.
 `GET /v1/image-worker/demand` uses the existing build-worker key and returns only
-`queued_small`, `queued_large`, `running`, and `oldest_queued_large_seconds`
-(null if no large job is queued). Recipe jobs count as large. This endpoint
+`queued_small`, `queued_large`, `running`, `oldest_queued_large_seconds`
+(null if no large job is queued), and `latest_finished_large_seconds`
+(null if there is no retained finished large job). The latter prevents a short
+large build between timer polls from being missed. Recipe jobs count as large. This endpoint
 is read-only and uses `Cache-Control: no-store`.

@@ -1682,3 +1682,37 @@ def test_image_bulk_response_wait_uses_remaining_lease_not_ten_second_idle_timeo
         assert 50 < events[2][1] <= 60
     else:
         assert [event for event, _ in events] == ["connect", "sent", "response"]
+
+
+def test_managed_hold_proves_hub_contact_without_new_claim(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    gate = control / "gate.lock"
+    gate.touch(mode=0o600)
+    (control / "hold").touch()
+    durable = control / "journal"
+    channel = "57440000-0000-4000-8000-000000000000"
+    calls = []
+
+    class Settle:
+        @contextmanager
+        def request(self, method, path, *, headers):
+            calls.append((method, path))
+            assert headers["X-Palimpsest-Worker-Channel"] == channel
+            yield Response(200, {"channel": channel, "sequence": 8, "protocol": "image", "claim": None})
+
+    first = worker.Journal(tmp_path / "disk", durable)
+    try:
+        first.save({"phase": "idle", "channel": channel, "sequence": 7})
+    finally:
+        first.close()
+    second = worker.Journal(tmp_path / "ram", durable)
+    try:
+        settings = SimpleNamespace(palimpsest_hub_build_worker_control_path=str(control))
+        managed = worker.BuildWorker(settings, Settle(), second, threading.Event())
+        assert not managed.process_one()
+        assert calls == [("GET", "/v1/image-worker/claim")]
+        assert json.loads(second.path.read_text()) == {"phase": "idle", "channel": channel, "sequence": 8}
+        assert not (second.root / "worker.json").exists()
+    finally:
+        second.close()

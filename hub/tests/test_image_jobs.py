@@ -3561,7 +3561,13 @@ async def test_capacity_demand_and_recovery(images):
     small = (await enqueue(h, build_size="small")).json()
     assert small["build_size_class"] == "small" and small["status"] == "queued"
     demand = (await h.client.get(endpoint, headers=WORKER)).json()
-    assert demand == {"queued_small": 1, "queued_large": 1, "running": 0, "oldest_queued_large_seconds": 0}
+    assert demand == {
+        "queued_small": 1,
+        "queued_large": 1,
+        "running": 0,
+        "oldest_queued_large_seconds": 0,
+        "latest_finished_large_seconds": None,
+    }
     old_worker = claim_headers(channel, 2)
     granted = (await h.client.post("/v1/image-worker/claim", headers=old_worker)).json()
     assert granted["id"] == large["id"]

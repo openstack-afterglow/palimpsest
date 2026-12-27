@@ -1,0 +1,24 @@
+---
+- name: Invoke the build scaler adapter on exactly one worker VM
+  hosts: "{{ scaler_host }}"
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require one worker before contacting it
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+      delegate_to: localhost
+      run_once: true
+    - name: Run the fenced remote worker operation
+      become: true
+      ansible.builtin.command:
+        argv: "{{ scaler_guest_argv }}"
+      register: worker_receipt
+      no_log: true
+    - name: Write the redacted receipt for the scaler
+      delegate_to: localhost
+      ansible.builtin.copy:
+        content: "{{ worker_receipt.stdout }}"
+        dest: "{{ scaler_receipt_file }}"
+        mode: '0600'
+      no_log: true

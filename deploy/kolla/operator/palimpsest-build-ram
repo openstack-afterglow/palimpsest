@@ -3,7 +3,7 @@
 #   up    ext4 on a sparse loop file on tmpfs (the image builder refuses tmpfs itself), prepared before Docker starts
 #   down  unmount after Docker stopped; the content is disposable
 #   trim  give the blocks of deleted build files back to RAM
-# The worker's journal lives here too. `down` keeps an idle journal on disk and `up` takes it back once.
+# In legacy mode the worker's journal lives here too. `down` keeps an idle journal on disk and `up` takes it back once.
 # After a crash there is nothing to take back: an older copy would replay a stale claim sequence, so the
 # worker starts a new claim channel and a job that was running ends at its Hub lease.
 # Size and paths come from /etc/default/palimpsest-build-ram.
@@ -14,6 +14,12 @@ WORK=${PALIMPSEST_BUILD_WORK:-/mnt/palimpsest-work}
 TMPFS_GIB=${PALIMPSEST_BUILD_TMPFS_GIB:-57}
 IMAGE_GIB=${PALIMPSEST_BUILD_IMAGE_GIB:-56}
 SAVED=${PALIMPSEST_BUILD_JOURNAL:-/var/lib/palimpsest-build-journal}
+MODE_FILE=${PALIMPSEST_BUILD_MODE_FILE:-}
+MODE=ram
+if [ -n "$MODE_FILE" ]; then
+  MODE=$(cat "$MODE_FILE")
+  case "$MODE" in disk|ram) ;; *) exit 1 ;; esac
+fi
 
 save_journal() {
   rm -rf "$SAVED" "$SAVED.new"
@@ -34,7 +40,16 @@ save_journal() {
 }
 case "${1:-}" in
 up)
-  mountpoint -q "$WORK" && exit 0
+  if [ "$MODE" = disk ]; then
+    if mountpoint -q "$WORK"; then echo "disk mode refuses a mount at the work path" >&2; exit 1; fi
+    install -d -m 0700 "$WORK" "$WORK/worker"
+    printf 'disk\n' > "$WORK/.palimpsest-mode"
+    exit 0
+  fi
+  if mountpoint -q "$WORK"; then
+    [ -z "$MODE_FILE" ] || [ "$(cat "$WORK/.palimpsest-mode")" = ram ]
+    exit 0
+  fi
   total=$(awk '/^MemTotal/{print int($2/1048576)}' /proc/meminfo)
   [ "$total" -ge "$TMPFS_GIB" ] && [ "$IMAGE_GIB" -lt "$TMPFS_GIB" ] || { echo "not enough RAM: ${total} GiB" >&2; exit 1; }
   mkdir -p "$RAM" "$WORK"
@@ -44,7 +59,10 @@ up)
   mkfs.ext4 -q -m 0 "$RAM/work.img"
   mount -o loop,nosuid,nodev,nodiscard "$RAM/work.img" "$WORK"
   chmod 0700 "$WORK"
-  if [ -d "$SAVED" ]; then
+  if [ -n "$MODE_FILE" ]; then
+    install -d -m 0700 "$WORK/worker"
+    printf 'ram\n' > "$WORK/.palimpsest-mode"
+  elif [ -d "$SAVED" ]; then
     cp -a "$SAVED" "$WORK/worker"
     rm -rf "$SAVED"
     sync -f "$(dirname "$SAVED")"
@@ -53,7 +71,10 @@ up)
   fi
   ;;
 down)
-  if mountpoint -q "$WORK"; then save_journal; umount "$WORK"; fi
+  if mountpoint -q "$WORK"; then
+    if [ -z "$MODE_FILE" ]; then save_journal; fi
+    umount "$WORK"
+  fi
   if mountpoint -q "$RAM"; then umount "$RAM"; fi
   ;;
 trim) if mountpoint -q "$WORK"; then fstrim "$WORK"; fi ;;

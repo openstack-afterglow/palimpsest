@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodically evaluate Palimpsest build-worker capacity
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=30s
+
+[Install]
+WantedBy=timers.target

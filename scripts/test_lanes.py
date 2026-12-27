@@ -40,6 +40,7 @@ PORTABLE_FILES = {
     """)
     + (
         "tests/test_kolla_assets.py",
+        "tests/test_kolla_build_autoscale.py",
         "tests/test_kolla_native_tls_rotation.py",
         "tests/test_kolla_palimpsest_image_ref.py",
         "tests/test_kolla_role_contracts.py",

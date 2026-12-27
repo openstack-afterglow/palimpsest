@@ -5,6 +5,8 @@ All notable changes to Palimpsest Local are documented here.
 ## [Unreleased]
 
 - Classify remote image build demand and allow small workers to leave large jobs queued.
+- Add an opt-in Nova build-worker scaler with Placement-aware host selection,
+  durable rollback stages, and disk-backed claim state for managed workers.
 
 - Hub: an instance whose server never got a host (`No valid host was found`) can be deleted.
   Nova leaves its boot volume `reserved` without an attachment, which the Hub refused with 409.

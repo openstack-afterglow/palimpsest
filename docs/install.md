@@ -2636,3 +2636,158 @@ external FROM images on the requested platform (or the registry import source).
 It falls back to `large` if anonymous metadata is unavailable, redirects or
 authentication are required, or inputs are ambiguous. A tag can change and
 compressed bytes are not a RAM guarantee; use `large` for known heavy builds.
+
+#### Optional deployment-host autoscaler
+
+This is an opt-in, single-server controller, not a general Nova scheduler.
+It is not installed or enabled by the Kolla role. Deploy a Hub and worker
+with the capacity and demand changes **before** enabling it. Use a dedicated
+**volume-backed** worker VM and ensure its control directory is on the persistent
+boot volume, not on ephemeral storage, tmpfs, or the scratch mount. Ensure
+Nova permits resize to the same host and uses `AggregateInstanceExtraSpecsFilter`.
+Create two worker-only flavors (8192 and 49152 MiB), both with
+`aggregate_instance_extra_specs:build_worker=dedicated`. The large flavor must
+be private. Give the scaler a dedicated host aggregate with exactly the
+`build_worker=dedicated` property and no availability zone. Do not reuse
+this key/value on another aggregate, or use these flavors for other servers.
+Keep both flavors' disk requirements compatible with resize/revert of the
+same boot volume. Disable automatic Nova resize confirmation for this workflow.
+
+Install `build_autoscale.py`, `build_autoscale_ansible.py`, and
+`build_autoscale_guest.yml` on the deployment host at the paths used below.
+Install `build_autoscale.py`, `build_autoscale_guest.py`, `palimpsest-build-ram`
+and its existing service (optionally its trim timer) on the dedicated worker VM.
+Adjust paths to your site; the following examples are placeholders, not
+service identities. The CLI environment must provide the site’s Nova and
+Placement authentication (for example `OS_CLOUD` pointing to the operator's
+private clouds configuration); use a recent `openstack` with the Placement
+plugin, and permission to see server host, provider inventories/usages and
+nested providers, modify just the dedicated aggregate, and resize/confirm/revert
+this server. Set the systemd service's `EnvironmentFile` separately. Do not
+put credentials in the JSON, globals, command arguments, or repository.
+
+Deployment host `/etc/palimpsest/build-autoscale.json`:
+
+```json
+{
+  "enabled": false,
+  "server_id": "REPLACE_WITH_WORKER_SERVER_UUID",
+  "boot_volume_id": "REPLACE_WITH_WORKER_BOOT_VOLUME_UUID",
+  "flavors": {
+    "small": {"id": "REPLACE_WITH_SMALL_FLAVOR_ID", "name": "build-small"},
+    "large": {"id": "REPLACE_WITH_LARGE_FLAVOR_ID", "name": "build-large"}
+  },
+  "aggregate_id": "REPLACE_WITH_AGGREGATE_ID",
+  "aggregate_key": "build_worker",
+  "aggregate_value": "dedicated",
+  "providers": {
+    "compute-a": "REPLACE_WITH_ROOT_PROVIDER_UUID_A",
+    "compute-b": "REPLACE_WITH_ROOT_PROVIDER_UUID_B"
+  },
+  "gpu_resource_classes": ["VGPU", "CUSTOM_GPU_*", "CUSTOM_PCI_GPU_*"],
+  "allow_free_gpu_hosts": false,
+  "hub_origin": "https://hub.example.test",
+  "worker_key_file": "/etc/palimpsest/build-worker.key",
+  "hub_ca_file": null,
+  "openstack": ["/usr/bin/openstack"],
+  "guest_command": ["/usr/bin/python3", "/usr/local/sbin/build_autoscale_ansible.py", "/usr/bin/ansible-playbook", "/etc/kolla/inventory", "build-worker", "/usr/local/share/palimpsest/build_autoscale_guest.yml", "/usr/local/sbin/build_autoscale_guest.py", "/etc/palimpsest/build-autoscale-guest.json"],
+  "reconfigure_command": ["/usr/bin/kolla-ansible", "reconfigure", "-i", "/etc/kolla/inventory", "--limit", "build-worker", "--tags", "palimpsest"],
+  "globals_file": "/etc/kolla/globals.d/90-palimpsest-build-autoscale.yml",
+  "state_file": "/var/lib/palimpsest-build-autoscale/state.json",
+  "failure_file": "/var/lib/palimpsest-build-autoscale/failure.json",
+  "lock_file": "/var/lib/palimpsest-build-autoscale/scaler.lock",
+  "shrink_after_seconds": 1800,
+  "retry_seconds": 120,
+  "transition_timeout": 600,
+  "guest_timeout": 240,
+  "reconfigure_timeout": 900,
+  "max_failures": 3
+}
+```
+
+Use exact Nova host names and all corresponding Placement root UUIDs in
+`providers`; cover every GPU resource class reported by your device inventory,
+including GPU classes on child providers. Missing GPU classes in the *site
+configuration* would cause the scaler to misinterpret those resources as
+absent. Free RAM/vCPU is computed conservatively without reusing existing
+allocations, even for a same-host resize; Nova still makes the final admission
+decision. No candidate means backoff without stopping the small worker.
+The Ansible inventory selector must resolve to exactly the worker VM. Use the
+site's actual worker-only reconfigure argv, which must read the generated
+`globals.d` file and apply Palimpsest role settings. A different guest transport
+may be used if its configured argv accepts `ACTION MODE`, runs only on that VM,
+and returns the guest helper's JSON receipt. `hub_ca_file: null` uses the
+system trust store. Protect the existing worker key, configs, and state files
+with operator-only permissions; create the state and globals directories first.
+
+Worker `/etc/palimpsest/build-autoscale-guest.json`:
+
+```json
+{
+  "container": "palimpsest_hub_build_worker",
+  "docker": ["/usr/bin/docker"],
+  "docker_service": "docker.service",
+  "storage_service": "palimpsest-build-ram.service",
+  "work_path": "/mnt/palimpsest-work",
+  "ram_path": "/mnt/palimpsest-ram",
+  "control_path": "/var/lib/palimpsest-build-control"
+}
+```
+
+Worker `/etc/default/palimpsest-build-ram`:
+
+```sh
+PALIMPSEST_BUILD_WORK=/mnt/palimpsest-work
+PALIMPSEST_BUILD_RAM=/mnt/palimpsest-ram
+PALIMPSEST_BUILD_MODE_FILE=/var/lib/palimpsest-build-control/mode
+PALIMPSEST_BUILD_TMPFS_GIB=42
+PALIMPSEST_BUILD_IMAGE_GIB=41
+```
+
+Bootstrap during an approved maintenance window, with deployment automation
+and the timer stopped:
+
+1. Drain the existing worker normally, stop the container, and verify that
+   its existing `worker.json` is `idle` both before and after the stop. If
+   it is not idle, restart and settle it normally; do not start autoscaling.
+   Create a root-owned mode-0700 control directory and `journal/` inside it,
+   and a root-owned mode-0600 `gate.lock`. Copy the **exact stopped idle**
+   `worker.json` to `journal/worker.json` mode 0600 and fsync it and its parent.
+   Do not create a replacement channel or take a stale shutdown backup.
+   Leave `hold` absent. The RAM helper no longer copies legacy journals when
+   `PALIMPSEST_BUILD_MODE_FILE` is configured.
+2. Put `disk` (for an 8 GiB VM) or `ram` (48 GiB) followed by a newline in
+   control `mode`. Initialize the storage service and ensure that Docker
+   requires it at boot. Verify that the normal disk has at least 4 GiB free;
+   disable Docker live-restore on this dedicated worker VM. Align Kolla's
+   `palimpsest_build_worker_managed_host_path`,
+   `palimpsest_build_worker_control_host_path`,
+   `palimpsest_build_worker_guest_helper` and
+   `palimpsest_build_worker_guest_config` if changing the defaults above.
+3. Initialize the generated globals file without any other overrides in it:
+   `palimpsest_build_worker_managed_storage: disk`,
+   `palimpsest_build_worker_capacity: small`,
+   `palimpsest_build_worker_memory: 6g`,
+   `palimpsest_image_scratch_bytes: 4294967296` (one YAML setting per line).
+   For an initially large worker use `ram`, `large`, `46g`, `40802189312`.
+   Reconfigure only the worker, then verify its journal advances on the same
+   channel, its mount and container limits are correct, and Hub demand is
+   available using the worker key.
+4. Install `palimpsest-build-autoscale.service` and `.timer` on the deployment
+   host. Run the service in dry-run and inspect its decisions before setting
+   `enabled` to `true` and enabling the timer. Do not overlap manual Kolla or
+   Nova work with the timer: it defers to observed Kolla/Ansible processes, but
+   process inspection is not a distributed maintenance lock. Pause the timer
+   first for manual maintenance; do not edit the pending state or configuration
+   while a transition is active.
+
+After a controller reboot the timer reads its pending state and reconciles it
+with Nova and the worker. An ambiguous resize submission is not resent. The
+worker remains held through verification, and releasing the hold does not
+reset its journal. Wrong-host or failed verification/reconfigure reverts a
+pending resize and restores the previous globals. Nova `ERROR`, an unrecognized
+host/flavor, or repeated failures can latch the scaler. Inspect Nova, aggregate
+membership, the persisted phase, the worker hold, and the current globals
+before clearing the failure file. Do not clear an uncertain claim journal or
+blindly repeat a resize. Simulated tests do not qualify the installation on
+actual Nova, Placement, guest storage, or Docker.

@@ -10509,3 +10509,18 @@ The primary working tree and its local-only commits were removed from `/Users/pi
 - Independent reviewer (changes-required) findings addressed: sources must be available and unattached; Nova consumer manifests must use `consumer-clone`; uncertain/mismatched clone and two-source ordering tests added.
 - Evidence: `.venv/bin/python -m pytest -q tests/unit/test_nova_build.py tests/unit/test_cloudinit_guest.py tests/unit/test_nova_assets.py` 216 passed; `systemd-escape --path --suffix=device` matched the rendered device unit on an Ubuntu host. Not live: a full Palimpsest consumer boot with a clone. Proposed Cinder fix (not applied) kept outside the repo.
 - Quota/reclaim limit: retained clones consume full source size in the Cinder gigabytes quota (16 consumers x 100 GiB = 1.6 TiB of 10,000 GiB) and there is no automatic reclaim; IDs are only in `consumer_clones`.
+
+### Build-worker autoscaling — local source and simulation only
+
+Baseline `d603d59`; Hub admission and capacity commits `b174666` and
+`516e1b2`; the following scaler commit adds managed guest storage, an idle
+journal gate, and a timer-driven Nova resize state machine. Read the operator
+bootstrap and rollback prerequisites in `docs/install.md`. No cloud call,
+remote access, publication, or production mutation was performed. Related
+Hub tests passed 761 on rerun; the fake CLI scaler suite passed 22. The
+selected scaler, role-contract and packaging/YAML tests passed 60 with 48
+deselections. Full root coverage is not claimed: the unconstrained Ansible run
+could not start its local RPC server, and the pinned run hit an unchanged
+worker-key path assertion because the sandbox fixture path contains spaces.
+Host selection, mounts, Nova state changes, and the integrated worker-only
+reconfigure command still require separate authorized site validation.

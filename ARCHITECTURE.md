@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "27f913085b43871815826fe4f3434b9269d27cf8d653b38155364053153b4bd0",
-  "reviewed_at": "2026-12-27T06:33:22Z",
-  "summary": "Verify legacy digests and capacity-aware claims with offline registry fixtures"
+  "source_sha256": "05f40f3e00c0b8bbca8296d66ff4355bbce146a0b8b9b8e90e70a0e2e8fd0e25",
+  "reviewed_at": "2026-12-27T07:14:07Z",
+  "summary": "Gate durable Nova build-worker resize with an idle claim journal and validated scratch storage"
 }
 ```
 <!-- architecture-review:end -->
@@ -4970,3 +4970,21 @@ Unknown size, missing class, and all recipe builds are large. Capacity filters
 only fresh claims after the channel/sequence settlement check. Within each
 protocol the eligible FIFO order is unchanged. The machine-key demand endpoint
 aggregates both queues without expiring leases or exposing job identities.
+
+### Operator resize boundary
+
+The optional timer drives one Nova server through persisted drain, steering,
+resize, configuration, verification, confirmation and release stages. It
+checks the scoped aggregate before each membership reconciliation and never
+supplies a host directly to resize. The destination is verified from Nova,
+not inferred from the selected Placement provider. Host capacity is a
+read-only forecast; allocations remain Nova's responsibility.
+
+The managed worker stores its journal on the worker boot volume and places only
+execution files on disk or the ext4-on-tmpfs scratch filesystem. The guest uses
+an exclusive gate before stopping an idle worker; the worker holds the shared
+gate through reconciliation and execution. A durable hold permits only empty
+sequence settlement probes before confirmation. The same claim channel proves
+Hub contact without opening a window for a new build on an unconfirmed VM.
+Unmanaged workers keep the existing journal and scratch layout. Ambiguous Nova
+outcomes stop or reconcile conservatively rather than resubmit a resize.

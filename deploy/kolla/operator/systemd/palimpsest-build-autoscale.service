@@ -1,0 +1,11 @@
+[Unit]
+Description=Evaluate demand and resize the dedicated Palimpsest build worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/palimpsest/build-autoscale.env
+ExecStart=/usr/bin/python3 /usr/local/sbin/build_autoscale.py /etc/palimpsest/build-autoscale.json
+UMask=0077
+TimeoutStartSec=30min

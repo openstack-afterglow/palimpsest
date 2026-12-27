@@ -914,29 +914,36 @@ async def demand():
         select(
             image.status.label("status"),
             image.created_at.label("created"),
+            image.completed_at.label("finished"),
             case((image.request_json["build_size_class"].as_string() == "small", 1), else_=0).label("small"),
-        ).where(image.status.in_(("queued", "building"))),
-        select(recipe.status, recipe.created_at, literal(0)).where(recipe.status.in_(("queued", "building"))),
+        ),
+        select(recipe.status, recipe.created_at, recipe.completed_at, literal(0)),
     ).subquery()
     small = (rows.c.status == "queued") & (rows.c.small == 1)
     large = (rows.c.status == "queued") & (rows.c.small == 0)
     async with _factory_or_503()() as session:
-        queued_small, queued_large, running, oldest = (
+        queued_small, queued_large, running, oldest, finished = (
             await session.execute(
                 select(
                     func.count(case((small, 1))),
                     func.count(case((large, 1))),
                     func.count(case((rows.c.status == "building", 1))),
                     func.min(case((large, rows.c.created))),
+                    func.max(case((rows.c.small == 0, rows.c.finished))),
                 )
             )
         ).one()
-    age = None if oldest is None else max(0, int((now() - oldest.replace(tzinfo=UTC)).total_seconds()))
+    snapshot = now()
+
+    def age(value):
+        return None if value is None else max(0, int((snapshot - value.replace(tzinfo=UTC)).total_seconds()))
+
     return {
         "queued_small": queued_small,
         "queued_large": queued_large,
         "running": running,
-        "oldest_queued_large_seconds": age,
+        "oldest_queued_large_seconds": age(oldest),
+        "latest_finished_large_seconds": age(finished),
     }
 
 

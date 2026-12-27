@@ -670,6 +670,8 @@ class BuildWorkerSettings(BaseSettings):
 
     palimpsest_hub_url: str
     palimpsest_hub_build_worker_capacity: Literal["", "small", "large"] = ""
+    palimpsest_hub_build_worker_control_path: str = ""
+    palimpsest_hub_build_worker_storage: Literal["", "disk", "ram"] = ""
     palimpsest_hub_build_worker_key_file: str
     palimpsest_hub_build_work_path: str
     palimpsest_hub_build_timeout_seconds: int = Field(default=3600, ge=60, le=3600)
