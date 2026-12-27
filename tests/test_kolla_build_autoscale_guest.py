@@ -44,6 +44,9 @@ class VM(module.Guest):
         }
         self.set_env(mode)
 
+    def boot_id(self):
+        return "test-boot"
+
     def set_env(self, mode):
         self.container["Config"] = {
             "Env": [
@@ -265,6 +268,71 @@ def test_one_helper_at_a_time(vm):
     assert vm.run("fenced", "small") == fenced(), "the first caller finished undisturbed"
 
 
+def role(vm, action, token="", sizes=(0, 0, 0)):
+    """The Kolla role's side: another process with its own arguments."""
+    helper = VM(vm.root)
+    helper.container, helper.transition = vm.container, token
+    helper.scratch, *helper.ram_sizes = sizes
+    return helper.run(action, "small")
+
+
+def test_role_and_drain_exclude_each_other(vm):
+    token = role(vm, "role-lock")["lock"]
+    assert vm.run("drain", "small")["busy"] == "a Kolla run is working on the worker container"
+    assert not vm.hold.exists() and vm.container["State"]["Running"], "the drain must not even place its hold"
+    assert vm.run("cancel", "small") == {"held": False}, "giving up needs no lock"
+    assert "another Kolla run" in role(vm, "role-lock")["refused"]
+    assert role(vm, "role-unlock", "somebody else") == {"lock": None} and vm.role.exists()
+    assert role(vm, "role-unlock", token) == {"lock": None} == role(vm, "role-unlock", token)
+    assert vm.run("drain", "small") == fenced()
+    assert "A resize holds this build worker: transition-1" in role(vm, "role-lock")["refused"]
+    assert not vm.role.exists()
+
+
+def test_role_lock_and_drain_are_decided_in_one_step(vm):
+    """Whoever is inside the helper keeps the other one out until its marker is durable."""
+    entered, leave = threading.Event(), threading.Event()
+    slow = VM(vm.root)
+    slow.container, slow.transition, slow.scratch = vm.container, "", 0
+    real = slow.lock_role
+    slow.lock_role = lambda mode: entered.set() or leave.wait(10) and real(mode)
+    thread = threading.Thread(target=slow.run, args=("role-lock", "small"))
+    thread.start()
+    entered.wait(10)
+    assert "earlier operation" in vm.run("drain", "small")["busy"]
+    leave.set()
+    thread.join()
+    assert "Kolla run" in vm.run("drain", "small")["busy"] and not vm.hold.exists()
+
+
+def test_role_lock_left_by_the_scalers_own_run_does_not_block_the_recovery(vm):
+    vm.run("drain", "small")
+    assert role(vm, "role-lock", ME) == {"lock": ME} == role(vm, "role-lock", ME)
+    assert vm.run("prepare", "small") == {"storage": "disk"} and not vm.role.exists()
+    vm.role.write_text("a manual override\n")
+    for action in ("stop", "prepare", "cancel", "release"):
+        assert vm.run(action, "small")["stale_role_lock"], action
+
+
+def test_role_lock_needs_the_layout_and_journal_its_variables_describe(vm):
+    assert "lock" in role(vm, "role-lock", sizes=SIZES["small"])
+    vm.role.unlink()
+    (vm.work / ".palimpsest-mode").write_text("ram\n")
+    assert "mode mismatch" in role(vm, "role-lock", sizes=SIZES["small"])["refused"] and not vm.role.exists()
+    vm.hold.write_text("maintenance\n")
+    assert "lock" in role(vm, "role-lock"), "stopping needs no scratch, and a hold placed by hand is no obstacle"
+
+
+def test_held_tells_whether_the_release_already_happened(vm):
+    assert vm.run("held", "small") == {"held": False}
+    vm.run("drain", "small")
+    assert vm.run("held", "small") == {"held": True}
+    vm.run("prepare", "small"), vm.start()
+    assert vm.run("release", "small") == {"held": False} == vm.run("held", "small")
+    vm.hold.write_text("maintenance\n")  # Placed by an operator after our release.
+    assert vm.run("held", "small") == {"held": False} == vm.run("release", "small") and vm.hold.exists()
+
+
 @pytest.mark.parametrize("damage", ["missing", "other-channel", "no-identity", "tmpfs"])
 def test_storage_check_needs_the_exact_persistent_journal(vm, damage, monkeypatch):
     assert vm.run("verify-storage", "small")["sequence"] == 7
@@ -348,3 +416,71 @@ def test_handoff_refuses_anything_uncertain(vm, legacy, problem):
     if context:
         context.__exit__()
     assert (source.read_text() if source.exists() else None) == before
+
+
+def test_role_lock_from_earlier_boot_is_not_removed_even_by_its_owner(vm, monkeypatch):
+    boot = "boot-one"
+    monkeypatch.setattr(vm, "boot_id", lambda: boot, raising=False)
+    vm.run("drain", "small")
+    assert vm.run("role-lock", "small") == {"lock": ME}
+    saved = json.loads(vm.role.read_text())
+    assert saved["boot_id"] == boot and saved["created_at"] > 0
+    boot = "boot-two"
+    for action in ("role-status", "prepare", "configure-check", "role-lock", "role-unlock"):
+        result = vm.run(action, "small")
+        assert result.get("stale_role_lock") is True or "role.lock" in result["refused"]
+    assert json.loads(vm.role.read_text()) == saved and vm.hold.exists()
+
+
+@pytest.mark.parametrize(
+    "hold,running,absent", [("maintenance\n", True, False), (None, False, False), (None, False, True)]
+)
+def test_health_reports_any_hold_and_container_state_without_writing(vm, hold, running, absent):
+    if hold:
+        vm.hold.write_text(hold)
+    vm.container["State"]["Running"] = running
+    if absent:
+        vm.container = None
+    before = vm.journal.read_bytes()
+    assert vm.run("health", "small") == {"held": bool(hold), "running": running}
+    assert vm.journal.read_bytes() == before
+    assert (vm.hold.read_text() if vm.hold.exists() else None) == hold
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_interrupted_role_lock_keeps_the_claim_journal_and_fence(vm, monkeypatch, when):
+    vm.run("drain", "small")
+    hold, journal = vm.hold.read_bytes(), vm.journal.read_bytes()
+    real = module.atomic
+
+    def interrupt(path, data):
+        if path != vm.role or when == "after":
+            real(path, data)
+        if path == vm.role:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "atomic", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            vm.run("role-lock", "small")
+    monkeypatch.setattr(vm, "boot_id", lambda: "new-boot")
+    if when == "after":
+        assert vm.run("status", "small")["stale_role_lock"]
+        assert vm.run("cancel", "small")["stale_role_lock"]
+    assert vm.hold.read_bytes() == hold and vm.journal.read_bytes() == journal
+    assert not vm.container["State"]["Running"]
+
+
+def test_cancel_keeps_hold_if_container_exits_immediately_after_start(vm, monkeypatch):
+    vm.run("drain", "small")
+    start = vm.start
+
+    def start_and_exit():
+        assert start()
+        vm.container["State"]["Running"] = False
+        return True
+
+    monkeypatch.setattr(vm, "start", start_and_exit)
+    journal = vm.journal.read_bytes()
+    assert "not running" in vm.run("cancel", "small")["blocked"]
+    assert vm.hold.exists() and vm.journal.read_bytes() == journal

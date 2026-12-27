@@ -4942,9 +4942,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "a08078ef884de3525f5001c7416ea8501ba58821d2fe39848b4dd180a874013a",
-  "reviewed_at": "2026-12-27T11:46:01Z",
-  "summary": "Opt-in build capacity scheduling and fenced build-worker resizing, merged with OCI launch rejection codes"
+  "source_sha256": "9cdcc262f4b746feeb8e64cdada1cf7a2cecfbea5f98ad9c901ae9859f156aa2",
+  "reviewed_at": "2026-12-27T14:01:08Z",
+  "summary": "Build-worker resizing keeps blocked transitions fenced and alerts; image and recipe jobs take turns"
 }
 ```
 <!-- architecture-review:end -->
@@ -4982,7 +4982,12 @@ lock and transaction (`services/build_size.py`). `services/registry_size.py` run
 child process with no Hub environment, reads manifests from allowed registries only,
 follows no redirect, and ends or is killed after 3.5 seconds. At most two run per API
 process. A failed lookup stays unknown and is repeated by the demand endpoint while the
-job is queued. Recipe builds and every Dockerfile input that cannot be bounded are large.
+job is queued. Recipe builds and every Dockerfile input that cannot be bounded are large;
+a caller's hint can only raise the class. The output of an offline `RUN` and `ONBUILD`
+instructions inherited from a base image are not bounded.
+
+The worker asks the image and the recipe queue in turn: after a job from one it claims from
+the other first. The turn is kept in memory only, so protocol and journal are unchanged.
 
 `X-Palimpsest-Worker-Capacity: small` filters only fresh claims, after the
 channel/sequence settlement check; FIFO order among the eligible jobs is unchanged. The
@@ -4999,14 +5004,34 @@ what it can observe:
 - `drain`, `steer`: fence the worker, recheck demand and Placement, set the dedicated
   aggregate to the chosen host. Giving up leads to `cancel`, which returns the unchanged
   worker to service and can only complete itself.
-- `resize`: submitted once and never resent. Nova's migration record, not the request's
-  answer, decides what happened. The destination is read from Nova.
+- `resize`: submitted once and never resent. The baseline of Nova's migrations and actions
+  and submission time are saved before it, the answer, request ids and client end time
+  directly after it. A conclusive 4xx, or an intact direct-client log showing no POST
+  after a normal exit, can prove rejection. A timeout without a POST is unknown;
+  otherwise the outcome is read
+  from the action with our request id and its migration. Time or an empty list proves
+  nothing: without evidence the worker stays held until an operator runs `--resolve`.
 - `prepare`, `configure`, `verify`: set up the resized worker, still held. A failure
   while Nova can still go back leads to `revert`, `restore`, `restored`.
 - `confirm`, `release`: from the confirmation on there is only the way forward.
+- `unhold`: saved before the hold is removed. It first asks the guest whether the hold
+  still exists; if not, the release has happened and only the bookkeeping is left.
 
-`enabled: false` and the failure file (the latch) only prevent new transitions. A pending
-one is always finished, because its worker claims nothing until then. Large demand starts
+From `resize` on, each step first proves that the only new move of the server is the
+migration of this transition (id, UUID, type, source, destination, flavors; saved before
+the guest is touched), and repeats that directly before confirming or reverting. Any
+foreign or unprovable operation stops everything with the hold in place, writes the
+failure file and fails the service unit. The end of a transition and the wish to latch
+are one state write. Publication resets the consecutive-failure counter and every scaler
+run exits 1 while the latch exists, including runs that can still recover. A pending
+phase's deadline is checked before deferring to Kolla/Ansible. The scaler latches on Nova
+`ERROR`, idle `VERIFY_RESIZE`, a stale/overdue role lock, an unexpected hold or a stopped
+container when idle or completing cancellation. These alerts do not themselves settle
+Nova or release the worker. `--resolve` reports the latest Nova action and migration
+and enforces a minimum wait after submission; the wait is not proof of settlement.
+
+`enabled: false` and the failure file (the latch) prevent new transitions, but pending
+transitions still follow their fenced cancellation or recovery paths. Large demand starts
 a drain at once; the running job may finish, but no small job overtakes. Shrinking needs
 30 minutes without large demand, no running job and capacity support reported by every
 API replica.
@@ -5035,5 +5060,10 @@ The Kolla role adds the worker's capacity, storage and control settings only wit
 storage, and the API's only with capacity scheduling, so default container definitions do
 not change. It refuses to touch a held worker unless given the holder's transition id, at
 the start of every action and again directly before the container is replaced, and refuses
-the unmanaged layout while the managed journal exists. The scaler and the role also avoid
-each other by process inspection, which is not a lock.
+the unmanaged layout while the managed journal exists. While it stops, replaces or removes
+a managed container it holds `role.lock` on the worker VM. The guest helper takes that lock
+and the scaler's hold under the same `operation.lock` and refuses either while the other
+exists, and it refuses a role whose variables no longer describe the VM. A role lock
+records its token, boot ID and creation time. Old-boot or legacy locks are not cleared
+automatically: a controller may still be active and the container step may be incomplete.
+An unmanaged worker has no helper and no lock. Commands other than the role are not covered.

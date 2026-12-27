@@ -2,11 +2,28 @@
 - name: Select host-local Palimpsest services
   ansible.builtin.include_tasks: select_services.yml
 
-- name: Stop | Stop enabled local Palimpsest containers
-  become: true
-  community.docker.docker_container:
-    name: "{{ item.value.container_name }}"
-    state: stopped
-  loop: "{{ palimpsest_local_services | dict2items }}"
-  loop_control:
-    label: "{{ item.key }}"
+- name: Stop
+  block:
+    - name: Stop | Take the lock of a managed build worker
+      ansible.builtin.include_tasks: lock_build_worker.yml
+      vars:
+        palimpsest_build_worker_lock_sizes: ["0", "0", "0"]
+      when:
+        - '"palimpsest-hub-build-worker" in palimpsest_local_services'
+        - palimpsest_build_worker_managed_storage | length > 0
+
+    - name: Stop | Stop enabled local Palimpsest containers
+      become: true
+      community.docker.docker_container:
+        name: "{{ item.value.container_name }}"
+        state: stopped
+      loop: "{{ palimpsest_local_services | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+  always:
+    - name: Stop | Return the lock of a managed build worker
+      ansible.builtin.include_tasks: unlock_build_worker.yml
+      when:
+        - '"palimpsest-hub-build-worker" in palimpsest_local_services'
+        - palimpsest_build_worker_managed_storage | length > 0
+        - palimpsest_build_worker_lock.rc | default(1) == 0

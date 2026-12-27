@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -190,6 +191,55 @@ def publication_responses():
 
 def complete():
     return Response(200, publication_status("complete", staged=result()["layers"]))
+
+
+class Queues(Transport):
+    """Both Hub queues behind the claim routes of any Hub version; every claimed job is reported failed."""
+
+    def __init__(self, journal, waiting):
+        super().__init__([], journal, [])
+        self.waiting, self.claimed, self.stored = dict(waiting), [], []
+
+    @contextmanager
+    def request(self, method, path, **kwargs):
+        protocol = "image" if "/image-worker/" in path else "recipe"
+        if path.endswith("/claim"):
+            pending = self.journal.load()
+            self.stored.append(set(pending))
+            assert (method, pending["protocol"]) == ("POST", protocol)
+            if not self.waiting[protocol]:
+                yield Response(204)
+                return
+            self.waiting[protocol] -= 1
+            self.claimed.append(protocol)
+            yield Response(202, {"id": str(uuid.uuid4()), "lease": str(uuid.uuid4())})  # An invalid descriptor.
+        else:
+            yield Response(200, {"id": path.split("/")[4], "status": "error"})
+
+
+@pytest.mark.parametrize(
+    "waiting,expected",
+    [
+        ({"image": 9, "recipe": 2}, ["image", "recipe", "image", "recipe", "image", "image"]),
+        ({"image": 1, "recipe": 9}, ["image", "recipe", "recipe", "recipe", "recipe", "recipe"]),
+        ({"image": 9, "recipe": 0}, ["image"] * 6),
+    ],
+)
+def test_neither_queue_starves_the_other(harness, waiting, expected):
+    hub = Queues(harness.journal, waiting)
+    instance = worker.BuildWorker(settings(), hub, harness.journal, threading.Event())
+    for _ in expected:
+        assert instance.process_one()
+    assert hub.claimed == expected
+    # The turn is kept in memory: the journal stays readable for the previous worker version.
+    assert all(keys == {"phase", "protocol", "channel", "sequence"} for keys in hub.stored)
+
+
+def test_a_job_settled_after_a_restart_has_had_its_turn(harness):
+    hub = Queues(harness.journal, {"image": 9, "recipe": 9})
+    harness.journal.save(harness.journal.begin_claim("image") | {"phase": "claimed", "id": JOB, "lease": LEASE})
+    instance = worker.BuildWorker(settings(), hub, harness.journal, threading.Event())
+    assert instance.process_one() and hub.claimed == ["recipe"]
 
 
 def test_image_executes_once_cleanup_precedes_all_uploads_and_finalizes_ordered_layers(harness):
@@ -583,8 +633,13 @@ def test_real_failed_executor_tail_survives_cleanup_disposal_and_next_idle_claim
     transport = PrivateTransport(
         [
             response
-            for _ in range(2)
-            for response in (Response(202, claim()), Response(200), Response(200, {"id": JOB, "status": "error"}))
+            for empty in ([], [Response(204)])  # After an image job the recipe queue is asked first.
+            for response in (
+                *empty,
+                Response(202, claim()),
+                Response(200),
+                Response(200, {"id": JOB, "status": "error"}),
+            )
         ],
         journal,
         events,
@@ -608,7 +663,7 @@ def test_real_failed_executor_tail_survives_cleanup_disposal_and_next_idle_claim
             assert not journal.job_dir({"id": JOB}).exists()
             assert journal.load() is None
             assert {path.name for path in journal.root.iterdir()} == {"worker.lock", "worker.json", image.FAILURE_FILE}
-        assert journal.cursor["sequence"] == 2
+        assert journal.cursor["sequence"] == 3
         assert payloads == [{"error_code": "build_failed"}] * 2
         assert "private-recipe" not in caplog.text and "private-tool" not in caplog.text
     finally:

@@ -50,6 +50,12 @@ def main():
         "kind": params["kind"], "arguments": params["arguments"]
     }))
     args = params["arguments"]
+    order = Path(params["destination"]).parents[1] / "order"
+    if args.get("name") == "palimpsest_hub_build_worker" and order.exists():
+        lines = order.read_text().splitlines()
+        order.write_text("\\n".join([*lines, "container"]) + "\\n")
+        if "fail" in lines:
+            module.fail_json(msg="image pull failed")
     # Model immutable source checkout command results, not a real checkout.
     command = args.get("cmd", "")
     stdout = params["source_sha"] if "rev-parse HEAD" in command else ""
@@ -58,6 +64,13 @@ def main():
 if __name__ == "__main__":
     main()
 """
+
+
+def _flat(tasks):
+    for task in tasks:
+        yield task
+        for part in ("block", "rescue", "always"):
+            yield from _flat(task.get(part, []))
 
 
 def _run_lifecycle(
@@ -95,7 +108,7 @@ def _run_lifecycle(
     )
     for path in (role / "tasks").glob("*.yml"):
         tasks = yaml.safe_load(path.read_text()) or []
-        for number, task in enumerate(tasks):
+        for number, task in enumerate(_flat(tasks)):
             for filesystem_module in ("ansible.builtin.file", "ansible.builtin.copy", "ansible.builtin.template"):
                 if filesystem_module in task:
                     # Ownership is checked statically; local tests never require root.
@@ -117,7 +130,13 @@ def _run_lifecycle(
                     continue
                 args = task.pop(module)
                 # Execute the actual image-ref validator; intercept Docker/git only.
-                if module == "ansible.builtin.command" and "validate_image_ref.py" in str(args):
+                if module == "ansible.builtin.command" and (
+                    "validate_image_ref.py" in str(args)
+                    or (
+                        "palimpsest_build_worker_guest_helper" in str(args)
+                        and "GUEST_HELPER_ORDER" in (environment or {})
+                    )
+                ):
                     task[module] = args
                     continue
                 task["palimpsest_capture"] = {
@@ -607,6 +626,97 @@ def test_scaler_reconfigures_the_worker_it_holds(tmp_path, mode):
     records, _ = _run_lifecycle(tmp_path, ["reconfigure"], _scaler_globals(mode), environment=environment)
     ((_, worker),) = _docker_records(records)
     assert (worker["name"], worker["state"]) == ("palimpsest_hub_build_worker", "started")
+
+
+HELPER = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {operator!r})
+import build_autoscale_guest as guest
+order = Path(os.environ["GUEST_HELPER_ORDER"])
+with order.open("a") as log:
+    log.write(sys.argv[2] + "\\n")
+control = order.parent / "control"
+if sys.argv[2] == "role-lock" and os.environ.get("HOLD_BEFORE_LOCK"):
+    (control / "hold").write_text(os.environ["HOLD_BEFORE_LOCK"])
+if sys.argv[2] == "role-unlock":
+    assert json.loads((control / "role.lock").read_text())["token"] == sys.argv[7]
+def verify_storage(self, mode):
+    if sys.argv[2] == "role-lock" and mode != (control / "mode").read_text():
+        raise guest.Unsafe("guest scratch mode mismatch")
+    return {{}}
+guest.Guest.boot_id = lambda self: "test-boot"
+guest.Guest.verify_storage = verify_storage
+guest.Guest.verify_control = lambda self: {{}}
+guest.main()
+"""
+
+
+def _run_with_helper(tmp_path, action, mode="small", *, order="", environment=None, expect_success=True):
+    """The real role against the real lock of the worker VM helper; with boot identity and mount checks modelled."""
+    control = tmp_path / "control"
+    control.mkdir(exist_ok=True)
+    if not (control / "mode").exists():
+        (control / "mode").write_text(mode)
+    (tmp_path / "helper.py").write_text(HELPER.format(operator=str(ROOT / "deploy/kolla/operator")))
+    (tmp_path / "guest.json").write_text(json.dumps({"work_path": "/x", "control_path": str(control)}))
+    (tmp_path / "order").write_text(order)
+    _, transcript = _run_lifecycle(
+        tmp_path,
+        [action],
+        _scaler_globals(mode)
+        | {
+            "palimpsest_build_worker_guest_helper": str(tmp_path / "helper.py"),
+            "palimpsest_build_worker_guest_config": str(tmp_path / "guest.json"),
+        },
+        environment={"GUEST_HELPER_ORDER": str(tmp_path / "order"), **(environment or {})},
+        expect_success=expect_success,
+    )
+    return (tmp_path / "order").read_text().split(), transcript, control / "role.lock"
+
+
+@pytest.mark.parametrize("action", ["reconfigure", "stop", "destroy"])
+def test_managed_container_is_only_touched_under_the_lock(tmp_path, action):
+    order, _, lock = _run_with_helper(tmp_path, action)
+    assert order[-3:] == ["role-lock", "container", "role-unlock"] and order.count("container") == 1
+    assert not lock.exists()
+
+
+def test_lock_is_returned_when_the_replacement_fails(tmp_path):
+    order, transcript, lock = _run_with_helper(tmp_path, "reconfigure", order="fail\n", expect_success=False)
+    assert "image pull failed" in transcript or "censored" in transcript
+    assert order[-3:] == ["role-lock", "container", "role-unlock"] and not lock.exists()
+
+
+@pytest.mark.parametrize(
+    "action,problem",
+    [("reconfigure", "drain"), ("reconfigure", "other-run"), ("reconfigure", "resized"), ("stop", "drain")],
+)
+def test_role_that_loses_the_lock_leaves_the_container_alone(tmp_path, action, problem):
+    """All of it happens after the last separate look at the hold."""
+    (tmp_path / "control").mkdir()
+    environment, message = {}, "guest scratch mode mismatch"
+    if problem == "drain":
+        environment, message = {"HOLD_BEFORE_LOCK": '{"transition": "abc123"}'}, "A resize holds this build worker"
+    elif problem == "other-run":
+        (tmp_path / "control/role.lock").write_text(
+            json.dumps(dict(token="fixture-other-role", boot_id="test-boot", created_at=1))
+        )
+        message = "another Kolla run"
+    else:
+        (tmp_path / "control/mode").write_text("large")
+    order, transcript, lock = _run_with_helper(tmp_path, action, environment=environment, expect_success=False)
+    assert message in transcript and "container" not in order and "role-unlock" not in order
+    assert lock.exists() == (problem == "other-run")
+
+
+def test_scaler_run_takes_the_lock_in_its_own_name(tmp_path):
+    (tmp_path / "control").mkdir()
+    (tmp_path / "control/hold").write_text('{"transition": "abc123"}')
+    order, _, lock = _run_with_helper(
+        tmp_path, "reconfigure", "large", environment={"PALIMPSEST_BUILD_AUTOSCALE_TRANSITION": "abc123"}
+    )
+    assert order[-3:] == ["role-lock", "container", "role-unlock"] and not lock.exists()
 
 
 @pytest.mark.parametrize("override", ["environment", "variable", "wrong", "manual-hold"])

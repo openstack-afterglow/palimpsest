@@ -1,0 +1,13 @@
+---
+# Exclude the scaler's drain while the role works on a managed worker's container. The helper takes the lock and
+# looks for a hold in one step, so exactly one side wins. An unmanaged worker has no helper and no scaler.
+# With sizes it also verifies that this run's variables still describe the VM.
+- name: Lock | Keep the scaler away from the worker container
+  become: true
+  ansible.builtin.command:
+    argv: "{{ ['python3', palimpsest_build_worker_guest_helper, palimpsest_build_worker_guest_config, 'role-lock', palimpsest_build_worker_capacity] + palimpsest_build_worker_lock_sizes + [palimpsest_build_worker_scaler_transition] }}"
+  register: palimpsest_build_worker_lock
+  until: palimpsest_build_worker_lock.rc == 0 or 'earlier operation' not in palimpsest_build_worker_lock.stderr | default('')
+  retries: 24
+  delay: 5
+  changed_when: false

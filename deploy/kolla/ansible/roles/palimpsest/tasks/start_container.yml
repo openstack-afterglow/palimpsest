@@ -11,32 +11,49 @@
   ansible.builtin.include_tasks: precheck_build_worker_hold.yml
   when: item.key == 'palimpsest-hub-build-worker'
 
-- name: Start | Start enabled local Palimpsest container
-  become: true
-  community.docker.docker_container:
-    name: "{{ palimpsest_service.container_name }}"
-    image: "{{ palimpsest_service.image }}"
-    pull: "{{ 'never' if (palimpsest_source_mode | bool) else 'always' }}"
-    state: started
-    restart_policy: "{{ palimpsest_service.restart_policy | default('unless-stopped') }}"
-    init: "{{ palimpsest_service.init | default(omit) }}"
-    etc_hosts: "{{ palimpsest_service.etc_hosts | default(omit) }}"
-    volumes: "{{ palimpsest_service.volumes | default([]) }}"
-    env: "{{ palimpsest_service.environment | default({}) | combine(palimpsest_service.optional_environment | default({})) }}"
-    command: "{{ palimpsest_service.command | default(omit) }}"
-    healthcheck: "{{ palimpsest_service.healthcheck | default(omit) }}"
-    ports: "{{ palimpsest_service.ports | default([]) }}"
-    network_mode: "{{ palimpsest_service.network_mode | default(omit) }}"
-    user: "{{ palimpsest_service.user | default(omit) }}"
-    privileged: "{{ palimpsest_service.privileged | default(false) }}"
-    memory: "{{ palimpsest_service.memory | default(omit) }}"
-    memory_swap: "{{ palimpsest_service.memory_swap | default(omit) }}"
-    cpus: "{{ palimpsest_service.cpus | default(omit) }}"
-    pids_limit: "{{ palimpsest_service.pids_limit | default(omit) }}"
-    labels:
-      kolla_version: "{{ openstack_release }}"
-      service: palimpsest
-      config_hash: "{{ palimpsest_build_worker_key_stat.stat.checksum | default('') if item.key == 'palimpsest-hub-build-worker' else palimpsest_config_stat.stat.checksum | default('') }}"
-  vars:
-    palimpsest_service: "{{ lookup('vars', item.value.definition) }}"
-  no_log: true
+- name: Start
+  block:
+    - name: Start | Take the lock of a managed build worker
+      ansible.builtin.include_tasks: lock_build_worker.yml
+      vars:
+        palimpsest_build_worker_lock_sizes: "{{ [palimpsest_image_scratch_bytes | string, palimpsest_build_worker_ram_tmpfs_gib | string, palimpsest_build_worker_ram_image_gib | string] }}"
+      when:
+        - item.key == 'palimpsest-hub-build-worker'
+        - palimpsest_build_worker_managed_storage | length > 0
+
+    - name: Start | Start enabled local Palimpsest container
+      become: true
+      community.docker.docker_container:
+        name: "{{ palimpsest_service.container_name }}"
+        image: "{{ palimpsest_service.image }}"
+        pull: "{{ 'never' if (palimpsest_source_mode | bool) else 'always' }}"
+        state: started
+        restart_policy: "{{ palimpsest_service.restart_policy | default('unless-stopped') }}"
+        init: "{{ palimpsest_service.init | default(omit) }}"
+        etc_hosts: "{{ palimpsest_service.etc_hosts | default(omit) }}"
+        volumes: "{{ palimpsest_service.volumes | default([]) }}"
+        env: "{{ palimpsest_service.environment | default({}) | combine(palimpsest_service.optional_environment | default({})) }}"
+        command: "{{ palimpsest_service.command | default(omit) }}"
+        healthcheck: "{{ palimpsest_service.healthcheck | default(omit) }}"
+        ports: "{{ palimpsest_service.ports | default([]) }}"
+        network_mode: "{{ palimpsest_service.network_mode | default(omit) }}"
+        user: "{{ palimpsest_service.user | default(omit) }}"
+        privileged: "{{ palimpsest_service.privileged | default(false) }}"
+        memory: "{{ palimpsest_service.memory | default(omit) }}"
+        memory_swap: "{{ palimpsest_service.memory_swap | default(omit) }}"
+        cpus: "{{ palimpsest_service.cpus | default(omit) }}"
+        pids_limit: "{{ palimpsest_service.pids_limit | default(omit) }}"
+        labels:
+          kolla_version: "{{ openstack_release }}"
+          service: palimpsest
+          config_hash: "{{ palimpsest_build_worker_key_stat.stat.checksum | default('') if item.key == 'palimpsest-hub-build-worker' else palimpsest_config_stat.stat.checksum | default('') }}"
+      vars:
+        palimpsest_service: "{{ lookup('vars', item.value.definition) }}"
+      no_log: true
+  always:
+    - name: Start | Return the lock of a managed build worker
+      ansible.builtin.include_tasks: unlock_build_worker.yml
+      when:
+        - item.key == 'palimpsest-hub-build-worker'
+        - palimpsest_build_worker_managed_storage | length > 0
+        - palimpsest_build_worker_lock.rc | default(1) == 0

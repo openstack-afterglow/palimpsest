@@ -23,6 +23,9 @@ from typing import NamedTuple
 
 GIB = 1024**3
 STORAGE = {"small": "disk", "large": "ram"}
+# The Nova actions that create a migration record, and the records of attempts that left the server where it was.
+MOVES = {"resize", "migrate", "live-migration", "evacuate"}
+FAILED = {"error", "failed", "cancelled", "reverted"}
 
 
 class Profile(NamedTuple):
@@ -40,8 +43,20 @@ class Unsafe(RuntimeError):
     """A transition requires operator disposition."""
 
 
+class Blocked(Unsafe):
+    """Report a safety blocker without driving a phase or touching the worker."""
+
+
+class Undecided(Unsafe):
+    """Nova may still act on our submission, or acted on another one: hands off until an operator has looked."""
+
+
 class Deferred(RuntimeError):
     """An external command failed or could not be observed."""
+
+
+class NotStarted(Deferred):
+    """The command certainly had no effect."""
 
 
 class Waiting(Deferred):
@@ -50,6 +65,10 @@ class Waiting(Deferred):
 
 # What an external call can raise. Anything else is a bug and must surface.
 FAILURES = (Unsafe, Deferred, OSError, ValueError, KeyError, subprocess.SubprocessError)
+
+
+ATTENTION = "operator needed"
+IDENTITY = ("id", "uuid", "type", "source", "dest", "old_flavor", "new_flavor")
 
 
 def usable(size):
@@ -164,7 +183,8 @@ def properties(value):
 
 
 def processes():
-    listing = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], timeout=5, text=True)
+    # Any process on the host may carry arguments that are not UTF-8.
+    listing = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], timeout=5, text=True, errors="replace")
     for line in listing.splitlines():
         pid, parent, args = [*line.split(None, 2), ""][:3]
         yield int(pid), int(parent), args
@@ -191,6 +211,31 @@ def end_processes(process, patience=10):
     raise Unsafe("a timed-out command could not be ended")
 
 
+def submission(log, server, *, timed_out=False):
+    """What became of a resize request, from the `openstack --debug` log of a command that has ended.
+
+    Returns (answer, request ids). keystoneauth logs a request before it sends it, but not again when it repeats
+    one after a 401. So only the last response counts, and a 401 at the end proves nothing. `rejected` is proven:
+    the direct client exited without a POST, or Nova refused it. Everything between that and an accepted request is `unknown`.
+    """
+    posts, codes, requests, ours = 0, [], set(), False
+    target = re.compile(rf"-X POST \S*/servers/{re.escape(server)}/action(?:\s|$)")
+    for line in log.splitlines():
+        if "REQ: curl " in line:
+            ours = bool(target.search(line))
+            posts += ours
+        elif ours:
+            codes += map(int, re.findall(r"RESP: \[(\d+)\]", line))
+            requests |= set(re.findall(r"\breq-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", line))
+    answer = "unknown"
+    if not posts:
+        if not timed_out and re.search(r"REQ: curl |Making authentication request", log):
+            answer = "rejected"
+    elif posts == 1 and codes and set(codes[:-1]) <= {401}:
+        answer = {202: "accepted"}.get(codes[-1], "rejected" if codes[-1] in (400, 403, 404, 409, 413) else "unknown")
+    return answer, sorted(requests)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -199,18 +244,33 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class Operator:
     def __init__(self, config):
         self.c = config
+        command = config["openstack"]
+        wrappers = {"docker", "podman", "nerdctl", "ssh", "sh", "bash", "dash", "zsh", "sudo", "env"}
+        if (
+            not isinstance(command, list)
+            or not command
+            or any(not isinstance(arg, str) or not arg for arg in command)
+            or Path(command[0]).name.lower() in wrappers
+        ):
+            raise Unsafe("openstack must invoke the direct client, not a wrapper")
+        for key in ("role_lock_alert_seconds", "resolve_min_seconds"):
+            if key in config and (type(config[key]) is not int or config[key] <= 0):
+                raise Unsafe(f"{key} must be a positive integer")
         self.profiles = profiles(config["flavors"])
 
-    def cli(self, argv, timeout=45, output=False, env=None):
+    def cli(self, argv, timeout=45, output=False, env=None, log=subprocess.DEVNULL):
         with tempfile.TemporaryFile() as stdout:
-            process = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                env={**os.environ, **(env or {})},
-            )
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                    stderr=log,
+                    start_new_session=True,
+                    env={**os.environ, **(env or {})},
+                )
+            except OSError as exc:
+                raise NotStarted(f"{Path(argv[0]).name} could not be started") from exc
             try:
                 status = process.wait(timeout)
             finally:
@@ -233,7 +293,13 @@ class Operator:
         sizes = map(str, (p.scratch_bytes, p.tmpfs_gib, p.image_gib))
         argv = [*self.c["guest_command"], action, mode, *sizes, transition]
         receipt = self.cli(argv, timeout=self.c.get("guest_timeout", 240), output=True)
+        if reason := receipt.get("blocked"):
+            raise Blocked(reason)
+        if receipt.get("stale_role_lock"):
+            raise Blocked("role.lock is from another boot or has no valid boot record; see docs/install.md")
         if reason := receipt.get("busy"):
+            if receipt.get("role_age", 0) >= self.c.get("role_lock_alert_seconds", 1800):
+                raise Blocked("role.lock has blocked the worker too long; see docs/install.md")
             raise Waiting(reason)
         if reason := receipt.get("refused"):
             raise Unsafe(reason)
@@ -291,10 +357,15 @@ class Operator:
             return f"Hub API replica {number} does not report capacity scheduling"
         return ""
 
-    def server(self):
+    def server(self, *, idle=False):
         value = self.cloud("server", "show", self.c["server_id"])
         if value["id"] != self.c["server_id"]:
             raise Unsafe("unexpected server id")
+        status = value["status"]
+        if status == "ERROR":
+            raise Blocked("Nova reports the server in ERROR")
+        if idle and status == "VERIFY_RESIZE":
+            raise Blocked("Nova reports VERIFY_RESIZE without a pending scaler phase")
         flavor = value["flavor"]
         if not isinstance(flavor, dict):
             # OSC versions render the flavor as 'name (uuid)'.
@@ -304,7 +375,6 @@ class Operator:
         modes = [name for name, spec in self.c["flavors"].items() if ident in (spec["id"], spec["name"])]
         if len(modes) != 1:
             raise Unsafe("server does not have a configured build flavor")
-        status = value["status"]
         if status in ("ACTIVE", "VERIFY_RESIZE") and value.get("OS-EXT-STS:task_state") not in (None, "", "None"):
             status = "TRANSITIONING"
         return status, value.get("OS-EXT-SRV-ATTR:host"), modes[0]
@@ -394,19 +464,68 @@ class Operator:
             raise Unsafe("dedicated aggregate did not converge")
 
     def resize(self, mode):
-        self.cloud("server", "resize", "--flavor", self.c["flavors"][mode]["id"], self.c["server_id"], output=False)
+        """Submit once and return what is proven about it; see submission()."""
+        # The log names the request but may hold sensitive details: it never gets a name on disk.
+        with tempfile.TemporaryFile() as log:
+            flavor = self.c["flavors"][mode]["id"]
+            argv = [*self.c["openstack"], "--debug", "server", "resize", "--flavor", flavor, self.c["server_id"]]
+            timed_out = False
+            try:
+                self.cli(argv, log=log)
+            except NotStarted:
+                return "rejected", []
+            except subprocess.TimeoutExpired:
+                timed_out = True  # A truncated log cannot prove the absence of a POST.
+            except Deferred:
+                pass  # A normally exited direct client can leave a conclusive log.
+            except (Unsafe, OSError, subprocess.SubprocessError):
+                return "unknown", []
+            log.seek(0)
+            return submission(log.read().decode(errors="replace"), self.c["server_id"], timed_out=timed_out)
+
+    def submitting(self):
+        """Is a resize command for this server still running on this host, for example after a crash?"""
+        return any(self.c["server_id"] in args and re.search(r"\bresize\b", args) for _, _, args in processes())
 
     def settle(self, action):
         self.cloud("server", "resize", f"--{action}", self.c["server_id"], output=False)
 
     def migrations(self):
-        """Nova's own record of every resize and migration of this server: {id: status}."""
-        rows = self.cloud(
-            "--os-compute-api-version", "2.59", "server", "migration", "list", "--server", self.c["server_id"]
-        )
+        """Nova's own record of every resize and migration of this server, by id."""
+        columns = {
+            "uuid": "UUID",
+            "type": "Type",
+            "source": "Source Compute",
+            "dest": "Dest Compute",
+            "old_flavor": "Old Flavor",  # Nova's internal numbers, not the flavor ids.
+            "new_flavor": "New Flavor",
+            "status": "Status",
+        }
+        version = ("--os-compute-api-version", "2.59")
+        rows = self.cloud(*version, "server", "migration", "list", "--server", self.c["server_id"])
         if any(type(row["Id"]) is not int for row in rows):
             raise Unsafe("invalid Nova migration list")
-        return {row["Id"]: str(row["Status"]).lower() for row in rows}
+        return {
+            row["Id"]: {key: row[column] for key, column in columns.items()} | {"status": str(row["Status"]).lower()}
+            for row in rows
+        }
+
+    def actions(self):
+        version = ("--os-compute-api-version", "2.59")
+        return self.cloud(*version, "server", "event", "list", "--long", self.c["server_id"])
+
+    def moves(self):
+        """The requests that resized or migrated this server: {request id: whether Nova reports an error}."""
+        return {row["Request ID"]: row["Message"] == "Error" for row in self.actions() if row["Action"] in MOVES}
+
+    def show_latest_activity(self):
+        rows = self.migrations()
+        latest = max(rows, default=None)
+        migration = None if latest is None else {"id": latest, **{k: rows[latest][k] for k in ("type", "status")}}
+        action = max(self.actions(), key=lambda row: row["Start Time"], default=None)
+        if action is not None:
+            action = {key: action[key] for key in ("Start Time", "Action", "Request ID", "Message")}
+        print(f"latest Nova action: {json.dumps(action)}; latest Nova migration: {json.dumps(migration)}", flush=True)
 
 
 def describe(exc):
@@ -419,10 +538,15 @@ class Scaler:
 
     drain, steer                before the submission; giving up means `cancel`, which returns the unchanged worker
     cancel                      saved before the hold may go, so nothing can follow it but its own completion
-    resize                      submitted once, never again; Nova's migration record decides what happened
+    resize                      submitted once, never again; only evidence of its outcome leads on
     prepare, configure, verify  set up the resized worker, still held
     confirm, release            from the confirmation on there is only the way forward
     revert, restore, restored   the way back to the source
+    unhold                      saved before the hold may go: from here on the worker may be serving
+
+    From `resize` on, every step first proves that the server's only new Nova operation is the submission of this
+    transition. If that cannot be proven, the worker stays held, nothing is confirmed or reverted, and an operator
+    has to look and use --resolve.
 
     `enabled` and the failure file only decide whether a new transition may start. A pending one is always
     finished, because its worker is held until then.
@@ -434,6 +558,7 @@ class Scaler:
             Path(config[k]) for k in ("state_file", "failure_file", "globals_file")
         )
         self.enabled = config.get("enabled") is True
+        self.where = None
         self.s = json.loads(self.path.read_bytes()) if self.path.exists() else {}
 
     # State
@@ -448,14 +573,22 @@ class Scaler:
 
     def done(self, failed=False, cancelled=False):
         failures = self.s.get("failures", 0) + failed if failed or cancelled else 0
+        # One write: the wish to latch must not be lost between the end of the transition and the failure file.
+        latch = {"latch": "repeated resize failures"} if failures >= self.c.get("max_failures", 3) else {}
         self.s = {}
         self.save(
             failures=failures,
             quiet_since=self.clock(),
             retry_at=self.clock() + (self.c.get("retry_seconds", 120) if failed or cancelled else 0),
+            **latch,
         )
-        if failures >= self.c.get("max_failures", 3):
-            self.latch("repeated resize failures")
+        self.publish_latch()
+
+    def publish_latch(self):
+        if reason := self.s.get("latch"):
+            self.latch(reason)
+            del self.s["latch"]
+            self.save(failures=0)
 
     def latch(self, reason):
         """Start no new transition until an operator removes the file. Never stops a recovery."""
@@ -471,23 +604,49 @@ class Scaler:
 
     # Decisions
 
+    def alert(self, reason):
+        self.latch(reason)
+        return f"{ATTENTION}: {reason}"
+
     def run(self):
-        if self.op.kolla_running():
-            return "deferred: Kolla/Ansible running"
-        if self.s.get("phase"):
-            return self.advance()
-        if self.failure.exists():
-            return "latched: no new resize until the failure file is inspected and removed"
+        self.publish_latch()
+        phase = self.s.get("phase")
+        if not phase and self.failure.exists():
+            return f"{ATTENTION}: latched; inspect the service log and failure file"
         try:
+            if phase:
+                overdue = self.expired  # Assess the deadline before a running playbook can defer the phase.
+                if self.op.kolla_running():
+                    if overdue:
+                        return self.alert(f"{phase} deadline exceeded while Kolla/Ansible is still running")
+                    self.guest("role-status", self.s["source"])
+                    return "deferred: Kolla/Ansible running"
+                return self.advance()
             return self.evaluate()
+        except Blocked as exc:
+            return self.alert(str(exc))
+        except Waiting as exc:
+            return f"deferred: {exc}"
         except Unsafe as exc:
             if self.enabled:
                 self.latch(str(exc))
             raise
 
+    def check_health(self, mode):
+        receipt = self.op.guest("health", mode, "")
+        if receipt["held"] is not False:
+            raise Blocked("unexpected worker hold; see docs/install.md")
+        if receipt["running"] is not True:
+            raise Blocked("worker container is not running; see docs/install.md")
+
     def evaluate(self):
-        status, current, mode = self.op.server()
-        if status != "ACTIVE" or current not in self.c["providers"]:
+        status, current, mode = self.op.server(idle=True)
+        if status != "ACTIVE":
+            return "deferred: server not ACTIVE on a configured host"
+        self.check_health(mode)
+        if self.op.kolla_running():
+            return "deferred: Kolla/Ansible running"
+        if current not in self.c["providers"]:
             return "deferred: server not ACTIVE on a configured host"
         demand = self.op.demand()
         now = self.clock()
@@ -549,8 +708,10 @@ class Scaler:
                 note = self.before_submission(phase)
             elif phase == "cancel":
                 note = self.cancel()
+            elif phase == "unhold":
+                note = self.unhold()
             else:
-                self.where = self.locate()
+                self.observe()
                 note = self.after_submission(phase)
         except FAILURES as exc:
             return self.trouble(self.s["phase"], exc)
@@ -561,10 +722,15 @@ class Scaler:
     def trouble(self, phase, exc):
         """Bound every failure: before the submission by returning the source, afterwards by turning around."""
         note = f"deferred in {phase}: {describe(exc)}"
+        if isinstance(exc, Blocked):
+            return self.alert(f"in {phase}: {exc}")
         if isinstance(exc, Waiting) and not self.expired:
             return note
         self.save(troubles=self.s.get("troubles", 0) + 1)
-        if phase in ("drain", "steer"):
+        if isinstance(exc, Undecided):
+            note = f"{ATTENTION}: {note}; the worker stays held, see --resolve {self.s['id']} in docs/install.md"
+            self.latch(note)
+        elif phase in ("drain", "steer"):
             if self.expired or self.s["troubles"] >= self.c.get("max_failures", 3):
                 self.stage("cancel", failed=True, troubles=0)
         elif phase in ("prepare", "configure", "verify", "confirm") and self.where == "pending":
@@ -572,7 +738,8 @@ class Scaler:
             if self.expired or phase == "configure":
                 self.stage("revert", troubles=0)
         elif self.expired:
-            # Only one version of the server is left. Keep setting it up until it serves, but tell the operator.
+            # Nothing left to turn around to. Keep going until it serves, but tell the operator.
+            note = f"{ATTENTION}: {note}; if it cannot continue, see --resolve {self.s['id']} in docs/install.md"
             self.latch(note)
             self.stage({"verify": "prepare", "release": "prepare", "restored": "restore"}.get(phase, phase))
         return note
@@ -582,7 +749,7 @@ class Scaler:
     def before_submission(self, phase):
         s, op = self.s, self.op
         src, dst = s["source"], s["target"]
-        if not self.enabled or self.failure.exists():
+        if not self.enabled:
             return self.give_up("scaling was switched off")
         if op.server() != ("ACTIVE", s["origin"], src):
             raise Unsafe("server changed before the resize")
@@ -591,6 +758,8 @@ class Scaler:
             return self.give_up("demand changed before the resize")
         if self.expired:
             raise Unsafe("the worker could not be drained in time")
+        if self.failure.exists():
+            return f"{ATTENTION}: latched before submission; disable scaling to cancel the transition"
         if phase == "drain":
             receipt = self.guest("drain", src)
             if receipt["running"] is not False or receipt["phase"] != "idle":
@@ -606,15 +775,24 @@ class Scaler:
         if again != s["host"]:
             return self.give_up(f"placement changed ({skipped})")
         op.set_members({s["host"]})
-        known = max(op.migrations(), default=0)
+        baseline = self.baseline()
+        if op.server() != ("ACTIVE", s["origin"], src):
+            raise Unsafe("server changed before the resize")
         receipt = self.guest("fenced", src)
         if (receipt["held"], receipt["running"], receipt["phase"]) != (True, False, "idle") or (
             [receipt["channel"], receipt["sequence"]] != s["cursor"]
         ):
             raise Unsafe("the worker is no longer fenced by this transition")
-        self.stage("resize", known=known)  # An ambiguous submission is never resent.
-        op.resize(dst)
+        # From here to the next write a crash leaves no answer, which means unknown. Nothing is ever resent.
+        self.stage("resize", submitted_at=self.clock(), **baseline)
+        answer, requests = op.resize(dst)
+        self.save(answer=answer, requests=requests, submission_ended_at=self.clock())
         return None
+
+    def baseline(self):
+        """What Nova did to the server before, and nothing yet of ours."""
+        known = max(self.op.migrations(), default=0)
+        return {"known": known, "seen": sorted(self.op.moves()), "answer": None, "requests": [], "migration": None}
 
     def give_up(self, why):
         self.stage("cancel", failed=False, troubles=0)
@@ -624,44 +802,115 @@ class Scaler:
     def cancel(self):
         """Only ever completes itself: a lost receipt must not lead back to a worker assumed to be held."""
         s = self.s
-        status, _, mode = self.op.server()
-        if status != "ACTIVE" or mode != s["source"]:
-            raise Unsafe("the source is not available for cancellation")
-        receipt = self.guest("cancel", s["source"])
-        if receipt.get("absent"):
-            self.stage("restore")
-            return None
-        if receipt["held"] is not False:
-            raise Unsafe("the worker hold was not removed")
+        if self.guest("held", s["source"])["held"]:
+            baseline = self.baseline()
+            status, host, mode = self.op.server()
+            if status != "ACTIVE" or mode != s["source"]:
+                raise Unsafe("the source is not available for cancellation")
+            if self.guest("cancel", s["source"]).get("absent"):
+                self.stage("restore", settled=host, **baseline)
+                return None
+        self.check_health(s["source"])
         self.op.set_members(set(s["members"]))
         self.done(failed=s["failed"], cancelled=True)
         return None
 
     # After the submission
 
-    def locate(self):
+    def observe(self):
+        """Find the server, and prove that it got there only by the submission of this transition."""
+        s = self.s
         status, host, mode = self.op.server()
-        if status == "VERIFY_RESIZE":
-            return "pending" if (host, mode) == (self.s["host"], self.s["target"]) else "misplaced"
+        if status not in ("ACTIVE", "VERIFY_RESIZE"):
+            raise Waiting("Nova transition in progress")
+        row = self.migration()
         if status == "ACTIVE":
-            return "source" if mode == self.s["source"] else "target"
-        return "error" if status == "ERROR" else "moving"
+            self.where = "source" if mode == s["source"] else "target"
+            if self.where == "source":
+                self.returned(row)
+            elif row is None and not s.get("settled"):
+                raise Undecided("the server has the target flavor, but not by this transition")
+            elif row and row["status"] != "confirmed":
+                raise Waiting(f"Nova migration is {row['status']}")
+            place = row["dest"] if row and self.where == "target" else s.get("settled") or s["origin"]
+        else:
+            if row is None or mode != s["target"]:
+                raise Undecided("the server waits for the confirmation of another resize")
+            if row["status"] != "finished":
+                # Not revertible any more, however long it takes.
+                self.where = "confirming"
+                raise Waiting(f"Nova migration is {row['status']}")
+            self.where, place = "pending" if host == s["host"] else "misplaced", row["dest"]
+        if host != place:
+            raise Undecided("the server is not where this transition left it")
+        if row and self.where != "source" and s.get("migration") is None:
+            self.save(migration={key: row[key] for key in IDENTITY})
 
     def migration(self):
-        """Status of the migration that belongs to this submission, None if Nova has none."""
-        new = {number: status for number, status in self.op.migrations().items() if number > self.s["known"]}
-        if len(new) > 1:
-            raise Unsafe("another Nova migration started during this transition")
-        return next(iter(new.values()), None)
+        """Nova's record of our submission, None without one. Raises if any other operation moved the server."""
+        s = self.s
+        # In this order: Nova records the action before its migration, so no migration can be seen without it.
+        rows = {number: row for number, row in self.op.migrations().items() if number > s["known"]}
+        moves = {request: failed for request, failed in self.op.moves().items() if request not in s["seen"]}
+        own = moves.keys() & set(s["requests"])
+        self.rejected = bool(own) and all(moves[request] for request in own)
+        if moves.keys() - own or len(own) > 1 or (rows and not own):
+            raise Undecided("Nova has a resize or migration that is not proven to be ours")
+        if not rows:
+            if s.get("migration"):
+                raise Undecided("the migration of this transition is gone")
+            return None
+        # A scheduler retry inside one request leaves a failed record for each earlier attempt.
+        *earlier, last = (rows[number] | {"id": number} for number in sorted(rows))
+        if any(row["status"] not in FAILED for row in earlier) or any(
+            (row["type"], row["source"]) != ("resize", s["origin"]) or row["old_flavor"] == row["new_flavor"]
+            for row in (*earlier, last)
+        ):
+            raise Undecided("the new Nova migration is not this resize")
+        if (saved := s.get("migration")) and saved != {key: last[key] for key in IDENTITY}:
+            raise Undecided("another Nova migration took the place of ours")
+        return last
+
+    def returned(self, row):
+        """The server looks unchanged. Raise unless Nova is proven to be done with our submission."""
+        s = self.s
+        if row:
+            if row["status"] not in FAILED:
+                raise Waiting(f"Nova migration is {row['status']}")
+        elif not s.get("settled") and not self.rejected and s["answer"] != "rejected":
+            if s["answer"] is None or (s["answer"] == "unknown" and not s["requests"]):
+                raise Undecided("it is unknown whether Nova received the resize request")
+            raise Waiting("Nova has the resize request, but shows no outcome yet")
+
+    def resolve(self, transition):
+        """The operator's word that nothing of this transition is under way in Nova any more: go on from there."""
+        s = self.s
+        if not transition or s.get("id") != transition or s["phase"] in ("drain", "steer"):
+            raise Unsafe("no such transition is waiting for a decision")
+        if self.op.submitting():
+            raise Unsafe("a resize command for this server is still running on this host")
+        self.op.show_latest_activity()
+        if "submitted_at" not in s:
+            # Older state (or a cancellation that never submitted): do not invent an earlier start.
+            self.save(submitted_at=self.clock())
+        elapsed = self.clock() - max(s["submitted_at"], s.get("submission_ended_at", s["submitted_at"]))
+        minimum = self.c.get("resolve_min_seconds", 300)
+        if elapsed < minimum:
+            raise Unsafe(f"too early to resolve; wait at least {minimum} seconds after submission")
+        baseline = self.baseline()
+        status, host, mode = self.op.server()
+        if status != "ACTIVE":
+            raise Unsafe("first confirm, revert or repair the server in Nova until it is ACTIVE without a task")
+        if self.guest("held", mode)["held"]:
+            self.stage("restore" if mode == s["source"] else "prepare", settled=host, troubles=0, **baseline)
+        else:
+            self.stage("unhold", mode=mode, failed=s.get("failed", True), settled=host, troubles=0, **baseline)
+        return f"resolved: continuing with the {mode} server; remove the failure file to allow new resizes"
 
     def after_submission(self, phase):
         s, where = self.s, self.where
-        if where == "error":
-            raise Unsafe("Nova reports the server in ERROR")
-        if where == "moving":
-            raise Waiting("Nova transition in progress")
         if phase == "resize":
-            self.submitted()
+            self.stage({"source": "restore", "misplaced": "revert"}.get(where, "prepare"))
         # Nova may finish a settlement that we gave up on. Follow the version of the server that is left.
         elif where == "source" and phase not in ("restore", "restored"):
             self.stage("restore")
@@ -675,6 +924,7 @@ class Scaler:
             self.guest("prepare", s["target"])
             self.stage("configure")
         elif phase == "configure":
+            self.guest("configure-check", s["target"])
             atomic(self.settings, globals_text(s["target"], self.op.profiles[s["target"]]).encode())
             self.op.reconfigure(s["id"])
             self.stage("verify")
@@ -691,40 +941,21 @@ class Scaler:
             self.op.reconfigure(s["id"])
             self.stage("restored")
         elif phase in ("release", "restored"):
-            self.release(s["target"] if phase == "release" else s["source"], failed=phase == "restored")
+            return self.release(s["target"] if phase == "release" else s["source"], failed=phase == "restored")
         else:
             raise Unsafe("unknown scaler phase")
-
-    def submitted(self):
-        if self.where in ("pending", "target"):
-            self.stage("prepare")
-        elif self.where == "misplaced":
-            self.stage("revert")
-        else:
-            status = self.migration()
-            if status in ("error", "failed", "cancelled", "reverted") or (status is None and self.expired):
-                self.stage("restore")
-            else:
-                raise Waiting(f"Nova migration is {status or 'not there yet'}")
+        return None
 
     def confirm(self):
         if self.where == "target":
             self.stage("release")
             return
-        status = self.migration()
-        if status == "confirming":
-            self.where = "confirming"  # Not revertible any more, however long it takes.
-            raise Waiting("Nova is confirming the resize")
-        if status != "finished":
-            raise Unsafe(f"unexpected Nova migration status {status}")
         if self.expired:
             raise Unsafe("the resize was not confirmed in time")
         self.check_ready(self.guest("status", self.s["target"]), self.s["target"])
-        self.op.settle("confirm")
+        self.settle("confirm")
 
     def revert(self):
-        if self.migration() == "confirming":
-            raise Waiting("Nova is confirming the resize")
         try:
             self.guest("stop", self.s["target"])
         except Waiting:
@@ -734,19 +965,37 @@ class Scaler:
             # its worker was never released, and Nova powers the server off.
             if not self.expired:
                 raise
-        self.op.settle("revert")
+        self.settle("revert")
+
+    def settle(self, action):
+        """Nova settles whatever resize is pending, without naming it: look once more, directly before."""
+        found = self.where
+        self.observe()
+        if self.where != found:
+            raise Waiting("the server changed meanwhile")
+        self.op.settle(action)
 
     def release(self, mode, failed):
-        receipt = self.guest("status", mode)
-        if receipt["held"] is False:
-            # Released before the receipt was lost: the worker may already have claimed.
-            if not self.profile_matches(receipt, mode):
-                raise Unsafe("an unheld worker does not have the expected profile")
-        else:
-            self.check_ready(receipt, mode)
-            self.guest("release", mode)
-        self.op.set_members(set(self.s["members"]))
-        self.done(failed=failed)
+        self.check_ready(self.guest("status", mode), mode)
+        self.stage("unhold", mode=mode, failed=failed)
+        return self.unhold()
+
+    def unhold(self):
+        """A lost answer must not lead back to a worker assumed to be held, so ask who holds it first."""
+        s = self.s
+        if self.guest("held", s["mode"])["held"]:
+            self.observe()
+            if self.where != ("source" if s["mode"] == s["source"] else "target"):
+                raise Undecided("the server changed before the release")
+            if self.expired:
+                self.latch("the worker did not become ready for its release")
+                self.stage("restore" if s["mode"] == s["source"] else "prepare")
+                return None
+            if self.guest("release", s["mode"])["held"] is not False:
+                raise Unsafe("the worker hold was not removed")
+        self.op.set_members(set(s["members"]))
+        self.done(failed=s["failed"])
+        return None
 
     def check_ready(self, receipt, mode):
         if not (receipt["held"] is True and receipt["ready"] is True and self.profile_matches(receipt, mode)):
@@ -772,7 +1021,13 @@ def main():
     parser.add_argument(
         "--print-globals", choices=DEFAULTS, help="check the configured sizes, print the generated globals and exit"
     )
+    parser.add_argument(
+        "--resolve", metavar="TRANSITION", help="after an inspection: nothing of this transition is under way in Nova"
+    )
     args = parser.parse_args()
+    resolving = args.resolve is not None
+    if resolving and not args.resolve.strip():
+        parser.error("--resolve requires a non-empty transition ID")
     config = json.loads(args.config.read_bytes())
     try:
         operator = Operator(config)
@@ -782,7 +1037,9 @@ def main():
     if args.print_globals:
         print(globals_text(args.print_globals, operator.profiles[args.print_globals]), end="")
         return
-    enabled = config.get("enabled") is True
+    enabled = config.get("enabled") is True or resolving
+    failure = Path(config["failure_file"])
+    latched = failure.exists()
     flags = os.O_CREAT | os.O_RDWR if enabled else os.O_RDONLY
     try:
         lock = os.open(config["lock_file"], flags | os.O_NOFOLLOW, 0o600)
@@ -796,11 +1053,20 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("deferred: scaler already running")
+                if resolving or latched or failure.exists():
+                    raise SystemExit(1) from None
                 return
         try:
-            print(Scaler(config, operator).run(), flush=True)
+            scaler = Scaler(config, operator)
+            result = scaler.resolve(args.resolve) if resolving else scaler.run()
         except FAILURES as exc:
-            print(f"deferred: {describe(exc)}", flush=True)
+            result = f"deferred: {describe(exc)}"
+        latched = latched or failure.exists()
+        if latched and not result.startswith(ATTENTION):
+            result += "; failure file latched: inspect before allowing new resizes"
+        print(result, flush=True)
+        if latched or result.startswith(ATTENTION) or (resolving and not result.startswith("resolved")):
+            raise SystemExit(1)  # A failed unit is what monitoring sees.
     finally:
         if lock is not None:
             os.close(lock)

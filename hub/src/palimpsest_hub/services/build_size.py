@@ -27,17 +27,16 @@ _active = 0
 
 
 def effective(requested, measured):
-    """The scheduled class: a measurement wins, except that a caller may always ask for more."""
-    if "large" in (requested, measured):
-        return "large"
-    return "small" if "small" in (requested, measured) else "large"
+    """The scheduled class: small only if it was measured so; a caller can only ask for more."""
+    return "small" if measured == "small" and requested != "large" else "large"
 
 
 def image_references(dockerfile, platform, run_network):
     """The registry images that bound a Dockerfile's input, or None if anything else can add unmeasured data.
 
-    That includes RUN where the operator gives it a network. Offline, RUN only has the measured input; a build
-    that generates a lot of data from it needs the caller's `large`.
+    That includes RUN where the operator gives it a network. Two things stay unbounded and need the caller's
+    `large`: what an offline RUN generates or unpacks from the measured input, and the ONBUILD instructions that
+    a base image brings along, which are in its config and not in this text.
     """
     from palimpsest_local.buildkit import (
         _FROM_RE,
