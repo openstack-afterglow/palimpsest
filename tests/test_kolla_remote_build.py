@@ -6,6 +6,7 @@ container execution, image builds, remote infrastructure or a live Keystone flow
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -17,6 +18,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 ROLE = ROOT / "deploy/kolla/ansible/roles/palimpsest"
 KEY = "test-only-build-admission-key-" + "a" * 40
+SPEC = importlib.util.spec_from_file_location(
+    "build_autoscale_globals", ROOT / "deploy/kolla/operator/build_autoscale.py"
+)
+scaler = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(scaler)
+
+
+def _scaler_globals(mode, **override):
+    """The variables the role really receives, from the scaler's own generator."""
+    return yaml.safe_load(scaler.globals_text(mode, scaler.DEFAULTS[mode])) | override
+
 
 CAPTURE_MODULE = """#!/usr/bin/python
 import json
@@ -302,6 +314,12 @@ def test_worker_only_lifecycle_never_templates_controller_credentials(tmp_path, 
         ({"palimpsest_build_worker_memory": "100g"}, None),
         ({"palimpsest_build_worker_pids_limit": 8193}, None),
         ({"palimpsest_build_worker_scratch_volume": "palimpsest_hub"}, None),
+        # Each breaks one rule of the otherwise valid generated large profile.
+        (_scaler_globals("large", palimpsest_image_scratch_bytes=56 * 1024**3), None),
+        (_scaler_globals("large", palimpsest_build_worker_ram_tmpfs_gib=56), None),
+        (_scaler_globals("large", palimpsest_build_worker_ram_tmpfs_gib=61), None),
+        (_scaler_globals("large", palimpsest_build_worker_memory="64g"), None),
+        (_scaler_globals("large", palimpsest_build_worker_memory="50g"), None),
         ({"palimpsest_build_worker_etc_hosts": {"hub.example.test": "not-an-address"}}, None),
         ({"palimpsest_build_worker_etc_hosts": {"Hub Example": "192.0.2.10"}}, None),
         ({"palimpsest_build_worker_etc_hosts": "hub.example.test=192.0.2.10"}, None),
@@ -460,20 +478,11 @@ def test_worker_reconfigure_keeps_identified_journal_on_its_original_volume(tmp_
 
 
 @pytest.mark.parametrize(
-    ("capacity", "storage", "memory", "scratch"),
-    [("small", "disk", "6g", 4294967296), ("large", "ram", "46g", 40802189312)],
+    ("capacity", "storage", "memory", "scratch", "sizes"),
+    [("small", "disk", "6g", 4294967296, ["0", "0"]), ("large", "ram", "62g", 53687091200, ["57", "56"])],
 )
-def test_worker_reconfigure_verifies_and_mounts_managed_profile(tmp_path, capacity, storage, memory, scratch):
-    records, _ = _run_lifecycle(
-        tmp_path,
-        ["reconfigure"],
-        {
-            "palimpsest_build_worker_capacity": capacity,
-            "palimpsest_build_worker_managed_storage": storage,
-            "palimpsest_build_worker_memory": memory,
-            "palimpsest_image_scratch_bytes": scratch,
-        },
-    )
+def test_worker_reconfigure_verifies_and_mounts_managed_profile(tmp_path, capacity, storage, memory, scratch, sizes):
+    records, _ = _run_lifecycle(tmp_path, ["reconfigure"], _scaler_globals(capacity))
     containers = _docker_records(records)
     assert {args["name"] for _, args in containers} == {"palimpsest_hub_build_worker"}
     _, worker = next((host, args) for host, args in containers if args.get("state") == "started")
@@ -485,6 +494,6 @@ def test_worker_reconfigure_verifies_and_mounts_managed_profile(tmp_path, capaci
     assert "/mnt/palimpsest-work:/var/lib/palimpsest/build-worker" in worker["volumes"]
     assert "/var/lib/palimpsest-build-control:/run/palimpsest-build-control" in worker["volumes"]
     commands = _docker_records(records, "ansible.builtin.command")
-    assert [args["argv"][-2:] for _, args in commands if "verify-storage" in args.get("argv", [])] == [
-        ["verify-storage", capacity]
+    assert [args["argv"][-5:] for _, args in commands if "verify-storage" in args.get("argv", [])] == [
+        ["verify-storage", capacity, str(scratch), *sizes]
     ]

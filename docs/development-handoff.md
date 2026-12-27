@@ -10531,3 +10531,21 @@ No cloud call, remote access, publication, or production mutation was
 performed. Placement/Nova CLI compatibility, live mounts and systemd ordering,
 actual resize/revert and the integrated worker-only reconfigure still require
 separate authorized site validation. No Astra or Sol review was available.
+
+Large profile correction (2026-12-27, on top of `b3e24a0`): a CUDA PyTorch import
+failed on a 48 GiB worker with ENOSPC, and the same image succeeded with 64 GiB of
+RAM, 62g and 50 GiB of scratch (`docs/install.md` has the figures). The large
+default is now that size, with the 57 GiB tmpfs and 56 GiB image that
+`palimpsest-build-ram` already used. All sizes are settings in the scaler
+configuration; the guest helper, the RAM script's mode file and the Kolla globals
+receive them from there. A worker mode file for RAM storage now reads
+`ram TMPFS_GIB IMAGE_GIB`. Host selection evaluates every host, does not credit
+the worker's own allocation on its current host (Nova holds both during a resize),
+prefers hosts without a free GPU, and logs each host's shortfall.
+
+Local verification: scaler suite 57 passed, remote-build lifecycle 43 passed,
+role contracts and assets 86 passed (Ansible 2.19.14). A 56 GiB ext4 image made
+with the script's options in a local container had 58846158848 bytes available.
+Hub sources and tests are unchanged and were not rerun. Not tested: a real
+resize or move, Placement and Nova responses, the RAM script on a 64 GiB guest,
+and a build started by the scaler. No Astra or Sol review was available.

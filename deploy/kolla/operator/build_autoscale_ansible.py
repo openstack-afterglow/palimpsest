@@ -14,12 +14,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("ansible", "inventory", "host", "playbook", "helper", "guest_config", "action", "mode"):
         parser.add_argument(name)
+    parser.add_argument("sizes", nargs=3, metavar=("SCRATCH_BYTES", "TMPFS_GIB", "IMAGE_GIB"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="build-autoscale-") as directory:
         receipt = Path(directory) / "receipt.json"
         variables = {
             "scaler_host": args.host,
-            "scaler_guest_argv": ["python3", args.helper, args.guest_config, args.action, args.mode],
+            "scaler_guest_argv": ["python3", args.helper, args.guest_config, args.action, args.mode, *args.sizes],
             "scaler_receipt_file": str(receipt),
         }
         subprocess.run(

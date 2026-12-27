@@ -66,6 +66,9 @@
       - "{{ palimpsest_build_worker_guest_config }}"
       - verify-storage
       - "{{ palimpsest_build_worker_capacity }}"
+      - "{{ palimpsest_image_scratch_bytes | string }}"
+      - "{{ palimpsest_build_worker_ram_tmpfs_gib | string }}"
+      - "{{ palimpsest_build_worker_ram_image_gib | string }}"
   changed_when: false
   when:
     - '"palimpsest-hub-build-worker" in palimpsest_local_services'

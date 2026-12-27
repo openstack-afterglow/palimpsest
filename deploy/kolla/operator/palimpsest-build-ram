@@ -6,7 +6,8 @@
 # In legacy mode the worker's journal lives here too. `down` keeps an idle journal on disk and `up` takes it back once.
 # After a crash there is nothing to take back: an older copy would replay a stale claim sequence, so the
 # worker starts a new claim channel and a job that was running ends at its Hub lease.
-# Size and paths come from /etc/default/palimpsest-build-ram.
+# Size and paths come from /etc/default/palimpsest-build-ram. With PALIMPSEST_BUILD_MODE_FILE the sizes come from
+# that file only (`disk` or `ram TMPFS_GIB IMAGE_GIB`); the build scaler writes it from its own configuration.
 set -euo pipefail
 umask 077
 RAM=${PALIMPSEST_BUILD_RAM:-/mnt/palimpsest-ram}
@@ -17,8 +18,17 @@ SAVED=${PALIMPSEST_BUILD_JOURNAL:-/var/lib/palimpsest-build-journal}
 MODE_FILE=${PALIMPSEST_BUILD_MODE_FILE:-}
 MODE=ram
 if [ -n "$MODE_FILE" ]; then
-  MODE=$(cat "$MODE_FILE")
-  case "$MODE" in disk|ram) ;; *) exit 1 ;; esac
+  read -r MODE TMPFS_GIB IMAGE_GIB < "$MODE_FILE"
+  case "$MODE" in
+  disk) ;;
+  ram)
+    if ! [[ "$TMPFS_GIB $IMAGE_GIB" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+      echo "mode file must be: ram TMPFS_GIB IMAGE_GIB" >&2
+      exit 1
+    fi
+    ;;
+  *) exit 1 ;;
+  esac
 fi
 
 save_journal() {

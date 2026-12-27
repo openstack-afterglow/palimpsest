@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7ae869aa1a3c8159726b012d041befdcbaeccbea1369b7d3632bc24bc43462a2",
-  "reviewed_at": "2026-12-27T07:49:24Z",
-  "summary": "Revalidate placement and worker readiness across autoscale recovery, and qualify Kolla role rendering locally"
+  "source_sha256": "176f4b3cd058b87516ec2a1c358cc84f964ecc25a03a56f7d6bced158341afd8",
+  "reviewed_at": "2026-12-27T08:22:45Z",
+  "summary": "Size the large build worker at 64 GiB from one validated scaler configuration, and select hosts by full Placement room with logged shortfalls"
 }
 ```
 <!-- architecture-review:end -->
@@ -4979,8 +4979,21 @@ checks the scoped aggregate before each membership reconciliation and never
 supplies a host directly to resize. The destination is verified from Nova,
 not inferred from the selected Placement provider. Host capacity is a
 read-only forecast, rechecked after drain; allocations remain Nova's
-responsibility. A running job prohibits resizing, but only large demand
+responsibility. Moving to another host is the normal outcome. Every host,
+including the current one, must fit the whole target flavor beside all existing
+allocations: Nova moves the server's old allocation to the migration record and
+claims the new flavor next to it until confirmation, so the scaler never credits
+the server's own share. When no host fits, it stops before drain and logs each
+host's shortfall; waiting never counts as a failure. A running job prohibits resizing, but only large demand
 resets the shrink window.
+
+The scaler configuration is the only source of the profile sizes (flavor RAM,
+container limit, scratch, tmpfs and RAM image). `profiles()` rejects combinations
+that cannot work before the lock or any external call. The scaler passes the sizes
+to the guest helper with each action, the helper writes the RAM layout into the
+worker's mode file for `palimpsest-build-ram`, and the generated Kolla globals
+carry the same values to the role, whose precheck repeats the rules. The large
+default is 64 GiB of RAM, 62g and 50 GiB of scratch on a 56 GiB ext4 image.
 
 The managed worker stores its journal on the worker boot volume and places only
 execution files on disk or the ext4-on-tmpfs scratch filesystem. The guest uses
