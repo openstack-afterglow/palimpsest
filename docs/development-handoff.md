@@ -10512,15 +10512,22 @@ The primary working tree and its local-only commits were removed from `/Users/pi
 
 ### Build-worker autoscaling — local source and simulation only
 
-Baseline `d603d59`; Hub admission and capacity commits `b174666` and
-`516e1b2`; the following scaler commit adds managed guest storage, an idle
-journal gate, and a timer-driven Nova resize state machine. Read the operator
-bootstrap and rollback prerequisites in `docs/install.md`. No cloud call,
-remote access, publication, or production mutation was performed. Related
-Hub tests passed 761 on rerun; the fake CLI scaler suite passed 22. The
-selected scaler, role-contract and packaging/YAML tests passed 60 with 48
-deselections. Full root coverage is not claimed: the unconstrained Ansible run
-could not start its local RPC server, and the pinned run hit an unchanged
-worker-key path assertion because the sandbox fixture path contains spaces.
-Host selection, mounts, Nova state changes, and the integrated worker-only
-reconfigure command still require separate authorized site validation.
+Baseline `d603d59`; Hub capacity and replay commits `b174666` and `516e1b2`;
+scaler and managed worker storage commit `a2563d6`. The follow-up verifies
+Placement after drain and requires a current worker receipt before confirmation
+and release. It also preserves the large-job quiet window through small jobs
+and covers interruptions during rollback. The role permits spaces in the
+host-side key path while rejecting mount delimiters and control characters.
+
+Local verification: 810 directly related Hub tests passed (two dependency
+DeprecationWarnings). The updated fake CLI scaler suite passed 31 tests. The
+Kolla lifecycle, role-contract and asset tests ran with Ansible 2.19.14 (the
+lockfile pin). With a spaced test path, both lifecycle profiles rendered and
+validated their limits, named capacity, storage verification step and bind
+mounts. The wheel build/install test requires `uv` on PATH and passed on rerun.
+
+Read the operator bootstrap and rollback prerequisites in `docs/install.md`.
+No cloud call, remote access, publication, or production mutation was
+performed. Placement/Nova CLI compatibility, live mounts and systemd ordering,
+actual resize/revert and the integrated worker-only reconfigure still require
+separate authorized site validation. No Astra or Sol review was available.

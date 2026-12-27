@@ -257,13 +257,13 @@ class Scaler:
     def stage(self, phase, **keys):
         self.save(phase=phase, deadline=self.clock() + self.c.get("transition_timeout", 600), **keys)
 
-    def done(self, failed=False):
+    def done(self, failed=False, backoff=False):
         failures = self.s.get("failures", 0) + 1 if failed else 0
         self.s = {}
         self.save(
             failures=failures,
             quiet_since=self.clock(),
-            retry_at=self.clock() + (self.c.get("retry_seconds", 120) if failed else 0),
+            retry_at=self.clock() + (self.c.get("retry_seconds", 120) if failed or backoff else 0),
         )
         if failures >= self.c.get("max_failures", 3):
             write_json(self.failure, {"reason": "repeated resize failures"})
@@ -281,7 +281,7 @@ class Scaler:
         demand = self.op.demand()
         now = self.clock()
         quiet = self.s.get("quiet_since", now)
-        if demand["queued_large"] or demand["running"] or quiet > now:
+        if demand["queued_large"] or quiet > now:
             quiet = now
         if (finished := demand.get("latest_finished_large_seconds")) is not None:
             quiet = max(quiet, now - finished)
@@ -314,6 +314,12 @@ class Scaler:
         self.stage("drain", source=mode, origin=current, target=target, host=host, prior=prior, members=sorted(members))
         return self.advance("drain")
 
+    def still_wanted(self, source, demand):
+        if source == "small":
+            return demand["queued_large"] > 0
+        finished = demand.get("latest_finished_large_seconds")
+        return not demand["queued_large"] and (finished is None or finished >= self.c.get("shrink_after_seconds", 1800))
+
     def advance(self, phase):
         s, op = self.s, self.op
         src, dst = s["source"], s["target"]
@@ -328,7 +334,7 @@ class Scaler:
             demand = op.demand()
             if demand["running"]:
                 return "deferred: job running before drain"
-            if (src == "small" and not demand["queued_large"]) or (src == "large" and demand["queued_large"]):
+            if not self.still_wanted(src, demand):
                 # A previous drain effect may have completed before an interruption.
                 op.guest("cancel-drain", src)
                 self.done()
@@ -343,11 +349,18 @@ class Scaler:
             demand = op.demand()
             if observed != source or demand["running"]:
                 raise Unsafe("server changed or job running after drain")
-            if (src == "small" and not demand["queued_large"]) or (src == "large" and demand["queued_large"]):
+            if not self.still_wanted(src, demand):
                 op.set_members(set(s["members"]))
                 op.guest("cancel-drain", src)
                 self.done()
                 return "deferred: demand changed before resize"
+            # Capacity is advisory, but don't stop the worker indefinitely for a
+            # placement decision that became stale during drain.
+            if op.choose_host(origin, op.flavor(dst)) != host:
+                op.set_members(set(s["members"]))
+                op.guest("cancel-drain", src)
+                self.done(backoff=True)
+                return "deferred: placement changed; worker running and jobs queued"
             op.set_members({host})
             self.stage("resize")  # An ambiguous resize submission is never resent.
             op.resize(dst)
@@ -361,7 +374,12 @@ class Scaler:
                     raise Unsafe("resize did not reach a recoverable state")
                 self.stage("restore")
         elif phase in ("prepare", "configure", "verify"):
+            if observed == source:
+                self.stage("restore")
+                return "resize reverted before confirmation; restoring worker"
             if observed != pending:
+                if status == "TRANSITIONING" and not expired:
+                    return "deferred: Nova transition in progress"
                 raise Unsafe("resize destination changed before confirmation")
             try:
                 if phase == "prepare":
@@ -387,7 +405,15 @@ class Scaler:
                 if expired:
                     self.stage("revert")
                 else:
-                    op.settle("confirm")
+                    # A reboot between phases can invalidate the earlier receipt.
+                    try:
+                        ready = self.verified(op.guest("status", dst), dst)
+                    except (OSError, Deferred, subprocess.TimeoutExpired):
+                        ready = False
+                    if ready:
+                        op.settle("confirm")
+            elif observed == source:
+                self.stage("restore")
             elif status == "ERROR" or expired:
                 raise Unsafe("confirmation has unknown outcome")
         elif phase == "revert":
@@ -418,30 +444,24 @@ class Scaler:
             profile = src if restore else dst
             receipt = op.guest("status", profile)
             if (
-                not restore
-                or self.verified(receipt, profile)
-                or (
-                    receipt.get("running") is True
-                    and receipt.get("held") is False
-                    and receipt.get("capacity") == profile
-                )
+                self.verified(receipt, profile)
+                # Crash after release: the worker may already have claimed.
+                or (receipt.get("held") is False and self.profile_matches(receipt, profile))
             ):
                 op.set_members(set(s["members"]))
                 op.guest("release", profile)
                 self.done(failed=restore)
             elif expired:
-                raise Unsafe("restored worker did not verify")
+                raise Unsafe("worker did not verify before release")
         else:
             raise Unsafe("unknown scaler phase")
         return f"resize state: {self.s.get('phase', 'complete')}"
 
-    def verified(self, receipt, mode):
+    def profile_matches(self, receipt, mode):
         memory, scratch, storage = PROFILES[mode]
         channel, sequence = self.s["cursor"]
         return (
             receipt.get("running") is True
-            and receipt.get("held") is True
-            and receipt.get("phase") == "idle"
             and receipt.get("channel") == channel
             and type(receipt.get("sequence")) is int
             and receipt["sequence"] > sequence
@@ -450,6 +470,9 @@ class Scaler:
             and receipt.get("storage") == storage
             and receipt.get("capacity") == mode
         )
+
+    def verified(self, receipt, mode):
+        return receipt.get("held") is True and receipt.get("phase") == "idle" and self.profile_matches(receipt, mode)
 
     def write_profile(self, mode):
         memory, scratch, storage = PROFILES[mode]

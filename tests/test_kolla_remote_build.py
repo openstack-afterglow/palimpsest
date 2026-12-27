@@ -457,3 +457,34 @@ def test_worker_reconfigure_keeps_identified_journal_on_its_original_volume(tmp_
     selected = volume / Path(worker["env"]["PALIMPSEST_HUB_BUILD_WORK_PATH"]).relative_to(container_root)
     assert json.loads((selected / "worker.json").read_text()) == identified
     assert json.loads((volume / "worker.json").read_text()) == legacy
+
+
+@pytest.mark.parametrize(
+    ("capacity", "storage", "memory", "scratch"),
+    [("small", "disk", "6g", 4294967296), ("large", "ram", "46g", 40802189312)],
+)
+def test_worker_reconfigure_verifies_and_mounts_managed_profile(tmp_path, capacity, storage, memory, scratch):
+    records, _ = _run_lifecycle(
+        tmp_path,
+        ["reconfigure"],
+        {
+            "palimpsest_build_worker_capacity": capacity,
+            "palimpsest_build_worker_managed_storage": storage,
+            "palimpsest_build_worker_memory": memory,
+            "palimpsest_image_scratch_bytes": scratch,
+        },
+    )
+    containers = _docker_records(records)
+    assert {args["name"] for _, args in containers} == {"palimpsest_hub_build_worker"}
+    _, worker = next((host, args) for host, args in containers if args.get("state") == "started")
+    assert worker["memory"] == worker["memory_swap"] == memory
+    assert worker["env"]["PALIMPSEST_HUB_BUILD_WORKER_CAPACITY"] == capacity
+    assert worker["env"]["PALIMPSEST_HUB_BUILD_WORKER_STORAGE"] == storage
+    assert worker["env"]["PALIMPSEST_HUB_BUILD_WORK_PATH"] == "/var/lib/palimpsest/build-worker/worker"
+    assert int(worker["env"]["PALIMPSEST_HUB_IMAGE_SCRATCH_BYTES"]) == scratch
+    assert "/mnt/palimpsest-work:/var/lib/palimpsest/build-worker" in worker["volumes"]
+    assert "/var/lib/palimpsest-build-control:/run/palimpsest-build-control" in worker["volumes"]
+    commands = _docker_records(records, "ansible.builtin.command")
+    assert [args["argv"][-2:] for _, args in commands if "verify-storage" in args.get("argv", [])] == [
+        ["verify-storage", capacity]
+    ]

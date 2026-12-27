@@ -28,6 +28,7 @@ class FakeCLI(sc.Operator):
         self.events = []
         self.outcome = "VERIFY_RESIZE"
         self.destination = "compute-b"
+        self.actual_destination = None
         self.available = True
         self.busy = False
         self.kolla = False
@@ -54,7 +55,7 @@ class FakeCLI(sc.Operator):
             if action in ("drain", "rollback-stop"):
                 self.held = True
                 return {"running": False, "phase": "idle", "channel": "channel", "sequence": 7}
-            if action == "release":
+            if action in ("release", "cancel-drain"):
                 self.held = False
                 return {"held": False}
             memory, scratch, medium = sc.PROFILES[profile]
@@ -105,7 +106,7 @@ class FakeCLI(sc.Operator):
             self.events.append("resize")
             self.source = self.observed
             if self.outcome != "silent":
-                self.observed = (self.outcome, self.destination, command[3])
+                self.observed = (self.outcome, self.actual_destination or self.destination, command[3])
             return None
         if command[:3] == ("server", "resize", "--revert"):
             self.events.append("revert")
@@ -214,7 +215,7 @@ def test_rollback(site, failure):
     if failure == "silent-active":
         cli.outcome = "silent"
     elif failure == "wrong-host":
-        cli.destination = "compute-c"
+        cli.actual_destination = "compute-c"
     elif failure == "no-sequence":
         cli.verify = False
     else:
@@ -323,3 +324,89 @@ def test_short_large_job_between_polls_delays_shrink(site):
     clock.now += 1800
     assert tick(site) == "keep large"
     assert cli.events.count("resize") == 1
+
+
+def test_capacity_lost_after_drain_restarts_worker_and_backs_off(site):
+    config, cli, clock = site
+    assert tick(site).endswith("steer")
+    cli.available = False
+    assert "placement changed" in tick(site)
+    assert "resize" not in cli.events and not cli.held
+    assert cli.members == {"compute-a", "compute-b"}
+    assert Path(config["globals_file"]).read_text() == "# first profile\n"
+    assert "backoff" in tick(site)
+    cli.available = True
+    clock.now += 12
+    finish(site)
+
+
+def test_confirmation_requires_current_worker_receipt(site):
+    _, cli, clock = site
+    for _ in range(10):
+        if tick(site).endswith("confirm"):
+            break
+    else:
+        pytest.fail("confirm not reached")
+    cli.verify = False
+    assert tick(site).endswith("confirm")
+    assert "confirm" not in cli.events and cli.held
+    clock.now += 601
+    assert tick(site).endswith("revert")
+    cli.verify = True
+    finish(site)
+    assert cli.events.count("revert") == 1 and not cli.held
+
+
+@pytest.mark.parametrize("operation", ["rollback-stop", "revert", "prepare", "reconfigure", "release"])
+def test_interruption_during_rollback_can_resume(site, operation, monkeypatch):
+    config, cli, _ = site
+    cli.fail_configure = True
+    run = cli.cli
+    expected_phase = {
+        "rollback-stop": "revert",
+        "revert": "revert",
+        "prepare": "restore",
+        "reconfigure": "restore",
+        "release": "restore-release",
+    }[operation]
+    interrupted = False
+
+    def effect(argv, **kwargs):
+        nonlocal interrupted
+        receipt = run(argv, **kwargs)
+        if cli.events[-1:] == [operation] and not interrupted:
+            phase = json.loads(Path(config["state_file"]).read_bytes())["phase"]
+            if phase == expected_phase:
+                interrupted = True
+                raise KeyboardInterrupt
+        return receipt
+
+    monkeypatch.setattr(cli, "cli", effect)
+    with pytest.raises(KeyboardInterrupt):
+        finish(site)
+    assert interrupted
+    finish(site)
+    assert cli.events.count("resize") == cli.events.count("revert") == 1
+    assert "confirm" not in cli.events and not cli.held
+    assert Path(config["globals_file"]).read_text() == "# first profile\n"
+
+
+def test_small_job_defers_shrink_without_resetting_large_quiet_window(site):
+    _, cli, clock = site
+    finish(site)
+    cli.jobs.update(queued_large=0, running=1)
+    clock.now += 1800
+    assert tick(site) == "deferred: job running"
+    cli.jobs["running"] = 0
+    assert tick(site).endswith("steer")
+
+
+def test_recent_large_completion_after_drain_cancels_shrink(site):
+    _, cli, clock = site
+    finish(site)
+    cli.jobs["queued_large"] = 0
+    clock.now += 1800
+    assert tick(site).endswith("steer")
+    cli.jobs["latest_finished_large_seconds"] = 1
+    assert "demand changed" in tick(site)
+    assert cli.events.count("resize") == 1 and not cli.held

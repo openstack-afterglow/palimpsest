@@ -2691,7 +2691,7 @@ Deployment host `/etc/palimpsest/build-autoscale.json`:
   "hub_ca_file": null,
   "openstack": ["/usr/bin/openstack"],
   "guest_command": ["/usr/bin/python3", "/usr/local/sbin/build_autoscale_ansible.py", "/usr/bin/ansible-playbook", "/etc/kolla/inventory", "build-worker", "/usr/local/share/palimpsest/build_autoscale_guest.yml", "/usr/local/sbin/build_autoscale_guest.py", "/etc/palimpsest/build-autoscale-guest.json"],
-  "reconfigure_command": ["/usr/bin/kolla-ansible", "reconfigure", "-i", "/etc/kolla/inventory", "--limit", "build-worker", "--tags", "palimpsest"],
+  "reconfigure_command": ["/usr/bin/kolla-ansible", "reconfigure", "-i", "/etc/kolla/inventory", "--limit", "build-worker", "--playbook", "/opt/kolla/share/kolla-ansible/ansible/palimpsest-build-worker.yml"],
   "globals_file": "/etc/kolla/globals.d/90-palimpsest-build-autoscale.yml",
   "state_file": "/var/lib/palimpsest-build-autoscale/state.json",
   "failure_file": "/var/lib/palimpsest-build-autoscale/failure.json",
@@ -2711,7 +2711,8 @@ including GPU classes on child providers. Missing GPU classes in the *site
 configuration* would cause the scaler to misinterpret those resources as
 absent. Free RAM/vCPU is computed conservatively without reusing existing
 allocations, even for a same-host resize; Nova still makes the final admission
-decision. No candidate means backoff without stopping the small worker.
+decision. No candidate means backoff without stopping the small worker. If
+Placement changes during drain, the scaler restarts the worker and backs off.
 The Ansible inventory selector must resolve to exactly the worker VM. Use the
 site's actual worker-only reconfigure argv, which must read the generated
 `globals.d` file and apply Palimpsest role settings. A different guest transport
@@ -2783,8 +2784,9 @@ and the timer stopped:
 
 After a controller reboot the timer reads its pending state and reconciles it
 with Nova and the worker. An ambiguous resize submission is not resent. The
-worker remains held through verification, and releasing the hold does not
-reset its journal. Wrong-host or failed verification/reconfigure reverts a
+worker remains held through verification. The profile and preserved journal
+are checked again before confirmation and release; releasing the hold does
+not reset the journal. Wrong-host or failed verification/reconfigure reverts a
 pending resize and restores the previous globals. Nova `ERROR`, an unrecognized
 host/flavor, or repeated failures can latch the scaler. Inspect Nova, aggregate
 membership, the persisted phase, the worker hold, and the current globals

@@ -44,7 +44,7 @@
       - palimpsest_build_worker_memory is match('^[1-9][0-9]?g$')
       - palimpsest_build_worker_pids_limit | string is match('^[0-9]+$')
       - 1 <= (palimpsest_build_worker_pids_limit | int) <= 8192
-      - palimpsest_build_worker_key_path is match('^/[^:\s]+$')
+      - palimpsest_build_worker_key_path is match('\A/[^:\x00-\x1f\x7f]+\Z')
       - palimpsest_build_worker_key_path is not search('(^|/)\.{1,2}(/|$)')
       - (palimpsest_build_worker_key_path | dirname) == palimpsest_config_dir
       - palimpsest_build_worker_container_key_path is match('^/[^:\s]+$')

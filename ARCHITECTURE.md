@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "05f40f3e00c0b8bbca8296d66ff4355bbce146a0b8b9b8e90e70a0e2e8fd0e25",
-  "reviewed_at": "2026-12-27T07:14:07Z",
-  "summary": "Gate durable Nova build-worker resize with an idle claim journal and validated scratch storage"
+  "source_sha256": "7ae869aa1a3c8159726b012d041befdcbaeccbea1369b7d3632bc24bc43462a2",
+  "reviewed_at": "2026-12-27T07:49:24Z",
+  "summary": "Revalidate placement and worker readiness across autoscale recovery, and qualify Kolla role rendering locally"
 }
 ```
 <!-- architecture-review:end -->
@@ -4978,7 +4978,9 @@ resize, configuration, verification, confirmation and release stages. It
 checks the scoped aggregate before each membership reconciliation and never
 supplies a host directly to resize. The destination is verified from Nova,
 not inferred from the selected Placement provider. Host capacity is a
-read-only forecast; allocations remain Nova's responsibility.
+read-only forecast, rechecked after drain; allocations remain Nova's
+responsibility. A running job prohibits resizing, but only large demand
+resets the shrink window.
 
 The managed worker stores its journal on the worker boot volume and places only
 execution files on disk or the ext4-on-tmpfs scratch filesystem. The guest uses
@@ -4986,5 +4988,6 @@ an exclusive gate before stopping an idle worker; the worker holds the shared
 gate through reconciliation and execution. A durable hold permits only empty
 sequence settlement probes before confirmation. The same claim channel proves
 Hub contact without opening a window for a new build on an unconfirmed VM.
+The worker receipt is rechecked before confirmation and release.
 Unmanaged workers keep the existing journal and scratch layout. Ambiguous Nova
 outcomes stop or reconcile conservatively rather than resubmit a resize.
