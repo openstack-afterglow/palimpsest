@@ -10,12 +10,14 @@ import fnmatch
 import json
 import os
 import re
+import signal
 import ssl
 import subprocess
 import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -40,6 +42,14 @@ class Unsafe(RuntimeError):
 
 class Deferred(RuntimeError):
     """An external command failed or could not be observed."""
+
+
+class Waiting(Deferred):
+    """Nothing is wrong yet; ask again at the next run."""
+
+
+# What an external call can raise. Anything else is a bug and must surface.
+FAILURES = (Unsafe, Deferred, OSError, ValueError, KeyError, subprocess.SubprocessError)
 
 
 def usable(size):
@@ -153,6 +163,34 @@ def properties(value):
     return {match[1]: match[2]} if match else {}
 
 
+def processes():
+    listing = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], timeout=5, text=True)
+    for line in listing.splitlines():
+        pid, parent, args = [*line.split(None, 2), ""][:3]
+        yield int(pid), int(parent), args
+
+
+def end_processes(process, patience=10):
+    """End a command that ran out of time, with every descendant: Ansible workers leave its process group."""
+    family = {process.pid}
+    while grown := {pid for pid, parent, _ in processes() if parent in family} - family:
+        family |= grown
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        for pid in family:
+            try:
+                os.kill(pid, number)
+            except (ProcessLookupError, PermissionError):
+                pass
+        limit = time.monotonic() + patience
+        while time.monotonic() < limit:
+            process.poll()
+            family &= {pid for pid, _, _ in processes()}
+            if not family:
+                return
+            time.sleep(0.1)
+    raise Unsafe("a timed-out command could not be ended")
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -163,62 +201,95 @@ class Operator:
         self.c = config
         self.profiles = profiles(config["flavors"])
 
-    def cli(self, argv, timeout=45, output=False):
-        result = subprocess.run(argv, capture_output=True, check=False, timeout=timeout)
-        if result.returncode:
-            raise Deferred("operator command failed")
-        if output:
-            if len(result.stdout) > 4 * 1024**2:
+    def cli(self, argv, timeout=45, output=False, env=None):
+        with tempfile.TemporaryFile() as stdout:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env={**os.environ, **(env or {})},
+            )
+            try:
+                status = process.wait(timeout)
+            finally:
+                if process.returncode is None:
+                    end_processes(process)
+            if status:
+                raise Deferred(f"{Path(argv[0]).name} failed")
+            if not output:
+                return None
+            if stdout.seek(0, os.SEEK_END) > 4 * 1024**2:
                 raise Unsafe("oversized operator response")
-            return json.loads(result.stdout)
-        return None
+            stdout.seek(0)
+            return json.loads(stdout.read())
 
     def cloud(self, *args, output=True):
         return self.cli([*self.c["openstack"], *args, *(["-f", "json"] if output else [])], output=output)
 
-    def guest(self, action, mode):
+    def guest(self, action, mode, transition):
         p = self.profiles[mode]
-        argv = [*self.c["guest_command"], action, mode, *map(str, (p.scratch_bytes, p.tmpfs_gib, p.image_gib))]
-        return self.cli(argv, timeout=self.c.get("guest_timeout", 240), output=True)
+        sizes = map(str, (p.scratch_bytes, p.tmpfs_gib, p.image_gib))
+        argv = [*self.c["guest_command"], action, mode, *sizes, transition]
+        receipt = self.cli(argv, timeout=self.c.get("guest_timeout", 240), output=True)
+        if reason := receipt.get("busy"):
+            raise Waiting(reason)
+        if reason := receipt.get("refused"):
+            raise Unsafe(reason)
+        return receipt
 
-    def reconfigure(self):
-        self.cli(self.c["reconfigure_command"], timeout=self.c.get("reconfigure_timeout", 900))
+    def reconfigure(self, transition):
+        # The Kolla role refuses to touch a worker held by a transition unless it is named here.
+        env = {"PALIMPSEST_BUILD_AUTOSCALE_TRANSITION": transition}
+        self.cli(self.c["reconfigure_command"], timeout=self.c.get("reconfigure_timeout", 900), env=env)
 
     def kolla_running(self):
-        listing = subprocess.check_output(["ps", "-eo", "args="], timeout=5, text=True)
-        return any(
-            re.search(r"(?:^|[ /])(?:kolla-ansible|ansible-playbook)(?:\s|$)", line) for line in listing.splitlines()
-        )
+        return any(re.search(r"(?:^|[ /])(?:kolla-ansible|ansible-playbook)(?:\s|$)", a) for _, _, a in processes())
 
-    def demand(self):
-        origin = self.c["hub_origin"]
+    def fetch(self, origin, path, schemes, headers=None):
         parsed = urllib.parse.urlsplit(origin)
         if (
-            parsed.scheme != "https"
+            parsed.scheme not in schemes
             or not parsed.hostname
             or "@" in parsed.netloc
             or parsed.path not in ("", "/")
             or parsed.query
             or parsed.fragment
         ):
-            raise Unsafe("Hub origin must be a bare HTTPS origin")
+            raise Unsafe(f"Hub origins must be bare {' or '.join(schemes)} origins")
         context = ssl.create_default_context(cafile=self.c.get("hub_ca_file"))
-        key = Path(self.c["worker_key_file"]).read_text().strip()
-        req = urllib.request.Request(
-            origin.rstrip("/") + "/v1/image-worker/demand", headers={"X-Palimpsest-Build-Worker-Key": key}
-        )
+        req = urllib.request.Request(origin.rstrip("/") + path, headers=headers or {})
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), NoRedirect())
-        with opener.open(req, timeout=5) as response:
+        # The Hub may retry two size lookups of up to 3.5 seconds before it answers the demand.
+        with opener.open(req, timeout=10) as response:
             data = response.read(4097)
         if len(data) > 4096:
-            raise Unsafe("oversized Hub demand")
-        value = json.loads(data)
+            raise Unsafe("oversized Hub response")
+        return json.loads(data)
+
+    def demand(self):
+        headers = {"X-Palimpsest-Build-Worker-Key": Path(self.c["worker_key_file"]).read_text().strip()}
+        value = self.fetch(self.c["hub_origin"], "/v1/image-worker/demand", ("https",), headers)
         if any(type(value.get(k)) is not int or value[k] < 0 for k in ("queued_small", "queued_large", "running")):
             raise Unsafe("invalid Hub demand")
         age = value["latest_finished_large_seconds"]
         if age is not None and (type(age) is not int or age < 0):
             raise Unsafe("invalid last large job age")
         return value
+
+    def unsupported(self):
+        """Why a small worker could still be given a large job; empty if every API replica honours its capacity."""
+        if not self.c.get("hub_replicas"):
+            return "hub_replicas does not list the Hub API replicas"
+        for number, origin in enumerate(self.c["hub_replicas"], 1):
+            try:
+                if self.fetch(origin, "/v1/ready", ("https", "http")).get("build_capacity_scheduling") is True:
+                    continue
+            except (OSError, ValueError, AttributeError):
+                pass
+            return f"Hub API replica {number} does not report capacity scheduling"
+        return ""
 
     def server(self):
         value = self.cloud("server", "show", self.c["server_id"])
@@ -328,8 +399,35 @@ class Operator:
     def settle(self, action):
         self.cloud("server", "resize", f"--{action}", self.c["server_id"], output=False)
 
+    def migrations(self):
+        """Nova's own record of every resize and migration of this server: {id: status}."""
+        rows = self.cloud(
+            "--os-compute-api-version", "2.59", "server", "migration", "list", "--server", self.c["server_id"]
+        )
+        if any(type(row["Id"]) is not int for row in rows):
+            raise Unsafe("invalid Nova migration list")
+        return {row["Id"]: str(row["Status"]).lower() for row in rows}
+
+
+def describe(exc):
+    """Only our own messages; others could quote a command line or a response."""
+    return str(exc) if isinstance(exc, (Unsafe, Deferred)) else type(exc).__name__
+
 
 class Scaler:
+    """One persisted transition at a time; every run starts from the saved phase and what can be observed.
+
+    drain, steer                before the submission; giving up means `cancel`, which returns the unchanged worker
+    cancel                      saved before the hold may go, so nothing can follow it but its own completion
+    resize                      submitted once, never again; Nova's migration record decides what happened
+    prepare, configure, verify  set up the resized worker, still held
+    confirm, release            from the confirmation on there is only the way forward
+    revert, restore, restored   the way back to the source
+
+    `enabled` and the failure file only decide whether a new transition may start. A pending one is always
+    finished, because its worker is held until then.
+    """
+
     def __init__(self, config, operator, clock=time.time):
         self.c, self.op, self.clock = config, operator, clock
         self.path, self.failure, self.settings = (
@@ -338,31 +436,56 @@ class Scaler:
         self.enabled = config.get("enabled") is True
         self.s = json.loads(self.path.read_bytes()) if self.path.exists() else {}
 
+    # State
+
     def save(self, **keys):
         self.s.update(keys)
         write_json(self.path, self.s)
 
     def stage(self, phase, **keys):
-        self.save(phase=phase, deadline=self.clock() + self.c.get("transition_timeout", 600), **keys)
+        timeout = self.c.get("drain_timeout", 5400) if phase == "drain" else self.c.get("transition_timeout", 600)
+        self.save(phase=phase, deadline=self.clock() + timeout, **keys)
 
-    def done(self, failed=False, backoff=False):
-        failures = self.s.get("failures", 0) + 1 if failed else 0
+    def done(self, failed=False, cancelled=False):
+        failures = self.s.get("failures", 0) + failed if failed or cancelled else 0
         self.s = {}
         self.save(
             failures=failures,
             quiet_since=self.clock(),
-            retry_at=self.clock() + (self.c.get("retry_seconds", 120) if failed or backoff else 0),
+            retry_at=self.clock() + (self.c.get("retry_seconds", 120) if failed or cancelled else 0),
         )
         if failures >= self.c.get("max_failures", 3):
-            write_json(self.failure, {"reason": "repeated resize failures"})
+            self.latch("repeated resize failures")
+
+    def latch(self, reason):
+        """Start no new transition until an operator removes the file. Never stops a recovery."""
+        if not self.failure.exists():
+            write_json(self.failure, {"reason": reason})
+
+    @property
+    def expired(self):
+        return self.clock() >= self.s["deadline"]
+
+    def guest(self, action, mode):
+        return self.op.guest(action, mode, self.s["id"])
+
+    # Decisions
 
     def run(self):
-        if self.failure.exists():
-            return "latched: inspect and clear the failure file"
         if self.op.kolla_running():
             return "deferred: Kolla/Ansible running"
-        if phase := self.s.get("phase"):
-            return self.advance(phase) if self.enabled else f"dry-run: pending {phase}"
+        if self.s.get("phase"):
+            return self.advance()
+        if self.failure.exists():
+            return "latched: no new resize until the failure file is inspected and removed"
+        try:
+            return self.evaluate()
+        except Unsafe as exc:
+            if self.enabled:
+                self.latch(str(exc))
+            raise
+
+    def evaluate(self):
         status, current, mode = self.op.server()
         if status != "ACTIVE" or current not in self.c["providers"]:
             return "deferred: server not ACTIVE on a configured host"
@@ -371,18 +494,21 @@ class Scaler:
         quiet = self.s.get("quiet_since", now)
         if demand["queued_large"] or quiet > now:
             quiet = now
-        if (finished := demand.get("latest_finished_large_seconds")) is not None:
+        if (finished := demand["latest_finished_large_seconds"]) is not None:
             quiet = max(quiet, now - finished)
         if self.enabled and self.s.get("quiet_since") != quiet:
             self.save(quiet_since=quiet)
-        if demand["running"]:
-            return "deferred: job running"
         if now < self.s.get("retry_at", 0):
             return "deferred: backoff"
         if mode == "small" and demand["queued_large"]:
+            # Also while a job runs: the drain waits for it, but lets no further small job overtake the large one.
             target = "large"
         elif mode == "large" and not demand["queued_large"] and now - quiet >= self.c.get("shrink_after_seconds", 1800):
             target = "small"
+            if demand["running"]:
+                return "deferred: job running"
+            if reason := self.op.unsupported():
+                return f"deferred: {reason}; the worker stays large"
         else:
             return f"keep {mode}"
         self.op.check_boot_volume()
@@ -398,173 +524,246 @@ class Scaler:
             return f"dry-run: resize {mode} to {target}, {current} to {host}"
         if not self.settings.is_file():
             raise Unsafe("initialize the generated globals file before enabling scaling")
-        prior = base64.b64encode(self.settings.read_bytes()).decode()
-        self.stage("drain", source=mode, origin=current, target=target, host=host, prior=prior, members=sorted(members))
-        return self.advance("drain")
+        self.stage(
+            "drain",
+            id=uuid.uuid4().hex,
+            source=mode,
+            origin=current,
+            target=target,
+            host=host,
+            prior=base64.b64encode(self.settings.read_bytes()).decode(),
+            members=sorted(members),
+        )
+        return self.advance()
 
     def still_wanted(self, source, demand):
         if source == "small":
             return demand["queued_large"] > 0
-        finished = demand.get("latest_finished_large_seconds")
+        finished = demand["latest_finished_large_seconds"]
         return not demand["queued_large"] and (finished is None or finished >= self.c.get("shrink_after_seconds", 1800))
 
-    def advance(self, phase):
+    def advance(self):
+        phase, self.where = self.s["phase"], None
+        try:
+            if phase in ("drain", "steer"):
+                note = self.before_submission(phase)
+            elif phase == "cancel":
+                note = self.cancel()
+            else:
+                self.where = self.locate()
+                note = self.after_submission(phase)
+        except FAILURES as exc:
+            return self.trouble(self.s["phase"], exc)
+        if self.s.get("troubles"):
+            self.save(troubles=0)
+        return note or f"resize state: {self.s.get('phase', 'complete')}"
+
+    def trouble(self, phase, exc):
+        """Bound every failure: before the submission by returning the source, afterwards by turning around."""
+        note = f"deferred in {phase}: {describe(exc)}"
+        if isinstance(exc, Waiting) and not self.expired:
+            return note
+        self.save(troubles=self.s.get("troubles", 0) + 1)
+        if phase in ("drain", "steer"):
+            if self.expired or self.s["troubles"] >= self.c.get("max_failures", 3):
+                self.stage("cancel", failed=True, troubles=0)
+        elif phase in ("prepare", "configure", "verify", "confirm") and self.where == "pending":
+            # Nova can still put the source back.
+            if self.expired or phase == "configure":
+                self.stage("revert", troubles=0)
+        elif self.expired:
+            # Only one version of the server is left. Keep setting it up until it serves, but tell the operator.
+            self.latch(note)
+            self.stage({"verify": "prepare", "release": "prepare", "restored": "restore"}.get(phase, phase))
+        return note
+
+    # Before the submission
+
+    def before_submission(self, phase):
         s, op = self.s, self.op
         src, dst = s["source"], s["target"]
-        origin, host = s["origin"], s["host"]
-        expired = self.clock() >= s["deadline"]
-        source, target, pending = ("ACTIVE", origin, src), ("ACTIVE", host, dst), ("VERIFY_RESIZE", host, dst)
-        observed = op.server()
-        status, _, mode = observed
+        if not self.enabled or self.failure.exists():
+            return self.give_up("scaling was switched off")
+        if op.server() != ("ACTIVE", s["origin"], src):
+            raise Unsafe("server changed before the resize")
+        demand = op.demand()
+        if not self.still_wanted(src, demand):
+            return self.give_up("demand changed before the resize")
+        if self.expired:
+            raise Unsafe("the worker could not be drained in time")
         if phase == "drain":
-            if observed != source:
-                raise Unsafe("server changed before drain")
-            demand = op.demand()
-            if demand["running"]:
-                return "deferred: job running before drain"
-            if not self.still_wanted(src, demand):
-                # A previous drain effect may have completed before an interruption.
-                op.guest("cancel-drain", src)
-                self.done()
-                return "deferred: demand changed before resize"
-            receipt = op.guest("drain", src)
-            if receipt.get("busy"):
-                return "deferred: worker journal busy"
-            if receipt.get("running") is not False or receipt.get("phase") != "idle":
+            receipt = self.guest("drain", src)
+            if receipt["running"] is not False or receipt["phase"] != "idle":
                 raise Unsafe("worker did not stop in idle phase")
             self.stage("steer", cursor=[receipt["channel"], receipt["sequence"]])
-        elif phase == "steer":
-            demand = op.demand()
-            if observed != source or demand["running"]:
-                raise Unsafe("server changed or job running after drain")
-            if not self.still_wanted(src, demand):
-                op.set_members(set(s["members"]))
-                op.guest("cancel-drain", src)
-                self.done()
-                return "deferred: demand changed before resize"
-            # Capacity is advisory, but don't stop the worker indefinitely for a
-            # placement decision that became stale during drain.
-            again, skipped = op.choose_host(origin, op.flavor(dst))
-            if again != host:
-                op.set_members(set(s["members"]))
-                op.guest("cancel-drain", src)
-                self.done(backoff=True)
-                return f"deferred: placement changed ({skipped}); worker running, jobs stay queued"
-            op.set_members({host})
-            self.stage("resize")  # An ambiguous resize submission is never resent.
-            op.resize(dst)
-        elif phase == "resize":
-            if status == "VERIFY_RESIZE":
-                self.stage("prepare" if observed == pending else "revert")
-            elif status == "ERROR" or (status == "ACTIVE" and observed != source):
-                raise Unsafe("Nova resize reached ERROR or unexpected ACTIVE")
-            elif expired:
-                if observed != source:
-                    raise Unsafe("resize did not reach a recoverable state")
-                self.stage("restore")
-        elif phase in ("prepare", "configure", "verify"):
-            if observed == source:
-                self.stage("restore")
-                return "resize reverted before confirmation; restoring worker"
-            if observed != pending:
-                if status == "TRANSITIONING" and not expired:
-                    return "deferred: Nova transition in progress"
-                raise Unsafe("resize destination changed before confirmation")
-            try:
-                if phase == "prepare":
-                    op.guest("prepare", dst)
-                    self.stage("configure")
-                elif phase == "configure":
-                    self.write_profile(dst)
-                    op.reconfigure()
-                    self.stage("verify")
-                elif self.verified(op.guest("status", dst), dst):
-                    self.stage("confirm")
-                elif expired:
-                    self.stage("revert")
-            except (OSError, Deferred, subprocess.TimeoutExpired):
-                if phase == "configure" or expired:
-                    self.stage("revert")
+            return None
+        if demand["running"]:
+            raise Waiting("the Hub still counts a running job")
+        if dst == "small" and (reason := op.unsupported()):
+            return self.give_up(reason)
+        # Capacity is advisory, but don't keep the worker stopped for a decision that became stale during drain.
+        again, skipped = op.choose_host(s["origin"], op.flavor(dst))
+        if again != s["host"]:
+            return self.give_up(f"placement changed ({skipped})")
+        op.set_members({s["host"]})
+        known = max(op.migrations(), default=0)
+        receipt = self.guest("fenced", src)
+        if (receipt["held"], receipt["running"], receipt["phase"]) != (True, False, "idle") or (
+            [receipt["channel"], receipt["sequence"]] != s["cursor"]
+        ):
+            raise Unsafe("the worker is no longer fenced by this transition")
+        self.stage("resize", known=known)  # An ambiguous submission is never resent.
+        op.resize(dst)
+        return None
+
+    def give_up(self, why):
+        self.stage("cancel", failed=False, troubles=0)
+        note = self.advance()
+        return note if self.s.get("phase") else f"deferred: {why}; worker running, jobs stay queued"
+
+    def cancel(self):
+        """Only ever completes itself: a lost receipt must not lead back to a worker assumed to be held."""
+        s = self.s
+        status, _, mode = self.op.server()
+        if status != "ACTIVE" or mode != s["source"]:
+            raise Unsafe("the source is not available for cancellation")
+        receipt = self.guest("cancel", s["source"])
+        if receipt.get("absent"):
+            self.stage("restore")
+            return None
+        if receipt["held"] is not False:
+            raise Unsafe("the worker hold was not removed")
+        self.op.set_members(set(s["members"]))
+        self.done(failed=s["failed"], cancelled=True)
+        return None
+
+    # After the submission
+
+    def locate(self):
+        status, host, mode = self.op.server()
+        if status == "VERIFY_RESIZE":
+            return "pending" if (host, mode) == (self.s["host"], self.s["target"]) else "misplaced"
+        if status == "ACTIVE":
+            return "source" if mode == self.s["source"] else "target"
+        return "error" if status == "ERROR" else "moving"
+
+    def migration(self):
+        """Status of the migration that belongs to this submission, None if Nova has none."""
+        new = {number: status for number, status in self.op.migrations().items() if number > self.s["known"]}
+        if len(new) > 1:
+            raise Unsafe("another Nova migration started during this transition")
+        return next(iter(new.values()), None)
+
+    def after_submission(self, phase):
+        s, where = self.s, self.where
+        if where == "error":
+            raise Unsafe("Nova reports the server in ERROR")
+        if where == "moving":
+            raise Waiting("Nova transition in progress")
+        if phase == "resize":
+            self.submitted()
+        # Nova may finish a settlement that we gave up on. Follow the version of the server that is left.
+        elif where == "source" and phase not in ("restore", "restored"):
+            self.stage("restore")
+        elif where == "target" and phase in ("revert", "restore", "restored"):
+            self.stage("prepare")
+        elif where == "misplaced" and phase in ("prepare", "configure", "verify", "confirm"):
+            self.stage("revert")
+        elif where in ("pending", "misplaced") and phase in ("release", "restore", "restored"):
+            raise Unsafe("the server was resized again during this transition")
+        elif phase == "prepare":
+            self.guest("prepare", s["target"])
+            self.stage("configure")
+        elif phase == "configure":
+            atomic(self.settings, globals_text(s["target"], self.op.profiles[s["target"]]).encode())
+            self.op.reconfigure(s["id"])
+            self.stage("verify")
+        elif phase == "verify":
+            self.check_ready(self.guest("status", s["target"]), s["target"])
+            self.stage("confirm" if where == "pending" else "release")
         elif phase == "confirm":
-            if observed == target:
-                self.stage("release")
-            elif observed == pending:
-                if op.demand()["running"]:
-                    raise Unsafe("job started before confirmation")
-                if expired:
-                    self.stage("revert")
-                else:
-                    # A reboot between phases can invalidate the earlier receipt.
-                    try:
-                        ready = self.verified(op.guest("status", dst), dst)
-                    except (OSError, Deferred, subprocess.TimeoutExpired):
-                        ready = False
-                    if ready:
-                        op.settle("confirm")
-            elif observed == source:
-                self.stage("restore")
-            elif status == "ERROR" or expired:
-                raise Unsafe("confirmation has unknown outcome")
+            self.confirm()
         elif phase == "revert":
-            if observed == source:
-                self.stage("restore")
-            elif status == "VERIFY_RESIZE":
-                if op.demand()["running"]:
-                    raise Unsafe("job started before revert")
-                receipt = op.guest("rollback-stop", mode)
-                if receipt.get("busy") or receipt.get("running") is not False:
-                    if expired:
-                        raise Unsafe("worker did not become idle for rollback")
-                    return "deferred: worker journal busy before revert"
-                op.settle("revert")
-            elif status == "ERROR" or expired:
-                raise Unsafe("revert has unknown outcome")
+            self.revert()
         elif phase == "restore":
-            if observed != source:
-                raise Unsafe("source did not return before restoring settings")
-            op.guest("prepare", src)
+            self.guest("prepare", s["source"])
             atomic(self.settings, base64.b64decode(s["prior"], validate=True))
-            op.reconfigure()
-            self.stage("restore-release")
-        elif phase in ("restore-release", "release"):
-            restore = phase == "restore-release"
-            if observed != (source if restore else target):
-                raise Unsafe("server changed before release")
-            profile = src if restore else dst
-            receipt = op.guest("status", profile)
-            if (
-                self.verified(receipt, profile)
-                # Crash after release: the worker may already have claimed.
-                or (receipt.get("held") is False and self.profile_matches(receipt, profile))
-            ):
-                op.set_members(set(s["members"]))
-                op.guest("release", profile)
-                self.done(failed=restore)
-            elif expired:
-                raise Unsafe("worker did not verify before release")
+            self.op.reconfigure(s["id"])
+            self.stage("restored")
+        elif phase in ("release", "restored"):
+            self.release(s["target"] if phase == "release" else s["source"], failed=phase == "restored")
         else:
             raise Unsafe("unknown scaler phase")
-        return f"resize state: {self.s.get('phase', 'complete')}"
+
+    def submitted(self):
+        if self.where in ("pending", "target"):
+            self.stage("prepare")
+        elif self.where == "misplaced":
+            self.stage("revert")
+        else:
+            status = self.migration()
+            if status in ("error", "failed", "cancelled", "reverted") or (status is None and self.expired):
+                self.stage("restore")
+            else:
+                raise Waiting(f"Nova migration is {status or 'not there yet'}")
+
+    def confirm(self):
+        if self.where == "target":
+            self.stage("release")
+            return
+        status = self.migration()
+        if status == "confirming":
+            self.where = "confirming"  # Not revertible any more, however long it takes.
+            raise Waiting("Nova is confirming the resize")
+        if status != "finished":
+            raise Unsafe(f"unexpected Nova migration status {status}")
+        if self.expired:
+            raise Unsafe("the resize was not confirmed in time")
+        self.check_ready(self.guest("status", self.s["target"]), self.s["target"])
+        self.op.settle("confirm")
+
+    def revert(self):
+        if self.migration() == "confirming":
+            raise Waiting("Nova is confirming the resize")
+        try:
+            self.guest("stop", self.s["target"])
+        except Waiting:
+            raise
+        except (Deferred, OSError, ValueError, subprocess.SubprocessError):
+            # An unreachable destination (a reachable one answers, even to refuse) must not block the way back:
+            # its worker was never released, and Nova powers the server off.
+            if not self.expired:
+                raise
+        self.op.settle("revert")
+
+    def release(self, mode, failed):
+        receipt = self.guest("status", mode)
+        if receipt["held"] is False:
+            # Released before the receipt was lost: the worker may already have claimed.
+            if not self.profile_matches(receipt, mode):
+                raise Unsafe("an unheld worker does not have the expected profile")
+        else:
+            self.check_ready(receipt, mode)
+            self.guest("release", mode)
+        self.op.set_members(set(self.s["members"]))
+        self.done(failed=failed)
+
+    def check_ready(self, receipt, mode):
+        if not (receipt["held"] is True and receipt["ready"] is True and self.profile_matches(receipt, mode)):
+            raise Waiting("the worker is not ready")
 
     def profile_matches(self, receipt, mode):
         profile = self.op.profiles[mode]
-        channel, sequence = self.s["cursor"]
+        channel, sequence = self.s.get("cursor") or (receipt["channel"], 0)
         return (
-            receipt.get("running") is True
-            and receipt.get("channel") == channel
-            and type(receipt.get("sequence")) is int
+            receipt["running"] is True
+            and receipt["channel"] == channel
             and receipt["sequence"] > sequence
-            and receipt.get("memory_bytes") == profile.memory_gib * GIB
-            and receipt.get("scratch_bytes") == profile.scratch_bytes
-            and receipt.get("storage") == STORAGE[mode]
-            and receipt.get("capacity") == mode
+            and receipt["memory_bytes"] == profile.memory_gib * GIB
+            and receipt["scratch_bytes"] == profile.scratch_bytes
+            and receipt["storage"] == STORAGE[mode]
+            and receipt["capacity"] == mode
         )
-
-    def verified(self, receipt, mode):
-        return receipt.get("held") is True and receipt.get("phase") == "idle" and self.profile_matches(receipt, mode)
-
-    def write_profile(self, mode):
-        atomic(self.settings, globals_text(mode, self.op.profiles[mode]).encode())
 
 
 def main():
@@ -598,23 +797,10 @@ def main():
             except BlockingIOError:
                 print("deferred: scaler already running")
                 return
-        scaler = Scaler(config, operator)
         try:
-            print(scaler.run(), flush=True)
-        except Unsafe as exc:
-            if enabled:
-                write_json(scaler.failure, {"reason": str(exc)})
-            print(f"scaler stopped: {exc}", flush=True)
-        except (OSError, KeyError, ValueError, Deferred, subprocess.SubprocessError) as exc:
-            if enabled:
-                failures = scaler.s.get("transient_failures", 0) + 1
-                scaler.save(transient_failures=failures)
-                if failures >= config.get("max_failures", 3):
-                    write_json(scaler.failure, {"reason": "repeated operator failures"})
-            print(f"scaler deferred: {type(exc).__name__}", flush=True)
-        else:
-            if enabled and scaler.s.get("transient_failures"):
-                scaler.save(transient_failures=0)
+            print(Scaler(config, operator).run(), flush=True)
+        except FAILURES as exc:
+            print(f"deferred: {describe(exc)}", flush=True)
     finally:
         if lock is not None:
             os.close(lock)

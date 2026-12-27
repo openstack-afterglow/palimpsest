@@ -45,12 +45,60 @@ class FakeCLI(sc.Operator):
         self.busy = False
         self.kolla = False
         self.fail_configure = False
-        self.held = False
+        self.held = None
         self.checked = True
         self.verify = True
+        self.asked, self.old_replicas = [], set()
+        self.nova = {3: "confirmed", 5: "reverted"}
+        self.running, self.absent, self.sequence = True, False, 7
 
     def demand(self):
-        return self.jobs
+        return {"latest_finished_large_seconds": None} | self.jobs
+
+    def guest_answer(self, action, profile, scratch, tmpfs, image, transition):
+        """The contract of build_autoscale_guest.py, which has its own tests below."""
+        expected = self.profiles[profile]
+        assert (scratch, tmpfs, image) == tuple(
+            map(str, (expected.scratch_bytes, expected.tmpfs_gib, expected.image_gib))
+        )
+        self.events.append(action)
+        journal = {"phase": "idle", "channel": "channel", "sequence": self.sequence}
+        if action == "drain":
+            assert self.held in (None, transition)
+            self.held = transition  # Durable even while the worker is still busy.
+            if self.busy:
+                self.events.pop()
+                return {"busy": "the worker is finishing a job"}
+        if action in ("cancel", "release", "status") and not self.held:
+            if action != "status":
+                return {"held": False}
+        elif self.held != transition:
+            return {"refused": "the worker hold does not belong to this transition"}
+        if action in ("drain", "stop"):
+            self.running = False
+        if action == "cancel":
+            if self.absent:
+                return {"held": True, "absent": True}
+            self.running, self.held = True, None
+            return {"held": False}
+        if action == "release":
+            assert self.running and self.verify
+            self.held = None
+            return {"held": False}
+        if action != "status":
+            return {**journal, "held": True, "running": self.running, "absent": self.absent}
+        self.sequence += self.verify
+        return {
+            **journal,
+            "running": self.running,
+            "held": self.held is not None,
+            "ready": self.running and self.verify,
+            "sequence": self.sequence,
+            "memory_bytes": expected.memory_gib * sc.GIB,
+            "scratch_bytes": expected.scratch_bytes,
+            "storage": {"small": "disk", "large": "ram"}[profile],
+            "capacity": profile,
+        }
 
     def kolla_running(self):
         return self.kolla
@@ -59,40 +107,31 @@ class FakeCLI(sc.Operator):
         own = sum(RAM[profile] for host, profile in self.allocations if host == provider)
         return self.others[provider] + own if self.available else HOST_MIB
 
-    def cli(self, argv, timeout=45, output=False):
+    def fetch(self, origin, path, schemes, headers=None):
+        assert path == "/v1/ready" and not headers, "the worker key must not go to a plain HTTP replica"
+        self.asked.append(origin)
+        return {"status": "ready"} | ({"build_capacity_scheduling": True} if origin not in self.old_replicas else {})
+
+    def cli(self, argv, timeout=45, output=False, env=None):
         command = tuple(argv[1:])
         if command[-2:] == ("-f", "json"):
             command = command[:-2]
         if argv[0] == "guest-fake":
-            action, profile, *sizes = command
-            expected = self.profiles[profile]
-            assert sizes == [str(expected.scratch_bytes), str(expected.tmpfs_gib), str(expected.image_gib)]
-            if action in ("drain", "rollback-stop") and self.busy:
-                return {"busy": True}
-            self.events.append(action)
-            if action in ("drain", "rollback-stop"):
-                self.held = True
-                return {"running": False, "phase": "idle", "channel": "channel", "sequence": 7}
-            if action in ("release", "cancel-drain"):
-                self.held = False
-                return {"held": False}
-            return {
-                "running": True,
-                "held": self.held,
-                "phase": "idle",
-                "channel": "channel",
-                "sequence": 8 if self.verify else 7,
-                "memory_bytes": expected.memory_gib * sc.GIB,
-                "scratch_bytes": expected.scratch_bytes,
-                "storage": {"small": "disk", "large": "ram"}[profile],
-                "capacity": profile,
-            }
+            return self.guest_answer(*command)
         if argv[0] == "kolla-fake":
             self.events.append("reconfigure")
+            transition = env["PALIMPSEST_BUILD_AUTOSCALE_TRANSITION"]
+            assert transition and transition == self.held, "the role would refuse"
             if self.fail_configure:
                 self.fail_configure = False
                 raise sc.Deferred("reconfigure failed")
+            self.running, self.absent, self.sequence = True, False, self.sequence + self.verify
             return None
+        if "migration" in command:
+            assert command == (
+                *("--os-compute-api-version", "2.59", "server", "migration", "list", "--server", "server"),
+            )
+            return [{"Id": number, "Status": status, "Type": "resize"} for number, status in self.nova.items()]
         if command[:2] == ("volume", "show"):
             return {"id": "root", "bootable": "true", "status": "in-use", "attachments": [{"server_id": "server"}]}
         if command[:2] == ("server", "show"):
@@ -131,6 +170,7 @@ class FakeCLI(sc.Operator):
             return [{"uuid": command[-1]}]
         if command[:3] == ("server", "resize", "--flavor"):
             self.events.append("resize")
+            assert self.held and not self.running, "resized a worker that is not fenced"
             self.source = self.observed
             if self.outcome != "silent":
                 # Nova picks inside the steered aggregate and claims the full flavor beside the old allocation.
@@ -140,14 +180,15 @@ class FakeCLI(sc.Operator):
                 assert HOST_MIB - self.used(provider) >= RAM[command[3]], "NoValidHost"
                 self.allocations.append((provider, command[3]))
                 self.observed = (self.outcome, host, command[3])
+                self.nova[max(self.nova) + 1] = "error" if self.outcome == "ERROR" else "finished"
             return None
         if command[:3] == ("server", "resize", "--revert"):
             self.events.append("revert")
-            self.observed = self.source
+            self.observed, self.running, self.nova[max(self.nova)] = self.source, False, "reverted"
             self.allocations.pop()
         elif command[:3] == ("server", "resize", "--confirm"):
             self.events.append("confirm")
-            self.observed = ("ACTIVE", *self.observed[1:])
+            self.observed, self.nova[max(self.nova)] = ("ACTIVE", *self.observed[1:]), "confirmed"
             self.allocations.pop(0)
         else:
             raise AssertionError(command)
@@ -170,6 +211,7 @@ def site(tmp_path):
         "providers": {f"compute-{c}": c for c in "abc"},
         "gpu_resource_classes": ["CUSTOM_GPU_*"],
         "retry_seconds": 12,
+        "hub_replicas": ["http://hub-a.test:8020", "http://hub-b.test:8020"],
         **{k: str(tmp_path / k) for k in ("state_file", "globals_file", "failure_file", "lock_file")},
     }
     Path(config["globals_file"]).write_text("# first profile\n")
@@ -217,15 +259,11 @@ def test_grow_then_shrink_after_quiet_window(site):
     assert "4294967296" in Path(config["globals_file"]).read_text()
 
 
-@pytest.mark.parametrize("case", ["kolla", "running", "busy", "no-host", "dry-run", "idle", "bad-aggregate"])
+@pytest.mark.parametrize("case", ["kolla", "no-host", "dry-run", "idle", "bad-aggregate"])
 def test_non_mutating_decisions(site, case):
     config, cli, clock = site
     if case == "kolla":
         cli.kolla = True
-    elif case == "running":
-        cli.jobs["running"] = 1
-    elif case == "busy":
-        cli.busy = True
     elif case == "no-host":
         cli.available = False
     elif case == "dry-run":
@@ -268,7 +306,8 @@ def test_rollback(site, failure):
         for _ in range(3):
             tick(site)
         clock.now += 601
-        assert tick(site).endswith("revert")
+        assert "not ready" in tick(site)
+        assert json.loads(Path(config["state_file"]).read_bytes())["phase"] == "revert"
         cli.verify = True
     finish(site)
     assert cli.observed == ("ACTIVE", "compute-a", "small")
@@ -277,14 +316,19 @@ def test_rollback(site, failure):
     assert Path(config["globals_file"]).read_text() == "# first profile\n"
 
 
-def test_error_requires_operator(site):
-    _, cli, _ = site
+def test_error_is_reported_and_followed_until_nova_recovers(site):
+    config, cli, clock = site
     cli.outcome = "ERROR"
     tick(site)
     tick(site)
-    with pytest.raises(sc.Unsafe, match="ERROR"):
-        tick(site)
-    assert "confirm" not in cli.events and cli.events.count("resize") == 1
+    assert "ERROR" in tick(site) and not Path(config["failure_file"]).exists()
+    clock.now += 601
+    assert "ERROR" in tick(site) and "ERROR" in Path(config["failure_file"]).read_text()
+    assert "confirm" not in cli.events and cli.events.count("resize") == 1 and cli.held
+    cli.observed = cli.source  # An operator resets and restores the server.
+    finish(site)
+    assert cli.running and not cli.held and cli.events.count("resize") == 1
+    assert "latched" in tick(site)
 
 
 def test_placement_preference_and_reserved_ratio(site):
@@ -484,58 +528,6 @@ def test_ram_helper_uses_the_sizes_in_the_mode_file(tmp_path, line, memory_gib, 
     assert f"size={tmpfs}g," in result.stdout and f"truncate -s {image}G" in result.stdout
 
 
-def test_guest_prepares_the_received_sizes(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(PATH.parent))
-    import build_autoscale_guest as module
-
-    work, control, ram = tmp_path / "work", tmp_path / "control", tmp_path / "ram"
-    work.mkdir()
-    (control / "journal").mkdir(parents=True)
-    (control / "mode").write_text("disk\n")
-    (control / "hold").write_text("hold\n")
-    (control / "journal/worker.json").write_text(
-        json.dumps({"phase": "idle", "channel": "00000000-0000-4000-8000-000000000000", "sequence": 3})
-    )
-    config = {
-        "work_path": str(work),
-        "control_path": str(control),
-        "ram_path": str(ram),
-        "docker": ["docker"],
-        "container": "worker",
-        "docker_service": "docker.service",
-        "storage_service": "ram.service",
-    }
-    calls = []
-
-    def cmd(self, *args, timeout=45):
-        calls.append(args)
-        if args[0] == "docker":
-            return json.dumps([{"State": {"Running": False}}])
-        if args == ("systemctl", "start", "ram.service"):
-            (work / ".palimpsest-mode").write_text((control / "mode").read_text().split()[0])
-        if args[0] == "losetup":
-            return str(ram / "work.img")
-        if args[0] == "findmnt" and args[3] == str(work):
-            return json.dumps({"filesystems": [{"target": str(work), "source": "/dev/loop0", "fstype": "ext4"}]})
-        if args[0] == "findmnt":
-            return json.dumps({"filesystems": [{"target": str(ram), "fstype": "tmpfs"}]})
-        return ""
-
-    monkeypatch.setattr(module.Guest, "cmd", cmd)
-    large = sc.DEFAULTS["large"]
-    space = {"free": large.scratch_bytes}
-    monkeypatch.setattr(module.shutil, "disk_usage", lambda path: type("Usage", (), space))
-    guest = module.Guest(config, large.scratch_bytes, large.tmpfs_gib, large.image_gib)
-    assert guest.run("prepare", "large") == {"storage": "ram"}
-    assert (control / "mode").read_text() == "ram 57 56\n"
-    calls.clear()
-    assert guest.run("prepare", "large") == {"storage": "ram"}
-    assert not any(args[0] == "systemctl" for args in calls), "a repeated prepare must not remount"
-    space["free"] -= 1
-    with pytest.raises(module.Unsafe, match="insufficient"):
-        guest.run("verify-storage", "large")
-
-
 def test_state_is_durable_before_resize_call(site):
     config, cli, _ = site
     tick(site)
@@ -617,26 +609,26 @@ def test_confirmation_requires_current_worker_receipt(site):
     else:
         pytest.fail("confirm not reached")
     cli.verify = False
-    assert tick(site).endswith("confirm")
+    assert tick(site) == "deferred in confirm: the worker is not ready"
     assert "confirm" not in cli.events and cli.held
     clock.now += 601
-    assert tick(site).endswith("revert")
+    assert "not confirmed in time" in tick(site)
     cli.verify = True
     finish(site)
     assert cli.events.count("revert") == 1 and not cli.held
 
 
-@pytest.mark.parametrize("operation", ["rollback-stop", "revert", "prepare", "reconfigure", "release"])
+@pytest.mark.parametrize("operation", ["stop", "revert", "prepare", "reconfigure", "release"])
 def test_interruption_during_rollback_can_resume(site, operation, monkeypatch):
     config, cli, _ = site
     cli.fail_configure = True
     run = cli.cli
     expected_phase = {
-        "rollback-stop": "revert",
+        "stop": "revert",
         "revert": "revert",
         "prepare": "restore",
         "reconfigure": "restore",
-        "release": "restore-release",
+        "release": "restored",
     }[operation]
     interrupted = False
 
@@ -679,3 +671,339 @@ def test_recent_large_completion_after_drain_cancels_shrink(site):
     cli.jobs["latest_finished_large_seconds"] = 1
     assert "demand changed" in tick(site)
     assert cli.events.count("resize") == 1 and not cli.held
+
+
+def phase(site):
+    state = Path(site[0]["state_file"])
+    return json.loads(state.read_bytes()).get("phase") if state.exists() else None
+
+
+def reach(site, wanted):
+    for _ in range(12):
+        if phase(site) == wanted:
+            return
+        tick(site)
+    pytest.fail(f"{wanted} not reached")
+
+
+def lose_receipt(cli, monkeypatch, method, action):
+    """The next such call takes effect, but its answer never arrives."""
+    real, lost = getattr(cli, method), []
+
+    def effect(*args):
+        result = real(*args)
+        if args[0] == action and not lost:
+            lost.append(True)
+            raise sc.Deferred("receipt lost")
+        return result
+
+    monkeypatch.setattr(cli, method, effect)
+    return lost
+
+
+def test_lost_cancellation_receipt_can_only_finish_the_cancellation(site, monkeypatch):
+    _, cli, clock = site
+    reach(site, "steer")
+    cli.jobs["queued_large"] = 0
+    lost = lose_receipt(cli, monkeypatch, "guest", "cancel")
+    assert "receipt lost" in tick(site) and lost and phase(site) == "cancel"
+    assert cli.held is None and cli.running
+    cli.jobs["queued_large"] = 1
+    assert tick(site) == "resize state: complete"
+    assert "resize" not in cli.events and "backoff" in tick(site)
+    clock.now += 12
+    finish(site)
+    assert cli.observed[-1] == "large"
+
+
+@pytest.mark.parametrize("change", ["unheld", "other-hold", "running", "cursor"])
+def test_resize_needs_the_fence_of_this_transition_at_the_last_moment(site, change):
+    config, cli, _ = site
+    reach(site, "steer")
+    if change == "unheld":
+        cli.held = None
+    elif change == "other-hold":
+        cli.held = "somebody else"
+    elif change == "running":
+        cli.running = True
+    else:
+        cli.sequence += 1
+    for _ in range(3):
+        assert phase(site) == "steer"
+        tick(site)
+    assert "resize" not in cli.events and phase(site) in ("cancel", None)
+
+
+def test_readiness_must_be_answered_before_confirm_and_before_release(site):
+    _, cli, _ = site
+    reach(site, "confirm")
+    cli.verify = False
+    for _ in range(2):
+        assert "not ready" in tick(site)
+    assert "confirm" not in cli.events
+    cli.verify = True
+    reach(site, "release")
+    cli.verify = False
+    assert "not ready" in tick(site) and cli.held
+    cli.verify = True
+    finish(site)
+
+
+@pytest.mark.parametrize("broken", ["demand", "guest"])
+@pytest.mark.parametrize("start", ["drain", "steer"])
+def test_bounded_failures_before_the_resize_return_the_source_to_service(site, monkeypatch, broken, start):
+    config, cli, clock = site
+    if start == "drain":
+        cli.busy = True
+        tick(site)
+        cli.busy = False
+    else:
+        reach(site, "steer")
+    assert phase(site) == start and cli.held
+
+    def down(*args):
+        if args[:1] != ("cancel",):
+            raise sc.Deferred("unreachable")
+        return real(*args)
+
+    real = getattr(cli, broken)
+    monkeypatch.setattr(cli, broken, down)
+    results = [tick(site) for _ in range(3)]
+    assert phase(site) == "cancel", results
+    assert tick(site) == "resize state: complete"
+    assert cli.running and not cli.held and "resize" not in cli.events
+    assert cli.members == {"compute-a", "compute-b"}
+
+
+def test_repeated_failures_latch_with_the_worker_serving(site, monkeypatch):
+    config, cli, clock = site
+    monkeypatch.setattr(cli, "resize", lambda mode: (_ for _ in ()).throw(sc.Deferred("rejected")))
+    for _ in range(3):
+        reach(site, "resize")
+        clock.now += 601
+        finish(site)
+        clock.now += 13
+    assert json.loads(Path(config["failure_file"]).read_text()) == {"reason": "repeated resize failures"}
+    assert "latched" in tick(site) and cli.running and not cli.held
+    assert cli.observed == ("ACTIVE", "compute-a", "small")
+
+
+@pytest.mark.parametrize("stop", ["disabled", "failure-file"])
+@pytest.mark.parametrize("at", ["drain", "steer", "resize", "configure", "confirm", "release", "revert", "restored"])
+def test_switching_off_never_abandons_a_transition(site, stop, at):
+    config, cli, clock = site
+    if at in ("revert", "restored"):
+        cli.fail_configure = True
+    if at == "drain":
+        cli.busy = True
+        tick(site)
+        cli.busy = False
+    reach(site, at)
+    if stop == "disabled":
+        config["enabled"] = False
+    else:
+        Path(config["failure_file"]).write_text("{}")
+    for _ in range(12):
+        tick(site)
+        if not phase(site):
+            break
+    assert not phase(site) and cli.running and not cli.held
+    before = list(cli.events)
+    clock.now += 5000
+    cli.jobs["queued_large"] = 1 if cli.observed[-1] == "small" else 0
+    for _ in range(3):
+        tick(site)
+    assert cli.events == before, "a new transition started while switched off"
+    if at in ("drain", "steer"):
+        assert "resize" not in cli.events
+
+
+@pytest.mark.parametrize("found_in", ["confirm", "revert", "restore"])
+def test_late_confirmation_goes_forward(site, monkeypatch, found_in):
+    """Nova finishes a confirmation that the scaler gave up on."""
+    config, cli, clock = site
+    reach(site, "confirm")
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "settle", lambda action: (_ for _ in ()).throw(sc.Deferred("timed out")))
+        tick(site)
+        cli.nova[6] = "confirming"
+        clock.now += 601
+        for _ in range(3):  # Nothing may be reverted while Nova confirms.
+            assert "confirming" in tick(site) and phase(site) == "confirm"
+        assert Path(config["failure_file"]).exists(), "tell the operator, but keep following Nova"
+        if found_in != "confirm":
+            state = json.loads(Path(config["state_file"]).read_bytes()) | {"phase": found_in}
+            Path(config["state_file"]).write_text(json.dumps(state))
+    cli.observed, cli.nova[6] = ("ACTIVE", "compute-b", "large"), "confirmed"
+    finish(site)
+    assert cli.observed == ("ACTIVE", "compute-b", "large") and cli.running and not cli.held
+    assert "revert" not in cli.events and cli.events.count("resize") == 1
+    assert yaml.safe_load(Path(config["globals_file"]).read_text())["palimpsest_build_worker_capacity"] == "large"
+
+
+def test_automatic_confirmation_before_the_setup_goes_forward(site):
+    _, cli, _ = site
+    reach(site, "prepare")
+    cli.observed, cli.nova[6] = ("ACTIVE", "compute-b", "large"), "confirmed"
+    cli.fail_configure = True
+    assert "reconfigure failed" in "".join(tick(site) for _ in range(2))
+    finish(site)
+    assert cli.running and not cli.held and cli.events.count("reconfigure") == 2
+
+
+def test_failed_nova_migration_restores_without_waiting_for_the_deadline(site):
+    config, cli, _ = site
+    reach(site, "steer")
+    cli.outcome = "silent"
+    tick(site)
+    assert "not there yet" in tick(site)
+    cli.nova[6] = "error"
+    finish(site)
+    assert cli.running and not cli.held and "revert" not in cli.events
+    assert Path(config["globals_file"]).read_text() == "# first profile\n"
+
+
+def test_foreign_migration_is_never_mistaken_for_ours(site):
+    _, cli, _ = site
+    reach(site, "steer")
+    cli.outcome = "silent"
+    tick(site)
+    cli.nova |= {6: "error", 7: "migrating"}
+    assert "another Nova migration" in tick(site) and phase(site) == "resize"
+
+
+def test_unreachable_destination_is_reverted_after_the_deadline(site, monkeypatch):
+    _, cli, clock = site
+    reach(site, "prepare")
+    real = cli.guest
+
+    def unreachable(action, mode, transition):
+        if cli.observed[0] == "VERIFY_RESIZE":
+            raise sc.Deferred("guest failed")
+        return real(action, mode, transition)
+
+    monkeypatch.setattr(cli, "guest", unreachable)
+    clock.now += 601
+    tick(site)
+    assert phase(site) == "revert"
+    assert "guest failed" in tick(site) and "revert" not in cli.events
+    clock.now += 601
+    finish(site)
+    assert cli.running and not cli.held and cli.observed == ("ACTIVE", "compute-a", "small")
+
+
+def test_guest_that_refuses_is_not_an_unreachable_one(site):
+    _, cli, clock = site
+    reach(site, "prepare")
+    clock.now += 601
+    cli.held = "somebody else"
+    for _ in range(4):
+        assert "revert" not in cli.events
+        tick(site)
+        clock.now += 601
+
+
+@pytest.mark.parametrize("at", ["steer", "restore"])
+def test_missing_container_is_recreated(site, at):
+    _, cli, _ = site
+    if at == "restore":
+        cli.fail_configure = True
+    reach(site, at)
+    cli.absent, cli.running = True, False
+    cli.jobs["queued_large"] = 0
+    finish(site)
+    assert cli.running and not cli.absent and not cli.held
+    assert cli.events.count("reconfigure") >= 1
+
+
+def test_large_job_is_not_starved_by_small_ones(site):
+    _, cli, clock = site
+    cli.jobs.update(queued_small=5, queued_large=1, running=1)
+    cli.busy = True
+    for _ in range(20):
+        assert "finishing a job" in tick(site)
+        clock.now += 30
+        assert cli.held, "no further small job may be claimed"
+    cli.busy, cli.jobs["running"] = False, 0
+    finish(site)
+    assert cli.observed[-1] == "large"
+
+
+def test_drain_is_bounded(site):
+    _, cli, clock = site
+    cli.busy = True
+    tick(site)
+    clock.now += 5401
+    assert "could not be drained" in tick(site) and phase(site) == "cancel"
+    tick(site)
+    assert cli.running and not cli.held
+
+
+def test_small_needs_capacity_support_of_every_replica(site):
+    config, cli, clock = site
+    cli.old_replicas = {config["hub_replicas"][1]}
+    finish(site)  # Growing is always safe.
+    cli.jobs["queued_large"] = 0
+    clock.now += 1800
+    assert "replica 2 does not report" in tick(site) and cli.asked == config["hub_replicas"]
+    assert not phase(site) and not cli.held
+    cli.old_replicas = set()
+    reach(site, "steer")
+    cli.old_replicas = {config["hub_replicas"][0]}  # A rollback of one replica during the drain.
+    assert "replica 1 does not report" in tick(site)
+    assert cli.events.count("resize") == 1 and cli.running and not cli.held
+    config["hub_replicas"] = []
+    clock.now += 5000
+    assert "does not list" in tick(site)
+
+
+def alive(pid):
+    listing = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(listing) and not listing.startswith("Z")
+
+
+def test_timed_out_command_ends_with_its_detached_children(site, tmp_path):
+    config, _, _ = site
+    try:
+        list(sc.processes())
+    except OSError:
+        pytest.skip("this sandbox may not run ps")
+    pids = tmp_path / "pids"
+    child = "import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    child += f"open({str(pids)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    parent = f"import subprocess,sys; subprocess.run([sys.executable, '-c', {child!r}])"
+    operator = sc.Operator(config)
+    real, sc.end_processes.__defaults__ = sc.end_processes.__defaults__, (1,)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            operator.cli([sys.executable, "-c", parent], timeout=3)
+    finally:
+        sc.end_processes.__defaults__ = real
+    assert not alive(pids.read_text())
+
+
+def test_commands_return_json_and_pass_the_transition(site, tmp_path):
+    config, _, _ = site
+    seen = tmp_path / "seen"
+    config["reconfigure_command"] = ["sh", "-c", f'echo "$PALIMPSEST_BUILD_AUTOSCALE_TRANSITION" > "{seen}"']
+    operator = sc.Operator(config)
+    operator.reconfigure("abc")
+    assert seen.read_text() == "abc\n"
+    assert operator.cli(["echo", "[1]"], output=True) == [1]
+    with pytest.raises(sc.Deferred, match="false failed"):
+        operator.cli(["false"])
+
+
+def test_main_reports_and_keeps_the_lock_exclusive(site, tmp_path, monkeypatch, capsys):
+    config, _, _ = site
+    source = tmp_path / "config.json"
+    source.write_text(json.dumps(config))
+    monkeypatch.setattr(sys, "argv", ["build_autoscale.py", str(source)])
+    monkeypatch.setattr(sc.Operator, "kolla_running", lambda self: False)
+    monkeypatch.setattr(sc.Operator, "server", lambda self: (_ for _ in ()).throw(ValueError("secret response")))
+    sc.main()
+    assert capsys.readouterr().out == "deferred: ValueError\n"
+    with open(config["lock_file"]) as holder:
+        sc.fcntl.flock(holder, sc.fcntl.LOCK_EX)
+        sc.main()
+    assert "already running" in capsys.readouterr().out
