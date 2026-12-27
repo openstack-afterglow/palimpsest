@@ -296,17 +296,26 @@ approved 0.3.32 console/provider journey.
 
 ### Image build size and worker demand
 
+Only a Hub with `PALIMPSEST_HUB_BUILD_CAPACITY_SCHEDULING=true` has the first two
+parts of this contract. Any other Hub answers `build_size` with 422, like every unknown
+field, omits `build_size_class` and ignores the capacity header. A client can read
+`build_capacity_scheduling: true` from `GET /v1/ready`; the field is absent otherwise.
+
 Registry imports, Dockerfile builds and Git builds accept `build_size`: `auto`
-(default), `small`, or `large`. Omission preserves the legacy request digest;
-explicit `auto` is a distinct replay descriptor. Owner job responses include
-`build_size_class` (`small` or `large`) alongside `status`, including while queued.
+(default), `small`, or `large`. It is a scheduling hint outside the stored request and
+its digest, so a replay with another hint returns the same job. `large` always counts;
+`small` counts only where the Hub cannot measure the size. Owner job responses include
+`build_size_class`: `small`, `large`, or `unknown` while the size has not been measured.
 
 For new claims, `X-Palimpsest-Worker-Capacity: small` excludes large image jobs
 and all Palimpsestfile recipe jobs. `large` or an absent header allows either
 class. Capacity has no effect on recovery or replay of an already settled claim.
+
 `GET /v1/image-worker/demand` uses the existing build-worker key and returns only
+`capacity_scheduling` (whether it is enabled; if not, every job counts as large),
 `queued_small`, `queued_large`, `running`, `oldest_queued_large_seconds`
 (null if no large job is queued), and `latest_finished_large_seconds`
 (null if there is no retained finished large job). The latter prevents a short
-large build between timer polls from being missed. Recipe jobs count as large. This endpoint
-is read-only and uses `Cache-Control: no-store`.
+large build between timer polls from being missed. Recipe jobs count as large. The
+endpoint may first repeat up to two failed size lookups, which can take about four
+seconds, changes no job, and uses `Cache-Control: no-store`.

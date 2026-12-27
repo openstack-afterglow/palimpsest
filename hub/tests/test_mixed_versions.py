@@ -246,6 +246,21 @@ def test_rollback_and_roll_forward_keep_the_queue(hubs):
     assert current.claim(channel, 4)[0] == 202
 
 
+def test_default_configuration_works_on_the_previous_schema(hubs, tmp_path):
+    import sqlite3
+
+    hubs("previous").send("bootstrap")
+    current = hubs("current")
+    assert current.admit(str(uuid4()))[0] == 202
+    status, job = current.claim(str(uuid4()))
+    assert status == 202 and finish(current, job)[1]["status"] == "complete"
+    assert current.call("GET", "/image-worker/demand", WORKER)[1]["capacity_scheduling"] is False
+    assert current.call("GET", "/image-jobs")[0] == 200
+    assert current.call("DELETE", f"/image-jobs/{job['id']}")[0] == 204
+    with sqlite3.connect(tmp_path / "hub.sqlite") as connection:
+        assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name LIKE '%job_sizes'").fetchall()
+
+
 def test_default_rows_are_byte_identical_to_the_previous_hub(hubs, tmp_path):
     import sqlite3
 

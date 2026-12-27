@@ -4,13 +4,19 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
-- Classify remote image build demand and allow small workers to leave large jobs queued.
-- Add an opt-in Nova build-worker scaler with Placement-aware host selection,
-  durable rollback stages, and disk-backed claim state for managed workers.
-  Its large profile is 64 GiB of RAM, a 62g container and 50 GiB of scratch: 48 GiB failed a CUDA
-  PyTorch import with ENOSPC. All sizes are set in the scaler configuration, and inconsistent
-  combinations are rejected there and in the Kolla precheck.
-
+- Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build
+  worker that reports the capacity `small` gets only image jobs measured below 1 GiB of compressed
+  input; larger, unmeasured and recipe jobs stay queued. Jobs accept the hint `build_size`, and
+  `GET /v1/image-worker/demand` reports queue totals. Classes are stored in the new table
+  `palimpsest_hub_image_job_sizes`: run `palimpsest-hub-bootstrap` before enabling the setting.
+  The previous Hub version keeps working with the table.
+- Kolla: an opt-in scaler on the deployment host (`deploy/kolla/operator/build_autoscale.py`) resizes the
+  single build server between a small and a large flavor and finishes or reverts every resize it
+  started. The large profile is 64 GiB of RAM, a 62g container and 53687091200 bytes of scratch,
+  because 48 GiB failed a CUDA PyTorch import with ENOSPC. Growing on the same host needs 8 + 64 GiB free.
+- Build worker: with managed storage the claim journal lives on the persistent disk, and the worker
+  halts without the journal that was handed over. The Kolla role refuses every action on a worker
+  that a resize holds. With default settings the rendered containers do not change.
 - Hub: an instance whose server never got a host (`No valid host was found`) can be deleted.
   Nova leaves its boot volume `reserved` without an attachment, which the Hub refused with 409.
 - Kolla: the remote build worker may use up to 16 CPUs, 99 GiB and 8192 PIDs (was 2, 6 GiB, 512; the

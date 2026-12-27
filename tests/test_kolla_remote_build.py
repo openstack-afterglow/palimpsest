@@ -7,9 +7,12 @@ container execution, image builds, remote infrastructure or a live Keystone flow
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
+import re
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -57,7 +60,9 @@ if __name__ == "__main__":
 """
 
 
-def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=True, environment=None):
+def _run_lifecycle(
+    tmp_path, actions, variables, *, hosts=None, expect_success=True, environment=None, role=ROLE, late_hold=None
+):
     hosts = hosts or {"worker1": ["palimpsest-build-worker"]}
     library = tmp_path / "library"
     library.mkdir()
@@ -88,7 +93,7 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
             ]
         )
     )
-    for path in (ROLE / "tasks").glob("*.yml"):
+    for path in (role / "tasks").glob("*.yml"):
         tasks = yaml.safe_load(path.read_text()) or []
         for number, task in enumerate(tasks):
             for filesystem_module in ("ansible.builtin.file", "ansible.builtin.copy", "ansible.builtin.template"):
@@ -100,7 +105,7 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
             task.pop("become", None)
             if "ansible.builtin.template" in task:
                 source = task["ansible.builtin.template"]["src"]
-                task["ansible.builtin.template"]["src"] = str(ROLE / "templates" / source)
+                task["ansible.builtin.template"]["src"] = str(role / "templates" / source)
             for module in (
                 "community.docker.docker_container",
                 "community.docker.docker_image",
@@ -144,6 +149,15 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
                         "no_log": True,
                     }
                 )
+        if late_hold and path.name == "start.yml":
+            # Everything but the containers themselves is done.
+            local_tasks.insert(
+                -1,
+                {
+                    "name": "Model a resize that starts during this run",
+                    "ansible.builtin.copy": {"content": late_hold, "dest": str(tmp_path / "control/hold")},
+                },
+            )
         (task_dir / path.name).write_text(yaml.safe_dump(local_tasks, sort_keys=False))
     inventory = {"all": {"hosts": {host: {"ansible_connection": "local"} for host in hosts}, "children": {}}}
     for host, groups in hosts.items():
@@ -159,8 +173,9 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
         "palimpsest_build_worker_key": KEY,
         "palimpsest_build_worker_hub_origin": "https://hub.example.test",
         "palimpsest_config_dir": str(tmp_path) + "/{{ inventory_hostname }}/config",
+        "palimpsest_build_worker_control_host_path": str(tmp_path / "control"),
         "palimpsest_source_dir": str(tmp_path) + "/{{ inventory_hostname }}/source",
-        "role_path": str(ROLE),
+        "role_path": str(role),
         **variables,
     }
     extra = tmp_path / "variables.json"
@@ -172,7 +187,7 @@ def _run_lifecycle(tmp_path, actions, variables, *, hosts=None, expect_success=T
                 {
                     "hosts": "all",
                     "gather_facts": False,
-                    "vars_files": [str(ROLE / "defaults/main.yml"), str(ROLE / "vars/main.yml")],
+                    "vars_files": [str(role / "defaults/main.yml"), str(role / "vars/main.yml")],
                     "tasks": [
                         {"ansible.builtin.include_tasks": str(task_dir / (action + ".yml"))} for action in actions
                     ],
@@ -238,6 +253,7 @@ def test_worker_only_lifecycle_never_templates_controller_credentials(tmp_path, 
         },
     )
     # No DB, Redis, Keystone, reader or controller inventory variables were supplied.
+    assert not (tmp_path / "control").exists(), "an unmanaged worker has no control directory and needs none"
     containers = _docker_records(records)
     assert containers
     assert {args["name"] for _, args in containers} == {
@@ -355,22 +371,25 @@ def test_disabled_worker_does_not_require_origin_or_key(tmp_path):
     assert not records
 
 
+CONTROLLER_VARIABLES = {
+    "enable_palimpsest": True,
+    "palimpsest_database_url": "mysql+asyncmy://hub:controller-db-secret@db/hub",
+    "palimpsest_redis_url": "redis://:controller-redis-secret@redis:6379/9",
+    "palimpsest_database_password": "controller-db-secret",
+    "palimpsest_keystone_password": "controller-keystone-secret",
+    "palimpsest_reader_password": "controller-reader-secret",
+    "keystone_internal_url": "https://identity.example.test/v3",
+    "default_project_domain_name": "Default",
+    "default_user_domain_name": "Default",
+    "openstack_region_name": "RegionOne",
+}
+
+
 def test_controller_and_remote_worker_render_separate_service_arguments(tmp_path):
     records, _ = _run_lifecycle(
         tmp_path,
         ["config", "start", "pull", "image_precheck"],
-        {
-            "enable_palimpsest": True,
-            "palimpsest_database_url": "mysql+asyncmy://hub:controller-db-secret@db/hub",
-            "palimpsest_redis_url": "redis://:controller-redis-secret@redis:6379/9",
-            "palimpsest_database_password": "controller-db-secret",
-            "palimpsest_keystone_password": "controller-keystone-secret",
-            "palimpsest_reader_password": "controller-reader-secret",
-            "keystone_internal_url": "https://identity.example.test/v3",
-            "default_project_domain_name": "Default",
-            "default_user_domain_name": "Default",
-            "openstack_region_name": "RegionOne",
-        },
+        CONTROLLER_VARIABLES,
         hosts={"controller1": ["palimpsest", "control"], "worker1": ["palimpsest-build-worker"]},
     )
     containers = _docker_records(records)
@@ -392,6 +411,13 @@ def test_controller_and_remote_worker_render_separate_service_arguments(tmp_path
     assert "controller-reader-secret" not in serialized
     assert not api.get("privileged", False)
     assert "etc_hosts" not in api and "init" not in api
+    # The comparison with the previous role below needs Git history; this holds in every checkout.
+    scaler_only = re.compile("CAPACITY|LARGE_THRESHOLD|WORKER_STORAGE|CONTROL_PATH")
+    assert not [name for name in (*api["env"], *worker["env"]) if scaler_only.search(name)]
+    assert [volume.split(":", 1)[1] for volume in worker["volumes"]] == [
+        "/run/palimpsest/build-worker.key:ro",
+        "/var/lib/palimpsest/build-worker",
+    ]
     assert (tmp_path / "controller1/config/palimpsest.conf").exists()
     assert not (tmp_path / "worker1/config/palimpsest.conf").exists()
 
@@ -492,8 +518,126 @@ def test_worker_reconfigure_verifies_and_mounts_managed_profile(tmp_path, capaci
     assert worker["env"]["PALIMPSEST_HUB_BUILD_WORK_PATH"] == "/var/lib/palimpsest/build-worker/worker"
     assert int(worker["env"]["PALIMPSEST_HUB_IMAGE_SCRATCH_BYTES"]) == scratch
     assert "/mnt/palimpsest-work:/var/lib/palimpsest/build-worker" in worker["volumes"]
-    assert "/var/lib/palimpsest-build-control:/run/palimpsest-build-control" in worker["volumes"]
+    assert f"{tmp_path}/control:/run/palimpsest-build-control" in worker["volumes"]
     commands = _docker_records(records, "ansible.builtin.command")
     assert [args["argv"][-5:] for _, args in commands if "verify-storage" in args.get("argv", [])] == [
         ["verify-storage", capacity, str(scratch), *sizes]
     ]
+
+
+@pytest.fixture(scope="module")
+def previous_role(tmp_path_factory):
+    """The role before the build scaler."""
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", "d603d59", str(ROLE.relative_to(ROOT))], cwd=ROOT, capture_output=True
+    )
+    if archive.returncode:
+        pytest.skip("commit d603d59 is not in this checkout")
+    target = tmp_path_factory.mktemp("previous")
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(target, filter="data")
+    return target / ROLE.relative_to(ROOT)
+
+
+@pytest.mark.parametrize("override", [{}, {"palimpsest_build_worker_work_path": "/var/lib/palimpsest/build-worker/a"}])
+def test_default_containers_equal_the_ones_before_the_scaler(tmp_path, previous_role, override):
+    rendered = []
+    for name, role in (("same", previous_role), ("next", ROLE)):
+        root = tmp_path / name
+        root.mkdir()
+        records, _ = _run_lifecycle(
+            root,
+            ["config", "start"],
+            CONTROLLER_VARIABLES | override,
+            hosts={"controller1": ["palimpsest", "control"], "worker1": ["palimpsest-build-worker"]},
+            role=role,
+        )
+        containers = {args["name"]: args for _, args in _docker_records(records)}
+        # Only the scratch directory of this test may differ.
+        rendered.append(json.loads(json.dumps(containers, sort_keys=True).replace(str(root), "")))
+    before, after = rendered
+    assert set(after) == set(before) and len(after) == 4
+    assert after == before
+
+
+def test_capacity_scheduling_reaches_only_the_api(tmp_path):
+    records, _ = _run_lifecycle(
+        tmp_path,
+        ["config", "start"],
+        CONTROLLER_VARIABLES | {"palimpsest_hub_build_capacity_scheduling": True},
+        hosts={"controller1": ["palimpsest", "control"], "worker1": ["palimpsest-build-worker"]},
+    )
+    env = {args["name"]: args.get("env", {}) for _, args in _docker_records(records)}
+    names = ("PALIMPSEST_HUB_BUILD_CAPACITY_SCHEDULING", "PALIMPSEST_HUB_BUILD_LARGE_THRESHOLD_BYTES")
+    assert [env["palimpsest_hub_api"][name] for name in names] == ["true", "1073741824"]
+    assert not any(name in env["palimpsest_hub_build_worker"] for name in names)
+
+
+@pytest.mark.parametrize("action", ["deploy", "reconfigure", "upgrade", "start", "stop", "destroy"])
+def test_worker_maintenance_respects_a_pending_resize(tmp_path, action):
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "hold").write_text(json.dumps({"transition": "abc123", "challenge": "x"}) + "\n")
+    records, transcript = _run_lifecycle(tmp_path, [action], {}, expect_success=False)
+    assert not _docker_records(records)
+    assert "A resize holds this build worker" in transcript and "abc123" in transcript
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_resize_that_starts_during_the_run_is_respected(tmp_path, managed):
+    (tmp_path / "control").mkdir()
+    records, transcript = _run_lifecycle(
+        tmp_path,
+        ["reconfigure"],
+        _scaler_globals("small") if managed else {},
+        expect_success=False,
+        late_hold='{"transition": "abc123"}',
+    )
+    assert "A resize holds this build worker" in transcript
+    names = {args["name"] for _, args in _docker_records(records)}
+    assert names == (set() if managed else {"palimpsest_build_worker_scratch_init"}), "the worker was touched"
+
+
+@pytest.mark.parametrize("mode", ["small", "large"])
+def test_scaler_reconfigures_the_worker_it_holds(tmp_path, mode):
+    (tmp_path / "control/journal").mkdir(parents=True)
+    (tmp_path / "control/journal/worker.json").write_text("{}")
+    (tmp_path / "control/hold").write_text(json.dumps({"transition": "abc123", "challenge": "x"}))
+    environment = {"PALIMPSEST_BUILD_AUTOSCALE_TRANSITION": "abc123"}
+    records, _ = _run_lifecycle(tmp_path, ["reconfigure"], _scaler_globals(mode), environment=environment)
+    ((_, worker),) = _docker_records(records)
+    assert (worker["name"], worker["state"]) == ("palimpsest_hub_build_worker", "started")
+
+
+@pytest.mark.parametrize("override", ["environment", "variable", "wrong", "manual-hold"])
+def test_worker_maintenance_override_names_the_transition(tmp_path, override):
+    control = tmp_path / "control"
+    control.mkdir()
+    held = json.dumps({"transition": "abc123"})
+    (control / "hold").write_text("maintenance\n" if override == "manual-hold" else held)
+    records, _ = _run_lifecycle(
+        tmp_path,
+        ["stop"],
+        {"palimpsest_build_worker_scaler_transition": "abc123"} if override == "variable" else {},
+        environment={
+            "PALIMPSEST_BUILD_AUTOSCALE_TRANSITION": {"environment": "abc123", "wrong": "abc"}.get(override, "")
+        },
+        expect_success=override != "wrong",
+    )
+    assert bool(_docker_records(records)) == (override != "wrong")
+
+
+@pytest.mark.parametrize("action,allowed", [("reconfigure", False), ("stop", True), ("destroy", True)])
+def test_unmanaged_worker_needs_the_journal_back_first(tmp_path, action, allowed):
+    journal = tmp_path / "control/journal/worker.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}")
+    records, transcript = _run_lifecycle(tmp_path, [action], {"kolla_action": action}, expect_success=allowed)
+    assert bool(_docker_records(records)) == allowed and ("export-journal" in transcript) != allowed
+
+
+@pytest.mark.parametrize("capacity,storage", [("small", ""), ("large", "disk"), ("", "ram"), ("small", "nvme")])
+def test_capacity_and_managed_storage_belong_together(tmp_path, capacity, storage):
+    values = {"palimpsest_build_worker_capacity": capacity, "palimpsest_build_worker_managed_storage": storage}
+    records, _ = _run_lifecycle(tmp_path, ["deploy"], values, expect_success=False)
+    assert not _docker_records(records)

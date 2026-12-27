@@ -33,3 +33,7 @@
 - name: Select | Validate enabled remote build settings
   ansible.builtin.include_tasks: precheck_build_worker.yml
   when: '"palimpsest-hub-build-worker" in palimpsest_local_services or ("palimpsest-hub-api" in palimpsest_local_services and enable_palimpsest_hub_build_worker | bool)'
+
+- name: Select | Respect a pending resize of the build worker
+  ansible.builtin.include_tasks: precheck_build_worker_hold.yml
+  when: '"palimpsest-hub-build-worker" in palimpsest_local_services'
