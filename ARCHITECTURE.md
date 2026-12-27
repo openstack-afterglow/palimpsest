@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "20068fdcdca65af93c37e12692197ce479e8d8bb58583198b2e1b3c8c5941a83",
-  "reviewed_at": "2026-12-26T14:24:42Z",
-  "summary": "Kolla role passes oci-root carriers and allows a large RAM-backed build worker; defaults unchanged"
+  "source_sha256": "cd669e2c0d82123320f3d9f0c39e39753d07b82f56ec39ce794a45be8748d123",
+  "reviewed_at": "2026-12-27T04:40:13Z",
+  "summary": "Instances whose server was never scheduled can be deleted with their reserved boot volume"
 }
 ```
 <!-- architecture-review:end -->
