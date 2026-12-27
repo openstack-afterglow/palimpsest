@@ -1682,3 +1682,135 @@ def test_image_bulk_response_wait_uses_remaining_lease_not_ten_second_idle_timeo
         assert 50 < events[2][1] <= 60
     else:
         assert [event for event, _ in events] == ["connect", "sent", "response"]
+
+
+CHANNEL = "57440000-0000-4000-8000-000000000000"
+
+
+@pytest.fixture
+def control(tmp_path):
+    """A managed worker's control directory after the offline journal handoff."""
+    path = tmp_path / "control"
+    (path / "journal").mkdir(parents=True, mode=0o700)
+    path.chmod(0o700)
+    for name, content in {
+        "gate.lock": "",
+        "channel": CHANNEL + "\n",
+        "journal/worker.json": json.dumps({"phase": "idle", "channel": CHANNEL, "sequence": 7}),
+    }.items():
+        (path / name).write_text(content)
+        (path / name).chmod(0o600)
+    return path
+
+
+class Settle:
+    """A Hub that settles every probed sequence as empty and has no work to hand out."""
+
+    def __init__(self):
+        self.calls = []
+
+    @contextmanager
+    def request(self, method, path, *, headers):
+        self.calls.append((method, path))
+        if method == "POST":
+            yield Response(204, {})
+            return
+        sequence = int(headers["X-Palimpsest-Claim-Sequence"])
+        assert headers["X-Palimpsest-Worker-Channel"] == CHANNEL
+        yield Response(200, {"channel": CHANNEL, "sequence": sequence, "protocol": "image", "claim": None})
+
+
+def managed_worker(control, scratch, hub):
+    settings = SimpleNamespace(
+        palimpsest_hub_build_worker_control_path=str(control), palimpsest_hub_build_worker_capacity="small"
+    )
+    return worker.BuildWorker(settings, hub, worker.Journal(scratch, control), threading.Event())
+
+
+def test_held_worker_claims_nothing_and_answers_the_current_challenge(tmp_path, control):
+    hub = Settle()
+    managed = managed_worker(control, tmp_path / "ram", hub)
+    try:
+        for sequence, challenge in ((8, "first"), (9, "second")):
+            (control / "hold").write_text(json.dumps({"transition": "t", "challenge": challenge}))
+            assert not managed.process_one()
+            assert json.loads((control / "probe.json").read_text()) == {
+                "challenge": challenge,
+                "capacity": "small",
+                "channel": CHANNEL,
+                "sequence": sequence,
+            }
+        assert hub.calls == [("GET", "/v1/image-worker/claim")] * 2
+        assert json.loads(managed.journal.path.read_text()) == {"phase": "idle", "channel": CHANNEL, "sequence": 9}
+        assert not (managed.journal.root / "worker.json").exists()
+        # A hold placed by hand also stops claims, but nobody asked for a report.
+        (control / "hold").write_text("maintenance\n")
+        (control / "probe.json").unlink()
+        assert not managed.process_one() and not (control / "probe.json").exists()
+        assert "POST" not in {method for method, _ in hub.calls}
+        (control / "hold").unlink()
+        assert not managed.process_one() and "POST" in {method for method, _ in hub.calls}
+    finally:
+        managed.journal.close()
+
+
+def test_failed_probe_reports_nothing(tmp_path, control):
+    class Down:
+        @contextmanager
+        def request(self, *_, **__):
+            raise OSError("unreachable")
+            yield
+
+    managed = managed_worker(control, tmp_path / "ram", Down())
+    try:
+        (control / "hold").write_text(json.dumps({"transition": "t", "challenge": "c"}))
+        with pytest.raises(worker.WorkerHalted):
+            managed.process_one()
+        assert not (control / "probe.json").exists()
+    finally:
+        managed.journal.close()
+
+
+@pytest.mark.parametrize("damage", ["missing", "no-journal-directory", "other-channel", "no-identity", "unidentified"])
+def test_managed_worker_never_starts_a_new_claim_channel(tmp_path, control, damage):
+    journal = control / "journal/worker.json"
+    if damage in ("missing", "no-journal-directory"):
+        journal.unlink()
+    if damage == "no-journal-directory":
+        journal.parent.rmdir()
+    elif damage == "other-channel":
+        journal.write_text(json.dumps({"phase": "idle", "channel": BUILD_ID, "sequence": 7}))
+    elif damage == "no-identity":
+        (control / "channel").unlink()
+    elif damage == "unidentified":
+        journal.write_text(json.dumps({"phase": "claim_pending", "protocol": "image"}))
+    with pytest.raises((worker.WorkerHalted, FileNotFoundError)):
+        managed = worker.Journal(tmp_path / "ram", control)
+        try:
+            managed.begin_claim("image")
+        finally:
+            managed.close()
+    assert damage != "missing" or not journal.exists()
+    # The unmanaged layout still starts a fresh channel in an empty scratch, as before.
+    legacy = worker.Journal(tmp_path / "legacy")
+    assert legacy.begin_claim("image")["sequence"] == 1
+    legacy.close()
+
+
+@pytest.mark.parametrize(
+    "mounts,persistent",
+    [
+        ("1 0 8:1 / / rw - overlay overlay rw", False),
+        ("1 0 8:1 / / rw - overlay overlay rw\n2 1 8:1 /c /run/ctl rw - ext4 /dev/vda1 rw", True),
+        ("2 1 8:1 /c /run/ctl rw - ext4 /dev/loop0 rw", False),
+        ("2 1 0:5 / /run rw - tmpfs tmpfs rw", False),
+        ("2 1 8:1 /c /run/ctl rw - ext4 /dev/vda1 rw\n3 2 0:5 / /run/ctl rw - tmpfs tmpfs rw", False),
+        ("2 1 8:1 /c /run/other rw - ext4 /dev/vda1 rw", False),
+    ],
+)
+def test_control_path_must_be_persistent(mounts, persistent):
+    if persistent:
+        worker.require_persistent(Path("/run/ctl"), mounts)
+    else:
+        with pytest.raises(worker.WorkerHalted, match="persistent"):
+            worker.require_persistent(Path("/run/ctl"), mounts)

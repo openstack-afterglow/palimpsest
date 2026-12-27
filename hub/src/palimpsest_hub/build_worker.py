@@ -39,6 +39,7 @@ from urllib.parse import urlsplit
 
 from palimpsest_hub.config import get_build_worker_settings
 from palimpsest_hub.logging import configure_logging
+from palimpsest_hub.services.build_size import CAPACITY_HEADER
 
 logger = logging.getLogger(__name__)
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -373,20 +374,38 @@ def validate_claim(value: dict, limit: int, timeout: int) -> dict:
     }
 
 
+def require_persistent(path: Path, mountinfo: str):
+    """The claim journal of a managed worker must outlive a reboot and the RAM-backed scratch."""
+    best = None
+    for line in mountinfo.splitlines():
+        fields, _, source = line.partition(" - ")
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields.split()[4]))
+        # The last of several mounts on one path is the visible one.
+        if path.is_relative_to(mount) and (best is None or len(mount.parts) >= len(best[0].parts)):
+            best = mount, *source.split()[:2]
+    if best is None or best[1] in {"tmpfs", "ramfs", "overlay"} or best[2].startswith("/dev/loop"):
+        raise WorkerHalted("managed worker control path is not on persistent storage")
+
+
 class Journal:
     """One durable operation at a time, inside an owner-only local flock root."""
 
-    def __init__(self, root: Path):
-        if not root.is_absolute():
-            raise WorkerHalted("worker scratch must be absolute")
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise WorkerHalted("worker scratch must be an owner-only directory")
+    def __init__(self, root: Path, control: Path | None = None):
+        """A managed worker keeps its journal in `control`, which outlives the scratch, and never starts a new one."""
+        self.control = control
+        self.state_root = control / "journal" if control else root
+        for path in {root, self.state_root}:
+            if not path.is_absolute():
+                raise WorkerHalted("worker directories must be absolute")
+            if path == root:
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise WorkerHalted("worker directories must be owner-only")
         self.root = root
-        self.path = root / "worker.json"
+        self.path = self.state_root / "worker.json"
         self.cursor = None
-        self.lock_fd = _open_private(root / "worker.lock", os.O_CREAT | os.O_RDWR)
+        self.lock_fd = _open_private(self.state_root / "worker.lock", os.O_CREAT | os.O_RDWR)
         try:
             fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException:
@@ -401,6 +420,8 @@ class Journal:
         try:
             fd = _open_private(self.path)
         except FileNotFoundError:
+            if self.control:
+                raise WorkerHalted("managed worker journal is missing; hand the existing journal over offline")
             if any(p.name not in {"worker.lock", "last-image-failure.json"} for p in self.root.iterdir()):
                 raise WorkerHalted("unjournaled worker scratch retained")
             return None
@@ -431,6 +452,8 @@ class Journal:
                 _uuid(value["lease"])
         except (ValueError, TypeError, KeyError) as exc:
             raise WorkerHalted("invalid worker journal") from exc
+        if self.control and value.get("channel") != self._pinned_channel():
+            raise WorkerHalted("managed worker journal is not the one handed over")
         self._discard_uncommitted()
         self.cursor = {key: value[key] for key in ("channel", "sequence")} if "channel" in value else None
         if value["phase"] == "idle":
@@ -440,6 +463,13 @@ class Journal:
                 raise WorkerHalted("unjournaled worker scratch retained")
             return None
         return value
+
+    def _pinned_channel(self) -> str:
+        try:
+            with os.fdopen(_open_private(self.control / "channel"), "r", encoding="ascii") as stream:
+                return stream.read(64).strip()
+        except (OSError, UnicodeError) as exc:
+            raise WorkerHalted("managed worker journal identity is missing") from exc
 
     def _diagnostics(self):
         # These two fixed files confer no job/recovery authority. A crash before
@@ -459,7 +489,7 @@ class Journal:
                     raise WorkerHalted("unsafe image failure evidence retained")
                 if name.endswith(".new"):
                     path.unlink()
-                    self._sync()
+                    self._sync(scratch=True)
             finally:
                 os.close(fd)
 
@@ -470,7 +500,7 @@ class Journal:
         executor launch can have been authorized by it. Its content may be a
         partial write; never adopt it or replace the committed record with it.
         """
-        temporary = self.root / "worker.json.new"
+        temporary = self.state_root / "worker.json.new"
         try:
             fd = _open_private(temporary)
         except FileNotFoundError:
@@ -487,15 +517,15 @@ class Journal:
         finally:
             os.close(fd)
 
-    def _sync(self):
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    def _sync(self, *, scratch=False):
+        fd = os.open(self.root if scratch else self.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
 
     def save(self, value: dict):
-        temporary = self.root / "worker.json.new"
+        temporary = self.state_root / "worker.json.new"
         fd = _open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         with os.fdopen(fd, "w", encoding="ascii") as stream:
             json.dump(value, stream, ensure_ascii=True)
@@ -927,6 +957,47 @@ class BuildWorker:
         self._dispose(record)
 
     def process_one(self) -> bool:
+        control = getattr(self.settings, "palimpsest_hub_build_worker_control_path", "")
+        if not control:
+            return self._process_one()
+        gate = Path(control)
+        fd = _open_private(gate / "gate.lock")
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            try:
+                hold = (gate / "hold").read_bytes()
+            except FileNotFoundError:
+                return self._process_one()
+            self.reconcile()
+            if not self.stop.is_set():
+                self._probe(gate, hold)
+            return False
+        finally:
+            os.close(fd)
+
+    def _probe(self, control: Path, hold: bytes):
+        """Held: claim nothing, but answer the scaler's challenge once this process has reached the Hub.
+
+        Settling an unseen sequence as empty proves the preserved cursor works without risking a new build.
+        """
+        if self._recover_claim(self.journal.begin_claim("image")) is not None:
+            raise WorkerHalted("held probe unexpectedly recovered a claim")
+        try:
+            challenge = json.loads(hold)["challenge"]
+        except (ValueError, KeyError, TypeError):
+            return  # A hold placed by hand asks for no report.
+        capacity = self.settings.palimpsest_hub_build_worker_capacity
+        temporary = control / "probe.json.new"
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+        with os.fdopen(_open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as stream:
+            json.dump({"challenge": challenge, "capacity": capacity, **self.journal.cursor}, stream)
+        os.replace(temporary, control / "probe.json")
+
+    def _process_one(self) -> bool:
         self.reconcile()
         if self.stop.is_set():
             return False
@@ -941,7 +1012,11 @@ class BuildWorker:
                 pending = self.journal.begin_claim(candidate)
                 route = self._claim_route(candidate)
                 awaiting_response = True
-                with self.transport.request("POST", route, headers=self._claim_headers(pending)) as response:
+                headers = self._claim_headers(pending)
+                capacity = getattr(self.settings, "palimpsest_hub_build_worker_capacity", "")
+                if capacity:
+                    headers[CAPACITY_HEADER] = capacity
+                with self.transport.request("POST", route, headers=headers) as response:
                     awaiting_response = False
                     if response.status == 204:
                         self.journal.clear()
@@ -1059,7 +1134,16 @@ async def main() -> None:
     _seal_worker_memory()
     key = read_worker_key(settings.palimpsest_hub_build_worker_key_file)
     transport = HttpsTransport(settings.palimpsest_hub_url, key)
-    journal = Journal(Path(settings.palimpsest_hub_build_work_path))
+    work = Path(settings.palimpsest_hub_build_work_path)
+    control = getattr(settings, "palimpsest_hub_build_worker_control_path", "")
+    storage = getattr(settings, "palimpsest_hub_build_worker_storage", "")
+    if bool(control) != bool(storage):
+        raise WorkerHalted("incomplete managed worker storage configuration")
+    if storage and (work.parent / ".palimpsest-mode").read_text().strip() != storage:
+        raise WorkerHalted("managed worker scratch is not on the configured storage")
+    if storage:
+        require_persistent(Path(control), Path("/proc/self/mountinfo").read_text())
+    journal = Journal(work, Path(control) if control else None)
     stop = threading.Event()
     loop = asyncio.get_running_loop()
     installed = []

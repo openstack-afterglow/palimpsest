@@ -1,0 +1,35 @@
+---
+# The last step of select_services.yml, so every lifecycle action on the worker VM starts with it and stop and destroy
+# touch the container directly after it. start_container.yml repeats it directly before replacing the container.
+- name: Hold | Look for a scaler hold and a managed claim journal
+  become: true
+  ansible.builtin.slurp:
+    src: "{{ palimpsest_build_worker_control_host_path }}/{{ palimpsest_build_worker_control_file }}"
+  loop: [hold, journal/worker.json]
+  loop_control:
+    loop_var: palimpsest_build_worker_control_file
+  register: palimpsest_build_worker_control
+  # Neither exists on a worker that is not managed by the scaler.
+  failed_when: palimpsest_build_worker_control is failed and palimpsest_build_worker_control.msg is not search('(?i)file not found')
+
+- name: Hold | Refuse to interfere with a pending resize
+  ansible.builtin.assert:
+    that: palimpsest_build_worker_hold.transition == palimpsest_build_worker_scaler_transition
+    fail_msg: >-
+      A resize holds this build worker. Let the scaler finish it (it does so even when disabled), or pass
+      palimpsest_build_worker_scaler_transition={{ palimpsest_build_worker_hold.transition }} to override.
+    quiet: true
+  vars:
+    palimpsest_build_worker_hold_text: "{{ palimpsest_build_worker_control.results[0].content | default('') | b64decode | trim }}"
+    palimpsest_build_worker_hold: "{{ palimpsest_build_worker_hold_text | from_json }}"
+  # The scaler writes JSON; a hold placed by hand for this very maintenance is anything else.
+  when: palimpsest_build_worker_hold_text is match('\{')
+
+- name: Hold | Refuse the unmanaged layout while the claim journal is in the managed one
+  ansible.builtin.assert:
+    that: palimpsest_build_worker_control.results[1].content is not defined
+    fail_msg: "Hand the claim journal back first: build_autoscale_guest.py CONFIG export-journal DIRECTORY (docs/install.md)"
+    quiet: true
+  when:
+    - not palimpsest_build_worker_managed_storage
+    - kolla_action | default('deploy') not in ['stop', 'destroy']

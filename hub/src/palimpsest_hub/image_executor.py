@@ -198,7 +198,7 @@ def retain_failure(instance, record: dict, exc: Exception | None = None) -> None
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, target)
-    instance.journal._sync()
+    instance.journal._sync(scratch=True)
 
 
 def validate_result(result: dict, maximum: int) -> dict:

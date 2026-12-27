@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 
-from palimpsest_hub.api.builds import require_build_lease, require_build_worker, require_claim_identity
+from palimpsest_hub.api.builds import require_build_lease, require_build_worker, require_claim_identity, worker_capacity
 from palimpsest_hub.api.hub import _factory_or_503, _legacy_inventory, _legacy_writer
 from palimpsest_hub.auth import package_target_project_id
 from palimpsest_hub.config import get_settings
@@ -25,7 +25,19 @@ from palimpsest_hub.services.git_source import GitBuildRequest
 router = APIRouter()
 
 
-class RegistryImportRequest(BaseModel):
+class SizedRequest(BaseModel):
+    # Scheduling advice only: never part of the stored request, its digest or replay binding.
+    build_size: Literal["auto", "small", "large"] = "auto"
+
+
+def requested_size(req):
+    """The caller's size hint; a Hub without capacity scheduling refuses it like any other unknown field."""
+    if "build_size" in req.model_fields_set and not get_settings().palimpsest_hub_build_capacity_scheduling:
+        raise HTTPException(status_code=422, detail="invalid image job descriptor")
+    return req.build_size
+
+
+class RegistryImportRequest(SizedRequest):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
@@ -37,7 +49,7 @@ class RegistryImportRequest(BaseModel):
     visibility: Literal["private", "internal", "public"] = "private"
 
 
-class DockerfileBuildRequest(BaseModel):
+class DockerfileBuildRequest(SizedRequest):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
@@ -205,9 +217,11 @@ async def upload_context(request: Request, token_info: dict = Depends(_legacy_wr
 )
 async def registry_import(request: Request, token_info: dict = Depends(_legacy_writer)):
     req = await bounded_json(request, RegistryImportRequest, 8192)
-    payload = req.model_dump(mode="json")
+    size = requested_size(req)
+    payload = req.model_dump(mode="json", exclude={"build_size"})
     payload["reference"] = service.normalize_registry_reference(req.reference)
-    return service.serialize_job(await service.admit("registry", payload, token_info))
+    job = await service.admit("registry", payload, token_info, requested_size=size)
+    return await service.with_size_class(service.serialize_job(job))
 
 
 @router.post(
@@ -220,10 +234,13 @@ async def dockerfile_build(request: Request, token_info: dict = Depends(_legacy_
     req = await bounded_json(request, DockerfileBuildRequest, 2 * 1024 * 1024)
     if len(req.dockerfile.encode()) > 1024 * 1024:
         raise HTTPException(status_code=413, detail="Dockerfile exceeds byte limit")
-    return service.serialize_job(await service.admit("dockerfile", req.model_dump(mode="json"), token_info))
+    size = requested_size(req)
+    payload = req.model_dump(mode="json", exclude={"build_size"})
+    job = await service.admit("dockerfile", payload, token_info, requested_size=size)
+    return await service.with_size_class(service.serialize_job(job))
 
 
-class GitDockerfileBuildRequest(GitBuildRequest):
+class GitDockerfileBuildRequest(SizedRequest, GitBuildRequest):
     """A pinned Git checkout plus the image declarations a Dockerfile job needs."""
 
     request_id: UUID
@@ -261,7 +278,8 @@ def _validate_git_variant(value):
 @limiter.limit("6/hour")
 async def git_dockerfile_build(request: Request, token_info: dict = Depends(_legacy_writer)):
     req = await bounded_json(request, GitDockerfileBuildRequest, 64 * 1024, prevalidate=_validate_git_variant)
-    return service.serialize_job(await service.admit_git_dockerfile(req, token_info), include_linked_git=True)
+    job = await service.admit_git_dockerfile(req, token_info, requested_size=requested_size(req))
+    return await service.with_size_class(service.serialize_job(job, include_linked_git=True))
 
 
 @router.get("/image-jobs", operation_id="list_image_jobs")
@@ -278,7 +296,7 @@ async def list_jobs(limit: int = Query(50, ge=1, le=100), token_info: dict = Dep
                 .limit(limit)
             )
         ).all()
-        return [service.serialize_job(row) for row in rows]
+    return await service.with_size_class([service.serialize_job(row) for row in rows])
 
 
 @router.get("/image-jobs/{job_id}", operation_id="get_image_job")
@@ -294,7 +312,7 @@ async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_le
             raise HTTPException(status_code=404, detail="image job not found")
     git = service.linked_git_provenance(row)
     if git is None:
-        return service.serialize_job(row, owner_detail=True)
+        return await service.with_size_class(service.serialize_job(row, owner_detail=True))
     try:
         link, _ = await git_links.linked_source(
             token_info, git["repo_url"], revision=git["revision"], provenance_repository_id=git["repository_id"]
@@ -302,8 +320,9 @@ async def get_job(request: Request, job_id: UUID, token_info: dict = Depends(_le
     except HTTPException as exc:
         if exc.status_code not in (403, 404, 503):
             raise
-        return service.serialize_job(row)
-    return service.serialize_job(row, include_linked_git=link.repository_id == git["repository_id"], owner_detail=True)
+        return await service.with_size_class(service.serialize_job(row))
+    linked = link.repository_id == git["repository_id"]
+    return await service.with_size_class(service.serialize_job(row, include_linked_git=linked, owner_detail=True))
 
 
 @router.delete("/image-jobs/{job_id}", status_code=204, operation_id="delete_image_job")
@@ -317,9 +336,16 @@ async def delete_job(request: Request, job_id: UUID, token_info: dict = Depends(
 @router.post(
     "/image-worker/claim", status_code=202, dependencies=[Depends(require_build_worker)], operation_id="claim_image_job"
 )
-async def claim(identity: tuple[str, int] = Depends(require_claim_identity)):
-    result = await service.claim(*identity)
+async def claim(identity: tuple[str, int] = Depends(require_claim_identity), capacity: str = Depends(worker_capacity)):
+    result = await service.claim(*identity, capacity=capacity)
     return result if result is not None else Response(status_code=204)
+
+
+@router.get("/image-worker/demand", dependencies=[Depends(require_build_worker)], operation_id="get_build_demand")
+async def build_demand(response: Response):
+    """Queue totals for the build-worker scaler; may first retry a few size lookups."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.demand()
 
 
 @router.get("/image-worker/claim", operation_id="recover_image_job_claim")

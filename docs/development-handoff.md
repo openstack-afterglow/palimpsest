@@ -10558,3 +10558,56 @@ The primary working tree and its local-only commits were removed from `/Users/pi
 - Independent reviewer (changes-required) findings addressed: sources must be available and unattached; Nova consumer manifests must use `consumer-clone`; uncertain/mismatched clone and two-source ordering tests added.
 - Evidence: `.venv/bin/python -m pytest -q tests/unit/test_nova_build.py tests/unit/test_cloudinit_guest.py tests/unit/test_nova_assets.py` 216 passed; `systemd-escape --path --suffix=device` matched the rendered device unit on an Ubuntu host. Not live: a full Palimpsest consumer boot with a clone. Proposed Cinder fix (not applied) kept outside the repo.
 - Quota/reclaim limit: retained clones consume full source size in the Cinder gigabytes quota (16 consumers x 100 GiB = 1.6 TiB of 10,000 GiB) and there is no automatic reclaim; IDs are only in `consumer_clones`.
+
+### Build-worker autoscaling — local source and simulation only (2026-12-27)
+
+Branch `feat/build-autoscale`, baseline `d603d59` (`origin/dev`), not pushed. The commits
+up to `3c56ad6` are the first design. An independent review of `b3e24a0` found defects;
+these commits replace the affected parts:
+
+- `e5f8175` (Hub): size classes moved from the job's request JSON, which every Hub version
+  hashes, to the additive table `palimpsest_hub_image_job_sizes`. Capacity scheduling is
+  opt-in, sizes are looked up after admission in a killable child process, and anything
+  unmeasured is large.
+- `c84e662` (worker): a managed worker halts without the exact journal that was handed over
+  or on a non-persistent control path. While held it claims nothing.
+- `21449bc` (scaler): transitions own their hold by id, follow Nova's migration record,
+  bound every failure and always finish; disabling or latching only prevents new ones.
+- The commit with this entry (Kolla role): worker settings are rendered only with managed
+  storage, API settings only with capacity scheduling. The role refuses a worker held by a
+  resize at the start of every action and again directly before the container is replaced,
+  and refuses the unmanaged layout while the managed journal exists. The host-side key path
+  follows the rule of `d603d59` again (no spaces).
+
+The current design is in [ARCHITECTURE.md](../ARCHITECTURE.md#remote-worker-build-classes),
+operation in [install.md](install.md#remote-image-worker-capacity): database step, rollout and
+enabling order, journal hand-over, disabling, latching, maintenance and going back.
+
+Database: a rollout with default settings needs no step. Before capacity scheduling is
+enabled, run the new API image's `palimpsest-hub-bootstrap` once; on a schema bootstrapped by
+`d603d59` it only added the new table (compared on SQLite). `d603d59` and this version ran as
+two processes on one SQLite database in both directions, including rollback and roll-forward.
+
+Large profile: a CUDA PyTorch import failed on a 48 GiB worker with ENOSPC and succeeded with
+64 GiB of RAM, 62g and 53687091200 bytes of scratch. Growing on the same host needs 8 + 64 GiB
+free, because Nova holds both allocations until the confirmation.
+
+Local verification of the final tree (macOS, Ansible 2.19.14, Ruff 0.16.0):
+
+- `tests/test_kolla_remote_build.py` 67 passed. This includes the comparison of all default
+  containers (API, export worker, build worker, scratch initializer: environment, volumes,
+  limits, labels) with the role of `d603d59`: equal. Removing the second hold check or
+  rendering an API setting by default makes the tests fail.
+- `tests/test_kolla_build_autoscale.py` 96 passed, 1 skipped (the sandbox may not run `ps`);
+  `..._guest.py` 23 passed; role contracts 81 passed; assets 5 passed.
+- Hub suite in four shards: 3711 passed, 103 skipped (92 need a disposable MariaDB), 2 failed.
+  Both failures are in `test_session_observer.py`, need `/bin/ps`, which the sandbox refuses,
+  and fail the same way on `d603d59`.
+- The comparisons with `d603d59` need that commit and are skipped in a shallow CI checkout.
+
+Not tested: MariaDB (the new table, mixed versions on it), a real resize, move, confirmation or
+revert, Placement and Nova responses, the `openstack` CLI, a real `kolla-ansible` run, systemd
+and Docker on a worker VM, the journal hand-over on a real worker, and a build started by the
+scaler. No cloud call, remote access, publication or production change was made. The final
+tree has had no independent review; no Astra or Sol review was available. Publication, rollout
+and enabling each need separate approval.

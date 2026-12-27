@@ -7,6 +7,10 @@
   ansible.builtin.include_tasks: native_runtime.yml
   when: item.key == 'palimpsest-hub-api'
 
+- name: Start | Check again that no resize holds the build worker
+  ansible.builtin.include_tasks: precheck_build_worker_hold.yml
+  when: item.key == 'palimpsest-hub-build-worker'
+
 - name: Start | Start enabled local Palimpsest container
   become: true
   community.docker.docker_container:
@@ -18,7 +22,7 @@
     init: "{{ palimpsest_service.init | default(omit) }}"
     etc_hosts: "{{ palimpsest_service.etc_hosts | default(omit) }}"
     volumes: "{{ palimpsest_service.volumes | default([]) }}"
-    env: "{{ palimpsest_service.environment | default({}) }}"
+    env: "{{ palimpsest_service.environment | default({}) | combine(palimpsest_service.optional_environment | default({})) }}"
     command: "{{ palimpsest_service.command | default(omit) }}"
     healthcheck: "{{ palimpsest_service.healthcheck | default(omit) }}"
     ports: "{{ palimpsest_service.ports | default([]) }}"

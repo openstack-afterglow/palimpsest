@@ -53,6 +53,7 @@ from palimpsest_hub.services.native_state_connection import (
 )
 from palimpsest_hub.services.published_images import normalize_source_closure
 
+_JOB_SIZES = "palimpsest_hub_image_job_sizes"
 _TABLES = (
     "palimpsest_hub_layers",
     "palimpsest_hub_layer_access",
@@ -65,6 +66,7 @@ _TABLES = (
     "palimpsest_hub_git_links",
     "palimpsest_hub_git_contexts",
     "palimpsest_hub_image_jobs",
+    _JOB_SIZES,
     "palimpsest_hub_publication_payloads",
     "palimpsest_hub_layer_nodes",
     "palimpsest_hub_published_images",
@@ -626,6 +628,7 @@ async def migrate(
                             "palimpsest_hub_git_links",
                             "palimpsest_hub_git_contexts",
                             "palimpsest_hub_image_jobs",
+                            _JOB_SIZES,
                             "palimpsest_hub_publication_payloads",
                             "palimpsest_hub_layer_nodes",
                             "palimpsest_hub_published_images",

@@ -140,7 +140,7 @@ async def _inputs(session, store, job: PalimpsestHubBuild) -> list[PalimpsestHub
     return rows
 
 
-async def claim_build(channel: str, sequence: int, *, recover: bool = False) -> dict | None:
+async def claim_build(channel: str, sequence: int, *, recover: bool = False, capacity: str = "") -> dict | None:
     store = _store_or_503()
     async with _global_lock(store) as session:
         cursor, settled = await claim_recovery.prepare(session, "recipe", channel, sequence)
@@ -155,6 +155,10 @@ async def claim_build(channel: str, sequence: int, *, recover: bool = False) -> 
         for job in active:
             _expire(job)
         if any(job.status == "building" for job in active):
+            await session.commit()
+            return None
+        # Recipe builds have no reliable size bound; classify them as large.
+        if capacity == "small" and get_settings().palimpsest_hub_build_capacity_scheduling:
             await session.commit()
             return None
         queued = (

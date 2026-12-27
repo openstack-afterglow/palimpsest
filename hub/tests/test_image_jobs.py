@@ -110,7 +110,15 @@ async def images(tmp_path, monkeypatch):
         palimpsest_hub_github_app_id=0,
         palimpsest_hub_github_client_id="",
         palimpsest_hub_git_secret_key=SecretStr(""),
+        palimpsest_hub_build_capacity_scheduling=False,
+        palimpsest_hub_image_run_network="none",
+        palimpsest_hub_build_large_threshold_bytes=1024**3,
     )
+
+    async def no_lookup(request):
+        raise AssertionError("a registry lookup needs capacity scheduling")
+
+    monkeypatch.setattr(service.build_size, "_lookup", no_lookup)
     monkeypatch.setattr(limiter, "enabled", False)
     monkeypatch.setattr(git_source, "_check_fetched_tree", lambda *_, **__: None)
     monkeypatch.setattr(hub, "get_session_factory", lambda: factory)
@@ -1187,6 +1195,10 @@ async def test_manila_publication_staging_accepts_other_authorized_projects(imag
     assert images.store.blob_path(digest(b"hsqsauthorized")).read_bytes() == b"hsqsauthorized"
 
 
+def mountinfo_path(path):
+    return str(path).replace(" ", r"\040")
+
+
 def manila_mount(tmp_path, monkeypatch):
     """Model kernel mount records while retaining real no-follow descriptor IO."""
     root = tmp_path / "share"
@@ -1199,7 +1211,7 @@ def manila_mount(tmp_path, monkeypatch):
     metadata = root.stat()
     device = f"{os.major(metadata.st_dev)}:{os.minor(metadata.st_dev)}"
     kernel = {
-        "mountinfo": f"21 1 {device} / {root} rw - ceph 192.0.2.10:/volumes/share rw\n",
+        "mountinfo": f"21 1 {device} / {mountinfo_path(root)} rw - ceph 192.0.2.10:/volumes/share rw\n",
         "mnt_id": 21,
     }
     original = Path.read_text
@@ -1268,7 +1280,7 @@ def test_immutable_publication_copies_bytes_and_never_repairs_conflicts(tmp_path
 def test_manila_destination_rejects_stacked_and_child_mounts(tmp_path, monkeypatch, overmount):
     root, _, kernel = manila_mount(tmp_path, monkeypatch)
     target = root if overmount == "stacked" else root / overmount
-    kernel["mountinfo"] += f"22 21 8:2 / {target} rw - ext4 /dev/unrelated rw\n"
+    kernel["mountinfo"] += f"22 21 8:2 / {mountinfo_path(target)} rw - ext4 /dev/unrelated rw\n"
     with pytest.raises(HTTPException) as rejected:
         publications.storage_destination(LocalPathBlobStore(tmp_path / "private-cas"))
     assert rejected.value.status_code == 503
@@ -1279,7 +1291,7 @@ def test_manila_mount_record_must_own_open_root(tmp_path, monkeypatch, mismatch)
     root, _, kernel = manila_mount(tmp_path, monkeypatch)
     if mismatch == "ancestor":
         # The textual Ceph child still exists, but a newer ancestor mount hides it.
-        kernel["mountinfo"] += f"22 1 8:2 / {root.parent} rw - ext4 /dev/other rw\n"
+        kernel["mountinfo"] += f"22 1 8:2 / {mountinfo_path(root.parent)} rw - ext4 /dev/other rw\n"
         kernel["mnt_id"] = 22
     elif mismatch == "mount-id":
         kernel["mnt_id"] = 22

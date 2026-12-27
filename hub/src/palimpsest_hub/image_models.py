@@ -54,6 +54,22 @@ class PalimpsestHubImageJob(Base):
     )
 
 
+class PalimpsestHubImageJobSize(Base):
+    """Scheduling advice for an image job; Hubs without this table ignore it, and it may be dropped at any time.
+
+    It has no foreign key, so it never constrains how another Hub version changes a job. No row means the job
+    was never measured.
+    """
+
+    __tablename__ = "palimpsest_hub_image_job_sizes"
+
+    job_id: Mapped[str] = mapped_column(CHAR(36), primary_key=True)
+    requested: Mapped[str] = mapped_column(VARCHAR(16), nullable=False)
+    measured: Mapped[str] = mapped_column(VARCHAR(16), nullable=False)
+    size_class: Mapped[str] = mapped_column(VARCHAR(16), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=_now)
+
+
 class PalimpsestHubLayerNode(Base):
     """Project-visible logical occurrence; physical payload rows remain parentless."""
 

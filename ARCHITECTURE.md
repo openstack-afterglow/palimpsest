@@ -4942,9 +4942,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "bbfa11784de4a948c3d66566e482d4987af8da9bc04442628cd1aa97d877508a",
-  "reviewed_at": "2026-12-27T08:49:45Z",
-  "summary": "Reviewed local OCI preparation rejection diagnostics and CLI contracts against merged dev."
+  "source_sha256": "a08078ef884de3525f5001c7416ea8501ba58821d2fe39848b4dd180a874013a",
+  "reviewed_at": "2026-12-27T11:46:01Z",
+  "summary": "Opt-in build capacity scheduling and fenced build-worker resizing, merged with OCI launch rejection codes"
 }
 ```
 <!-- architecture-review:end -->
@@ -4965,3 +4965,75 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ## Immutable block-layer design proposal (not product code)
 
 `docs/design/immutable-block-layers/` and `examples/immutable-block-layers/` describe a proposed OverlayBD stack shared by local KVM and an OpenStack/Ceph RBD compute path. Nothing in the product imports the reference code. A one-node disposable VM run exposed two block-device hazards when a sparse upper is used as a VM disk: sub-4 KiB writes can lose the rest of a 4 KiB block after reopen, and guest flushes are not delivered to the upper by the default TCMU cache setting. The reference code applies `dm-ebs` alignment and enables flush delivery; timeout settings are also raised. Nova/Cinder, multiple hosts, live migration, GPU and performance were not tested. See the design README for the verification matrix and the unverified alternative (RBD clone chain).
+
+## Remote worker build classes
+
+Capacity scheduling (`palimpsest_hub_build_capacity_scheduling`) is off by default; then
+admission, stored rows, claims and latency are those of the previous version and the
+table below is never touched. When on, each image job gets a class in the additive table
+`palimpsest_hub_image_job_sizes`. It is advice: it has no foreign key, never enters the
+request JSON or its digest, and may be lost. Every Hub version hashes that JSON, so
+replicas with and without this feature accept each other's jobs during a rollout or
+rollback. A job without a row was never measured and counts as large. The offline
+`palimpsest-hub-bootstrap` creates the table; `reconfigure` does not.
+
+Admission commits the job with an unknown size and only then measures it, outside every
+lock and transaction (`services/build_size.py`). `services/registry_size.py` runs as a
+child process with no Hub environment, reads manifests from allowed registries only,
+follows no redirect, and ends or is killed after 3.5 seconds. At most two run per API
+process. A failed lookup stays unknown and is repeated by the demand endpoint while the
+job is queued. Recipe builds and every Dockerfile input that cannot be bounded are large.
+
+`X-Palimpsest-Worker-Capacity: small` filters only fresh claims, after the
+channel/sequence settlement check; FIFO order among the eligible jobs is unchanged. The
+machine-key demand endpoint aggregates both queues without expiring leases or exposing
+job identities. `/v1/ready` reports `build_capacity_scheduling` only when enabled, so
+that the scaler can ask every replica.
+
+### Operator resize boundary
+
+An optional timer on the deployment host (`deploy/kolla/operator/build_autoscale.py`)
+drives one Nova server through saved phases; every run starts from the saved phase and
+what it can observe:
+
+- `drain`, `steer`: fence the worker, recheck demand and Placement, set the dedicated
+  aggregate to the chosen host. Giving up leads to `cancel`, which returns the unchanged
+  worker to service and can only complete itself.
+- `resize`: submitted once and never resent. Nova's migration record, not the request's
+  answer, decides what happened. The destination is read from Nova.
+- `prepare`, `configure`, `verify`: set up the resized worker, still held. A failure
+  while Nova can still go back leads to `revert`, `restore`, `restored`.
+- `confirm`, `release`: from the confirmation on there is only the way forward.
+
+`enabled: false` and the failure file (the latch) only prevent new transitions. A pending
+one is always finished, because its worker claims nothing until then. Large demand starts
+a drain at once; the running job may finish, but no small job overtakes. Shrinking needs
+30 minutes without large demand, no running job and capacity support reported by every
+API replica.
+
+Moving to another host is the normal outcome. Nova keeps the old allocation until the
+confirmation, so every host, including the current one, must have room for the whole
+target flavor beside all existing allocations: 8 + 64 GiB to grow in place. If none fits,
+nothing is stopped and the log names each shortfall. This is a forecast; allocations
+remain Nova's responsibility.
+
+The scaler configuration is the only source of the profile sizes. `profiles()` rejects
+combinations that cannot work before any external call. The scaler passes the sizes to the
+guest helper, which writes the RAM layout into the mode file of `palimpsest-build-ram`,
+and generates the Kolla globals from them; the role repeats the rules. The large default
+is 64 GiB of RAM, a 62g container and 53687091200 bytes of scratch on a 56 GiB ext4 image.
+
+A managed worker keeps its claim journal on the VM's persistent boot volume and only
+execution files on the disk or RAM scratch. It halts without the exact journal that was
+handed over (`import-journal`, reversed by `export-journal`; both leave one usable copy).
+`hold` names the owning transition. The worker takes the shared gate for each job or
+probe, so the guest helper can stop it only between jobs. While held it claims nothing and
+answers the scaler's current challenge only after it has reached the Hub on the same claim
+channel; confirmation and release each need such an answer from the current container.
+
+The Kolla role adds the worker's capacity, storage and control settings only with managed
+storage, and the API's only with capacity scheduling, so default container definitions do
+not change. It refuses to touch a held worker unless given the holder's transition id, at
+the start of every action and again directly before the container is replaced, and refuses
+the unmanaged layout while the managed journal exists. The scaler and the role also avoid
+each other by process inspection, which is not a lock.
