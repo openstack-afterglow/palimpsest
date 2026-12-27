@@ -39,6 +39,7 @@ from urllib.parse import urlsplit
 
 from palimpsest_hub.config import get_build_worker_settings
 from palimpsest_hub.logging import configure_logging
+from palimpsest_hub.services.build_size import CAPACITY_HEADER
 
 logger = logging.getLogger(__name__)
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -941,8 +942,6 @@ class BuildWorker:
                 pending = self.journal.begin_claim(candidate)
                 route = self._claim_route(candidate)
                 awaiting_response = True
-                from palimpsest_hub.services.build_size import CAPACITY_HEADER
-
                 headers = self._claim_headers(pending)
                 capacity = getattr(self.settings, "palimpsest_hub_build_worker_capacity", "")
                 if capacity:

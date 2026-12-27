@@ -4934,9 +4934,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "efaf8d2d40f4039d2368e01e2f695e9652d41704ac836af51535fe1d2d0eb0c6",
-  "reviewed_at": "2026-12-27T06:25:14Z",
-  "summary": "Size-class image admission, capacity-fenced fresh claims and aggregate worker demand"
+  "source_sha256": "27f913085b43871815826fe4f3434b9269d27cf8d653b38155364053153b4bd0",
+  "reviewed_at": "2026-12-27T06:33:22Z",
+  "summary": "Verify legacy digests and capacity-aware claims with offline registry fixtures"
 }
 ```
 <!-- architecture-review:end -->
