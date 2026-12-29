@@ -262,7 +262,7 @@ def test_materialized_result_preserves_order_full_provenance_and_actual_runtime(
     assert result["source"]["root_digest"] == sha(b"root")
 
 
-@pytest.mark.parametrize(("declared", "expected"), [(None, None), ("SIGINT", 2), ("SIGQUIT", 3), ("28", 28)])
+@pytest.mark.parametrize(("declared", "expected"), [("SIGTERM", 15), ("SIGINT", 2), ("SIGQUIT", 3), ("28", 28)])
 def test_materialized_result_records_declared_stop_signal_in_verified_source_metadata(tmp_path, declared, expected):
     materialized = materialization(tmp_path, StopSignal=declared)
     (tmp_path / "outputs.pack").write_bytes(bytes(1024))
@@ -271,6 +271,16 @@ def test_materialized_result_records_declared_stop_signal_in_verified_source_met
     assert manifest["source"]["metadata"].get("stop_signal") == expected
     assert "stop_signal" not in result and "stop_signal" not in result["runtime"]
     assert manifest["runtime"] == result["runtime"]
+
+
+@pytest.mark.parametrize("process_config", [{}, {"StopSignal": None}, {"StopSignal": ""}])
+def test_the_default_stop_signal_is_never_recorded_as_a_declared_one(tmp_path, process_config):
+    materialized = materialization(tmp_path, **process_config)
+    (tmp_path / "outputs.pack").write_bytes(bytes(1024))
+    # The guest tells them apart: a declared SIGTERM goes to the leader, the default to its group.
+    assert (
+        "stop_signal" not in builder.materialized_result(materialized, tmp_path, 1024)["manifest"]["source"]["metadata"]
+    )
 
 
 @pytest.mark.parametrize("value", ("", '[{"postCreateCommand":"untrusted fixture"}]'))

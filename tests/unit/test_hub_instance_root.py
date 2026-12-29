@@ -1685,12 +1685,18 @@ def test_first_boot_checks_capacity_for_layers_and_writable_space_before_downloa
     assert code(runtime.layers) == "guest_disk_capacity_insufficient"
 
 
+def fresh_mount(path):
+    """An empty /run as `Runtime.prepare` mounts it: mode 0755 whatever the umask of the test is."""
+    path.mkdir()
+    path.chmod(0o755)
+
+
 @pytest.fixture
 def switch_run(runtime, tmp_path, monkeypatch):
     root = Path(init.NEWROOT)
     root.mkdir()
     live = tmp_path / "run"
-    live.mkdir()
+    fresh_mount(live)
     monkeypatch.setattr(init, "RUN", str(live), raising=False)
     monkeypatch.setattr(init, "DHCP_SCRIPT", str(live / "udhcpc-script"))
     monkeypatch.setattr(init, "DHCP_RESOLV", str(live / "resolv.conf"))
@@ -1761,7 +1767,7 @@ def test_run_seeds_mariadb_directory_and_keeps_runtime_files_ephemeral(switch_ru
             (mysql / "stale.pid").touch()
             image_run.rename(root / "lost-tmpfs")  # The kernel discards it on reset.
             (root / "covered-run").rename(image_run)
-            live.mkdir()
+            fresh_mount(live)
             runtime.resuming = True
 
 
@@ -1785,14 +1791,14 @@ def test_run_with_no_image_directory_never_uses_a_link_target(switch_run, kind):
         if boot == 0:
             target.rmdir()
             (root / "covered-run").rename(target)
-            live.mkdir()
+            fresh_mount(live)
 
 
 def reset(root, live):
     """A hard reset: the kernel discards the tmpfs and the retained root shows its own /run again."""
     shutil.rmtree(root / "run")
     (root / "covered-run").rename(root / "run")
-    live.mkdir()
+    fresh_mount(live)
 
 
 @pytest.fixture

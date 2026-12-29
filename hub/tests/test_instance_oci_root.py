@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 from palimpsest_local import hub_instance_gpu as guest_gpu
 from palimpsest_local import hub_instance_root as guest_init
-from palimpsest_local.image_manifest import manifest_from_result
+from palimpsest_local.image_manifest import manifest_digest, manifest_from_result
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from test_instances import (  # noqa: F401
@@ -40,6 +40,7 @@ from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import PalimpsestHubLayer
 from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services import instance_options, published_images
+from palimpsest_hub.services.blob_references import retain_blob
 
 CARRIER_HASH = "c" * 128
 # `register_image` accepts only bytes with the SquashFS magic; nothing mounts them here.
@@ -81,7 +82,9 @@ def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH, **features
     )
 
 
-async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_digest=OCI_DIGEST, stop_signal=None):
+async def proven_job(
+    h, monkeypatch, *, proof=True, converted=True, receipt_digest=OCI_DIGEST, stop_signal=None, name="oci-root-source"
+):
     """A completed, published image job as the build worker records it (conversion receipts).
 
     The shape is the one `hub_image_builder.materialized_result` writes, taken from a job that a real
@@ -135,7 +138,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
     source.write_bytes(OCI_PAYLOAD)
     h.store.publish_verified(source, h.store.inspect_file(source, max_bytes=len(OCI_PAYLOAD)))
     async with h.factory() as session:
-        session.add(
+        await session.merge(  # A second import of the same layers finds the payload staged already.
             PalimpsestHubPublicationPayload(
                 project_id=PROJECT, created_by=USER, blob_digest=OCI_DIGEST, size_bytes=len(OCI_PAYLOAD)
             )
@@ -146,7 +149,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
             h.store,
             {"project_id": PROJECT, "user_id": USER},
             job_request,
-            "oci-root-source",
+            name,
             manifest,
             image_id=job_id,
             require_staged=True,
@@ -157,7 +160,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
                 project_id=PROJECT,
                 created_by=USER,
                 request_id=job_request,
-                name="oci-root-source",
+                name=name,
                 kind="registry",
                 request_digest=OCI_DIGEST,
                 request_json={},
@@ -508,6 +511,31 @@ async def test_declared_stop_signal_is_sent_only_to_a_capable_carrier(
 
 
 @pytest.mark.asyncio
+async def test_one_image_imported_before_and_after_the_worker_records_its_signal_needs_the_job_id(
+    instance_hub, monkeypatch
+):
+    h = instance_hub
+    before = await proven_job(h, monkeypatch)
+    after = await proven_job(h, monkeypatch, stop_signal=3, name="oci-root-again")
+    async with h.factory() as session:
+        manifests = []
+        for job in (before, after):
+            manifests.append((await session.get(PalimpsestHubImageJob, job)).result_json["manifest"])
+            await retain_blob(session, OCI_DIGEST, "image-job", job)  # As the job's completion records it.
+        await session.commit()
+    assert manifests[0]["layers"] == manifests[1]["layers"]
+    assert manifest_digest(manifests[0]) != manifest_digest(manifests[1])
+    body = request_body(layer_digests=[OCI_DIGEST], command=[], runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, body["image_id"], supports_stop_signal="true")
+    refused = await h.client.post("/v1/instances", json=body)
+    assert refused.status_code == 422 and "Select image_job_id" in refused.text
+    await nothing_happened(h)
+    chosen = await create_and_advance(h, json={**body, "image_job_id": after})
+    assert chosen.status_code == 202, chosen.text
+    assert json.loads(base64.b64decode(h.provider.creates[0]["user_data"]))["spec"]["stop_signal"] == 3
+
+
+@pytest.mark.asyncio
 async def test_oci_root_carrier_with_other_glance_content_is_refused_before_allocation(instance_hub, monkeypatch):
     h = instance_hub
     body = await oci_root_body(h, monkeypatch)
@@ -538,6 +566,25 @@ async def test_oci_root_carrier_requalification_between_volume_and_server_sends_
     shown = (await h.client.get("/v1/instances/" + accepted.json()["id"])).json()
     assert (shown["status"], shown["error_code"]) == ("error", "create_inputs_changed")
     assert shown["server_create_attempted"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False])
+async def test_changing_only_the_stop_signal_marker_ends_a_prepared_create(instance_hub, monkeypatch, marked):
+    """docs/install.md tells the operator to drain these before the marker is added or removed."""
+    h = instance_hub
+    marker = {"supports_stop_signal": "true"}
+    body = await oci_root_body(h, monkeypatch)
+    before, after = (marker, {}) if marked else ({}, marker)
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record(**before)}
+    accepted = await h.client.post("/v1/instances", json=body)
+    assert accepted.status_code == 202 and accepted.json()["provider_phase"] == "volume_ready", accepted.text
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record(**after)}
+    advanced = await advance_instance(h, accepted.json())
+    assert advanced.status_code == 422, advanced.text
+    assert h.provider.creates == [] and len(h.provider.volume_creates) == 1
+    shown = (await h.client.get("/v1/instances/" + accepted.json()["id"])).json()
+    assert (shown["status"], shown["error_code"]) == ("error", "create_inputs_changed")
 
 
 @pytest.mark.asyncio

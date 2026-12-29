@@ -10,8 +10,10 @@ All notable changes to Palimpsest Local are documented here.
   copy error gives an empty `/run` and one console line instead of a held VM. The mount stays
   root-owned with mode 0755; an entry with a POSIX ACL is seeded for its owner only.
 - OCI-root carrier: honor the image's declared StopSignal on orderly shutdown when the Hub has
-  recorded it and the carrier pin supports it. Older disks and jobs without the metadata retain
-  SIGTERM; timeout and SIGKILL escalation are unchanged.
+  recorded it and the carrier pin supports it. It goes to the workload's leader only, as in Docker,
+  so shell wrappers need `exec`. Older disks and jobs without the metadata retain SIGTERM to the
+  process group; timeout and SIGKILL escalation are unchanged. Drain prepared creates before adding
+  or removing the pin's marker, and remove it before a Hub rollback (`docs/install.md`).
 
 - Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build
   worker that reports the capacity `small` gets only image jobs measured below 1 GiB of compressed

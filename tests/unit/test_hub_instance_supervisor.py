@@ -11,7 +11,7 @@ import signal
 import stat
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -692,25 +692,17 @@ def test_a_power_button_press_stops_the_service_like_a_stop_signal(tmp_path, han
     os.set_blocking(reader, False)
     value, client = make(tmp_path, "touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"])
     value.spec["stop_signal"] = 2  # Linux SIGINT, also 2 on the supported test hosts.
-    sent = []
-    kill_group = value._kill_group
-
-    def observe(pid, number):
-        sent.append((pid, number))
-        kill_group(pid, number)
-
-    value._kill_group = observe
     value.selector.register(reader, supervision.selectors.EVENT_READ, supervision.POWER)
     client.on_report = lambda: os.write(writer, event(4, 4, 1) + event(1, 116, 1) + event(0, 0, 0))
     assert value.run() == "shutdown"
     assert "power-button" in value.events and value.events.index("power-button") < value.events.index("shutdown")
-    assert sent[0] == (value.main, signal.SIGINT)
+    assert os.WTERMSIG(value.statuses[value.main]) == signal.SIGINT
     assert wait_gone(value.main)
     os.close(writer)
 
 
 @pytest.mark.parametrize("declared", [None, 2, 3, 28])
-def test_stop_signals_the_workload_group_then_escalates_on_the_same_deadline(tmp_path, monkeypatch, declared):
+def test_stop_signals_the_workload_then_escalates_to_its_group_on_the_same_deadline(tmp_path, monkeypatch, declared):
     value, _ = make(tmp_path, "true")
     if declared is not None:
         value.spec["stop_signal"] = declared
@@ -724,18 +716,78 @@ def test_stop_signals_the_workload_group_then_escalates_on_the_same_deadline(tmp
         now += timeout
 
     def kill_group(pid, number):
-        sent.append((pid, number, now))
+        sent.append(("group", pid, number, now))
         if number == signal.SIGKILL:
             value.live.discard(pid)
 
     monkeypatch.setattr(value, "clock", SimpleNamespace(time=lambda: now))
     monkeypatch.setattr(value, "_step", step)
     monkeypatch.setattr(value, "_kill_group", kill_group)
+    monkeypatch.setattr(os, "kill", lambda pid, number: sent.append(("leader", pid, number, now)))
     value._stop_main()
-    expected = signal.SIGTERM if declared is None else declared
-    assert sent[0] == (42, expected, 0.0)
-    assert sent[1][:2] == (42, signal.SIGKILL)
-    assert value.term_grace <= sent[1][2] < value.term_grace + 0.051
+    first, last = sent
+    assert first == (("group", 42, signal.SIGTERM, 0.0) if declared is None else ("leader", 42, declared, 0.0))
+    assert last[:3] == ("group", 42, signal.SIGKILL)
+    assert value.term_grace == 1.0 and supervision.Supervisor.term_grace == 10.0
+    assert value.term_grace <= last[3] < value.term_grace + 0.051
+
+
+# A leader and a child in its group that note which of them got the signal. The leader stays long
+# enough after its own signal for the child to have noted one too.
+PAIR = """
+(trap 'echo child >> got; exit 0' HUP TERM; echo $(exec sh -c 'echo $PPID') > child
+ while :; do sleep 0.05; done) &
+trap 'echo leader >> got; sleep 0.5; exit 7' HUP TERM
+while ! test -s child; do sleep 0.02; done; touch ready
+while :; do sleep 0.05; done
+"""
+
+
+@pytest.mark.parametrize(
+    ("declared", "told"),
+    [(None, ["child", "leader"]), (signal.SIGHUP, ["leader"]), (signal.SIGTERM, ["leader"])],
+)
+def test_a_declared_stop_signal_reaches_the_leader_only_and_the_default_reaches_its_group(
+    tmp_path, handlers, declared, told
+):
+    value, client = make(tmp_path, PAIR, readiness=["/bin/sh", "-c", "test -e ready"], term_grace=10.0)
+    if declared is not None:
+        value.spec["stop_signal"] = int(declared)
+    client.on_report = value.request_stop
+    try:
+        assert value.run() == "shutdown"
+        assert sorted((tmp_path / "got").read_text().split()) == told
+        assert supervision.exit_code(value.statuses[value.main]) == 7  # It ended by itself, not by SIGKILL.
+        if hasattr(os, "waitid"):  # Without it (macOS) nothing is signalled once the leader was collected.
+            assert wait_gone(int((tmp_path / "child").read_text()))
+    finally:
+        with suppress(OSError):
+            os.killpg(value.main, signal.SIGKILL)
+
+
+def test_a_leader_that_ignores_its_declared_signal_is_killed_with_its_group_after_the_grace(tmp_path, handlers):
+    command = "trap '' HUP; sleep 30 & echo $! > child; touch ready; wait"
+    value, client = make(tmp_path, command, readiness=["/bin/sh", "-c", "test -e ready"], term_grace=0.3)
+    value.spec["stop_signal"] = int(signal.SIGHUP)
+    client.on_report = value.request_stop
+    assert value.run() == "shutdown"
+    assert os.WTERMSIG(value.statuses[value.main]) == signal.SIGKILL
+    assert wait_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_declared_stop_signal_is_never_sent_to_a_collected_leader(tmp_path, monkeypatch):
+    value, _ = make(tmp_path, "true")
+    value.spec["stop_signal"] = int(signal.SIGHUP)
+    value.main = value._spawn(["/bin/sh", "-c", "exit 0"], capture=True)
+    while value._alive(value.main):
+        value._step(0.02)
+
+    def refused(*args):
+        raise AssertionError("the pid may belong to another process now")
+
+    monkeypatch.setattr(os, "kill", refused)
+    monkeypatch.setattr(os, "killpg", refused)
+    value._stop_main()
 
 
 def test_non_workload_shutdown_still_starts_with_sigterm(monkeypatch):

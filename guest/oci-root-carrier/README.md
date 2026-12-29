@@ -88,15 +88,27 @@ A `/run` beyond a limit or a copy error never stops the boot, neither the first 
 The partial copy is removed, the workload starts with an empty `/run`, and the console log has
 one line: `run-seed seeded=0 code=run_seed_limit` (a limit) or `code=run_seed_failed` (anything
 else). A workload that needs a directory there must then create it itself. The limits are not
-quotas on the running workload. The mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file are
-removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
+quotas on the running workload.
+
+The mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file
+are removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
 
 ## Orderly shutdown
 
-PID 1 sends the workload group the image's declared OCI `StopSignal` (such as SIGINT or SIGQUIT),
-or SIGTERM if the boot spec does not contain one. It still waits at most 10 seconds for the
-leader, then uses SIGKILL if needed and keeps the existing kill/reap grace. SSH and remaining
-processes are stopped with SIGTERM first, not the image's signal.
+PID 1 sends the image's declared OCI `StopSignal` (such as SIGINT or SIGQUIT) to the process it
+started, the leader, and to nothing else, as Docker does. If the boot spec contains no signal, the
+leader's whole process group gets SIGTERM, as before. PID 1 then waits at most 10 seconds for the
+leader. When the leader has exited or the time is over, what is left of its group gets SIGKILL;
+the existing kill/reap grace follows. SSH and remaining processes are stopped with SIGTERM first,
+not the image's signal.
+
+Because only the leader gets a declared signal, a shell wrapper must hand its place to the server
+with `exec` (`exec mariadbd "$@"`) or forward the signal itself. A shell that waits for a child
+in the foreground does not pass the signal on, and the child is killed without a clean stop.
+
+A stop is graceful only if the leader acts on the signal. A declared SIGKILL ends it at once, and
+a declared SIGSTOP only suspends it; a signal that the leader ignores does nothing. In the last
+two cases SIGKILL follows after the 10 seconds.
 
 The new disk accepts old v1 user data and uses SIGTERM if the optional signal is absent. A new
 Hub sends the field only for a content pin marked `"supports_stop_signal": "true"` (see the
