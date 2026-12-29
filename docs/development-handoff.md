@@ -24,6 +24,22 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-29 OCI-root StopSignal (local only)
+
+On top of `/run` commit `62e7d99`, focused tests reproduced the dropped image declaration, the
+strict guest rejection and the unconditional SIGTERM. The final selections passed 805 root tests
+(3 skipped) and 1,128 Hub tests (24 skipped); the same Hub selection before the fix passed 1,122
+(24 skipped). All four old/new user-data combinations also passed against the actual base and
+updated renderers and validators. The final review found and fixed a related `/run` reboot mode
+edge case: an absent or non-directory image path needs a mode-0755 backing mountpoint, not the
+shared helper's mode-0700 default. The four two-boot variants reproduced the issue before that
+follow-up and passed after it. Root and Hub Ruff lint/format and test-lane classification passed.
+
+Using the declared signal needs an updated image worker (re-import historical images if needed),
+updated Hub, rebuilt carrier and a newly prepared instance. Only mark rebuilt carrier pins. The
+separate OCI signal-name expansion is not included. No independent review, TCG, Nova, GPU or
+live shutdown verification was performed, and no rollout is authorized by these results.
+
 ## 2026-12-29 OCI-root `/run` seed (local only)
 
 On base `6b767a1`, eight focused regression cases failed before the fix. With the fix, the

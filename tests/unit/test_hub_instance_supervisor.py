@@ -691,12 +691,64 @@ def test_a_power_button_press_stops_the_service_like_a_stop_signal(tmp_path, han
     reader, writer = os.pipe()
     os.set_blocking(reader, False)
     value, client = make(tmp_path, "touch ready; exec sleep 30", readiness=["/bin/sh", "-c", "test -e ready"])
+    value.spec["stop_signal"] = 2  # Linux SIGINT, also 2 on the supported test hosts.
+    sent = []
+    kill_group = value._kill_group
+
+    def observe(pid, number):
+        sent.append((pid, number))
+        kill_group(pid, number)
+
+    value._kill_group = observe
     value.selector.register(reader, supervision.selectors.EVENT_READ, supervision.POWER)
     client.on_report = lambda: os.write(writer, event(4, 4, 1) + event(1, 116, 1) + event(0, 0, 0))
     assert value.run() == "shutdown"
     assert "power-button" in value.events and value.events.index("power-button") < value.events.index("shutdown")
+    assert sent[0] == (value.main, signal.SIGINT)
     assert wait_gone(value.main)
     os.close(writer)
+
+
+@pytest.mark.parametrize("declared", [None, 2, 3, 28])
+def test_stop_signals_the_workload_group_then_escalates_on_the_same_deadline(tmp_path, monkeypatch, declared):
+    value, _ = make(tmp_path, "true")
+    if declared is not None:
+        value.spec["stop_signal"] = declared
+    value.main = 42
+    value.live.add(value.main)
+    now = 0.0
+    sent = []
+
+    def step(timeout):
+        nonlocal now
+        now += timeout
+
+    def kill_group(pid, number):
+        sent.append((pid, number, now))
+        if number == signal.SIGKILL:
+            value.live.discard(pid)
+
+    monkeypatch.setattr(value, "clock", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(value, "_step", step)
+    monkeypatch.setattr(value, "_kill_group", kill_group)
+    value._stop_main()
+    expected = signal.SIGTERM if declared is None else declared
+    assert sent[0] == (42, expected, 0.0)
+    assert sent[1][:2] == (42, signal.SIGKILL)
+    assert value.term_grace <= sent[1][2] < value.term_grace + 0.051
+
+
+def test_non_workload_shutdown_still_starts_with_sigterm(monkeypatch):
+    sent = []
+    monkeypatch.setattr(os, "getpid", lambda: 1)
+    monkeypatch.setattr(os, "kill", lambda pid, number: sent.append((pid, number)))
+
+    def no_children(pid, flags):
+        raise ChildProcessError
+
+    monkeypatch.setattr(os, "waitpid", no_children)
+    supervision.terminate_everything(lambda *args, **kwargs: None)
+    assert sent == [(-1, signal.SIGTERM)]
 
 
 def test_a_one_shot_command_still_ends_idle_while_the_power_button_is_watched(tmp_path, handlers):

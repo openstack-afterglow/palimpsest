@@ -67,8 +67,9 @@ Before switching roots on every boot, the carrier seeds a fresh `/run` tmpfs fro
 image's `/run` directory. For example, MariaDB finds `/run/mysqld` with the image's numeric
 owner and permissions. A hard reset discards runtime changes (including PID files); the seed
 under the mount was never changed by writes into the tmpfs. A standard `/var/run -> /run` link
-just works. A missing `/run` gives an empty tmpfs; a `/run` that is itself a symlink or other
-non-directory is replaced as a mountpoint in the upper without reading its target.
+just works. A missing `/run` gives an empty mode-0755 tmpfs; a `/run` that is itself a symlink or
+other non-directory gives the same result, without reading its target. The backing mountpoint
+uses the same mode so non-root workloads can still reach `/run` after a reboot.
 
 The seed copies directories, regular files and symlinks with numeric ownership and mode (Linux
 symlinks have fixed mode). Links are copied as links, not followed; hard links become independent
@@ -78,6 +79,21 @@ and link targets. Exceeding a limit or encountering a copy error holds the guest
 (`run_seed_limit` or `run_seed_failed`); the limits are not quotas on the running workload. The
 mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file are
 removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
+
+## Orderly shutdown
+
+PID 1 sends the workload group the image's declared OCI `StopSignal` (such as SIGINT or SIGQUIT),
+or SIGTERM if the boot spec does not contain one. It still waits at most 10 seconds for the
+leader, then uses SIGKILL if needed and keeps the existing kill/reap grace. SSH and remaining
+processes are stopped with SIGTERM first, not the image's signal.
+
+The new disk accepts old v1 user data and uses SIGTERM if the optional signal is absent. A new
+Hub sends the field only for a content pin marked `"supports_stop_signal": "true"` (see the
+[operator configuration](../../docs/install.md#oci-root-stop-signal)). Old disks must keep unmarked pins.
+Previously completed image jobs without StopSignal provenance continue to use SIGTERM. To get the
+image's declaration, build/import it with the updated image worker and launch a new instance with
+a rebuilt carrier and an updated Hub. Rebooting an existing volume does not change its retained
+spec or replace its initramfs.
 
 ## Where the output of an instance goes
 

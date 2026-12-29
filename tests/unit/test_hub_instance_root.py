@@ -91,6 +91,22 @@ def test_bootstrap_document_is_accepted_and_retained_copy_drops_the_capability()
     assert CAPABILITY not in json.dumps(retained)
 
 
+@pytest.mark.parametrize("number", [1, 2, 3, 28, 64])
+def test_declared_stop_signal_is_accepted_and_retained_on_reboot(number):
+    accepted = init.validate_bootstrap(document(spec=spec(stop_signal=number)), now=NOW)
+    retained = init.retained_spec(accepted)
+    assert retained["stop_signal"] == number and "capability" not in retained
+    assert init.validate_spec(retained, retained=True) == retained
+
+
+@pytest.mark.parametrize("invalid", [True, None, 0, 65, "2", 2.0])
+def test_invalid_stop_signal_is_rejected_in_metadata_and_retained_state(invalid):
+    configured = spec(stop_signal=invalid)
+    assert code(init.validate_bootstrap, document(spec=configured), now=NOW) == "spec_stop_signal"
+    del configured["capability"], configured["expires_at"]
+    assert code(init.validate_spec, configured, retained=True) == "spec_stop_signal"
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -1760,9 +1776,15 @@ def test_run_with_no_image_directory_never_uses_a_link_target(switch_run, kind):
     elif kind.endswith("-link"):
         target.symlink_to(outside if kind == "directory-link" else root / "missing")
     (live / "resolv.conf").touch()
-    switch((7, 9))
-    assert target.is_dir() and not target.is_symlink() and list(target.iterdir()) == []
-    assert list(outside.iterdir()) == [outside / "untouched"]
+    for boot in range(2):
+        switch((7, 9))
+        assert target.is_dir() and not target.is_symlink() and list(target.iterdir()) == []
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755
+        assert list(outside.iterdir()) == [outside / "untouched"]
+        if boot == 0:
+            target.rmdir()
+            (root / "covered-run").rename(target)
+            live.mkdir()
 
 
 @pytest.mark.parametrize("limit", ["RUN_MAX_BYTES", "RUN_MAX_ENTRIES", "RUN_MAX_DEPTH"])

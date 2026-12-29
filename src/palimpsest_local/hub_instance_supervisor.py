@@ -941,7 +941,7 @@ class Supervisor:
         if self.main is None:
             return
         if self._alive(self.main):
-            self._kill_group(self.main, signal.SIGTERM)
+            self._kill_group(self.main, self.spec.get("stop_signal", signal.SIGTERM))
             until = self.clock.time() + self.term_grace
             while self._alive(self.main) and self.clock.time() < until:
                 self._step(0.05)

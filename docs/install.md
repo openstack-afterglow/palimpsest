@@ -443,6 +443,14 @@ Each key is the Glance UUID of a carrier boot disk; the value pins `architecture
 GPU carrier. Every project that may use it must be able to read the image. Removing an entry
 refuses new instances of that carrier.
 
+<a id="oci-root-stop-signal"></a>
+For a carrier rebuilt with StopSignal support, add `"supports_stop_signal": "true"` (a string) to
+its pinned record to let the Hub send a workload signal. Leave it unset for old carriers and when
+running an older Hub, which does not recognize this configuration key. Mark a new image pin rather
+than changing the binding of a carrier with in-flight instance preparations. The optional v1
+bootstrap field is sent only when that pin is marked and the completed image job recorded a signal.
+Existing disks and historical image jobs without the field keep SIGTERM; there is no backfill.
+
 Cluster entries pin image, permitted CPU flavor IDs and original projects. Only
 the fixed two-node `cluster_profile` grants the whole-VM root/writable-cgroup
 exception; normal CPU/GPU policy remains unchanged. Runtime inputs require the

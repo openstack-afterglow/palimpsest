@@ -38,6 +38,8 @@ RESERVED_ROOT = "/.palimpsest"
 CARRIER_CONTRACT = "palimpsest.instance.oci-root.carrier.v1"
 BOOTSTRAP_SCHEMA = "palimpsest.instance.oci-root.bootstrap.v1"
 CARRIER_KEYS = frozenset({"architecture", "os_type", "os_hash_algo", "os_hash_value", "contract"})
+# An operator may opt in only for the exact pin of a carrier built with optional stop_signal support.
+STOP_SIGNAL_FEATURE = "supports_stop_signal"
 # The content pin of a carrier, as `provider_inputs` compares it with Glance.
 PIN_KEYS = ("architecture", "os_hash_algo", "os_hash_value", "os_type")
 # A GPU carrier names both or neither: the driver on its read-only driver partition (PID 1 refuses
@@ -83,7 +85,7 @@ def validate_carriers(value: dict) -> dict:
         if (
             not isinstance(identity, str)
             or not isinstance(record, dict)
-            or set(record) not in (CARRIER_KEYS, CARRIER_KEYS | GPU_CARRIER_KEYS)
+            or set(record) - {STOP_SIGNAL_FEATURE} not in (CARRIER_KEYS, CARRIER_KEYS | GPU_CARRIER_KEYS)
             or any(not isinstance(item, str) for item in record.values())
         ):
             raise ValueError("oci-root carrier requires architecture, os_type, immutable Glance hash and contract")
@@ -101,6 +103,8 @@ def validate_carriers(value: dict) -> dict:
             or record["contract"] != CARRIER_CONTRACT
         ):
             raise ValueError("oci-root carrier image identity, content pin or contract is invalid")
+        if STOP_SIGNAL_FEATURE in record and record[STOP_SIGNAL_FEATURE] != "true":
+            raise ValueError("oci-root carrier supports_stop_signal must be the string true or omitted")
         if "gpu_driver_version" in record and (
             _DRIVER_VERSION.fullmatch(record["gpu_driver_version"]) is None
             or _DISK_BYTES.fullmatch(record["disk_bytes"]) is None
@@ -302,6 +306,17 @@ def require_image(mode, job, source) -> None:
         )
 
 
+def image_stop_signal(job, source) -> int | None:
+    """Read only verified image-job provenance or the value retained from such an instance."""
+    if source is not None:
+        number = source.spec_json.get("stop_signal")
+    else:
+        manifest = (job.result_json or {}).get("manifest") or {}
+        metadata = manifest.get("source", {}).get("metadata")
+        number = metadata.get("stop_signal") if isinstance(metadata, dict) else None
+    return number if type(number) is int and 1 <= number <= 64 else None
+
+
 def qualified(spec, settings) -> dict:
     """The carrier binding stored with the row and compared again before every allocation."""
     record = carriers(settings).get(spec["image_id"])
@@ -314,8 +329,8 @@ def qualified(spec, settings) -> dict:
     return {
         "contract": record["contract"],
         "reserved_root": RESERVED_ROOT,
-        # A CPU carrier's binding is its content pin, as before. A GPU carrier's also names its
-        # driver and disk size, so that a changed record is noticed before every allocation.
+        # Keep the content pin, features and GPU qualification together so requalification
+        # detects a changed record before allocation.
         "carrier": {"image_id": spec["image_id"], **{key: record[key] for key in sorted(set(record) - {"contract"})}},
     }
 
@@ -419,12 +434,16 @@ def guest_gpu(gpu: dict) -> dict:
 
 def render_user_data(guest: dict, spec: dict) -> str:
     """One JSON document for the carrier's PID 1. No cloud-config, no code, no shell."""
+    binding = spec["oci_root"]
+    # The v1 guest rejects unknown keys. Unmarked pins must receive exactly the old shape.
+    stop_signal = spec.get("stop_signal") if binding.get("carrier", {}).get(STOP_SIGNAL_FEATURE) == "true" else None
     document = {
         "schema": BOOTSTRAP_SCHEMA,
-        "contract": spec["oci_root"]["contract"],
-        "reserved_root": spec["oci_root"]["reserved_root"],
+        "contract": binding["contract"],
+        "reserved_root": binding["reserved_root"],
         "spec": {
             **guest,
+            **({"stop_signal": stop_signal} if stop_signal is not None else {}),
             **({"gpu": guest_gpu(guest["gpu"])} if guest.get("gpu") is not None else {}),
             "runtime_mode": OCI_ROOT,
             "name": spec["name"],

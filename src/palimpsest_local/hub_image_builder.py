@@ -47,6 +47,7 @@ from .layer_cache import LayerCache
 from .oci_image import strict_json_object
 from .oci_materializer import OCIHardWorkerError
 from .oci_packer import SquashFSPackProfile
+from .oci_process import OCIProcessSpec
 from .oci_worker_protocol import (
     OCI_WORKER_CATEGORY_CODES,
     OCI_WORKER_EXCEPTION_CODES,
@@ -932,6 +933,10 @@ def materialized_result(materialized: dict, directory: Path, maximum: int, publi
             for ordinal, layer in enumerate(result["layers"])
         ],
     }
+    # The config bytes were verified above. Use the existing extensible source metadata, not
+    # the strict worker result/runtime keys, so historical Hub and worker readers still accept it.
+    stop = config.get("StopSignal")
+    stop_signal = OCIProcessSpec.from_config({"StopSignal": stop}).stop_signal if stop not in (None, "") else None
     enriched["source"] = {
         **result["source"],
         "metadata": {
@@ -939,6 +944,7 @@ def materialized_result(materialized: dict, directory: Path, maximum: int, publi
             "image": materialized["image"],
             "source_policy": options.get("source_policy"),
             "source_policy_digest": options.get("source_policy_digest"),
+            **({"stop_signal": stop_signal} if stop_signal is not None else {}),
         },
     }
     if options.get("kind") == "registry" and request.get("reference"):

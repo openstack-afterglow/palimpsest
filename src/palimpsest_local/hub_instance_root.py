@@ -143,7 +143,7 @@ SPEC_REQUIRED = frozenset(
         "name",
     }
 )
-SPEC_OPTIONAL = frozenset({"restart"})
+SPEC_OPTIONAL = frozenset({"restart", "stop_signal"})
 # Retained for a reboot: everything except the spent single-use capability and its expiry.
 RETAINED_KEYS = (SPEC_REQUIRED | SPEC_OPTIONAL) - {"capability", "expires_at"}
 
@@ -264,6 +264,8 @@ def validate_spec(spec, *, retained: bool = False) -> dict:
         )
     ):
         fail("ca_certificates")
+    if "stop_signal" in spec and (type(spec["stop_signal"]) is not int or not 1 <= spec["stop_signal"] <= 64):
+        fail("spec_stop_signal")
     restart = spec.get("restart")
     if restart is not None and (
         not isinstance(restart, dict)
@@ -1282,9 +1284,14 @@ def seed_run(source: str, target: str) -> None:
         try:
             info = os.lstat(source)
         except FileNotFoundError:
-            return  # MS_MOVE will get a plain mountpoint from the shared switch helper.
-        if not stat.S_ISDIR(info.st_mode):
-            os.unlink(source)  # Replace the name in the upper, never follow a top-level symlink.
+            info = None
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            if info is not None:
+                os.unlink(source)  # Replace the name in the upper, never follow a top-level symlink.
+            # The shared switch helper would create a 0700 backing directory whose mode would
+            # then be copied onto the tmpfs at reboot. Match the fresh tmpfs instead.
+            os.mkdir(source, 0o755)
+            os.chmod(source, 0o755)
             return
         src = os.open(source, dir_flags)
         try:
