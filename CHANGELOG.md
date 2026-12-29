@@ -6,7 +6,9 @@ All notable changes to Palimpsest Local are documented here.
 
 - OCI-root carrier: seed ephemeral `/run` with the image's directories, files and links, preserving
   owners and modes (including MariaDB's `/run/mysqld`). Initramfs DHCP scratch files and runtime
-  PID files from a previous boot do not reach the workload.
+  PID files from a previous boot do not reach the workload. An image `/run` beyond the limits or a
+  copy error gives an empty `/run` and one console line instead of a held VM. The mount stays
+  root-owned with mode 0755; an entry with a POSIX ACL is seeded for its owner only.
 - OCI-root carrier: honor the image's declared StopSignal on orderly shutdown when the Hub has
   recorded it and the carrier pin supports it. Older disks and jobs without the metadata retain
   SIGTERM; timeout and SIGKILL escalation are unchanged.

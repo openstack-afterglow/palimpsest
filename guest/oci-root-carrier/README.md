@@ -65,19 +65,30 @@ into the evidence. Use this option to repeat boots from the same fixture image b
 
 Before switching roots on every boot, the carrier seeds a fresh `/run` tmpfs from the composed
 image's `/run` directory. For example, MariaDB finds `/run/mysqld` with the image's numeric
-owner and permissions. A hard reset discards runtime changes (including PID files); the seed
-under the mount was never changed by writes into the tmpfs. A standard `/var/run -> /run` link
-just works. A missing `/run` gives an empty mode-0755 tmpfs; a `/run` that is itself a symlink or
-other non-directory gives the same result, without reading its target. The backing mountpoint
-uses the same mode so non-root workloads can still reach `/run` after a reboot.
+owner and permissions. A reboot or hard reset discards only what was written to the tmpfs itself,
+such as a PID file in `/run/mysqld`; the next boot seeds the image's content again. A seeded
+symlink can point outside `/run`, for example to `/var/lib/app`: what is written through it lands
+on the persistent root and stays. A standard `/var/run -> /run` link just works. A missing `/run`
+gives an empty tmpfs; a `/run` that is itself a symlink or other non-directory gives the same
+result, without reading its target.
+
+The mount itself is always owned by root with mode 0755, whatever owner and mode the image's
+`/run` directory has, so that a non-root workload can reach what is below it. Everything below
+keeps its own numeric owner and mode.
 
 The seed copies directories, regular files and symlinks with numeric ownership and mode (Linux
 symlinks have fixed mode). Links are copied as links, not followed; hard links become independent
-files, and xattrs/ACLs are not copied. Devices, sockets and FIFOs are skipped. Including skipped
-entries, the limit is 4096 entries, 64 directory levels below `/run`, and 16 MiB of file contents
-and link targets. Exceeding a limit or encountering a copy error holds the guest before launch
-(`run_seed_limit` or `run_seed_failed`); the limits are not quotas on the running workload. The
-mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file are
+files, and xattrs/ACLs are not copied. An entry with a POSIX access ACL is seeded with its owner's
+permissions only (no group or other bits): its group bits are the ACL's mask, and copying them
+without the ACL would give access that the ACL refuses. A directory's default ACL is dropped.
+Devices, sockets and FIFOs are skipped. Including skipped entries, the limit is 4096 entries, 64
+directory levels below `/run`, and 16 MiB of file contents and link targets.
+
+A `/run` beyond a limit or a copy error never stops the boot, neither the first one nor a reboot.
+The partial copy is removed, the workload starts with an empty `/run`, and the console log has
+one line: `run-seed seeded=0 code=run_seed_limit` (a limit) or `code=run_seed_failed` (anything
+else). A workload that needs a directory there must then create it itself. The limits are not
+quotas on the running workload. The mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file are
 removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
 
 ## Orderly shutdown

@@ -19,6 +19,7 @@ All imports are stdlib; the file runs from `/bootstrap` next to its two sibling 
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import importlib
@@ -76,6 +77,7 @@ DHCP_RESOLV = RUN + "/resolv.conf"
 RUN_MAX_BYTES = 16 * 1024**2
 RUN_MAX_ENTRIES = 4096
 RUN_MAX_DEPTH = 64
+RUN_ACL = "system.posix_acl_access"
 # The initramfs' own resolver file: the C library reads it when the Hub's host name is resolved.
 RESOLVER = "/etc/resolv.conf"
 MAX_USER_DATA = 65536
@@ -1218,11 +1220,37 @@ def relocate_imports(prefix: str) -> None:
     importlib.invalidate_caches()
 
 
+def has_acl(descriptor: int) -> bool:
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:  # Portable tests; the carrier is Linux.
+        return False
+    try:
+        getxattr(descriptor, RUN_ACL)
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTSUP):
+            return False
+        raise
+    return True
+
+
+def clear_directory(path: str) -> None:
+    """Remove everything below `path`, never what a link points to. The directory itself stays."""
+    with os.scandir(path) as children:
+        found = list(children)
+    for child in found:
+        if child.is_dir(follow_symlinks=False):
+            shutil.rmtree(child.path)
+        else:
+            os.unlink(child.path)
+
+
 def seed_run(source: str, target: str) -> None:
     """Snapshot the image directory into a fresh tmpfs before MS_MOVE, without resolving links.
 
     No workload is running. Only ordinary directories, symlinks and files are copied, with
     numeric ownership and mode (the mount stays nosuid,nodev). Hard links become separate files.
+    The mount's own owner and mode are not the image's: a private /run would lock out a workload
+    that is not root. A failure leaves a partial copy, which the caller removes.
     """
     entries, size = 0, 0
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1233,9 +1261,14 @@ def seed_run(source: str, target: str) -> None:
         if size > RUN_MAX_BYTES:
             fail("run_seed_limit")
 
-    def attrs(fd: int, info) -> None:
-        os.fchown(fd, info.st_uid, info.st_gid)
-        os.fchmod(fd, stat.S_IMODE(info.st_mode))
+    def attrs(dst: int, src: int, info) -> None:
+        mode = stat.S_IMODE(info.st_mode)
+        if has_acl(src):
+            # The ACL is not copied. The group bits are then its mask, and without it users and
+            # groups it denies would fall under "other": keep the owner's access only.
+            mode &= ~0o077
+        os.fchown(dst, info.st_uid, info.st_gid)
+        os.fchmod(dst, mode)
 
     def copy_dir(src: int, dst: int, depth: int) -> None:
         nonlocal entries
@@ -1255,6 +1288,7 @@ def seed_run(source: str, target: str) -> None:
                         dst_child = os.open(name, dir_flags, dir_fd=dst)
                         try:
                             copy_dir(src_child, dst_child, depth + 1)
+                            attrs(dst_child, src_child, os.fstat(src_child))
                         finally:
                             os.close(dst_child)
                     finally:
@@ -1273,37 +1307,28 @@ def seed_run(source: str, target: str) -> None:
                         content = inp.read(opened.st_size + 1)
                         if len(content) != opened.st_size:
                             fail("run_seed_failed")
-                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                    with os.fdopen(os.open(name, flags, 0o600, dir_fd=dst), "wb") as out:
-                        out.write(content)
-                        out.flush()
-                        attrs(out.fileno(), opened)
-        attrs(dst, os.fstat(src))
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                        with os.fdopen(os.open(name, flags, 0o600, dir_fd=dst), "wb") as out:
+                            out.write(content)
+                            out.flush()
+                            attrs(out.fileno(), inp.fileno(), opened)
 
     try:
+        info = os.lstat(source)
+    except FileNotFoundError:
+        return  # The switch helper creates the mount point.
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(source)  # Gives up the name in the upper, never follows a top-level symlink.
+        return
+    src = os.open(source, dir_flags)
+    try:
+        dst = os.open(target, dir_flags)
         try:
-            info = os.lstat(source)
-        except FileNotFoundError:
-            info = None
-        if info is None or not stat.S_ISDIR(info.st_mode):
-            if info is not None:
-                os.unlink(source)  # Replace the name in the upper, never follow a top-level symlink.
-            # The shared switch helper would create a 0700 backing directory whose mode would
-            # then be copied onto the tmpfs at reboot. Match the fresh tmpfs instead.
-            os.mkdir(source, 0o755)
-            os.chmod(source, 0o755)
-            return
-        src = os.open(source, dir_flags)
-        try:
-            dst = os.open(target, dir_flags)
-            try:
-                copy_dir(src, dst, 0)
-            finally:
-                os.close(dst)
+            copy_dir(src, dst, 0)
         finally:
-            os.close(src)
-    except OSError:
-        fail("run_seed_failed")
+            os.close(dst)
+    finally:
+        os.close(src)
 
 
 class Runtime:
@@ -1730,17 +1755,31 @@ class Runtime:
         root = os.stat(NEWROOT)
         return root.st_dev, root.st_ino
 
+    def _seed_run(self) -> None:
+        """The image's /run, or an empty one: what an image or a full disk holds never stops a boot."""
+        try:
+            # DHCP is finished. Its resolver bytes are held in memory and in /etc/resolv.conf, and
+            # neither initramfs-only file belongs to the workload's /run.
+            for leftover in (DHCP_SCRIPT, DHCP_RESOLV):
+                Path(leftover).unlink(missing_ok=True)
+            seed_run(os.path.join(NEWROOT, "run"), RUN)
+            return
+        except Exception as error:
+            code = error.code if isinstance(error, BootError) else "run_seed_failed"
+        try:
+            clear_directory(RUN)
+        except Exception:
+            # Never a partial seed: hide it below another tmpfs, which is then the mount that moves.
+            self.syscalls.mount("tmpfs", RUN, "tmpfs", precedent.MS_NOSUID | precedent.MS_NODEV, "mode=0755")
+        console("run-seed", seeded=0, code=code)
+
     # 7. The carrier's directory moves into the composed root, then the root itself is switched.
     def switch(self, identity: tuple[int, int]) -> None:
         self.stage = "switch_root"
         target = os.path.join(NEWROOT, RESERVED_NAME)
         if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
             fail("reserved_path_present")
-        # DHCP is finished. Its resolver bytes are held in memory and in /etc/resolv.conf, and
-        # neither initramfs-only file belongs to the workload's /run.
-        for leftover in (DHCP_SCRIPT, DHCP_RESOLV):
-            Path(leftover).unlink(missing_ok=True)
-        seed_run(os.path.join(NEWROOT, "run"), RUN)
+        self._seed_run()
         os.makedirs(target, mode=0o700, exist_ok=True)
         self.syscalls.mount(RESERVED_ROOT, target, flags=precedent.MS_MOVE)
         precedent.switch_actual_root(self.syscalls, NEWROOT, identity)

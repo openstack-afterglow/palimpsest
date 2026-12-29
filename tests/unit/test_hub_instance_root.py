@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import threading
 from copy import deepcopy
@@ -1787,14 +1788,183 @@ def test_run_with_no_image_directory_never_uses_a_link_target(switch_run, kind):
             live.mkdir()
 
 
-@pytest.mark.parametrize("limit", ["RUN_MAX_BYTES", "RUN_MAX_ENTRIES", "RUN_MAX_DEPTH"])
-def test_run_seed_over_budget_refuses_the_boot_before_switching(switch_run, monkeypatch, limit):
+def reset(root, live):
+    """A hard reset: the kernel discards the tmpfs and the retained root shows its own /run again."""
+    shutil.rmtree(root / "run")
+    (root / "covered-run").rename(root / "run")
+    live.mkdir()
+
+
+@pytest.fixture
+def lines(monkeypatch):
+    found = []
+    monkeypatch.setattr(init, "console", lambda event, **fields: found.append((event, fields)))
+    return found
+
+
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("oversized", "run_seed_limit"),
+        ("entries", "run_seed_limit"),
+        ("depth", "run_seed_limit"),
+        ("read", "run_seed_failed"),
+        ("write", "run_seed_failed"),
+        ("memory", "run_seed_failed"),
+    ],
+)
+def test_a_run_that_cannot_be_seeded_is_left_empty_and_never_stops_the_boot(
+    switch_run, runtime, monkeypatch, lines, problem, reason
+):
+    root, live, switch = switch_run
+    inner = root / "run/mysqld"
+    inner.mkdir(parents=True)  # Seeded before its content fails, so there is always a partial copy.
+    (root / "run/image-controlled-name").touch()
+    if problem == "oversized":
+        with open(inner / "big", "wb") as stream:
+            stream.truncate(init.RUN_MAX_BYTES + 1)
+    elif problem == "entries":
+        for index in range(init.RUN_MAX_ENTRIES):
+            (inner / str(index)).touch()
+    elif problem == "depth":
+        inner.joinpath(*["d"] * init.RUN_MAX_DEPTH).mkdir(parents=True)
+    else:
+        (inner / "link").symlink_to("target")
+
+        def broken(*args, **kwargs):
+            assert (live / "mysqld").is_dir()
+            raise (
+                MemoryError if problem == "memory" else OSError(errno.ENOSPC if problem == "write" else errno.EIO, "x")
+            )
+
+        monkeypatch.setattr(os, "symlink" if problem == "write" else "readlink", broken)
+    for boot in range(2):
+        lines.clear()
+        switch((7, 9))  # Reaches the root switch, on the first boot and on a reboot.
+        assert list((root / "run").iterdir()) == []
+        assert stat.S_IMODE((root / "run").stat().st_mode) == 0o755
+        assert lines == [("run-seed", {"seeded": 0, "code": reason})]
+        if boot == 0:
+            reset(root, live)
+            runtime.resuming = True
+
+
+def test_a_partial_seed_is_cleared_without_following_links(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "kept").mkdir(parents=True)
+    live = tmp_path / "live"
+    (live / "a/b").mkdir(parents=True)
+    (live / "a/b/file").touch()
+    for parent in (live, live / "a"):
+        (parent / "link").symlink_to(outside)
+        (parent / "broken").symlink_to("missing")
+    init.clear_directory(str(live))
+    assert list(live.iterdir()) == [] and (outside / "kept").is_dir()
+
+
+def test_a_partial_seed_that_cannot_be_removed_is_hidden_below_a_fresh_tmpfs(switch_run, runtime, monkeypatch, lines):
     root, live, switch = switch_run
     (root / "run/a/b").mkdir(parents=True)
-    (root / "run/a/b/c").write_bytes(b"123")
-    monkeypatch.setattr(init, limit, 1, raising=False)
-    assert code(switch, (7, 9)) == "run_seed_limit"
-    assert live.is_dir()
+    monkeypatch.setattr(init, "RUN_MAX_ENTRIES", 1)
+    monkeypatch.setattr(init, "clear_directory", lambda path: (_ for _ in ()).throw(OSError(errno.EIO, "x")))
+    switch((7, 9))
+    flags = precedent.MS_NOSUID | precedent.MS_NODEV
+    assert runtime.kernel.calls[0] == ("mount", "tmpfs", str(live), "tmpfs", flags, "mode=0755")
+    assert lines == [("run-seed", {"seeded": 0, "code": "run_seed_limit"})]
+
+
+def test_a_read_only_upper_leaves_a_replaced_run_to_the_switch_helper(switch_run, monkeypatch, lines):
+    root, live, switch = switch_run
+    (root / "outside").mkdir()
+    (root / "run").symlink_to("outside")
+    unlink = os.unlink
+
+    def read_only(path, *args, **kwargs):
+        if os.fspath(path) == str(root / "run"):
+            raise OSError(errno.EROFS, "x")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", read_only)
+    # The seed goes on; the shared helper then refuses a link as its mount point, as it always did.
+    assert code(switch, (7, 9)) == "mountpoint"
+    assert lines == [("run-seed", {"seeded": 0, "code": "run_seed_failed"})]
+    assert list(live.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o000, 0o1777])
+def test_the_run_mount_itself_stays_root_owned_and_open_whatever_the_image_says(switch_run, monkeypatch, mode):
+    root, live, switch = switch_run
+    (root / "run/mysqld").mkdir(parents=True)
+    (root / "run/mysqld").chmod(0o750)
+    # Mode 0 would refuse this unprivileged test, not PID 1: report it instead of setting it.
+    image, mount = (root / "run").stat().st_ino, live.stat().st_ino
+    native_stat, owned = os.fstat, []
+
+    def fstat(fd):
+        info = native_stat(fd)
+        if info.st_ino == image:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=999, st_gid=999)
+        return info
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owned.append(native_stat(fd).st_ino))
+    switch((7, 9))
+    seeded = root / "run"
+    assert stat.S_IMODE(seeded.stat().st_mode) == 0o755 and mount not in owned
+    assert stat.S_IMODE((seeded / "mysqld").stat().st_mode) == 0o750
+    assert owned == [(seeded / "mysqld").stat().st_ino]
+
+
+@pytest.mark.parametrize("failure", [None, errno.EIO])
+def test_an_entry_with_an_acl_is_seeded_for_its_owner_only(switch_run, monkeypatch, lines, failure):
+    root, live, switch = switch_run
+    shared = root / "run/shared"
+    shared.mkdir(parents=True)
+    (root / "run/plain").touch()
+    (root / "run/plain").chmod(0o664)
+    (shared / "file").touch()
+    (shared / "file").chmod(0o664)
+    shared.chmod(0o775)
+    marked = {shared.stat().st_ino, (shared / "file").stat().st_ino}
+
+    def getxattr(fd, name):
+        assert name == "system.posix_acl_access"
+        if os.fstat(fd).st_ino not in marked:
+            raise OSError(errno.ENODATA, "x")
+        if failure is not None:
+            raise OSError(failure, "x")
+        return b"acl"
+
+    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    switch((7, 9))
+    seeded = root / "run"
+    if failure is not None:  # Not known to be free of an ACL: nothing is seeded.
+        assert list(seeded.iterdir()) == [] and lines[0][1]["code"] == "run_seed_failed"
+        return
+    # The group bits of such an entry are the ACL's mask, not what its group may do.
+    assert stat.S_IMODE((seeded / "shared").stat().st_mode) == 0o700
+    assert stat.S_IMODE((seeded / "shared/file").stat().st_mode) == 0o600
+    assert stat.S_IMODE((seeded / "plain").stat().st_mode) == 0o664
+
+
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="Linux extended attributes")
+def test_a_real_acl_does_not_widen_the_seeded_entry(switch_run):
+    root, live, switch = switch_run
+    secret = root / "run/secret"
+    secret.parent.mkdir(parents=True)
+    secret.touch()
+    # Version 2: user::rw-, user:12345:rw-, group::---, mask::rw-, other::---
+    entries = ((1, 6, 0xFFFFFFFF), (2, 6, 12345), (4, 0, 0xFFFFFFFF), (16, 6, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF))
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(secret, "system.posix_acl_access", acl)
+    except OSError as error:
+        if error.errno != errno.ENOTSUP:
+            raise
+        pytest.skip("the temporary file system has no POSIX ACLs")
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o660
+    switch((7, 9))
+    assert stat.S_IMODE((root / "run/secret").stat().st_mode) == 0o600
 
 
 def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_switch(runtime, monkeypatch, tmp_path):
