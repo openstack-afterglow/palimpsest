@@ -557,8 +557,10 @@ async def snapshot(session, req, actor, store, settings=None):
         raise HTTPException(422, "An executable command or image default command is required")
     if len(command) > 128 or sum(len(arg.encode()) for arg in command) > 16384 or not command[0]:
         raise HTTPException(422, "Resolved runtime command exceeds instance argument limits")
+    stop_signal = None
     if oci_root.selected(req):
         oci_root.require_image(mode, job, source)
+        stop_signal = oci_root.image_stop_signal(job, source)
     return {
         **req,
         **(
@@ -571,6 +573,7 @@ async def snapshot(session, req, actor, store, settings=None):
         "layers": layers,
         "mode": mode,
         "runtime": runtime,
+        **({"stop_signal": stop_signal} if stop_signal is not None else {}),
         "provenance": provenance,
         "base_image_digest": base_digest,
         "command": command,

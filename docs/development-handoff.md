@@ -24,6 +24,48 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-29 OCI-root review follow-up (local only)
+
+An independent review of the two changes below led to these corrections, which replace what the
+two older sections say about them:
+
+- A failed or oversized `/run` seed no longer holds the guest. It leaves an empty `/run` and one
+  `run-seed` console line. The mount itself stays root-owned with mode 0755.
+- A declared StopSignal goes to the workload leader only. Without one, the group gets SIGTERM.
+- [install.md](install.md#oci-root-stop-signal) describes what changing the marker, a Hub rollback
+  and a second import do.
+
+Focused tests failed before each code change. The final selections passed 742 root tests (4
+skipped) and 1,008 Hub tests (19 skipped) on macOS; the init and supervisor files also passed on
+Linux (224). As PID 1 of a throwaway Linux container the real root switch and supervisor ran over
+OverlayFS and tmpfs, two boots per case, for a normal, private, missing, oversized, crowded, too
+deep and full `/run`. That is not a carrier boot: TCG, KVM, Nova and GPU were not run.
+
+## 2026-12-29 OCI-root StopSignal (local only)
+
+On top of `/run` commit `62e7d99`, focused tests reproduced the dropped image declaration, the
+strict guest rejection and the unconditional SIGTERM. The final selections passed 805 root tests
+(3 skipped) and 1,128 Hub tests (24 skipped); the same Hub selection before the fix passed 1,122
+(24 skipped). All four old/new user-data combinations also passed against the actual base and
+updated renderers and validators. The final review found and fixed a related `/run` reboot mode
+edge case: an absent or non-directory image path needs a mode-0755 backing mountpoint, not the
+shared helper's mode-0700 default. The four two-boot variants reproduced the issue before that
+follow-up and passed after it. Root and Hub Ruff lint/format and test-lane classification passed.
+
+Using the declared signal needs an updated image worker (re-import historical images if needed),
+updated Hub, rebuilt carrier and a newly prepared instance. Only mark rebuilt carrier pins. The
+separate OCI signal-name expansion is not included. No independent review, TCG, Nova, GPU or
+live shutdown verification was performed, and no rollout is authorized by these results.
+
+## 2026-12-29 OCI-root `/run` seed (local only)
+
+On base `6b767a1`, eight focused regression cases failed before the fix. With the fix, the
+selected root unit suite passed 432 tests (OCI-root init, supervisor, GPU and carrier, plus
+Nova Ceph boot and OCI process parsing). Root Ruff lint/format and lane classification passed.
+This is not a Linux mount or Nova boot qualification. The offline TCG wrapper was not run:
+its local harness image was missing and the fallback would build it with network access.
+No carrier was rebuilt or published and no deployment was attempted.
+
 ## 2026-12-24 image worker recovery and GPU diagnostics (local only)
 
 Source verified at `b5e173b5f1da9676af461831b6e1c9323f557c41`, from `2bcc803`:

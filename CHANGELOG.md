@@ -4,6 +4,16 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- OCI-root carrier: seed ephemeral `/run` with the image's directories, files and links, preserving
+  owners and modes (including MariaDB's `/run/mysqld`). Initramfs DHCP scratch files and runtime
+  PID files from a previous boot do not reach the workload. An image `/run` beyond the limits or a
+  copy error gives an empty `/run` and one console line instead of a held VM. The mount stays
+  root-owned with mode 0755; an entry with a POSIX ACL is seeded for its owner only.
+- OCI-root carrier: honor the image's declared StopSignal on orderly shutdown when the Hub has
+  recorded it and the carrier pin supports it. It goes to the workload's leader only, as in Docker,
+  so shell wrappers need `exec`. Older disks and jobs without the metadata retain SIGTERM to the
+  process group; timeout and SIGKILL escalation are unchanged. Drain prepared creates before adding
+  or removing the pin's marker, and remove it before a Hub rollback (`docs/install.md`).
 - OCI images may name every Linux stop signal, including `SIGWINCH` and `SIGRTMIN+N`. Images built on
   `php:*-apache` or `httpd`, such as WordPress, were refused at import (`build_failed`).
 - Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build

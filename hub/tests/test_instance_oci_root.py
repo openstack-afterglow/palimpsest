@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 from palimpsest_local import hub_instance_gpu as guest_gpu
 from palimpsest_local import hub_instance_root as guest_init
-from palimpsest_local.image_manifest import manifest_from_result
+from palimpsest_local.image_manifest import manifest_digest, manifest_from_result
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from test_instances import (  # noqa: F401
@@ -40,6 +40,7 @@ from palimpsest_hub.instance_models import PalimpsestHubInstance
 from palimpsest_hub.models import PalimpsestHubLayer
 from palimpsest_hub.services import instance_oci_root as oci_root
 from palimpsest_hub.services import instance_options, published_images
+from palimpsest_hub.services.blob_references import retain_blob
 
 CARRIER_HASH = "c" * 128
 # `register_image` accepts only bytes with the SquashFS magic; nothing mounts them here.
@@ -65,8 +66,8 @@ def carrier_record(**changes):
     }
 
 
-def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH):
-    h.settings.palimpsest_hub_instance_oci_root_carriers = {image_id: carrier_record()}
+def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH, **features):
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {image_id: carrier_record(**features)}
     image = h.provider.get_image
     monkeypatch.setattr(
         h.provider,
@@ -81,7 +82,9 @@ def configure_carrier(h, monkeypatch, image_id, content=CARRIER_HASH):
     )
 
 
-async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_digest=OCI_DIGEST):
+async def proven_job(
+    h, monkeypatch, *, proof=True, converted=True, receipt_digest=OCI_DIGEST, stop_signal=None, name="oci-root-source"
+):
     """A completed, published image job as the build worker records it (conversion receipts).
 
     The shape is the one `hub_image_builder.materialized_result` writes, taken from a job that a real
@@ -113,6 +116,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
             "runtime": RUNTIME,
             "source": {
                 "metadata": {
+                    **({"stop_signal": stop_signal} if stop_signal is not None else {}),
                     "image": {
                         "config_descriptor": descriptor,
                         "layers": [{"ordinal": 0}],
@@ -134,7 +138,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
     source.write_bytes(OCI_PAYLOAD)
     h.store.publish_verified(source, h.store.inspect_file(source, max_bytes=len(OCI_PAYLOAD)))
     async with h.factory() as session:
-        session.add(
+        await session.merge(  # A second import of the same layers finds the payload staged already.
             PalimpsestHubPublicationPayload(
                 project_id=PROJECT, created_by=USER, blob_digest=OCI_DIGEST, size_bytes=len(OCI_PAYLOAD)
             )
@@ -145,7 +149,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
             h.store,
             {"project_id": PROJECT, "user_id": USER},
             job_request,
-            "oci-root-source",
+            name,
             manifest,
             image_id=job_id,
             require_staged=True,
@@ -156,7 +160,7 @@ async def proven_job(h, monkeypatch, *, proof=True, converted=True, receipt_dige
                 project_id=PROJECT,
                 created_by=USER,
                 request_id=job_request,
-                name="oci-root-source",
+                name=name,
                 kind="registry",
                 request_digest=OCI_DIGEST,
                 request_json={},
@@ -478,6 +482,60 @@ async def test_oci_root_create_stores_the_selector_and_sends_one_json_document_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "declared", "expected"),
+    [
+        ({}, 3, None),  # Strict old disk: never send the new optional key.
+        ({"supports_stop_signal": "true"}, None, None),  # Historical job, even with a new disk.
+        ({"supports_stop_signal": "true"}, 2, 2),
+        ({"supports_stop_signal": "true"}, 28, 28),
+        ({"supports_stop_signal": "true"}, True, None),
+    ],
+)
+async def test_declared_stop_signal_is_sent_only_to_a_capable_carrier(
+    instance_hub, monkeypatch, features, declared, expected
+):
+    h = instance_hub
+    job_id = await proven_job(h, monkeypatch, stop_signal=declared)
+    body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, body["image_id"], **features)
+    response = await create_and_advance(h, json=body)
+    assert response.status_code == 202, response.text
+    document = json.loads(base64.b64decode(h.provider.creates[0]["user_data"]))
+    spec = guest_init.validate_bootstrap(document, now=h.clock.now.timestamp())
+    assert spec["runtime"] == RUNTIME
+    if expected is None:
+        assert "stop_signal" not in spec
+    else:
+        assert guest_init.retained_spec(spec)["stop_signal"] == spec["stop_signal"] == expected
+
+
+@pytest.mark.asyncio
+async def test_one_image_imported_before_and_after_the_worker_records_its_signal_needs_the_job_id(
+    instance_hub, monkeypatch
+):
+    h = instance_hub
+    before = await proven_job(h, monkeypatch)
+    after = await proven_job(h, monkeypatch, stop_signal=3, name="oci-root-again")
+    async with h.factory() as session:
+        manifests = []
+        for job in (before, after):
+            manifests.append((await session.get(PalimpsestHubImageJob, job)).result_json["manifest"])
+            await retain_blob(session, OCI_DIGEST, "image-job", job)  # As the job's completion records it.
+        await session.commit()
+    assert manifests[0]["layers"] == manifests[1]["layers"]
+    assert manifest_digest(manifests[0]) != manifest_digest(manifests[1])
+    body = request_body(layer_digests=[OCI_DIGEST], command=[], runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, body["image_id"], supports_stop_signal="true")
+    refused = await h.client.post("/v1/instances", json=body)
+    assert refused.status_code == 422 and "Select image_job_id" in refused.text
+    await nothing_happened(h)
+    chosen = await create_and_advance(h, json={**body, "image_job_id": after})
+    assert chosen.status_code == 202, chosen.text
+    assert json.loads(base64.b64decode(h.provider.creates[0]["user_data"]))["spec"]["stop_signal"] == 3
+
+
+@pytest.mark.asyncio
 async def test_oci_root_carrier_with_other_glance_content_is_refused_before_allocation(instance_hub, monkeypatch):
     h = instance_hub
     body = await oci_root_body(h, monkeypatch)
@@ -511,9 +569,30 @@ async def test_oci_root_carrier_requalification_between_volume_and_server_sends_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [True, False])
+async def test_changing_only_the_stop_signal_marker_ends_a_prepared_create(instance_hub, monkeypatch, marked):
+    """docs/install.md tells the operator to drain these before the marker is added or removed."""
+    h = instance_hub
+    marker = {"supports_stop_signal": "true"}
+    body = await oci_root_body(h, monkeypatch)
+    before, after = (marker, {}) if marked else ({}, marker)
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record(**before)}
+    accepted = await h.client.post("/v1/instances", json=body)
+    assert accepted.status_code == 202 and accepted.json()["provider_phase"] == "volume_ready", accepted.text
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: carrier_record(**after)}
+    advanced = await advance_instance(h, accepted.json())
+    assert advanced.status_code == 422, advanced.text
+    assert h.provider.creates == [] and len(h.provider.volume_creates) == 1
+    shown = (await h.client.get("/v1/instances/" + accepted.json()["id"])).json()
+    assert (shown["status"], shown["error_code"]) == ("error", "create_inputs_changed")
+
+
+@pytest.mark.asyncio
 async def test_oci_root_reuses_only_an_instance_that_was_itself_admitted_as_oci_root(instance_hub, monkeypatch):
     h = instance_hub
-    body = await oci_root_body(h, monkeypatch)
+    job_id = await proven_job(h, monkeypatch, stop_signal=3)
+    body = request_body(layer_digests=[], image_job_id=job_id, command=[], runtime_mode="oci-root")
+    configure_carrier(h, monkeypatch, body["image_id"], supports_stop_signal="true")
     first = (await create_and_advance(h, json=body)).json()
     reuse = request_body(
         image_id=body["image_id"], layer_digests=[], source_instance_id=first["id"], command=[], runtime_mode="oci-root"
@@ -521,6 +600,9 @@ async def test_oci_root_reuses_only_an_instance_that_was_itself_admitted_as_oci_
     reused = await create_and_advance(h, json=reuse)
     assert reused.status_code == 202, reused.text
     assert reused.json()["runtime_mode"] == "oci-root" and len(h.provider.creates) == 2
+    for creation in h.provider.creates:
+        document = json.loads(base64.b64decode(creation["user_data"]))
+        assert document["spec"]["stop_signal"] == 3
     # A default-mode instance of the same image carries no proof and cannot be promoted.
     h.settings.palimpsest_hub_instance_oci_root_carriers[str(uuid4())] = carrier_record()
     chroot = request_body(layer_digests=[], image_job_id=body["image_job_id"], command=[])
@@ -543,6 +625,8 @@ def test_carrier_configuration_is_validated_and_kept_apart_from_base_images():
         {"not-a-uuid": carrier_record()},
         {identity.upper(): carrier_record()},
         {identity: carrier_record(architecture="aarch64")},
+        {identity: carrier_record(supports_stop_signal="false")},
+        {identity: carrier_record(supports_stop_signal=True)},
         {identity: carrier_record(os_hash_value="C" * 128)},
         {identity: carrier_record(os_hash_algo="md5")},
         {identity: carrier_record(contract="palimpsest.instance.oci-root.carrier.v0")},
@@ -850,10 +934,10 @@ def gpu_carrier_record(**changes):
     return carrier_record(**{"gpu_driver_version": DRIVER, "disk_bytes": str(GPU_DISK_BYTES), **changes})
 
 
-async def oci_root_gpu_body(h, monkeypatch, **overrides):
+async def oci_root_gpu_body(h, monkeypatch, *, stop_signal=None, **overrides):
     """An `oci-root` request with a GPU profile bound to a GPU carrier. SQL and provider fixtures only:
     nothing here loads a driver, and no test in this file is evidence that a GPU computes."""
-    job_id = await proven_job(h, monkeypatch)
+    job_id = await proven_job(h, monkeypatch, stop_signal=stop_signal)
     body = request_body(
         layer_digests=[],
         image_job_id=job_id,
@@ -889,11 +973,14 @@ def no_quota_read(h, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_signal", [None, 3])
 async def test_oci_root_gpu_binds_the_profile_to_its_gpu_carrier_and_sends_driver_and_count_only(
-    instance_hub, monkeypatch
+    instance_hub, monkeypatch, stop_signal
 ):
     h = instance_hub
-    body = await oci_root_gpu_body(h, monkeypatch, key_name="laptop")
+    body = await oci_root_gpu_body(h, monkeypatch, key_name="laptop", stop_signal=stop_signal)
+    features = {"supports_stop_signal": "true"} if stop_signal is not None else {}
+    h.settings.palimpsest_hub_instance_oci_root_carriers = {body["image_id"]: gpu_carrier_record(**features)}
     response = await create_and_advance(h, json=body)
     assert response.status_code == 202, response.text
     item = response.json()
@@ -927,7 +1014,9 @@ async def test_oci_root_gpu_binds_the_profile_to_its_gpu_carrier_and_sends_drive
     guest_gpu.install()
     try:
         spec = guest_init.validate_bootstrap(json.loads(raw), now=now)
-        assert guest_init.retained_spec(spec)["gpu"] == {"driver_version": DRIVER, "device_count": 1}
+        retained = guest_init.retained_spec(spec)
+        assert retained["gpu"] == {"driver_version": DRIVER, "device_count": 1}
+        assert retained.get("stop_signal") == stop_signal
     finally:
         guest_gpu.uninstall()
     async with h.factory() as session:
@@ -937,6 +1026,7 @@ async def test_oci_root_gpu_binds_the_profile_to_its_gpu_carrier_and_sends_drive
             **pin,
             "gpu_driver_version": DRIVER,
             "disk_bytes": str(GPU_DISK_BYTES),
+            **features,
         }
         assert row.spec_json["gpu"] == item["gpu"]
     # Idempotent replay: the same request is the same instance and allocates nothing more.

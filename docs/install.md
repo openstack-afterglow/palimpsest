@@ -443,6 +443,28 @@ Each key is the Glance UUID of a carrier boot disk; the value pins `architecture
 GPU carrier. Every project that may use it must be able to read the image. Removing an entry
 refuses new instances of that carrier.
 
+<a id="oci-root-stop-signal"></a>
+For a carrier rebuilt with StopSignal support, add `"supports_stop_signal": "true"` (a string) to
+its pinned record to let the Hub send the image's declared signal. Leave it unset for old carriers:
+their guest refuses the additional field. The signal is sent only when that pin is marked and the
+completed image job recorded one. Existing disks and historical image jobs without the field keep
+SIGTERM; there is no backfill.
+
+Plan these three effects:
+
+- **Adding or removing the marker ends creates in progress.** The marker is part of the carrier
+  binding stored with each accepted create and compared again before every allocation. A create
+  whose Nova server was not requested yet (provider phase `volume_preparing` or `volume_ready`)
+  then fails with `create_inputs_changed`, and its prepared boot volume stays until that instance
+  is deleted. Let these creates finish or delete them before changing the marker, or mark a new
+  carrier image instead. Instances whose server was already requested are not affected.
+- **Remove the marker before a Hub rollback.** A Hub without this feature refuses a configuration
+  that contains the key and does not start. Removing it has the effect above, so drain first here too.
+- **Importing an image again can make layer-only launches ambiguous.** The recorded signal is part
+  of the image manifest. The same image with a declared StopSignal, imported before and after the
+  image worker upgrade, has identical layers but different manifest digests. A launch that names
+  only `layer_digests` is then refused with 422; name the wanted import with `image_job_id`.
+
 Cluster entries pin image, permitted CPU flavor IDs and original projects. Only
 the fixed two-node `cluster_profile` grants the whole-VM root/writable-cgroup
 exception; normal CPU/GPU policy remains unchanged. Runtime inputs require the

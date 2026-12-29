@@ -748,6 +748,21 @@ class Supervisor:
             except (ProcessLookupError, PermissionError):
                 pass
 
+    def _ask_main(self) -> None:
+        """The orderly stop: a signal the image declared goes to the leader only, as Docker does it.
+
+        Its other processes may give that signal another meaning, and passing it on is the leader's
+        task. Without a declaration the whole group gets SIGTERM.
+        """
+        declared = self.spec.get("stop_signal")
+        if declared is None:
+            self._kill_group(self.main, signal.SIGTERM)
+        elif self.main in self.live:  # Our uncollected child, so the pid is not anyone else's.
+            try:
+                os.kill(self.main, declared)
+            except (ProcessLookupError, PermissionError):
+                pass
+
     def _kill_main(self) -> None:
         # Keeping the unreaped child reserves both its PID and the group's numeric identity.
         pid = self.main
@@ -941,7 +956,7 @@ class Supervisor:
         if self.main is None:
             return
         if self._alive(self.main):
-            self._kill_group(self.main, signal.SIGTERM)
+            self._ask_main()
             until = self.clock.time() + self.term_grace
             while self._alive(self.main) and self.clock.time() < until:
                 self._step(0.05)

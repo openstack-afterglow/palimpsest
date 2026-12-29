@@ -61,6 +61,63 @@ image name the directory must contain `<name>/image.json` and `<name>/layers/<sh
 The harness checks sizes and digests and copies the records, not the private bootstrap inputs,
 into the evidence. Use this option to repeat boots from the same fixture image bytes.
 
+## The workload's `/run`
+
+Before switching roots on every boot, the carrier seeds a fresh `/run` tmpfs from the composed
+image's `/run` directory. For example, MariaDB finds `/run/mysqld` with the image's numeric
+owner and permissions. A reboot or hard reset discards only what was written to the tmpfs itself,
+such as a PID file in `/run/mysqld`; the next boot seeds the image's content again. A seeded
+symlink can point outside `/run`, for example to `/var/lib/app`: what is written through it lands
+on the persistent root and stays. A standard `/var/run -> /run` link just works. A missing `/run`
+gives an empty tmpfs; a `/run` that is itself a symlink or other non-directory gives the same
+result, without reading its target.
+
+The mount itself is always owned by root with mode 0755, whatever owner and mode the image's
+`/run` directory has, so that a non-root workload can reach what is below it. Everything below
+keeps its own numeric owner and mode.
+
+The seed copies directories, regular files and symlinks with numeric ownership and mode (Linux
+symlinks have fixed mode). Links are copied as links, not followed; hard links become independent
+files, and xattrs/ACLs are not copied. An entry with a POSIX access ACL is seeded with its owner's
+permissions only (no group or other bits): its group bits are the ACL's mask, and copying them
+without the ACL would give access that the ACL refuses. A directory's default ACL is dropped.
+Devices, sockets and FIFOs are skipped. Including skipped entries, the limit is 4096 entries, 64
+directory levels below `/run`, and 16 MiB of file contents and link targets.
+
+A `/run` beyond a limit or a copy error never stops the boot, neither the first one nor a reboot.
+The partial copy is removed, the workload starts with an empty `/run`, and the console log has
+one line: `run-seed seeded=0 code=run_seed_limit` (a limit) or `code=run_seed_failed` (anything
+else). A workload that needs a directory there must then create it itself. The limits are not
+quotas on the running workload.
+
+The mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file
+are removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
+
+## Orderly shutdown
+
+PID 1 sends the image's declared OCI `StopSignal` (such as SIGINT or SIGQUIT) to the process it
+started, the leader, and to nothing else, as Docker does. If the boot spec contains no signal, the
+leader's whole process group gets SIGTERM, as before. PID 1 then waits at most 10 seconds for the
+leader. When the leader has exited or the time is over, what is left of its group gets SIGKILL;
+the existing kill/reap grace follows. SSH and remaining processes are stopped with SIGTERM first,
+not the image's signal.
+
+Because only the leader gets a declared signal, a shell wrapper must hand its place to the server
+with `exec` (`exec mariadbd "$@"`) or forward the signal itself. A shell that waits for a child
+in the foreground does not pass the signal on, and the child is killed without a clean stop.
+
+A stop is graceful only if the leader acts on the signal. A declared SIGKILL ends it at once, and
+a declared SIGSTOP only suspends it; a signal that the leader ignores does nothing. In the last
+two cases SIGKILL follows after the 10 seconds.
+
+The new disk accepts old v1 user data and uses SIGTERM if the optional signal is absent. A new
+Hub sends the field only for a content pin marked `"supports_stop_signal": "true"` (see the
+[operator configuration](../../docs/install.md#oci-root-stop-signal)). Old disks must keep unmarked pins.
+Previously completed image jobs without StopSignal provenance continue to use SIGTERM. To get the
+image's declaration, build/import it with the updated image worker and launch a new instance with
+a rebuilt carrier and an updated Hub. Rebooting an existing volume does not change its retained
+spec or replace its initramfs.
+
 ## Where the output of an instance goes
 
 - **Nova console log**: only the carrier's own lines (`palimpsest-init: <event> key=value ...`,
