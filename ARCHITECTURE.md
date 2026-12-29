@@ -4944,9 +4944,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "55e48c2956191e1ec6b96ab4e282c366ad9cfb152467f8aef3182f677059e849",
-  "reviewed_at": "2026-12-29T07:40:24Z",
-  "summary": "Send a declared OCI StopSignal to the workload leader only; document marker changes, rollback and repeated imports."
+  "source_sha256": "02c6a3e37f382edf13b276d2d5ade7c2be5d8381a978b13515c30afe4eb39c65",
+  "reviewed_at": "2026-12-29T07:49:55Z",
+  "summary": "OCI-root boots seed /run from the image without ever holding the guest; a declared StopSignal goes to the workload leader only"
 }
 ```
 <!-- architecture-review:end -->

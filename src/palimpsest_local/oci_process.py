@@ -18,24 +18,44 @@ MAX_USER_OVERRIDE_LENGTH = 65
 OCI_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ACCOUNT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
+# Linux numbers for x86-64 and arm64, not those of the host this runs on.
 _SIGNALS = {
     "SIGHUP": 1,
     "SIGINT": 2,
     "SIGQUIT": 3,
+    "SIGILL": 4,
+    "SIGTRAP": 5,
     "SIGABRT": 6,
+    "SIGBUS": 7,
+    "SIGFPE": 8,
     "SIGKILL": 9,
     "SIGUSR1": 10,
+    "SIGSEGV": 11,
     "SIGUSR2": 12,
     "SIGPIPE": 13,
     "SIGALRM": 14,
     "SIGTERM": 15,
+    "SIGSTKFLT": 16,
     "SIGCHLD": 17,
     "SIGCONT": 18,
     "SIGSTOP": 19,
     "SIGTSTP": 20,
     "SIGTTIN": 21,
     "SIGTTOU": 22,
+    "SIGURG": 23,
+    "SIGXCPU": 24,
+    "SIGXFSZ": 25,
+    "SIGVTALRM": 26,
+    "SIGPROF": 27,
+    "SIGWINCH": 28,
+    "SIGIO": 29,
+    "SIGPWR": 30,
+    "SIGSYS": 31,
+    "SIGIOT": 6,
+    "SIGPOLL": 29,
 }
+# As in Docker: the C library keeps 32 and 33 for itself, so SIGRTMIN is 34.
+_REALTIME_SIGNAL_RE = re.compile(r"^SIGRT(?:MIN(?:\+([1-9]|1[0-5]))?|MAX(?:-([1-9]|1[0-4]))?)$", re.ASCII)
 
 
 def _plain_string(value: Any, field_name: str, *, allow_empty: bool = True) -> str:
@@ -72,6 +92,9 @@ def _stop_signal(value: Any) -> int:
         else:
             rendered = rendered if rendered.startswith("SIG") else f"SIG{rendered}"
             number = _SIGNALS.get(rendered, 0)
+            if realtime := _REALTIME_SIGNAL_RE.fullmatch(rendered):
+                above, below = realtime.groups()
+                number = 34 + int(above or 0) if rendered.startswith("SIGRTMIN") else 64 - int(below or 0)
     else:
         number = 0
     if not 1 <= number <= 64:
