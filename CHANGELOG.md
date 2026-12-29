@@ -4,6 +4,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- OCI images may name every Linux stop signal, including `SIGWINCH` and `SIGRTMIN+N`. Images built on
+  `php:*-apache` or `httpd`, such as WordPress, were refused at import (`build_failed`).
 - Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build
   worker that reports the capacity `small` gets only image jobs measured below 1 GiB of compressed
   input; larger, unmeasured and recipe jobs stay queued. Jobs accept the hint `build_size`, which can

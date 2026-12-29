@@ -199,13 +199,40 @@ def test_image_root_identity_resolution_rejects_missing_ambiguous_or_malformed_d
         ({"WorkingDir": "relative"}, "canonical absolute"),
         ({"User": "01"}, "canonical"),
         ({"User": "root:"}, "user is invalid"),
-        ({"StopSignal": "SIGPWR"}, "unsupported"),
+        ({"StopSignal": "SIGNOPE"}, "unsupported"),
+        ({"StopSignal": "0"}, "unsupported"),
+        ({"StopSignal": "65"}, "unsupported"),
+        ({"StopSignal": "SIGRTMIN+16"}, "unsupported"),
+        ({"StopSignal": "SIGRTMAX-15"}, "unsupported"),
+        ({"StopSignal": "SIGRTMIN+"}, "unsupported"),
         ({"WorkingDir": False}, "WorkingDir is invalid"),
     ],
 )
 def test_process_config_rejects_ambiguous_or_unsupported_values(config: dict[str, object], match: str) -> None:
     with pytest.raises(ArtifactValidationError, match=match):
         OCIProcessSpec.from_config(config)
+
+
+@pytest.mark.parametrize(
+    "value,number",
+    [
+        ("SIGWINCH", 28),  # php:*-apache, wordpress and httpd
+        ("winch", 28),
+        ("28", 28),
+        ("SIGQUIT", 3),
+        ("SIGPWR", 30),
+        ("SIGRTMIN+3", 37),  # systemd
+        ("RTMIN", 34),
+        ("SIGRTMIN+15", 49),
+        ("SIGRTMAX-14", 50),
+        ("SIGRTMAX", 64),
+        (None, 15),
+    ],
+)
+def test_stop_signals_use_the_linux_numbers(value: str | None, number: int) -> None:
+    process = OCIProcessSpec.from_config({"Cmd": ["/bin/true"], "StopSignal": value})
+    assert process.stop_signal == number
+    assert OCIProcessSpec.from_dict(process.to_dict()) == process
 
 
 @pytest.mark.parametrize("args_escaped", [0, 1, 0.0, 1.0, "true", [], {}, ()])
