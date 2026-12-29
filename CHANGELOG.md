@@ -4,6 +4,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- OCI-root carrier: seed ephemeral `/run` with the image's directories, files and links, preserving
+  owners and modes (including MariaDB's `/run/mysqld`). Initramfs DHCP scratch files and runtime
+  PID files from a previous boot do not reach the workload.
+
 - Hub: opt-in capacity scheduling (`palimpsest_hub_build_capacity_scheduling`, default off). A build
   worker that reports the capacity `small` gets only image jobs measured below 1 GiB of compressed
   input; larger, unmeasured and recipe jobs stay queued. Jobs accept the hint `build_size`, which can

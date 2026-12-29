@@ -61,6 +61,24 @@ image name the directory must contain `<name>/image.json` and `<name>/layers/<sh
 The harness checks sizes and digests and copies the records, not the private bootstrap inputs,
 into the evidence. Use this option to repeat boots from the same fixture image bytes.
 
+## The workload's `/run`
+
+Before switching roots on every boot, the carrier seeds a fresh `/run` tmpfs from the composed
+image's `/run` directory. For example, MariaDB finds `/run/mysqld` with the image's numeric
+owner and permissions. A hard reset discards runtime changes (including PID files); the seed
+under the mount was never changed by writes into the tmpfs. A standard `/var/run -> /run` link
+just works. A missing `/run` gives an empty tmpfs; a `/run` that is itself a symlink or other
+non-directory is replaced as a mountpoint in the upper without reading its target.
+
+The seed copies directories, regular files and symlinks with numeric ownership and mode (Linux
+symlinks have fixed mode). Links are copied as links, not followed; hard links become independent
+files, and xattrs/ACLs are not copied. Devices, sockets and FIFOs are skipped. Including skipped
+entries, the limit is 4096 entries, 64 directory levels below `/run`, and 16 MiB of file contents
+and link targets. Exceeding a limit or encountering a copy error holds the guest before launch
+(`run_seed_limit` or `run_seed_failed`); the limits are not quotas on the running workload. The
+mount remains `nosuid,nodev`. The initramfs-only DHCP script and its temporary resolver file are
+removed before seeding; installed resolver configuration remains in `/etc/resolv.conf`.
+
 ## Where the output of an instance goes
 
 - **Nova console log**: only the carrier's own lines (`palimpsest-init: <event> key=value ...`,

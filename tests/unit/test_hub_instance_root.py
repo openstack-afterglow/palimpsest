@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1667,12 +1668,124 @@ def test_first_boot_checks_capacity_for_layers_and_writable_space_before_downloa
     assert code(runtime.layers) == "guest_disk_capacity_insufficient"
 
 
+@pytest.fixture
+def switch_run(runtime, tmp_path, monkeypatch):
+    root = Path(init.NEWROOT)
+    root.mkdir()
+    live = tmp_path / "run"
+    live.mkdir()
+    monkeypatch.setattr(init, "RUN", str(live), raising=False)
+    monkeypatch.setattr(init, "DHCP_SCRIPT", str(live / "udhcpc-script"))
+    monkeypatch.setattr(init, "DHCP_RESOLV", str(live / "resolv.conf"))
+    monkeypatch.setattr(init, "relocate_imports", lambda prefix: None)
+
+    def move(syscalls, newroot, identity):
+        # A normal directory is a valid target for the shared MS_MOVE helper.
+        precedent._mkdir(str(root / "run"))
+        (root / "run").rename(root / "covered-run")
+        live.rename(root / "run")
+
+    monkeypatch.setattr(precedent, "switch_actual_root", move)
+    return root, live, runtime.switch
+
+
+def test_run_seeds_mariadb_directory_and_keeps_runtime_files_ephemeral(switch_run, runtime, monkeypatch):
+    root, live, switch = switch_run
+    image_run = root / "run"
+    mysql = image_run / "mysqld"
+    mysql.mkdir(parents=True)
+    mysql.chmod(0o770)
+    (image_run / "resolv.conf").write_text("image file")
+    (image_run / "resolv.conf").chmod(0o640)
+    (image_run / "link").symlink_to("../outside")
+    (image_run / "absolute").symlink_to("/etc")
+    (image_run / "loop").symlink_to(".")
+    (root / "outside").write_text("untouched")
+    (root / "var").mkdir()
+    (root / "var/run").symlink_to("../run")
+    os.mkfifo(image_run / "fifo")
+    # Simulate SquashFS's non-root UID/GID and record fchown without requiring root in the tests.
+    owner = (999, 997)
+    native_stat, native_chown = os.fstat, os.fchown
+
+    def fstat(fd):
+        info = native_stat(fd)
+        if info.st_ino == mysql_inode:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=owner[0], st_gid=owner[1])
+        return info
+
+    def fchown(fd, uid, gid):
+        if (uid, gid) == owner:
+            observed.append((native_stat(fd).st_ino, uid, gid))
+        else:
+            native_chown(fd, uid, gid)
+
+    mysql_inode = mysql.stat().st_ino
+    observed = []
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "fchown", fchown)
+    for boot in range(2):
+        (live / "udhcpc-script").write_text("initramfs script")
+        (live / "resolv.conf").write_text("DHCP bytes")
+        switch((7, 9))
+        assert image_run.joinpath("resolv.conf").read_text() == "image file"
+        assert stat.S_IMODE(image_run.joinpath("resolv.conf").stat().st_mode) == 0o640
+        assert stat.S_IMODE(mysql.stat().st_mode) == 0o770
+        assert observed[-1] == (mysql.stat().st_ino, *owner)
+        assert not (image_run / "udhcpc-script").exists()
+        assert not (image_run / "fifo").exists()
+        assert (image_run / "link").readlink() == Path("../outside")
+        assert (image_run / "absolute").readlink() == Path("/etc")
+        assert (image_run / "loop").is_symlink()
+        assert (root / "outside").read_text() == "untouched"
+        assert (root / "var/run/mysqld").samefile(mysql)
+        assert not (mysql / "stale.pid").exists()
+        if boot == 0:
+            (mysql / "stale.pid").touch()
+            image_run.rename(root / "lost-tmpfs")  # The kernel discards it on reset.
+            (root / "covered-run").rename(image_run)
+            live.mkdir()
+            runtime.resuming = True
+
+
+@pytest.mark.parametrize("kind", ["missing", "broken-link", "directory-link", "regular"])
+def test_run_with_no_image_directory_never_uses_a_link_target(switch_run, kind):
+    root, live, switch = switch_run
+    outside = root / "outside"
+    outside.mkdir()
+    (outside / "untouched").touch()
+    target = root / "run"
+    if kind == "regular":
+        target.write_text("not a directory")
+    elif kind.endswith("-link"):
+        target.symlink_to(outside if kind == "directory-link" else root / "missing")
+    (live / "resolv.conf").touch()
+    switch((7, 9))
+    assert target.is_dir() and not target.is_symlink() and list(target.iterdir()) == []
+    assert list(outside.iterdir()) == [outside / "untouched"]
+
+
+@pytest.mark.parametrize("limit", ["RUN_MAX_BYTES", "RUN_MAX_ENTRIES", "RUN_MAX_DEPTH"])
+def test_run_seed_over_budget_refuses_the_boot_before_switching(switch_run, monkeypatch, limit):
+    root, live, switch = switch_run
+    (root / "run/a/b").mkdir(parents=True)
+    (root / "run/a/b/c").write_bytes(b"123")
+    monkeypatch.setattr(init, limit, 1, raising=False)
+    assert code(switch, (7, 9)) == "run_seed_limit"
+    assert live.is_dir()
+
+
 def test_the_reserved_directory_moves_into_the_composed_root_before_the_root_switch(runtime, monkeypatch, tmp_path):
     order = []
     monkeypatch.setattr(
         precedent, "switch_actual_root", lambda syscalls, newroot, expected: order.append(("switch", newroot, expected))
     )
     os.makedirs(init.NEWROOT)
+    live = tmp_path / "run"
+    live.mkdir()
+    monkeypatch.setattr(init, "RUN", str(live), raising=False)
+    monkeypatch.setattr(init, "DHCP_SCRIPT", str(live / "udhcpc-script"))
+    monkeypatch.setattr(init, "DHCP_RESOLV", str(live / "resolv.conf"))
     # Recorded, not run: it rewrites the import system of the whole interpreter (tested in a child).
     monkeypatch.setattr(init, "relocate_imports", lambda prefix: order.append(("relocate", prefix)))
     runtime.switch((7, 9))

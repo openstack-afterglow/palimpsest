@@ -24,6 +24,15 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2026-12-29 OCI-root `/run` seed (local only)
+
+On base `6b767a1`, eight focused regression cases failed before the fix. With the fix, the
+selected root unit suite passed 432 tests (OCI-root init, supervisor, GPU and carrier, plus
+Nova Ceph boot and OCI process parsing). Root Ruff lint/format and lane classification passed.
+This is not a Linux mount or Nova boot qualification. The offline TCG wrapper was not run:
+its local harness image was missing and the fallback would build it with network access.
+No carrier was rebuilt or published and no deployment was attempted.
+
 ## 2026-12-24 image worker recovery and GPU diagnostics (local only)
 
 Source verified at `b5e173b5f1da9676af461831b6e1c9323f557c41`, from `2bcc803`:
