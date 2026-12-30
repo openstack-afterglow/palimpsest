@@ -4,6 +4,12 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.50] - 2026-12-30
+
+- Tests: the layer-download tests check only the children they forked. They failed in the release job,
+  which runs every test in one process, so 0.3.49 has a tag and Hub images but no PyPI release.
+  Product code is unchanged from 0.3.49.
+
 ## [0.3.49] - 2026-12-30
 
 - Security: Hub lock (`hub/uv.lock`) raises certifi to 2026.10.18, msgpack to 1.2.3 and setuptools to
