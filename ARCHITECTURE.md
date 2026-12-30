@@ -4944,9 +4944,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "02c6a3e37f382edf13b276d2d5ade7c2be5d8381a978b13515c30afe4eb39c65",
-  "reviewed_at": "2026-12-29T07:49:55Z",
-  "summary": "OCI-root boots seed /run from the image without ever holding the guest; a declared StopSignal goes to the workload leader only"
+  "source_sha256": "3be5a8238adf6fb7d3490507be95edfbd3aa4a257f38e7eb75647dd9cb8db58b",
+  "reviewed_at": "2026-12-30T05:19:18Z",
+  "summary": "Release 0.3.49 package versions, locks, Kolla image default and release docs; Hub dependency security locks; no API or schema change"
 }
 ```
 <!-- architecture-review:end -->

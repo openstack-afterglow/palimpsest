@@ -4,6 +4,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+## [0.3.49] - 2026-12-30
+
+- Security: Hub lock (`hub/uv.lock`) raises certifi to 2026.10.18, msgpack to 1.2.3 and setuptools to
+  84.1.0 for Dependabot alerts. No code, configuration or schema change.
 - OCI-root carrier: seed ephemeral `/run` with the image's directories, files and links, preserving
   owners and modes (including MariaDB's `/run/mysqld`). Initramfs DHCP scratch files and runtime
   PID files from a previous boot do not reach the workload. An image `/run` beyond the limits or a
