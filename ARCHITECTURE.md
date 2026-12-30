@@ -4944,9 +4944,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "de1d0c445192b63cb7a919d719097992bfa0f8f69fecb9dd6a2897e0190764dc",
-  "reviewed_at": "2026-12-30T03:55:02Z",
-  "summary": "Security lock upgrade only (hub/uv.lock certifi, msgpack, setuptools); no source, contract or structure change"
+  "source_sha256": "3be5a8238adf6fb7d3490507be95edfbd3aa4a257f38e7eb75647dd9cb8db58b",
+  "reviewed_at": "2026-12-30T05:19:18Z",
+  "summary": "Release 0.3.49 package versions, locks, Kolla image default and release docs; Hub dependency security locks; no API or schema change"
 }
 ```
 <!-- architecture-review:end -->

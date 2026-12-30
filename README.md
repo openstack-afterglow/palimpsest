@@ -67,6 +67,7 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 - **0.3.46 (prepared 2026-12-10; client only):** Native Lima VZ runs `limactl` under umask 022, so a caller with a restrictive umask (for example 077) no longer gets Lima boot inputs such as `kernel.cmdline` written 0600 and a launch-incomplete HOLD. Other provider actors keep the caller's umask. Hub images stay on 0.3.43.
 - **0.3.47 (published and Hub images deployed 2026-12-13; Hub images and client):** `DELETE /v1/image-jobs/{job_id}` lets the owner remove a finished image job and the image it published (metadata only; payload bytes, layer rows and shared logical nodes stay), and `HubClient.delete_image_job` calls it. Running jobs, jobs used by a non-deleted instance or devcontainer launch, managed images and images referenced as an extension base, native run or migration/composition record are refused with 409. No table change. The Hub image also carries the 0.3.45/0.3.46 client changes to `palimpsest_local`; the production worker package was rotated to match (`p20261213-pkg047`), and the Afterglow dashboard deleted two duplicate SYSTEM import jobs through the new route.
 - **0.3.48 (published 2026-12-18; build worker deployed, controllers stay on 0.3.47):** The build worker emits a fixed INFO startup message even when no jobs are claimed. No API or schema change. PyPI `palimpsest-client` 0.3.48 and the GHCR images exist; only the build-worker image was rolled out, and the controller API and export worker stay on 0.3.47 (see the 2026-12-18 handoff entry).
+- **0.3.49 (prepared 2026-12-30; publication and deployment pending; Hub images and client):** Raises the locked Hub certifi, msgpack and setuptools to patched releases, and is the first version that carries the OCI-root instance, build-capacity and image-deletion changes merged since 0.3.48. Capacity scheduling needs the table `palimpsest_hub_image_job_sizes`: run `palimpsest-hub-bootstrap` before enabling it. See `CHANGELOG.md`.
 
 
 ## Install from PyPI
@@ -74,24 +75,24 @@ and live proof. See the [native-root contract](openspec/specs/vz-native-root/spe
 Requires Python 3.11 or newer. After publication, prefer an isolated uv tool or a pip virtual environment:
 
 ```sh
-uv tool install --python 3.11 "palimpsest-client==0.3.48"
+uv tool install --python 3.11 "palimpsest-client==0.3.49"
 palimpsest --version
 
 # Alternative: pip, without modifying the system Python.
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "palimpsest-client==0.3.48"
+.venv/bin/python -m pip install "palimpsest-client==0.3.49"
 .venv/bin/palimpsest --version
 ```
 
 If uv's tool directory is not on `PATH`, run `uv tool update-shell` explicitly
 and open a new terminal. One-off use: `uvx --python 3.11 --from
-palimpsest-client==0.3.48 palimpsest --version`.
+palimpsest-client==0.3.49 palimpsest --version`.
 
 Root client installation and Hub service deployment are separate. API, export
 worker and build-worker images must match the reviewed release; updating the
 root wheel alone does not update running Kolla containers.
 
-The commands above select version 0.3.48, the current release in `pyproject.toml`
+The commands above select version 0.3.49, the current release in `pyproject.toml`
 and `CHANGELOG.md`. Check the
 [release handoff](docs/development-handoff.md) for actual PyPI/image receipts and
 the deployment-server package/lock selection. Older release and production
