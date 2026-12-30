@@ -2372,7 +2372,29 @@ def test_a_hub_that_trickles_a_layer_is_noticed_at_the_deadline_not_at_the_end_o
         listener.close()
 
 
-def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_button(tmp_path):
+@pytest.fixture
+def forked(monkeypatch):
+    """Children forked by the code under test. Other tests in this process may have left their own."""
+    children, fork = [], os.fork
+
+    def recorded():
+        pid = fork()
+        if pid:
+            children.append(pid)
+        return pid
+
+    monkeypatch.setattr(os, "fork", recorded)
+    return children
+
+
+def assert_collected(children):
+    assert children
+    for pid in children:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_button(tmp_path, forked):
     """Per-operation timeouts add up without a bound; the whole attempt runs in a child that is killed."""
     import time
 
@@ -2410,8 +2432,7 @@ def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_butt
     assert code(init.download_bounded, endless, seconds=0.4, target=str(target)) == "layer_download_deadline"
     assert time.monotonic() - started < 5 and not target.exists()
     assert "layer_download_deadline" not in init.LAYER_TRANSIENT
-    with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)  # No child is left behind.
+    assert_collected(forked)  # No child is left behind.
     # The power button during the download: the child is killed first, then the caller is told.
     polls = []
     started = time.monotonic()
@@ -2419,11 +2440,12 @@ def test_a_layer_download_in_pid_1_has_a_total_deadline_and_reads_the_power_butt
         endless, seconds=60, target=str(target), pressed=lambda seconds: polls.append(seconds) or len(polls) == 3
     )
     assert pressed is True and len(polls) == 3 and time.monotonic() - started < 5 and not target.exists()
-    with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+    assert_collected(forked)
 
 
-def test_the_boot_sequence_downloads_layers_in_the_bounded_child_and_obeys_the_power_button(runtime, monkeypatch):
+def test_the_boot_sequence_downloads_layers_in_the_bounded_child_and_obeys_the_power_button(
+    runtime, monkeypatch, forked
+):
     lines = []
     monkeypatch.setattr(init, "console", lambda event, **fields: lines.append((event, fields)))
     monkeypatch.setattr(os, "sync", lambda: None)
@@ -2450,8 +2472,7 @@ def test_the_boot_sequence_downloads_layers_in_the_bounded_child_and_obeys_the_p
     assert code(runtime.layers) == "power_off_failed"  # Only because this power-off returns.
     assert ("power-button", {"pressed": 1, "stage": "layers"}) in lines and off == ["power_off"]
     assert not first.exists() and ("state", {"readonly": 1}) in lines
-    with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+    assert_collected(forked)
 
 
 # --- the stub resolver believes only an answer to its own question (review S3) --------------------

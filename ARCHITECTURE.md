@@ -4944,9 +4944,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "3be5a8238adf6fb7d3490507be95edfbd3aa4a257f38e7eb75647dd9cb8db58b",
-  "reviewed_at": "2026-12-30T05:19:18Z",
-  "summary": "Release 0.3.49 package versions, locks, Kolla image default and release docs; Hub dependency security locks; no API or schema change"
+  "source_sha256": "24a079471e02ad525d90b584942e0d31704da4a7f84e7179409adef1334623bd",
+  "reviewed_at": "2026-12-30T06:30:44Z",
+  "summary": "Release 0.3.50 versions; layer-download tests check only their own children; no product change"
 }
 ```
 <!-- architecture-review:end -->
