@@ -4944,9 +4944,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "b3ed39101b3fe573ae3d6b5b035f1a93089144591d1889cad0810ebfed982246",
-  "reviewed_at": "2026-12-30T03:00:26Z",
-  "summary": "Security lock upgrade only (uv.lock certifi/msgpack and, where flagged, urllib3/setuptools); no source, contract or structure change"
+  "source_sha256": "de1d0c445192b63cb7a919d719097992bfa0f8f69fecb9dd6a2897e0190764dc",
+  "reviewed_at": "2026-12-30T03:55:02Z",
+  "summary": "Security lock upgrade only (hub/uv.lock certifi, msgpack, setuptools); no source, contract or structure change"
 }
 ```
 <!-- architecture-review:end -->
