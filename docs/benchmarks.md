@@ -80,6 +80,99 @@ access to controller/compute management endpoints is a product prerequisite.
 The2026-10-28 owner correction withdraws the earlier proposed node-SSH checklist;
 retain its diagnostic evidence, but do not execute it as the next acceptance step.
 
+## Golden image versus layer (working source)
+
+`scripts/benchmarks/image_vs_layer` measures on a real OpenStack/Ceph cloud how long it takes from
+building an environment to a verified computation in N new VMs. It compares a complete ("golden")
+OS image with a SquashFS layer that VMs mount over a common base. It drives OpenStack directly and
+does not use the Palimpsest runtime or Hub.
+
+| Campaign | Question |
+| --- | --- |
+| `cold` | Build from nothing, deploy, compute. Every repetition rebuilds everything |
+| `reuse` | Four variants share one environment: cost of the first build, of one changed model, of a changed common package |
+| `rounds` | Deploy one prepared image and one prepared layer to 1–20 VMs at once, many times |
+
+`plan` needs no cloud, settings or SDK:
+
+```sh
+python scripts/benchmarks/image_vs_layer plan cold --reps 10
+python scripts/benchmarks/image_vs_layer plan reuse --reps 5
+python scripts/benchmarks/image_vs_layer plan rounds --reps 30 --sizes 1 2 4 10 20
+```
+
+Site identifiers, routes and approval bounds come from one private JSON file; keep it out of the repository, and the results too: they contain resource IDs.
+All values below are placeholders:
+
+```json
+{
+  "schema": "palimpsest.image-vs-layer.v1",
+  "cloud": "openstack",
+  "project_id": "00000000000000000000000000000001",
+  "network_id": "00000000-0000-0000-0000-000000000002",
+  "volume_type_id": "00000000-0000-0000-0000-000000000003",
+  "volume_type_name": "example-type",
+  "base_image_id": "00000000-0000-0000-0000-000000000004",
+  "consumer_flavor_id": "00000000-0000-0000-0000-000000000005",
+  "builder_flavor_id": "00000000-0000-0000-0000-000000000006",
+  "max_vms": 4,
+  "approved_until": "2030-01-01T00:00:00+00:00",
+  "reserved_windows": [["2029-12-31T18:00:00+00:00", "2029-12-31T20:00:00+00:00"]],
+  "ceph_hops": ["jump.example", "controller.example"],
+  "ceph_exec": ["docker", "exec", "cinder_volume"],
+  "ceph_client": "cinder",
+  "volume_pool": "volumes",
+  "allowed_health_warnings": [],
+  "lock_file": null
+}
+```
+
+`cloud` names an entry in `clouds.yaml`. The base image must be a raw Ubuntu 24.04 cloud image with cloud-init.
+`ceph_hops` are SSH hosts, outermost first; the runner needs read-only `ceph status`, `rbd info` and `rbd du`.
+`max_vms` bounds the consumer VMs that run together; one builder VM may run besides them.
+
+The commands below create billable resources and need the `cloud` extra and an approved window:
+
+```sh
+python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --config ~/bench/site.json --hours 8 --output ~/bench/cold
+python scripts/benchmarks/image_vs_layer run reuse --reps 5 --config ~/bench/site.json --hours 8 --output ~/bench/reuse
+python scripts/benchmarks/image_vs_layer prepare --config ~/bench/site.json --hours 3 --output ~/bench/prepared
+python scripts/benchmarks/image_vs_layer check --config ~/bench/site.json --prepared ~/bench/prepared/prepared.json
+python scripts/benchmarks/image_vs_layer run rounds --reps 30 --sizes 1 2 4 --prepared ~/bench/prepared/prepared.json \
+  --config ~/bench/site.json --hours 12 --output ~/bench/rounds
+```
+
+`prepare` builds the image and layer that `rounds` deploys and keeps them until their owner deletes them.
+`check` only reads. If an artifact is gone, or the guest script or base image changed, run `prepare` again.
+Each run writes `ledger.jsonl` in a new private directory. Its first event records the commit, whether these
+files had uncommitted changes, the SHA-256 of the runner and guest sources and of the settings file, and the inputs.
+It also records the SHA-256 of the workload and, for `rounds`, the prepared artifacts.
+
+A failed step keeps its volumes, snapshots and images for diagnosis, and nothing deletes them later. VMs are never kept:
+every run ends by deleting all VMs that carry its marker, also after an error, Ctrl-C, SIGTERM or a closed terminal.
+The last ledger event, `remaining`, lists everything of the run that still exists. If VMs could not be deleted, the
+campaign stops, `state.json` says `vms_left` and the command fails and prints their IDs. A killed process or lost host
+cannot clean up; find its resources by the marker in the ledger. A stop request lets API calls already in progress
+finish, so the command usually needs several minutes to end, and over an hour if Nova does not delete a VM. Under
+`nohup`, a closed terminal does not stop it.
+Nothing is created in the last 30 minutes of the approved time, which are kept for deleting.
+
+The results measured in December 2026 came from the original runners on the `exp/b4-small-results` branch,
+which stays unchanged. This version keeps their order of measurement, build inputs and guest scripts. It has been tested
+offline only, not yet on a cloud. Known differences from the original:
+
+- Site values are settings. Admission uses the real flavors, exact storage GiB and snapshots, and is repeated in time:
+  a step that waited too long for quota does not start.
+- A VM that cannot be deleted ends the campaign. Before, `cold` and `reuse` went on with the next arm.
+- `rounds` uses the guest script of `cold`. It mounts the layer read-only and checks its hash, but no longer records
+  write counters of the layer disk or kernel details. Its process timeout is 600 instead of 360 seconds.
+- `prepare` installs the packages separately for the image and the layer. `rounds` refuses them unless both file trees
+  have the same hash.
+- In the `rounds` ledger, `valid` and `vm_failed` are now `consumer_valid` and `consumer_failed`, and there are no
+  separate `volume` and `server` events. The original analysis scripts do not read it unchanged.
+
+GPU, k3s and storage-condition runners stay on that branch.
+
 ## Reproducible scenario scripts (working source)
 
 Do not generate a new benchmark driver for each run. The tracked scenario engine

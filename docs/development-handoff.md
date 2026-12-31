@@ -24,6 +24,20 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-01 image-versus-layer benchmark runners (offline tests only)
+
+Issue 206. Base: `dev` at 12d0b76, branch `exp/206-benchmark-runners`. The CPU runners of
+`exp/b4-small-results` now live in `scripts/benchmarks/image_vs_layer` with private site settings; see
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests of the package on macOS with Python 3.11 and 3.13, the other benchmark unit
+  tests, lane check and Ruff. The guest scripts are syntactically identical to the originals, and the order of
+  measurement and the build inputs were compared with the original modules.
+- Not live-verified: nothing ran against OpenStack, Ceph or a VM. Open points for the first authorized run: whether two
+  separate installs give equal file-tree hashes (`rounds` refuses otherwise), whether snapshots report their project
+  (deleting them needs it), and whether Glance deletes the image of a failed upload.
+- Pending owner approval: merge and any cloud run.
+
 ## 2026-12-29 OCI-root review follow-up (local only)
 
 An independent review of the two changes below led to these corrections, which replace what the

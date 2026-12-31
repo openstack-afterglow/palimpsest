@@ -58,7 +58,7 @@ PORTABLE_FILES = {
         hub_instance_carrier_gpu hub_instance_gpu
         environment_benchmark benchmark_workflow benchmark_openstack benchmark_reporting
         benchmark_scenarios benchmark_scenario_cloud benchmark_scenario_peer benchmark_scenario_workloads
-        benchmark_tensorflow_context
+        benchmark_tensorflow_context benchmark_image_vs_layer
         benchmark_station_cli benchmark_station_cloud benchmark_station_disk benchmark_station_measurements
         platforms process_session darwin_process project project_adapter project_runtime project_volumes oci_host
         ext4_upper oci_capture oci_commit vz_commit vz_commit_e2e vz_native_commit_tool vz_root_volume_lifecycle
