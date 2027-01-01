@@ -1871,6 +1871,7 @@ directly, uses neither the scenario engine nor the Hub, and takes only the fixed
 `benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
 `cloud.py` owns provider effects and marker-checked deletion, `campaign.py` the ledger and guest
 protocol, `cold.py`, `reuse.py` and `rounds.py` the measurements, and `*_guest.py` run inside the VMs.
+`cli.py` also samples the Ceph state during a run; `report.py` summarizes `cold` ledgers offline.
 
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
 station-wide operation lock spanning lifecycle/sample/disk/repair/cleanup.
@@ -4950,9 +4951,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "334c6ea71090ecb3bfbb5bccae91f743c49fcd6036e87bbf9fa4bde95ea851d4",
-  "reviewed_at": "2026-12-31T21:11:05Z",
-  "summary": "Add image-versus-layer benchmark harness under scripts/benchmarks; no product change"
+  "source_sha256": "8897b388f7b727995052bd33034879d3e512ba5713a12276e5dd1167c74407ff",
+  "reviewed_at": "2026-12-31T21:53:41Z",
+  "summary": "Benchmark runner cold gains the snapshot-golden arm, balanced order, storage sampling and an offline report; product code unchanged."
 }
 ```
 <!-- architecture-review:end -->

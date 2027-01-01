@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts/benchmarks/image_vs_layer"
 sys.path.append(str(PACKAGE.parent))
 
-from image_vs_layer import campaign, cli, cloud, cold, reuse, rounds, settings  # noqa: E402
+from image_vs_layer import campaign, cli, cloud, cold, report, reuse, rounds, settings  # noqa: E402
 
 SITE = {
     "schema": settings.SCHEMA,
@@ -67,6 +67,9 @@ class Fake:
 
     def settled(self, vid):
         assert vid in self.v
+
+    def storage_state(self):
+        return {"checks": [], "pgs": {"active+clean": 1}}
 
     def allocated(self, vid):
         return self.v[vid]["size"]
@@ -195,10 +198,9 @@ def events(outcome, name):
 def test_cold_completes_every_arm_and_leaves_nothing(tmp_path):
     out = go(tmp_path, cold.Cold, cold.plan(4, cold.ARMS), consumers=3)
     results = events(out, "arm_result")
-    assert out.status == "complete" and len(results) == 16
+    assert out.status == "complete" and len(results) == 20
     assert all(r["ok"] == 3 and "all_computed_s" in r for r in results)
-    assert not (out.fake.s or out.fake.v or out.fake.snap or out.fake.img) and out.fake.builders == 12
-    assert {cold.plan(4, cold.ARMS)[4 * r]["arm"] for r in range(4)} == set(cold.ARMS)
+    assert not (out.fake.s or out.fake.v or out.fake.snap or out.fake.img) and out.fake.builders == 16
 
 
 def test_cold_keeps_what_a_failed_arm_built_and_skips_a_dead_arm(tmp_path):
@@ -216,16 +218,191 @@ def test_cold_starts_no_arm_without_time_to_finish(tmp_path):
 
 
 def test_cold_resumes_in_the_original_order_and_survives_a_stuck_delete(tmp_path):
-    assert cold.plan(10, cold.ARMS, 4) == cold.plan(10, cold.ARMS)[16:]
+    assert cold.plan(10, cold.ARMS, 4) == cold.plan(10, cold.ARMS)[20:]
     fake = Fake(stuck={"c0-layer-0-boot": 99})
     out = go(tmp_path, cold.Cold, cold.plan(4, cold.ARMS), fake=fake, consumers=3)
-    assert out.status == "complete" and len(events(out, "arm_result")) == 16
+    assert out.status == "complete" and len(events(out, "arm_result")) == 20
     assert [r["id"] for r in events(out, "leaked")] == ["c0-layer"]
 
 
 @pytest.mark.parametrize("names", [cold.ARMS, reuse.ARMS])
 def test_no_arm_name_could_claim_another_arms_resources(names):
     assert not [(a, b) for a in names for b in names if a != b and b.startswith(a + "-")]
+
+
+def test_snapshot_golden_boots_clones_of_the_built_image(tmp_path):
+    fake, seen = Fake(), {}
+    volume, attach = fake.volume, fake.attach
+    fake.volume = lambda name, size, **k: seen.setdefault(name, (size, k)) and volume(name, size, **k)
+    built = []
+    fake.attach = lambda server, vid: (
+        built.append((fake.s[server][1]["arm"], fake.v[vid]["name"])),
+        attach(server, vid),
+    )
+    out = go(tmp_path, cold.Cold, cold.plan(1, ("snapshot-golden",)), fake=fake, consumers=2)
+    assert events(out, "arm_result")[0]["failed"] is None and not events(out, "uploaded")
+    assert built == [("build-golden", "c0-snapshot-golden-target")]
+    assert seen["c0-snapshot-golden-target"] == (20, {"image": "u"})
+    (size, origin), other = seen["c0-snapshot-golden-0-boot"], seen["c0-snapshot-golden-1-boot"]
+    assert (size, origin) == other and size == 20 and list(origin) == ["snapshot"]
+    assert [r["parent"] for r in events(out, "clone")] == [{"image": origin["snapshot"]}] * 2
+    assert not any("store" in name for name in seen) and not (fake.v or fake.snap or fake.s)
+
+
+def test_cold_order_is_balanced():
+    arms = ("layer", "snapshot-golden", "golden")
+    orders = [tuple(cold.order(rep, arms)) for rep in range(10)]
+    assert len(set(orders[:6])) == 6 and orders[6:] == orders[:4]
+    for a in arms:
+        assert all(sum(o.index(a) < o.index(b) for o in orders) == 5 for b in arms if b != a)
+
+
+def write_run(directory, times, *, samples=(), arms=("layer", "golden"), **begin):
+    """`times`: (rep, arm, built, ready, done); done None means failed, "cut" interrupted."""
+    directory.mkdir()
+    head = {"event": "begin", "mode": "cold", "inputs": {"arms": list(arms), "vms": 1}, "source_sha256": "s",
+            **dict.fromkeys(report.SAME, "x"), **begin}  # fmt: skip
+    rows, clock = [head], 0
+    for rep, arm, built, ready, done in times:
+        key = f"c{rep}-{arm}"
+        rows.append({"event": "arm_start", "id": key, "rep": rep, "arm": arm, "time_ns": clock * 10**9})
+        clock += 100
+        good = isinstance(done, int)
+        result = {"built_s": built, "artifact_ready_s": ready, "all_computed_s": done} if good else {}
+        rows.append({"event": "arm_result", "id": key, "rep": rep, "arm": arm, "failed": None if good else "x",
+                     "interrupted": done == "cut", "time_ns": clock * 10**9, **result})  # fmt: skip
+    (directory / "ledger.jsonl").write_text("\n".join(map(json.dumps, rows)) + '\n{"half')
+    (directory / "storage.jsonl").write_text("\n".join(map(json.dumps, samples)))
+    return directory
+
+
+def test_report_pairs_repetitions_and_marks_storage_problems(tmp_path):
+    states = [
+        ("active+clean+scrubbing", []),
+        ("active+clean", []),
+        ("active+clean", ["SLOW_OPS"]),
+        ("active+clean", []),
+    ]
+    samples = [{"time": 50 + 100 * n, "checks": c, "pgs": {s: 9}} for n, (s, c) in enumerate(states)]
+    done = [(0, "layer", 10, 12, 20), (0, "golden", 11, 50, 60), (1, "golden", 11, 51, 63), (1, "layer", 10, 13, 30)]
+    run = write_run(tmp_path / "a", [*done, (2, "layer", 1, 1, None), (2, "golden", 11, 50, 61)], samples=samples)
+    names, rows, notes = report.collect([run])
+    assert names == ["layer", "golden"] and not notes
+    assert [r["disturbed"] for r in rows] == [False, False, True, False, False, False]
+    assert rows[1]["publish_s"] == 39 and rows[1]["deploy_s"] == 10
+    everything, quiet = report.render([run]).split("Without the 1 arms")
+    assert "| layer | 2/3 | 0/2 | 10.0 | 2.5 | 12.5 | 25.0 | 20.0 to 30.0 |" in everything
+    assert "| layer - golden | 2 | -36.5 | -40.0 to -33.0 | 2/2 | 0.5000 |" in everything
+    assert "| layer - golden | 1 | -40.0 | -40.0 to -40.0 | 1/1 | 1.0000 |" in quiet
+
+
+@pytest.mark.parametrize(
+    ("sample", "bad"),
+    [
+        ({"checks": [], "pgs": {"active+clean": 1}}, False),
+        ({"checks": ["PG_NOT_DEEP_SCRUBBED"], "pgs": {"active+clean+scrubbing+deep": 1}}, False),
+        ({"checks": ["OSD_DOWN"], "pgs": {"active+clean": 1}}, True),
+        ({"checks": [], "pgs": {"active+undersized": 1}}, True),
+        ({"checks": [], "pgs": {"active+clean+laggy": 1}}, True),
+        ({"error": "ssh"}, True),
+    ],
+)
+def test_what_counts_as_a_storage_problem(sample, bad):
+    assert report.disturbed([{"time": 100, **sample}], 0, 200) == bad
+    assert report.disturbed([{"time": 100, **sample}], 0, 300)  # two minutes without a sample
+
+
+def test_report_replaces_only_repetitions_that_were_cut_off(tmp_path):
+    whole = [(0, "layer", 1, 2, 20), (0, "golden", 1, 2, 60)]
+    first = write_run(tmp_path / "a", [*whole, (1, "golden", 1, 2, 1), (1, "layer", 1, 2, "cut")])
+    ended = write_run(tmp_path / "b", [*whole, (1, "golden", 1, 2, 1)])
+    second = write_run(tmp_path / "c", [(1, "golden", 1, 2, 70), (1, "layer", 1, 2, None)], source_sha256="t")
+    for run, results in ((first, 2), (ended, 1)):
+        _, rows, notes = report.collect([run, second])
+        assert [(r["rep"], r["arm"], r["all_computed_s"]) for r in rows][2:] == [(1, "golden", 70), (1, "layer", None)]
+        assert notes == [f"Not used: repetition 1 of {run.name} was cut off after {results} arm results.",
+                         "Note: c ran a different version of the runner."]  # fmt: skip
+    with pytest.raises(SystemExit, match="complete in two runs"):
+        report.collect([first, first])
+    with pytest.raises(SystemExit, match="guest_sha256"):
+        report.collect([first, write_run(tmp_path / "d", [], guest_sha256="y")])
+    with pytest.raises(SystemExit, match="arms or number"):
+        report.collect([first, write_run(tmp_path / "e", [], arms=("layer",))])
+    with pytest.raises(SystemExit, match="not a `cold` run"):
+        report.collect([write_run(tmp_path / "f", [], mode="reuse")])
+
+
+def test_report_names_real_failures_of_a_dropped_repetition(tmp_path):
+    run = write_run(tmp_path / "a", [(0, "layer", 1, 2, None), (0, "golden", 1, 2, "cut")])
+    _, rows, notes = report.collect([run])
+    assert rows == [] and notes[1:] == ["It contained a real failure: layer, x"]
+
+
+@pytest.mark.parametrize("own_failure", [False, True])
+def test_only_a_stop_request_marks_an_arm_as_interrupted(tmp_path, own_failure):
+    fake = Fake()
+    run, _ = clocked(tmp_path, cold.Cold, fake, consumers=2)
+    run.make = lambda *a: None
+    consumed = []
+
+    def consume(name, arm, art):
+        consumed.append(name)
+        if own_failure and name.endswith("-0"):
+            raise RuntimeError("guest failed")
+        fake.stopping = True
+        raise cloud.Stop("interrupted")
+
+    run.consume = consume
+    run.one_arm({"rep": 0, "arm": "layer"})
+    ledger = report.lines(tmp_path / "ledger.jsonl")
+    (result,) = [r for r in ledger if r["event"] == "arm_result"]
+    assert len(consumed) == 2 and result["failed"] and result["interrupted"] == (not own_failure)
+
+
+def test_a_failed_identity_check_is_a_real_failure(tmp_path):
+    fake = Fake()
+    run, _ = clocked(tmp_path, cold.Cold, fake, consumers=1)
+
+    def make(*args):
+        fake.stopping = True
+        raise cloud.Stop("volume binding")
+
+    run.make = make
+    run.one_arm({"rep": 0, "arm": "layer"})
+    (result,) = [r for r in report.lines(tmp_path / "ledger.jsonl") if r["event"] == "arm_result"]
+    assert result["interrupted"] is False
+
+
+def test_a_renewed_approval_keeps_the_fingerprint():
+    site = settings.parse({**SITE, "approved_until": "2030-01-01T00:00:00Z"})
+    later = settings.parse({**SITE, "approved_until": "2031-01-01T00:00:00Z", "max_vms": 9, "lock_file": "/x"})
+    other = settings.parse({**SITE, "approved_until": "2030-01-01T00:00:00Z", "volume_type_name": "other"})
+    assert site.fingerprint() == later.fingerprint() != other.fingerprint()
+
+
+def test_report_counts_skipped_arms_and_checks_every_clone(tmp_path):
+    fake = Fake({f"c{r}-golden-build" for r in range(9)})
+    out = go(tmp_path, cold.Cold, cold.plan(5, ("layer", "golden", "snapshot-golden")), fake=fake, consumers=2)
+    head = {"event": "begin", "mode": "cold", "inputs": {"arms": ["layer", "golden", "snapshot-golden"], "vms": 2},
+            "source_sha256": "s", **dict.fromkeys(report.SAME, "x")}  # fmt: skip
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("\n".join(json.dumps(r) for r in [head, *out.rows]))
+    text = report.render([tmp_path])
+    assert (
+        "| golden | 0/5 | 0/0 |" in text
+        and "| layer | 5/5 | 5/5 |" in text
+        and "| snapshot-golden | 5/5 | 5/5 |" in text
+    )
+    wrong = [
+        {**r, "parent": {"image": "other"}} if r["event"] == "clone" and "snapshot" in r["key"] else r for r in out.rows
+    ]
+    ledger.write_text("\n".join(json.dumps(r) for r in [head, *wrong]))
+    assert "| snapshot-golden | 5/5 | 0/5 |" in report.render([tmp_path])
+
+
+def test_sign_test():
+    assert report.sign_test([-1] * 10) == pytest.approx(2 / 1024) == report.sign_test([1] * 10)
+    assert report.sign_test([-1] * 9 + [1, 0]) == pytest.approx(22 / 1024) and report.sign_test([0]) == 1.0
 
 
 # reuse
@@ -624,7 +801,7 @@ def test_one_failed_listing_does_not_end_a_cold_campaign(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Fake, "owned_servers", once)
     out = go(tmp_path, cold.Cold, cold.plan(1, cold.ARMS), fake=fake, consumers=1)
-    assert out.status == "complete" and failed == ["c0-layer"] and len(events(out, "arm_result")) == 4
+    assert out.status == "complete" and failed == ["c0-layer"] and len(events(out, "arm_result")) == 5
 
 
 @pytest.mark.parametrize(
@@ -654,6 +831,9 @@ def test_the_command_works_from_start_to_end(tmp_path, monkeypatch, command):
     assert last["event"] == "remaining" and last["servers"] == [] and not fake.s
     assert json.loads((output / "state.json").read_text())["status"] == "complete"
     assert output.stat().st_mode & 0o077 == 0
+    assert json.loads((output / "storage.jsonl").read_text().splitlines()[0])["checks"] == []
+    if command[1:2] == ["cold"]:
+        assert "| layer | 1/1 | 1/1 |" in report.render([output])
     if command == ["prepare"]:
         art = json.loads((output / "prepared.json").read_text())
         assert cli.PREPARED <= set(art) and last["images"] == [art["image"]]

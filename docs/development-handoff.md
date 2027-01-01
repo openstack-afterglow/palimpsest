@@ -24,6 +24,13 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-01 snapshot-published golden image, experiment A (offline tests only)
+
+Issue 207, branch `exp/207-golden-snapshot` on top of the runners below. `cold` gains the arm `snapshot-golden`, a balanced
+order, a Ceph state log and an offline `report`. The comparison, its expected values and the rules for counting data are
+fixed in [benchmarks.md](benchmarks.md#planned-is-a-golden-image-still-slower-when-it-is-not-uploaded) before any
+measurement. Guest scripts are unchanged. No cloud run yet; pending owner approval: the trial, the campaign and its window.
+
 ## 2027-01-01 image-versus-layer benchmark runners (offline tests only)
 
 Issue 206. Base: `dev` at 12d0b76, branch `exp/206-benchmark-runners`. The CPU runners of

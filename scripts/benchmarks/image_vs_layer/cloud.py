@@ -120,6 +120,11 @@ class Cloud:
         )
         return json.loads(raw)
 
+    def storage_state(self):
+        status = self.ceph("ceph", "status")
+        states = {x["state_name"]: x["count"] for x in status["pgmap"]["pgs_by_state"]}
+        return {"checks": sorted(status["health"]["checks"]), "pgs": states}
+
     def health(self):
         status = self.ceph("ceph", "status")
         checks, osds = sorted(status["health"]["checks"]), status["osdmap"]

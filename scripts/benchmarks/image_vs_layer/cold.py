@@ -2,6 +2,7 @@
 
 layer         fresh builder VM: pip install -> SquashFS layer -> snapshot -> N VMs clone it -> compute
 golden        fresh builder VM: pip install into a fresh OS volume -> Glance upload -> N VMs boot it -> compute
+snapshot-golden  the same build -> snapshot instead of upload -> N VMs boot clones of it -> compute
 docker-layer  fresh builder VM: Docker Hub layers -> one SquashFS layer -> snapshot -> N VMs clone it -> compute
 docker-pull   no build: N plain VMs install Docker, each pulls the same image from Docker Hub -> compute
 
@@ -16,19 +17,29 @@ from .campaign import BOOT_GIB, BUILD_GIB, STEP_S, STORE_GIB, WHEEL, Campaign, b
 from .cloud import Stop, WindowEnd
 
 # Resources are found by name prefix, so no arm name may be another arm's name plus "-...".
-ARMS = ("layer", "golden", "docker-layer", "docker-pull")
+ARMS = ("layer", "golden", "snapshot-golden", "docker-layer", "docker-pull")
+GOLDEN = ("golden", "snapshot-golden")  # the guest runs the same build and the same computation for both
 DEFAULT_ARMS = ("layer", "golden", "docker-layer")
 PULL_GIB = 40  # the unpacked CUDA image plus its download does not fit 20 GiB comfortably
 DOCKER_REF = "docker.io/pytorch/pytorch@sha256:dab81780fd94483b67b4b5679cc0024939b08e48540d39476d284cb29002ed69"
 MAX_FAILED_ARMS, MAX_ROW, MAX_LEAKS = 12, 3, 3
+OBSERVE_TRIES, RETRY_S = 3, 30
+INTERRUPTED = brief(Stop("interrupted"))  # other `Stop` errors, such as a failed identity check, are real failures
+
+
+def order(rep, arms):
+    """Rotate every second repetition and reverse the one between: each arm runs before each other arm equally often."""
+    turn = rep // 2 % len(arms)
+    row = [*arms[turn:], *arms[:turn]]
+    return row[::-1] if rep % 2 else row
 
 
 def plan(reps, arms, start=0):
-    return [{"rep": r, "arm": a} for r in range(start, reps) for a in arms[r % len(arms) :] + arms[: r % len(arms)]]
+    return [{"rep": r, "arm": a} for r in range(start, reps) for a in order(r, arms)]
 
 
 def valid(proof, arm):
-    want = "2.8.0+cpu" if arm in ("layer", "golden") else "2.8.0+cu126"
+    want = "2.8.0+cpu" if arm in ("layer", *GOLDEN) else "2.8.0+cu126"
     return (
         proof["success"]
         and proof["framework_version"] == want
@@ -56,9 +67,15 @@ class Cold(Campaign):
         """Build one artifact and publish it: a Glance image for golden, a volume snapshot for a layer."""
         t0 = self.monotonic()
         boot = self.create("volume", f"{key}-build", BUILD_GIB, image=self.base_image)
-        gib = BOOT_GIB if arm == "golden" else STORE_GIB
-        art["target"] = self.create("volume", f"{key}-target", gib, image=self.base_image if arm == "golden" else None)
-        cfg = {"arm": "build-" + arm, "target_gib": gib, "wheel": WHEEL, "ref": DOCKER_REF}
+        golden = arm in GOLDEN
+        gib = BOOT_GIB if golden else STORE_GIB
+        art["target"] = self.create("volume", f"{key}-target", gib, image=self.base_image if golden else None)
+        cfg = {
+            "arm": "build-golden" if golden else "build-" + arm,
+            "target_gib": gib,
+            "wheel": WHEEL,
+            "ref": DOCKER_REF,
+        }
         row = self.build(f"{key}-build", cfg, boot, art["target"], 5400)
         self.cloud.delete_volume(boot)
         art.update({k: row[k] for k in ("blob", "blob_bytes", "tree") if k in row})
@@ -69,8 +86,17 @@ class Cold(Campaign):
             art["image"], attempts = self.create("upload", art["target"], key, self.rec, self.deadline)
             self.rec("uploaded", id=key, attempts=attempts)
         else:
-            self.cloud.readonly(art["target"])
+            if golden:
+                self.cloud.settled(art["target"])
+            else:
+                self.cloud.readonly(art["target"])
             art["snapshot"] = self.create("snapshot", art["target"])
+
+    def origin(self, arm, art):
+        """What a consumer's boot volume is cloned from."""
+        if arm == "snapshot-golden":
+            return {"snapshot": art["snapshot"]}
+        return {"image": art["image"] if arm == "golden" else self.base_image}
 
     def consume(self, name, arm, art):
         """Create one VM from the artifact and wait for its verified computation."""
@@ -79,9 +105,14 @@ class Cold(Campaign):
             "volume",
             f"{name}-boot",
             PULL_GIB if arm == "docker-pull" else BOOT_GIB,
-            image=art["image"] if arm == "golden" else self.base_image,
+            **self.origin(arm, art),
         )
-        cfg = {"arm": arm, "nonce": uuid.uuid4().hex, "argv": self.argv, "ref": DOCKER_REF}
+        cfg = {
+            "arm": "golden" if arm in GOLDEN else arm,
+            "nonce": uuid.uuid4().hex,
+            "argv": self.argv,
+            "ref": DOCKER_REF,
+        }
         volumes = [boot]
         if arm in ("layer", "docker-layer"):
             store = self.create("volume", f"{name}-store", STORE_GIB, snapshot=art["snapshot"])
@@ -101,20 +132,46 @@ class Cold(Campaign):
         """Start `count` VMs together. A failed VM is recorded and returned as its name, not raised."""
         barrier = threading.Barrier(count)
 
+        self.failures = set()
+
         def work(i):
             try:
                 barrier.wait(timeout=180)
                 return self.consume(f"{key}-{i}", arm, art)
             except Exception as error:
+                self.failures.add(brief(error))
                 self.rec("consumer_failed", key=f"{key}-{i}", error=brief(error))
                 return f"{key}-{i}"
 
         rows = self.parallel(work, range(count))
         return [r for r in rows if isinstance(r, dict)], [r for r in rows if isinstance(r, str)]
 
+    def lineage(self, volume):
+        """A side observation made after the measurement; losing it must not stop the campaign."""
+        reason = "interrupted"
+        for _ in range(OBSERVE_TRIES):
+            if self.cloud.stopping:
+                break
+            try:
+                return self.cloud.parent(volume)
+            except Exception as error:
+                reason = brief(error, 200)
+                self.pause(RETRY_S)
+        return {"unverified": reason}
+
+    def record_parents(self, rows):
+        """Proof of what was cloned. Taken after the measurement."""
+        parent = {}
+        for row in rows:
+            for volume in row["volumes"]:
+                if "unverified" not in parent:  # Ceph out of reach: do not keep the VMs of this batch waiting
+                    parent = self.lineage(volume) or {}
+                self.rec("clone", key=row["key"], volume=volume, parent=parent)
+
     def need(self, arm):
-        per_vm = PULL_GIB if arm == "docker-pull" else BOOT_GIB + (0 if arm == "golden" else STORE_GIB)
-        artifact = 0 if arm == "docker-pull" else BOOT_GIB if arm == "golden" else 2 * STORE_GIB  # volume + snapshot
+        per_vm = PULL_GIB if arm == "docker-pull" else BOOT_GIB + (0 if arm in GOLDEN else STORE_GIB)
+        # A snapshot counts like a second volume.
+        artifact = {"golden": BOOT_GIB, "snapshot-golden": 2 * BOOT_GIB, "docker-pull": 0}.get(arm, 2 * STORE_GIB)
         return {
             "builders": 1,
             "consumers": self.consumers,
@@ -125,7 +182,7 @@ class Cold(Campaign):
 
     def one_arm(self, spec, seconds=STEP_S):
         rep, arm = spec["rep"], spec["arm"]
-        key, art, failed, done, mark = f"c{rep}-{arm}", {}, None, [], {}
+        key, art, failed, done, mark, stopped = f"c{rep}-{arm}", {}, None, [], {}, False
         self.admit(seconds, **self.need(arm))
         t0 = self.monotonic()
         self.rec("arm_start", id=key, **spec)
@@ -135,12 +192,17 @@ class Cold(Campaign):
             mark["artifact_ready_s"] = self.monotonic() - t0
             done, bad = self.deploy(key, arm, art, self.consumers)
             if bad:
+                stopped = self.failures == {INTERRUPTED}
                 failed = f"{len(bad)} of {self.consumers} consumers failed"
             else:
                 mark["all_computed_s"] = max(r["end"] for r in done) - t0
         except Exception as error:
-            failed = brief(error)
-        self.rec("arm_result", id=key, **spec, ok=len(done), requested=self.consumers, failed=failed, **mark)
+            failed, stopped = brief(error), brief(error) == INTERRUPTED
+        # Interrupted: a stop request is the only reason. A VM that failed by itself makes it a real failure.
+        self.rec("arm_result", id=key, **spec, ok=len(done), requested=self.consumers, failed=failed,
+                 interrupted=self.cloud.stopping and stopped, **mark)  # fmt: skip
+        self.rec("published", id=key, **{k: art.get(k) for k in ("target", "snapshot", "image")})
+        self.record_parents(done)
         if failed:
             self.save_consoles(key)
         self.clear(key)

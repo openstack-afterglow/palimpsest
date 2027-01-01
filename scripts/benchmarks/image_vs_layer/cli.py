@@ -10,11 +10,12 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 
-from . import cold, reuse, rounds, settings
+from . import cold, report, reuse, rounds, settings
 from .campaign import BOOT_GIB, BUILD_GIB, STEP_S, STORE_GIB, brief
 from .cloud import Cloud, Stop
 
@@ -148,6 +149,31 @@ def peak(args):
     ]
 
 
+@contextlib.contextmanager
+def watch_storage(cloud, path, interval=30):
+    """Note the Ceph state every `interval` seconds, so that runs during a storage problem can be marked later."""
+    done = threading.Event()
+
+    def watch():
+        with path.open("a") as stream:
+            while not done.is_set():
+                row = {"time": time.time()}
+                try:
+                    row.update(cloud.storage_state())
+                except Exception as error:
+                    row["error"] = brief(error, 200)
+                print(json.dumps(row), file=stream, flush=True)
+                done.wait(interval)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(60)
+
+
 def finish(run, mode, args, site, code):
     """Run the campaign, then always delete every VM of this run and record what remains."""
     status, left = "failed", None
@@ -215,8 +241,8 @@ def execute(args, site):
         code["workload_sha256"] = sha256(json.dumps(common["argv"]).encode())
         if mode == "rounds":
             inputs["prepared"] = art
-        run.rec("begin", mode=mode, inputs=inputs, settings_sha256=sha256(args.config.read_bytes()), **code)
-        with stop_signals(cloud):
+        run.rec("begin", mode=mode, inputs=inputs, settings_sha256=site.fingerprint(), **code)
+        with stop_signals(cloud), watch_storage(cloud, args.output / "storage.jsonl"):
             finish(run, mode, args, site, code)
     return 0
 
@@ -259,6 +285,8 @@ def parser():
                 if name == "rounds":
                     p.add_argument("--prepared", type=Path, required=True, help="prepared.json written by `prepare`")
     _live(commands.add_parser("prepare", help="build and keep the artifacts that `rounds` deploys"))
+    p = commands.add_parser("report", help="summarize finished `cold` runs; needs no cloud")
+    p.add_argument("runs", nargs="+", type=Path, help="output directories of one campaign, in order")
     p = commands.add_parser("check", help="read-only: are the prepared artifacts still there?")
     p.add_argument("--config", type=Path, required=True)
     p.add_argument("--prepared", type=Path, required=True)
@@ -281,6 +309,9 @@ def main(argv):
     if args.command == "plan":
         specs = specs_of(args)
         print(json.dumps({"campaign": args.campaign, "peak_vms": peak(args), "steps": len(specs), "order": specs}))
+        return 0
+    if args.command == "report":
+        print(report.render(args.runs))
         return 0
     site = settings.load(args.config)
     if args.command == "check":
