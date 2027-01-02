@@ -505,7 +505,7 @@ def test_reuse_after_a_failed_build_no_vm_stays_and_no_later_build_starts(tmp_pa
 
 def test_reuse_starts_no_waiting_build_after_a_failure(tmp_path):
     bad = {f"u0j2-golden-patch-v{i}-2-build" for i in (0, 1)}
-    fake = Meeting([], 1, bad=bad)
+    fake = Meeting(list(bad), 2, bad=bad)  # both run before either fails, whatever the thread timing
     go(tmp_path, reuse.Reuse, reuse.plan(1, 0, ("golden-patch",), (2,)), fake=fake)
     assert {key for key in fake.started if "-2-build" in key} == bad and not fake.s
 
