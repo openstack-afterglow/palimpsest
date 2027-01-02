@@ -1,5 +1,6 @@
 """Site settings. Every identifier, route and approval bound comes from one private JSON file, never from source."""
 
+import hashlib
 import json
 import re
 import uuid
@@ -38,6 +39,12 @@ class Settings:
     volume_pool: str
     allowed_health_warnings: tuple
     lock_file: Path | None
+
+    def fingerprint(self):
+        """What must stay the same when a campaign is resumed. A renewed approval or another lock file may differ."""
+        bounds = {"approved_until", "reserved_windows", "max_vms", "lock_file"}
+        kept = {k: v for k, v in vars(self).items() if k not in bounds}
+        return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()
 
     def check_window(self, start, end):
         if not start < end <= self.approved_until:  # also refuses NaN

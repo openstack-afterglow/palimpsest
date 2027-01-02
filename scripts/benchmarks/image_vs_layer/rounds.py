@@ -8,10 +8,10 @@ import random
 
 from .campaign import BOOT_GIB, STORE_GIB, brief
 from .cloud import Stop, WindowEnd
-from .cold import Cold
+from .cold import RETRY_S, Cold
 
 SEED, PATHS = 20261217, ("golden", "layer")
-OBSERVE_TRIES, RELEASE_TRIES, RETRY_S, MAX_DEFERRED = 3, 4, 30, 20
+RELEASE_TRIES, MAX_DEFERRED = 4, 20
 MAX_FAILED_VMS, MAX_DEAD_BATCHES = 40, 3
 
 
@@ -33,19 +33,6 @@ class Rounds(Cold):
     def __init__(self, *a, prepared, **k):
         super().__init__(*a, consumers=0, **k)
         self.art, self.keep, self.failed_vms, self.dead, self.deferred = prepared, set(), 0, 0, 0
-
-    def lineage(self, volume):
-        """A side observation made after the measurement; losing it must not stop the campaign."""
-        reason = "interrupted"
-        for _ in range(OBSERVE_TRIES):
-            if self.cloud.stopping:
-                break
-            try:
-                return self.cloud.parent(volume)
-            except Exception as error:
-                reason = brief(error, 200)
-                self.pause(RETRY_S)
-        return {"unverified": reason}
 
     def release(self, rows):
         """Delete a finished batch. Slow volume deletes are retried, then left to the final cleanup and counted."""
@@ -92,12 +79,7 @@ class Rounds(Cold):
         begun = self.monotonic()
         done, bad = self.deploy(bid, path, self.art, c)
         wall = None if bad else max(r["end"] for r in done) - begun
-        parent = {}
-        for row in done:
-            for volume in row["volumes"]:
-                if "unverified" not in parent:  # Ceph out of reach: do not keep the VMs of this batch waiting
-                    parent = self.lineage(volume) or {}
-                self.rec("clone", key=row["key"], volume=volume, parent=parent)
+        self.record_parents(done)
         self.rec("batch_result", id=bid, **spec, ok=len(done), failed=len(bad), wall_s=wall,
                  per_vm_s=sorted(r["total_s"] for r in done))  # fmt: skip
         for key in bad:

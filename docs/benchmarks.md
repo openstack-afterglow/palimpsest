@@ -89,7 +89,7 @@ does not use the Palimpsest runtime or Hub.
 
 | Campaign | Question |
 | --- | --- |
-| `cold` | Build from nothing, deploy, compute. Every repetition rebuilds everything |
+| `cold` | Build from nothing, deploy, compute. Every repetition rebuilds everything. `snapshot-golden` publishes the image as a snapshot instead of a Glance upload |
 | `reuse` | Four variants share one environment: cost of the first build, of one changed model, of a changed common package |
 | `rounds` | Deploy one prepared image and one prepared layer to 1–20 VMs at once, many times |
 
@@ -157,12 +157,59 @@ finish, so the command usually needs several minutes to end, and over an hour if
 `nohup`, a closed terminal does not stop it.
 Nothing is created in the last 30 minutes of the approved time, which are kept for deleting.
 
+While a campaign runs, `storage.jsonl` notes the Ceph state every 30 seconds. `report` summarizes `cold` runs
+offline: stage medians, paired differences per repetition with an exact sign test, whether RBD confirms that each VM uses
+a clone of the published artifact, and the same tables without the arms that met a storage problem. That means:
+`SLOW_OPS`, `OSD_DOWN`, a placement group that is not active+clean or is laggy, or two minutes without a sample.
+
+- In a complete repetition a failed or skipped arm is counted and never replaced. That includes an arm that ran into the end
+  of the approved time.
+- Only a repetition that was cut off is dropped as a whole, and a resumed run (`--start`) repeats it. The report names every
+  arm that had failed by itself in it, and those failures are published with the result. If the runner was killed before it
+  wrote the result of an arm, only the `consumer_failed` events in the ledger show the failure.
+- Do not stop a run because an arm looks slow: let it time out, so that it counts as a failure. After any other stop, write
+  down the reason.
+- Before resuming, run `report` and start at the first repetition that it does not count.
+- A resumed run may use a renewed `approved_until`, other `reserved_windows`, `max_vms` or `lock_file`. Every other setting
+  must stay the same, also the allowed Ceph warnings and the route to Ceph, so settle them before the first run.
+- "Clones proven" can also be low because Ceph was out of reach; the `clone` events tell the causes apart.
+
+```sh
+python scripts/benchmarks/image_vs_layer report ~/bench/cold  # a resumed campaign: all its directories
+```
+
+### Planned: is a golden image still slower when it is not uploaded?
+
+Written before the measurement (issue 207). In December 2026 the layer arm published a snapshot (2.3 s) but the golden arm
+uploaded an image (1,576 s), so the effect of layers and of skipping the upload could not be separated.
+
+```sh
+python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --arms layer snapshot-golden golden \
+  --config ~/bench/site.json --hours 10 --output ~/bench/exp-a
+```
+
+- **Order.** Every order of the three arms is used, each followed by its reverse, so `layer` runs before
+  `snapshot-golden` in 5 of 10 repetitions.
+- **Expected**, from the December medians of each stage: `layer` 160 + 2.3 + 127 = about 289 s, `snapshot-golden`
+  178 + 2.3 + 113 = about 293 s, so nearly equal. The median of the whole `layer` runs was 278.5 s; a sum of stage medians
+  need not equal it.
+- **Main comparison.** `layer` against `snapshot-golden`, paired by repetition, on the time from the first builder
+  request to the last verified computation. All counted repetitions are used; the table without storage problems is
+  shown beside it.
+- **Reading the result.** With 10 pairs the sign test needs at least 9 in one direction for p below 0.05, so it finds only a
+  consistent difference. Otherwise the result is "no difference shown", with the range of differences, not "equal".
+- **Trial.** One repetition with one VM (`--reps 1 --vms 1`) checks the path first. It is reported as a trial and never
+  pooled. If RBD shows that the clones have no parent, the campaign does not start.
+- The expectation is not edited afterwards; deviations are reported.
+
 The results measured in December 2026 came from the original runners on the `exp/b4-small-results` branch,
-which stays unchanged. This version keeps their order of measurement, build inputs and guest scripts. It has been tested
+which stays unchanged. This version keeps their build inputs and guest scripts, and the order of measurement of `reuse` and `rounds`. It has been tested
 offline only, not yet on a cloud. Known differences from the original:
 
 - Site values are settings. Admission uses the real flavors, exact storage GiB and snapshots, and is repeated in time:
   a step that waited too long for quota does not start.
+- `cold` only rotated its arms before, so `layer` mostly ran just before the same neighbour. Now every second repetition is
+  reversed and each arm runs before each other arm equally often.
 - A VM that cannot be deleted ends the campaign. Before, `cold` and `reuse` went on with the next arm.
 - `rounds` uses the guest script of `cold`. It mounts the layer read-only and checks its hash, but no longer records
   write counters of the layer disk or kernel details. Its process timeout is 600 instead of 360 seconds.
