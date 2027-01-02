@@ -4,6 +4,8 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Benchmarks: `image_vs_layer run gpu` compares a layer, a golden snapshot and a direct installation on one GPU VM at a
+  time and refuses a computation on the CPU. Product code is unchanged.
 - Benchmarks: `image_vs_layer run reuse` can run builds together (`--jobs`), choose arms and continue a campaign. Deleting
   builder disks is no longer part of a measured time, a routine Ceph scrub does not block a step, and the API interface
   is a setting. Product code is unchanged.

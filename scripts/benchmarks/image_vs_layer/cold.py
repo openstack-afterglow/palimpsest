@@ -24,6 +24,7 @@ PULL_GIB = 40  # the unpacked CUDA image plus its download does not fit 20 GiB c
 DOCKER_REF = "docker.io/pytorch/pytorch@sha256:dab81780fd94483b67b4b5679cc0024939b08e48540d39476d284cb29002ed69"
 MAX_FAILED_ARMS, MAX_ROW, MAX_LEAKS = 12, 3, 3
 OBSERVE_TRIES, RETRY_S = 3, 30
+NO_ARTIFACT = ("docker-pull", "direct")  # nothing is built or published before the VMs start
 INTERRUPTED = brief(Stop("interrupted"))  # other `Stop` errors, such as a failed identity check, are real failures
 
 
@@ -59,6 +60,9 @@ class Cold(Campaign):
         "docker-pull": ["docker.io"],
     }
 
+    WHEEL, BOOT = WHEEL, BOOT_GIB
+    valid = staticmethod(valid)
+
     def __init__(self, *a, consumers, **k):
         super().__init__(*a, **k)
         self.consumers, self.leaks = consumers, 0
@@ -68,19 +72,21 @@ class Cold(Campaign):
         t0 = self.monotonic()
         boot = self.create("volume", f"{key}-build", BUILD_GIB, image=self.base_image)
         golden = arm in GOLDEN
-        gib = BOOT_GIB if golden else STORE_GIB
+        gib = self.BOOT if golden else STORE_GIB
         art["target"] = self.create("volume", f"{key}-target", gib, image=self.base_image if golden else None)
         cfg = {
             "arm": "build-golden" if golden else "build-" + arm,
             "target_gib": gib,
-            "wheel": WHEEL,
+            "wheel": self.WHEEL,
             "ref": DOCKER_REF,
+            **self.install_options(),
         }
         row = self.build(f"{key}-build", cfg, boot, art["target"], 5400)
         art["boot"] = boot  # deleted after the measurement: Ceph can take minutes, which are not part of a build
         art.update({k: row[k] for k in ("blob", "blob_bytes", "tree") if k in row})
         mark["built_s"] = self.monotonic() - t0
-        kept = ("phases", "payload_bytes", "blob_bytes", "download_bytes", "tree", "blob")
+        self.installed(row)
+        kept = ("phases", "payload_bytes", "blob_bytes", "download_bytes", "tree", "blob", "packages")
         self.rec("built", id=key, **{k: row[k] for k in kept if k in row})
         if arm == "golden":
             art["image"], attempts = self.create("upload", art["target"], key, self.rec, self.deadline)
@@ -91,6 +97,17 @@ class Cold(Campaign):
             else:
                 self.cloud.readonly(art["target"])
             art["snapshot"] = self.create("snapshot", art["target"])
+
+    def install_options(self):
+        """Further guest options of every installation."""
+        return {}
+
+    def installed(self, row):
+        """Check what an installation reported."""
+
+    def facts(self, row):
+        """Further ledger fields of a verified VM."""
+        return {}
 
     def origin(self, arm, art):
         """What a consumer's boot volume is cloned from."""
@@ -104,7 +121,7 @@ class Cold(Campaign):
         boot = self.create(
             "volume",
             f"{name}-boot",
-            PULL_GIB if arm == "docker-pull" else BOOT_GIB,
+            PULL_GIB if arm == "docker-pull" else self.BOOT,
             **self.origin(arm, art),
         )
         cfg = {
@@ -113,6 +130,8 @@ class Cold(Campaign):
             "argv": self.argv,
             "ref": DOCKER_REF,
         }
+        if arm == "direct":
+            cfg.update(wheel=self.WHEEL, **self.install_options())
         volumes = [boot]
         if arm in ("layer", "docker-layer"):
             store = self.create("volume", f"{name}-store", STORE_GIB, snapshot=art["snapshot"])
@@ -120,12 +139,14 @@ class Cold(Campaign):
             volumes.append(store)
             cfg.update(store=store, store_gib=STORE_GIB, blob=art["blob"], blob_bytes=art["blob_bytes"])
         server, host, active = self.create("server", name, self.user_data(cfg), volumes, begin=started)
-        row = self.result(server, cfg, 3600 if arm.startswith("docker") else 1000)
-        if not valid(row["proof"], arm):
+        row = self.result(server, cfg, 3600 if arm == "docker-layer" or arm in NO_ARTIFACT else 1000)
+        if not self.valid(row["proof"], arm):
             raise RuntimeError("workload mismatch")
         end = self.monotonic()
+        if arm == "direct":
+            self.installed(row)
         self.rec("consumer_valid", key=name, arm=arm, server=server, volumes=volumes, host=host, active_s=active,
-                 total_s=end - started, phases=row["phases"], compute_s=row["proof"]["elapsed_seconds"])  # fmt: skip
+                 total_s=end - started, phases=row["phases"], compute_s=row["proof"]["elapsed_seconds"], **self.facts(row))  # fmt: skip
         return {"key": name, "server": server, "volumes": volumes, "end": end, "total_s": end - started}
 
     def deploy(self, key, arm, art, count):
@@ -169,9 +190,12 @@ class Cold(Campaign):
                 self.rec("clone", key=row["key"], volume=volume, parent=parent)
 
     def need(self, arm):
-        per_vm = PULL_GIB if arm == "docker-pull" else BOOT_GIB + (0 if arm in GOLDEN else STORE_GIB)
+        per_vm = (
+            PULL_GIB if arm == "docker-pull" else self.BOOT + (STORE_GIB if arm in ("layer", "docker-layer") else 0)
+        )
         # A snapshot counts like a second volume.
-        artifact = {"golden": BOOT_GIB, "snapshot-golden": 2 * BOOT_GIB, "docker-pull": 0}.get(arm, 2 * STORE_GIB)
+        artifact = {"golden": self.BOOT, "snapshot-golden": 2 * self.BOOT}.get(arm, 2 * STORE_GIB)
+        artifact = 0 if arm in NO_ARTIFACT else artifact
         return {
             "builders": 1,
             "consumers": self.consumers,
@@ -187,7 +211,7 @@ class Cold(Campaign):
         t0 = self.monotonic()
         self.rec("arm_start", id=key, **spec)
         try:
-            if arm != "docker-pull":
+            if arm not in NO_ARTIFACT:
                 self.make(key, arm, art, mark)
             mark["artifact_ready_s"] = self.monotonic() - t0
             done, bad = self.deploy(key, arm, art, self.consumers)

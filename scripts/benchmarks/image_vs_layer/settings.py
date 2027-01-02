@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -40,12 +40,20 @@ class Settings:
     allowed_health_warnings: tuple
     lock_file: Path | None
     interface: str  # which endpoints of the service catalog to use
+    gpu_base_image_id: str | None  # the OS image of `gpu`; it must contain the NVIDIA driver
+    gpu_flavor_id: str | None
 
     def fingerprint(self):
         """What must stay the same when a campaign is resumed. A renewed approval or another lock file may differ."""
         bounds = {"approved_until", "reserved_windows", "max_vms", "lock_file"}
         kept = {k: v for k, v in vars(self).items() if k not in bounds}
         return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()
+
+    def for_gpu(self):
+        """The same site with the GPU image and flavor for every arm."""
+        if not (self.gpu_base_image_id and self.gpu_flavor_id):
+            raise ValueError("the settings need gpu_base_image_id and gpu_flavor_id")
+        return replace(self, base_image_id=self.gpu_base_image_id, consumer_flavor_id=self.gpu_flavor_id)
 
     def check_window(self, start, end):
         if not start < end <= self.approved_until:  # also refuses NaN
@@ -68,6 +76,8 @@ def parse(raw):
         "allowed_health_warnings": [],
         "lock_file": None,
         "interface": "public",
+        "gpu_base_image_id": None,
+        "gpu_flavor_id": None,
     }
     fields = set(Settings.__dataclass_fields__)
     if unknown := set(raw) - fields:
@@ -80,6 +90,8 @@ def parse(raw):
             raise ValueError(f"{name} must be a list")
     for name in UUIDS:
         row[name] = str(uuid.UUID(row[name]))
+    for name in ("gpu_base_image_id", "gpu_flavor_id"):
+        row[name] = str(uuid.UUID(row[name])) if row[name] else None
     row["project_id"] = uuid.UUID(row["project_id"]).hex
     if type(row["max_vms"]) is not int or row["max_vms"] < 1:
         raise ValueError("max_vms must be a positive integer")

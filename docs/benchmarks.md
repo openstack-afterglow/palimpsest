@@ -90,6 +90,7 @@ does not use the Palimpsest runtime or Hub.
 | Campaign | Question |
 | --- | --- |
 | `cold` | Build from nothing, deploy, compute. Every repetition rebuilds everything. `snapshot-golden` publishes the image as a snapshot instead of a Glance upload |
+| `gpu` | Layer, golden snapshot and direct installation on one GPU VM at a time, up to the first verified CUDA computation |
 | `reuse` | Four variants share one environment: cost of the first build, of one changed model, of a changed common package |
 | `rounds` | Deploy one prepared image and one prepared layer to 1–20 VMs at once, many times |
 
@@ -97,6 +98,7 @@ does not use the Palimpsest runtime or Hub.
 
 ```sh
 python scripts/benchmarks/image_vs_layer plan cold --reps 10
+python scripts/benchmarks/image_vs_layer plan gpu --reps 10
 python scripts/benchmarks/image_vs_layer plan reuse --reps 5
 python scripts/benchmarks/image_vs_layer plan rounds --reps 30 --sizes 1 2 4 10 20
 ```
@@ -139,11 +141,20 @@ python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --config ~/b
 python scripts/benchmarks/image_vs_layer run reuse --reps 5 --config ~/bench/site.json --hours 8 --output ~/bench/reuse
 python scripts/benchmarks/image_vs_layer run reuse --reps 10 --arms layer golden-patch --jobs 1 4 \
   --config ~/bench/site.json --hours 12 --output ~/bench/parallel
+python scripts/benchmarks/image_vs_layer run gpu --reps 10 --config ~/bench/site.json --hours 8 --output ~/bench/gpu
 python scripts/benchmarks/image_vs_layer prepare --config ~/bench/site.json --hours 3 --output ~/bench/prepared
 python scripts/benchmarks/image_vs_layer check --config ~/bench/site.json --prepared ~/bench/prepared/prepared.json
 python scripts/benchmarks/image_vs_layer run rounds --reps 30 --sizes 1 2 4 --prepared ~/bench/prepared/prepared.json \
   --config ~/bench/site.json --hours 12 --output ~/bench/rounds
 ```
+
+`gpu` needs two more settings: `gpu_base_image_id`, an Ubuntu 24.04 image that already contains the NVIDIA driver, and
+`gpu_flavor_id`. Every arm uses that image, a 40 GiB boot disk and the same CUDA wheel. The first installation resolves
+the other package versions; later ones are pinned to them, and a difference fails the arm. A continued campaign
+(`--start`) resolves them again, so compare `package_versions` in the ledgers. An unmeasured probe VM checks the driver
+first and ends the campaign if it does not work. A computation that is not on exactly one GPU counts as a failure.
+Builds use the builder flavor, while `direct` installs on the vCPUs of the GPU flavor: that is part of the comparison.
+The runner keeps to one GPU VM itself, but cannot see GPU VMs of others; reserve the GPU before the run.
 
 `reuse --jobs 1 4` measures every arm twice per repetition: builds one at a time, and up to four together. A build that
 clones an artifact of the same stage waits for it. All arms use the builder flavor of the settings file; its size is in
@@ -231,7 +242,7 @@ offline only, not yet on a cloud. Known differences from the original:
 - In the `rounds` ledger, `valid` and `vm_failed` are now `consumer_valid` and `consumer_failed`, and there are no
   separate `volume` and `server` events. The original analysis scripts do not read it unchanged.
 
-GPU, k3s and storage-condition runners stay on that branch.
+The k3s and storage-condition runners stay on that branch, and so does the GPU runner that `gpu` replaces.
 
 ## Reproducible scenario scripts (working source)
 
