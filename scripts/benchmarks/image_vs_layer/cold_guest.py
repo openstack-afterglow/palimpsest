@@ -63,6 +63,35 @@ def golden_root(vid, gib):
     raise RuntimeError("golden root filesystem not found")
 
 
+def counters():
+    """Cumulative counters since boot of the disks that the runner named, found by volume ID."""
+    found = json.loads(cmd("lsblk", "-J", "-d", "-o", "NAME,SERIAL"))["blockdevices"]
+    stats = {f[2]: f for f in (line.split() for line in Path("/proc/diskstats").read_text().splitlines())}
+    disks = {}
+    for role, vid in cfg["disks"].items():
+        plain = vid.replace("-", "")
+        names = [d["name"] for d in found if d["serial"] in {vid, vid[:20], plain[:20], plain}]
+        if len(names) == 1 and names[0] in stats:
+            f = stats[names[0]]
+            disks[role] = {
+                "read_ios": int(f[3]),
+                "read_bytes": int(f[5]) * 512,
+                "write_ios": int(f[7]),
+                "write_bytes": int(f[9]) * 512,
+                "io_ms": int(f[12]),
+            }
+    return {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "disks": disks}
+
+
+def note_counters(when):
+    """A side observation: if it fails, the computation still counts."""
+    if "disks" in cfg:
+        try:
+            result.setdefault("io", {})[when] = counters()
+        except Exception as error:
+            result["io"] = {"error": f"{type(error).__name__}: {error}"[:200]}
+
+
 def digest(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -209,8 +238,10 @@ def compute():
         run = ["chroot", "--userspec=65534:65534", "/opt/root", "/usr/bin/env", *IMAGE_ENV, *argv]
     else:
         run = ["docker", "run", "--rm", "--network", "none", "--user", "65534:65534", cfg["ref"], *argv]
+    note_counters("before")
     with phase("process"):
         out = cmd(*run, timeout=600)
+    note_counters("after")
     result["proof"] = json.loads(out.splitlines()[-1])["palimpsest_workload"]
     result["proof"].pop("iteration_seconds", None)
 
