@@ -10,6 +10,7 @@ import uuid
 AUTH_TRIES, AUTH_WAIT_S = 10, 20
 AUTH_TRANSIENT = ("timed out", "Could not find versioned identity", "Unable to establish")
 BENIGN_WARNINGS = {"BLUESTORE_SLOW_OP_ALERT", "PG_NOT_DEEP_SCRUBBED"}
+SCRUBBING = {"active+clean", "active+clean+scrubbing", "active+clean+scrubbing+deep"}  # routine, data is complete
 SSH = ("ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes")
 
 
@@ -100,7 +101,7 @@ class Cloud:
 
         conn = openstack.connect(
             cloud=self.settings.cloud,
-            interface="public",
+            interface=self.settings.interface,
             verify=True,
             api_timeout=60,
             connect_retries=8,
@@ -133,7 +134,7 @@ class Cloud:
             status["health"]["status"] not in {"HEALTH_OK", "HEALTH_WARN"}
             or set(checks) - BENIGN_WARNINGS - set(self.settings.allowed_health_warnings)
             or not states
-            or any(x["state_name"] != "active+clean" for x in states)
+            or any(x["state_name"] not in SCRUBBING for x in states)
             or not 0 < osds["num_osds"] == osds["num_up_osds"] == osds["num_in_osds"]
         ):
             raise RuntimeError(f"Ceph health changed: {checks}; PG states {states}")
@@ -154,6 +155,11 @@ class Cloud:
 
     def flavor(self, builder):
         return self.settings.builder_flavor_id if builder else self.settings.consumer_flavor_id
+
+    def builder_size(self):
+        """The builder every arm uses. A smaller one, chosen for lack of quota, must be visible in the ledger."""
+        flavor = self.c.compute.get_flavor(self.flavor(True))
+        return {"flavor": flavor.id, "vcpus": flavor.vcpus, "ram_mib": flavor.ram}
 
     def preflight(self, *, builders, consumers, volumes, gib, snapshots):
         """Refuse a step whose peak does not fit the project quota. `gib` includes snapshots, as Cinder counts them."""

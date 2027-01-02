@@ -39,6 +39,7 @@ class Settings:
     volume_pool: str
     allowed_health_warnings: tuple
     lock_file: Path | None
+    interface: str  # which endpoints of the service catalog to use
 
     def fingerprint(self):
         """What must stay the same when a campaign is resumed. A renewed approval or another lock file may differ."""
@@ -66,6 +67,7 @@ def parse(raw):
         "volume_pool": "volumes",
         "allowed_health_warnings": [],
         "lock_file": None,
+        "interface": "public",
     }
     fields = set(Settings.__dataclass_fields__)
     if unknown := set(raw) - fields:
@@ -83,6 +85,8 @@ def parse(raw):
         raise ValueError("max_vms must be a positive integer")
     if not all(isinstance(hop, str) and HOST.fullmatch(hop) for hop in row["ceph_hops"]):
         raise ValueError("ceph_hops must be plain SSH host names")
+    if row["interface"] not in ("public", "internal"):
+        raise ValueError("interface must be public or internal")
     row["approved_until"] = _time(row["approved_until"])
     row["reserved_windows"] = tuple((_time(a), _time(b)) for a, b in row["reserved_windows"])
     if any(a >= b for a, b in row["reserved_windows"]):

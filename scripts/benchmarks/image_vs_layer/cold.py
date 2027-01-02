@@ -77,7 +77,7 @@ class Cold(Campaign):
             "ref": DOCKER_REF,
         }
         row = self.build(f"{key}-build", cfg, boot, art["target"], 5400)
-        self.cloud.delete_volume(boot)
+        art["boot"] = boot  # deleted after the measurement: Ceph can take minutes, which are not part of a build
         art.update({k: row[k] for k in ("blob", "blob_bytes", "tree") if k in row})
         mark["built_s"] = self.monotonic() - t0
         kept = ("phases", "payload_bytes", "blob_bytes", "download_bytes", "tree", "blob")

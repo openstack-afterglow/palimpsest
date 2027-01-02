@@ -5,14 +5,16 @@ layer         one shared environment layer + one small layer per variant
 golden-fresh  every image is built from the plain OS image
 golden-patch  best case for images: clone an existing golden snapshot and replace only what changed
 
-All arms publish by Cinder snapshot, so no arm contains a Glance upload. Builds run one at a time. Every new artifact
-is booted and must return the exact checksum of its own weights and the expected NumPy version.
+All arms publish by Cinder snapshot, so no arm contains a Glance upload. Builds run one at a time or, with `--jobs 4`,
+up to four together; a build that clones an artifact of the same stage waits for it. Every new artifact is booted and must return the exact checksum of its own weights and the expected NumPy version.
 """
 
+import threading
 import uuid
 
 from .campaign import BOOT_GIB, BUILD_GIB, WHEEL, Campaign, brief
 from .cloud import Stop, WindowEnd
+from .cold import order
 
 ARMS = ("layer", "golden-fresh", "golden-patch")
 VARIANTS, MODEL_MIB, BASE_GIB, VARIANT_GIB = 4, 200, 12, 2
@@ -49,8 +51,23 @@ def stages(arm):
     ]
 
 
-def plan(reps):
-    return [{"rep": r, "arm": a} for r in range(reps) for a in ARMS[r % 3 :] + ARMS[: r % 3]]
+def plan(reps, start=0, arms=ARMS, jobs=(1,)):
+    if tuple(arms) == ARMS and tuple(jobs) == (1,):  # the order of the December 2026 campaign
+        return [{"rep": r, "arm": a, "jobs": 1} for r in range(start, reps) for a in ARMS[r % 3 :] + ARMS[: r % 3]]
+    cells = [(a, j) for j in jobs for a in arms]
+    return [{"rep": r, "arm": a, "jobs": j} for r in range(start, reps) for a, j in order(r, cells)]
+
+
+def unit(rep, arm, jobs):
+    """Name prefix of one measured cell; no prefix may be another one plus "-"."""
+    return f"u{rep}-{arm}" if jobs == 1 else f"u{rep}j{jobs}-{arm}"
+
+
+def waves(builds):
+    """Builds that may run together: those that clone an artifact of this stage come after it."""
+    new = {spec[0] for spec in builds}
+    first = [spec for spec in builds if spec[2] not in new]
+    return [wave for wave in (first, [spec for spec in builds if spec[2] in new]) if wave]
 
 
 def size(arm, variant):
@@ -97,10 +114,29 @@ class Reuse(Campaign):
         art.update({k: row[k] for k in ("blob", "blob_bytes", "expect") if k in row})
         if "expect" not in art and parent:
             art["expect"] = made[parent]["expect"]
-        seconds = self.monotonic() - t0
-        self.attempt("builder-boot", self.cloud.delete_volume, boot)
-        return {"artifact": name, "action": action, "seconds": seconds, "phases": row["phases"],
-                "blob_bytes": row.get("blob_bytes")}  # fmt: skip
+        return {"artifact": name, "action": action, "seconds": self.monotonic() - t0, "phases": row["phases"],
+                "blob_bytes": row.get("blob_bytes"), "boot": boot}  # fmt: skip
+
+    def build_all(self, key, rep, arm, builds, made, jobs):
+        """Up to `jobs` builds at a time. After a failure the running builds end and no further one starts."""
+        broken, rows = threading.Event(), {}
+
+        def work(spec):
+            if broken.is_set():
+                return
+            try:
+                rows[spec[0]] = self.make(key, rep, arm, spec, made)
+            except BaseException:
+                broken.set()
+                raise
+
+        for wave in waves(builds):
+            if jobs == 1:
+                for spec in wave:
+                    work(spec)
+            else:
+                self.parallel(work, wave, jobs)
+        return [rows[spec[0]] for spec in builds]
 
     def verify(self, key, stage, variant, live, numpy):
         started, name, art = self.monotonic(), f"{key}-{stage}-run{variant}", live[variant]
@@ -124,43 +160,45 @@ class Reuse(Campaign):
                  phases=row["phases"])  # fmt: skip
         return end
 
-    def need(self, arm, builds, deploy):
+    def need(self, arm, builds, deploy, jobs=1):
         made = [size(arm, spec[3]) for spec in builds]
         per_vm = BOOT_GIB + (BASE_GIB + VARIANT_GIB if arm == "layer" else 0)
         return {
-            "builders": 1,
+            "builders": min(jobs, len(builds)),
             "consumers": len(deploy),
-            "volumes": 1 + len(builds) + (3 if arm == "layer" else 1) * len(deploy),
-            "gib": BUILD_GIB + 2 * sum(made) + per_vm * len(deploy),  # every artifact is a volume and a snapshot
+            "volumes": 2 * len(builds) + (3 if arm == "layer" else 1) * len(deploy),
+            "gib": BUILD_GIB * len(builds)
+            + 2 * sum(made)
+            + per_vm * len(deploy),  # an artifact is a volume and a snapshot; its builder disk stays
             "snapshots": len(builds),
         }
 
-    def one_arm(self, rep, arm):
-        key, made, live, failed = f"u{rep}-{arm}", {}, {}, None
-        self.rec("arm_start", id=key, rep=rep, arm=arm)
+    def one_arm(self, rep, arm, jobs=1):
+        key, made, live, failed = unit(rep, arm, jobs), {}, {}, None
+        self.rec("arm_start", id=key, rep=rep, arm=arm, jobs=jobs)
         try:
             for stage, builds, deploy in stages(arm):
-                self.admit(**self.need(arm, builds, deploy))
-                t0, rows = self.monotonic(), []
-                for spec in builds:
-                    rows.append(self.make(key, rep, arm, spec, made))
-                    live["base" if spec[3] is None else spec[3]] = made[spec[0]]
+                self.admit(**self.need(arm, builds, deploy, jobs))
+                t0 = self.monotonic()
+                rows = self.build_all(key, rep, arm, builds, made, jobs)
+                live.update({"base" if spec[3] is None else spec[3]: made[spec[0]] for spec in builds})
                 ready, numpy = self.monotonic() - t0, builds[-1][5]
                 ends = self.parallel(lambda v, s=stage, n=numpy: self.verify(key, s, v, live, n), deploy)
                 done = max(ends) - t0
                 self.clear(f"{key}-{stage}")
                 for vid in self.cloud.owned_volumes(f"{key}-{stage}"):
                     self.attempt("consumer-volume", self.cloud.delete_volume, vid)
-                for row in rows:
+                for row in rows:  # after both times were taken: Ceph can need minutes to delete a volume
+                    self.attempt("builder-boot", self.cloud.delete_volume, row.pop("boot"))
                     row["allocated_bytes"] = self.cloud.allocated(made[row["artifact"]]["volume"])
-                self.rec("stage_result", id=key, rep=rep, arm=arm, stage=stage, ready_s=ready, verified_s=done,
+                self.rec("stage_result", id=key, rep=rep, arm=arm, jobs=jobs, stage=stage, ready_s=ready, verified_s=done,
                          vms=len(deploy), builds=rows,
                          live=sorted(n for n, a in made.items() if any(a is x for x in live.values())))  # fmt: skip
         except Stop:
             raise
         except Exception as error:
             failed = brief(error)
-        self.rec("arm_result", id=key, rep=rep, arm=arm, failed=failed)
+        self.rec("arm_result", id=key, rep=rep, arm=arm, jobs=jobs, failed=failed)
         if failed:
             self.save_consoles(key)
         self.clear(key)
@@ -177,6 +215,7 @@ class Reuse(Campaign):
     def run(self, specs):
         """Start a repetition only when all of its arms can finish inside the window."""
         failures, slowest = 0, 0
+        self.rec("builder", **self.cloud.builder_size())
         for rep in sorted({s["rep"] for s in specs}):
             begin = self.monotonic()
             if self.end - self.clock() < 1.3 * (slowest or 5400) + 1800:
@@ -184,7 +223,7 @@ class Reuse(Campaign):
                 return "window_end"
             for spec in (s for s in specs if s["rep"] == rep):
                 try:
-                    failures += bool(self.one_arm(rep, spec["arm"]))
+                    failures += bool(self.one_arm(rep, spec["arm"], spec["jobs"]))
                 except WindowEnd:  # the wait for quota used up the time; what this arm built is kept
                     self.rec("window_end", **spec)
                     return "window_end"

@@ -24,6 +24,18 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-03 parallel builds in the change-cost benchmark (offline tests only)
+
+Issue 208. Branch `exp/208-parallel-builds` on top of `exp/207-golden-snapshot` (pull requests 213 and 214). See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests of the package with a fake cloud: balanced and resumable order, four builds that really
+  overlap, a parent before its clones, the flavor of every VM under overlapping requests, admission, and what is deleted
+  and kept after a failed build.
+- Not live-verified: nothing ran on a cloud. `report` reads only `cold`; there is no table for `reuse` yet. One failed
+  console read still fails its VM.
+- Pending owner approval: merge and any cloud run.
+
 ## 2027-01-01 snapshot-published golden image, experiment A (offline tests only)
 
 Issue 207, branch `exp/207-golden-snapshot` on top of the runners below. `cold` gains the arm `snapshot-golden`, a balanced

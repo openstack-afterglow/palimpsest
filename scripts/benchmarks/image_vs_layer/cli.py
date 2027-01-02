@@ -124,8 +124,9 @@ def prepare(run):
     """Build the golden image and the layer that `rounds` deploys, and keep them."""
     layer, golden = {}, {}
     run.admit(3600 + STEP_S, builders=1, consumers=0, volumes=3, gib=BUILD_GIB + BOOT_GIB + 2 * STORE_GIB, snapshots=1)
-    run.make("prepared-layer", "layer", layer, {})
-    run.make("prepared-golden", "golden", golden, {})
+    for name, art in (("layer", layer), ("golden", golden)):
+        run.make(f"prepared-{name}", name, art, {})
+        run.cloud.delete_volume(art["boot"])
     try:
         for iid in set(run.cloud.owned_images("prepared-golden")) - {golden["image"]}:  # a failed first upload
             run.cloud.delete_image(iid, "prepared-golden")
@@ -139,14 +140,16 @@ def specs_of(args):
     if args.campaign == "cold":
         return cold.plan(args.reps, args.arms, args.start)
     if args.campaign == "reuse":
-        return reuse.plan(args.reps)
+        return reuse.plan(args.reps, args.start, args.arms, args.jobs)
     return rounds.plan(args.reps, args.sizes, args.start, args.start_pair)
 
 
 def peak(args):
-    return {"cold": getattr(args, "vms", 0), "reuse": reuse.VARIANTS, "rounds": max(getattr(args, "sizes", [0]))}[
-        args.campaign
-    ]
+    return {
+        "cold": getattr(args, "vms", 0),
+        "reuse": max(reuse.VARIANTS, *getattr(args, "jobs", [1])),
+        "rounds": max(getattr(args, "sizes", [0])),
+    }[args.campaign]
 
 
 @contextlib.contextmanager
@@ -278,8 +281,10 @@ def parser():
             if name == "rounds":
                 p.add_argument("--sizes", nargs="+", type=positive, default=[1, 2, 4, 10, 20])
                 p.add_argument("--start-pair", type=index, default=0, help="finished pairs of the first round")
-            if name != "reuse":
-                p.add_argument("--start", type=index, default=0, help="first repetition, to continue a campaign")
+            if name == "reuse":
+                p.add_argument("--arms", nargs="+", choices=reuse.ARMS, default=list(reuse.ARMS))
+                p.add_argument("--jobs", nargs="+", type=positive, default=[1], help="builds that run together")
+            p.add_argument("--start", type=index, default=0, help="first repetition, to continue a campaign")
             if command == "run":
                 _live(p)
                 if name == "rounds":
@@ -301,7 +306,7 @@ def _live(p):
 
 def main(argv):
     args = parser().parse_args(argv)
-    for name in ("arms", "sizes"):
+    for name in ("arms", "sizes", "jobs"):
         if len(set(getattr(args, name, []))) < len(getattr(args, name, [])):
             raise SystemExit(f"--{name} names a value twice")
     if args.command in ("plan", "run") and not specs_of(args):

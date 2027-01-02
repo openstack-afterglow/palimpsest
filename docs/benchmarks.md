@@ -129,18 +129,27 @@ All values below are placeholders:
 
 `cloud` names an entry in `clouds.yaml`. The base image must be a raw Ubuntu 24.04 cloud image with cloud-init.
 `ceph_hops` are SSH hosts, outermost first; the runner needs read-only `ceph status`, `rbd info` and `rbd du`.
-`max_vms` bounds the consumer VMs that run together; one builder VM may run besides them.
+`max_vms` bounds the consumer VMs that run together, and the builders of `reuse --jobs`. Admission asks for builders and
+consumers at once. `interface` (`public` by default, or `internal`) selects the endpoints of the service catalog.
 
 The commands below create billable resources and need the `cloud` extra and an approved window:
 
 ```sh
 python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --config ~/bench/site.json --hours 8 --output ~/bench/cold
 python scripts/benchmarks/image_vs_layer run reuse --reps 5 --config ~/bench/site.json --hours 8 --output ~/bench/reuse
+python scripts/benchmarks/image_vs_layer run reuse --reps 10 --arms layer golden-patch --jobs 1 4 \
+  --config ~/bench/site.json --hours 12 --output ~/bench/parallel
 python scripts/benchmarks/image_vs_layer prepare --config ~/bench/site.json --hours 3 --output ~/bench/prepared
 python scripts/benchmarks/image_vs_layer check --config ~/bench/site.json --prepared ~/bench/prepared/prepared.json
 python scripts/benchmarks/image_vs_layer run rounds --reps 30 --sizes 1 2 4 --prepared ~/bench/prepared/prepared.json \
   --config ~/bench/site.json --hours 12 --output ~/bench/rounds
 ```
+
+`reuse --jobs 1 4` measures every arm twice per repetition: builds one at a time, and up to four together. A build that
+clones an artifact of the same stage waits for it. All arms use the builder flavor of the settings file; its size is in
+the ledger, so choose a smaller one there if four do not fit the quota. To continue a campaign, pass the first missing
+repetition as `--start` with the same `--arms` and `--jobs`. After a failed build the running ones end, no further one
+starts, and the volumes stay.
 
 `prepare` builds the image and layer that `rounds` deploys and keeps them until their owner deletes them.
 `check` only reads. If an artifact is gone, or the guest script or base image changed, run `prepare` again.
@@ -206,6 +215,10 @@ The results measured in December 2026 came from the original runners on the `exp
 which stays unchanged. This version keeps their build inputs and guest scripts, and the order of measurement of `reuse` and `rounds`. It has been tested
 offline only, not yet on a cloud. Known differences from the original:
 
+- Deleting a builder's boot disk is no longer part of any measured time. Ceph took from seconds to 15 minutes for it, and
+  the arms delete different numbers of disks, so the December times favour the layer slightly in a common change. The
+  disks now stay until the stage has been measured, and admission counts them.
+- A routine scrub of a placement group does not keep a step from starting.
 - Site values are settings. Admission uses the real flavors, exact storage GiB and snapshots, and is repeated in time:
   a step that waited too long for quota does not start.
 - `cold` only rotated its arms before, so `layer` mostly ran just before the same neighbour. Now every second repetition is
