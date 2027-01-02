@@ -24,6 +24,18 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-03 disk counters of the consumer VMs (offline tests only)
+
+Issue 210. Branch `exp/210-disk-io` on top of `exp/209-gpu-golden`. See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests: counters that went backwards, a reboot, a missing disk, damaged values, disks found by
+  volume ID, the CSV tables, and older artifacts with a newer guest. A test fails when the building part of the guest
+  changes without a decision about `ARTIFACT_FORMAT`.
+- Not live-verified: nothing ran on a cloud. Artifacts prepared before this change lack the format field and must be
+  prepared again.
+- Pending owner approval: merge and any cloud run.
+
 ## 2027-01-03 GPU arm comparison (offline tests only)
 
 Issue 209. Branch `exp/209-gpu-golden` on top of `exp/208-parallel-builds`. See

@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import cold, gpu, report, reuse, rounds, settings
+from . import cold, diskio, gpu, report, reuse, rounds, settings
 from .campaign import BOOT_GIB, BUILD_GIB, STEP_S, STORE_GIB, brief
 from .cloud import Cloud, Stop
 
@@ -27,7 +27,17 @@ GUESTS = {
     "prepare": "cold_guest.py",
     "reuse": "reuse_guest.py",
 }
-PREPARED = {"image", "snapshot", "store", "blob", "blob_bytes", "trees", "guest_sha256", "base_image_id"}
+PREPARED = {
+    "image",
+    "snapshot",
+    "store",
+    "blob",
+    "blob_bytes",
+    "trees",
+    "guest_sha256",
+    "base_image_id",
+    "artifact_format",
+}
 
 
 def sha256(data):
@@ -101,15 +111,15 @@ def workload(mode):
     )
 
 
-def check_prepared(cloud, art, guest_sha256):
+def check_prepared(cloud, art):
     """Read-only: is every artifact of an earlier `prepare` still there and unchanged? Returns the problems."""
     if missing := PREPARED - set(art):
         return [f"prepared.json lacks {sorted(missing)}"]
     problems = []
     if len(set(art["trees"])) != 1:
         problems.append("the image and the layer do not contain the same files")
-    if art["guest_sha256"] != guest_sha256:
-        problems.append("the guest script differs from the one that prepared the artifacts")
+    if art["artifact_format"] != cold.ARTIFACT_FORMAT:  # a guest that only measures differently may still use them
+        problems.append("the artifacts were built in another format")
     if art["base_image_id"] != cloud.settings.base_image_id:
         problems.append("the base image differs from the one the artifacts were built on")
     store, image = cloud.c.block_storage, cloud.c.image
@@ -191,7 +201,8 @@ def finish(run, mode, args, site, code):
     status, left = "failed", None
     try:
         if mode == "prepare":
-            made = {**prepare(run), "base_image_id": site.base_image_id, "guest_sha256": code["guest_sha256"]}
+            made = {**prepare(run), "base_image_id": site.base_image_id, "guest_sha256": code["guest_sha256"],
+                    "artifact_format": cold.ARTIFACT_FORMAT}  # fmt: skip
             (args.output / "prepared.json").write_text(json.dumps(made, indent=1))
             status = "complete"
         else:
@@ -244,7 +255,7 @@ def execute(args, site):
         }
         if mode == "rounds":
             art = json.loads(args.prepared.read_text())
-            if problems := check_prepared(cloud, art, code["guest_sha256"]):
+            if problems := check_prepared(cloud, art):
                 raise SystemExit("; ".join(problems))
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.mkdir(mode=0o700)
@@ -260,6 +271,7 @@ def execute(args, site):
         code["workload_sha256"] = sha256(json.dumps(common["argv"]).encode())
         if mode == "rounds":
             inputs["prepared"] = art
+            code["artifacts_guest_sha256"] = art["guest_sha256"]  # built by; `guest_sha256` is what runs now
         run.rec("begin", mode=mode, inputs=inputs, settings_sha256=site.fingerprint(), **code)
         with stop_signals(cloud), watch_storage(cloud, args.output / "storage.jsonl"):
             finish(run, mode, args, site, code)
@@ -310,6 +322,9 @@ def parser():
     _live(commands.add_parser("prepare", help="build and keep the artifacts that `rounds` deploys"))
     p = commands.add_parser("report", help="summarize finished `cold` or `gpu` runs; needs no cloud")
     p.add_argument("runs", nargs="+", type=Path, help="output directories of one campaign, in order")
+    p = commands.add_parser("io", help="disk I/O tables of finished `rounds` runs as CSV; needs no cloud")
+    p.add_argument("runs", nargs="+", type=Path, help="output directories of one campaign")
+    p.add_argument("--output", type=Path, required=True, help="new directory for batches.csv and vms.csv")
     p = commands.add_parser("check", help="read-only: are the prepared artifacts still there?")
     p.add_argument("--config", type=Path, required=True)
     p.add_argument("--prepared", type=Path, required=True)
@@ -336,10 +351,13 @@ def main(argv):
     if args.command == "report":
         print(report.render(args.runs))
         return 0
+    if args.command == "io":
+        print(json.dumps(diskio.export(args.runs, args.output)))
+        return 0
     site = settings.load(args.config)
     if args.command == "check":
         art = json.loads(args.prepared.read_text())
-        problems = check_prepared(Cloud(site, "check"), art, sha256((HERE / GUESTS["rounds"]).read_bytes()))
+        problems = check_prepared(Cloud(site, "check"), art)
         print(json.dumps({"ok": not problems, "problems": problems}))
         return bool(problems)
     if args.command == "run" and peak(args) > site.max_vms:

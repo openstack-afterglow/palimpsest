@@ -163,10 +163,26 @@ repetition as `--start` with the same `--arms` and `--jobs`. After a failed buil
 starts, and the volumes stay.
 
 `prepare` builds the image and layer that `rounds` deploys and keeps them until their owner deletes them.
-`check` only reads. If an artifact is gone, or the guest script or base image changed, run `prepare` again.
+`check` only reads. If an artifact is gone, the base image changed or the
+artifacts have another format, run `prepare` again. A guest script that only measures differently may use older artifacts:
+the ledger names the guest that built them (`artifacts_guest_sha256`) and the one that ran (`guest_sha256`).
 Each run writes `ledger.jsonl` in a new private directory. Its first event records the commit, whether these
 files had uncommitted changes, the SHA-256 of the runner and guest sources and of the settings file, and the inputs.
 It also records the SHA-256 of the workload and, for `rounds`, the prepared artifacts.
+
+Every VM reports the counters of its disks from `/proc/diskstats` right before and right after the computation. They start
+at boot, so they include what the boot read. Disks are found by volume ID. Counters that went backwards, a reboot or a
+missing disk leave the time of the VM valid and its I/O empty, with the reason. For experiment D:
+
+```sh
+python scripts/benchmarks/image_vs_layer run rounds --reps 10 --sizes 10 20 --prepared ~/bench/prepared/prepared.json \
+  --config ~/bench/site.json --hours 8 --output ~/bench/io
+python scripts/benchmarks/image_vs_layer io ~/bench/io --output ~/bench/io-tables
+```
+
+`io` writes `batches.csv` (sum per batch and median per VM, for all disks, the boot disk and the layer disk) and
+`vms.csv`. A batch in which a VM lacks counters has no sum. These are the virtual disks inside the VMs: they show neither
+what the Ceph disks read nor cache effects, and a difference in reads does not prove the cause of a difference in time.
 
 A failed step keeps its volumes, snapshots and images for diagnosis, and nothing deletes them later. VMs are never kept:
 every run ends by deleting all VMs that carry its marker, also after an error, Ctrl-C, SIGTERM or a closed terminal.

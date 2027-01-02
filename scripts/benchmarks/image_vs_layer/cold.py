@@ -15,6 +15,7 @@ import uuid
 
 from .campaign import BOOT_GIB, BUILD_GIB, STEP_S, STORE_GIB, WHEEL, Campaign, brief
 from .cloud import Stop, WindowEnd
+from .diskio import usage
 
 # Resources are found by name prefix, so no arm name may be another arm's name plus "-...".
 ARMS = ("layer", "golden", "snapshot-golden", "docker-layer", "docker-pull")
@@ -24,6 +25,7 @@ PULL_GIB = 40  # the unpacked CUDA image plus its download does not fit 20 GiB c
 DOCKER_REF = "docker.io/pytorch/pytorch@sha256:dab81780fd94483b67b4b5679cc0024939b08e48540d39476d284cb29002ed69"
 MAX_FAILED_ARMS, MAX_ROW, MAX_LEAKS = 12, 3, 3
 OBSERVE_TRIES, RETRY_S = 3, 30
+ARTIFACT_FORMAT = 1  # raise it when a changed guest builds something that `rounds` must not mix with older artifacts
 NO_ARTIFACT = ("docker-pull", "direct")  # nothing is built or published before the VMs start
 INTERRUPTED = brief(Stop("interrupted"))  # other `Stop` errors, such as a failed identity check, are real failures
 
@@ -138,6 +140,7 @@ class Cold(Campaign):
             self.cloud.readonly(store)
             volumes.append(store)
             cfg.update(store=store, store_gib=STORE_GIB, blob=art["blob"], blob_bytes=art["blob_bytes"])
+        cfg["disks"] = dict(zip(("boot", "layer"), volumes, strict=False))
         server, host, active = self.create("server", name, self.user_data(cfg), volumes, begin=started)
         row = self.result(server, cfg, 3600 if arm == "docker-layer" or arm in NO_ARTIFACT else 1000)
         if not self.valid(row["proof"], arm):
@@ -145,7 +148,8 @@ class Cold(Campaign):
         end = self.monotonic()
         if arm == "direct":
             self.installed(row)
-        self.rec("consumer_valid", key=name, arm=arm, server=server, volumes=volumes, host=host, active_s=active,
+        io, why = usage(row.get("io"), cfg["disks"])  # unusable counters do not make the computation wrong
+        self.rec("consumer_valid", io=io, io_error=why, key=name, arm=arm, server=server, volumes=volumes, host=host, active_s=active,
                  total_s=end - started, phases=row["phases"], compute_s=row["proof"]["elapsed_seconds"], **self.facts(row))  # fmt: skip
         return {"key": name, "server": server, "volumes": volumes, "end": end, "total_s": end - started}
 

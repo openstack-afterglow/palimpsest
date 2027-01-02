@@ -1870,7 +1870,7 @@ functional acceptance harness `scripts/smoke_hub_execution.py`.
 directly, uses neither the scenario engine nor the Hub, and takes only the fixed CPU workload from
 `benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
 `cloud.py` owns provider effects and marker-checked deletion, `campaign.py` the ledger and guest
-protocol, `cold.py`, `gpu.py`, `reuse.py` and `rounds.py` the measurements, and `*_guest.py` run inside the VMs.
+protocol, `cold.py`, `gpu.py`, `reuse.py` and `rounds.py` the measurements, `diskio.py` the disk counters, and `*_guest.py` run inside the VMs.
 `cli.py` also samples the Ceph state during a run; `report.py` summarizes `cold` ledgers offline.
 
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
@@ -4951,8 +4951,8 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "e55e8a8e7fb3bdbc48bd3efc51a14c4e661cc2e3b217d41fb50ae4577c3b2436",
-  "reviewed_at": "2027-01-02T15:18:18Z",
+  "source_sha256": "1d7bfbf4dd915f12f1f8af4e797a26f9be54aaf36263d88d8117d71fa2796fc6",
+  "reviewed_at": "2027-01-02T15:18:26Z",
   "summary": "Merge the deterministic test for waiting builds; no product change"
 }
 ```

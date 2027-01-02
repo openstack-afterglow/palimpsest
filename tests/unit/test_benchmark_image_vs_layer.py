@@ -2,6 +2,8 @@
 
 import ast
 import base64
+import csv
+import hashlib
 import json
 import os
 import re
@@ -21,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts/benchmarks/image_vs_layer"
 sys.path.append(str(PACKAGE.parent))
 
-from image_vs_layer import campaign, cli, cloud, cold, gpu, report, reuse, rounds, settings  # noqa: E402
+from image_vs_layer import campaign, cli, cloud, cold, diskio, gpu, report, reuse, rounds, settings  # noqa: E402
 
 SITE = {
     "schema": settings.SCHEMA,
@@ -955,6 +957,131 @@ def test_preflight_reads_every_quota_from_the_real_flavors(monkeypatch, short):
         assert c.preflight(**ask) == {"ceph_warnings": []}
 
 
+# disk counters
+
+
+def reading(read, boot_id="b", roles=("boot", "layer"), **change):
+    one = {"read_bytes": read, "write_bytes": 10, "read_ios": 1, "write_ios": 1, "io_ms": 5, **change}
+    return {"boot_id": boot_id, "disks": {role: dict(one) for role in roles}}
+
+
+def test_disk_usage_covers_the_boot_and_the_computation():
+    io, why = diskio.usage({"before": reading(100), "after": reading(130)}, ("boot", "layer"))
+    assert (
+        why is None and io["boot"]["until_compute"]["read_bytes"] == 100 and io["layer"]["compute"]["read_bytes"] == 30
+    )
+    assert diskio.total(io, "read_bytes") == 260 and diskio.total(io, "read_bytes", "layer") == 130
+
+
+@pytest.mark.parametrize(
+    ("report_", "why"),
+    [
+        ({"before": reading(100), "after": reading(3, boot_id="c")}, "rebooted"),
+        ({"before": reading(100), "after": reading(3)}, "went backwards"),
+        ({"before": reading(1), "after": reading(2, roles=("boot",))}, "no counters for the layer disk"),
+        ({"before": reading(1, roles=()), "after": reading(2)}, "no counters for the boot disk"),
+        ({"before": reading(1), "after": reading(2, io_ms=None)}, "damaged"),
+        ({"before": reading(1)}, "no counters"),
+        ({"error": "OSError: x"}, "OSError"),
+        (None, "no counters"),
+    ],
+)
+def test_unusable_disk_counters_are_named_and_never_used(report_, why):
+    io, found = diskio.usage(report_, ("boot", "layer"))
+    assert io is None and why in found
+
+
+class IoFake(Fake):
+    lost = ()
+
+    def adjust(self, key, cfg, row):
+        if "disks" in cfg and key not in self.lost:
+            layer = len(cfg["disks"]) == 2
+            row["io"] = {
+                "before": reading(100 if layer else 400, roles=cfg["disks"]),
+                "after": reading(150 if layer else 500, roles=cfg["disks"]),
+            }
+
+
+def io_run(path, fake, specs):
+    path.mkdir()
+    out = go(path, rounds.Rounds, specs, fake=fake, prepared=PREPARED)
+    ledger = path / "ledger.jsonl"
+    ledger.write_text(json.dumps({"event": "begin", "mode": "rounds"}) + "\n" + ledger.read_text())
+    return out
+
+
+def test_io_tables_have_sums_per_batch_and_medians_per_vm(tmp_path, capsys):
+    fake = IoFake()
+    fake.lost = {"r0-l4-2"}
+    out = io_run(tmp_path / "a", fake, rounds.plan(1, [2, 4]))
+    assert out.status == "complete" and sum(r["failed"] for r in events(out, "batch_result")) == 0
+    assert cli.main(["io", str(tmp_path / "a"), "--output", str(tmp_path / "csv")]) == 0
+    assert json.loads(capsys.readouterr().out) == {"batches": 4, "vms": 12, "vms_without_counters": 1}
+    with (tmp_path / "csv/batches.csv").open() as stream:
+        rows = {(r["path"], r["vms"]): r for r in csv.DictReader(stream)}
+    assert rows["golden", "4"]["sum_all_read_bytes"] == "2000" and rows["golden", "4"]["sum_layer_read_bytes"] == ""
+    assert rows["layer", "2"]["sum_all_read_bytes"] == "600" and rows["layer", "2"]["sum_layer_read_bytes"] == "300"
+    assert float(rows["layer", "2"]["median_all_read_bytes"]) == 300
+    short = rows["layer", "4"]  # one VM without counters: no sum that would look like less I/O
+    assert short["vms_with_io"] == "3" and short["sum_all_read_bytes"] == "" and short["wall_s"]
+    with (tmp_path / "csv/vms.csv").open() as stream:
+        vms = {r["vm"]: r for r in csv.DictReader(stream)}
+    assert "no counters" in vms["r0-l4-2"]["io_error"] and vms["r0-l4-1"]["layer_compute_read_bytes"] == "50"
+
+
+def test_io_tables_refuse_other_runs_and_repeated_batches(tmp_path):
+    io_run(tmp_path / "a", IoFake(), rounds.plan(1, [1]))
+    io_run(tmp_path / "b", IoFake(), rounds.plan(1, [1]))
+    with pytest.raises(SystemExit, match="in two runs"):
+        diskio.collect([tmp_path / "a", tmp_path / "b"])
+    (tmp_path / "b/ledger.jsonl").write_text('{"event": "begin", "mode": "cold"}\n')
+    with pytest.raises(SystemExit, match="not a `rounds` run"):
+        diskio.collect([tmp_path / "b"])
+
+
+def test_the_guest_finds_each_disk_by_its_volume_id(monkeypatch, tmp_path):
+    boot, layer = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    cfg = {"arm": "golden", "argv": ["python3"], "disks": {"boot": boot, "layer": layer}}
+    module, _, result = guest_module(monkeypatch, tmp_path, cfg)
+    ask, stats, now = module.cmd, tmp_path / "diskstats", [0]
+    (tmp_path / "boot_id").write_text("b\n")
+
+    def cmd(*args, timeout=600):
+        if args[0] == "lsblk":
+            now[0] += 1  # the disk names are not in the order of the volumes
+            disks = [(n, s, now[0]) for n, s in (("vda", layer[:20]), ("vdb", boot[:20]), ("vdc", "other"))]
+            stats.write_text(
+                "".join(f"1 0 {n} 7 0 {8 * k if n == 'vdb' else 2 * k} 0 1 0 4 0 0 9 9\n" for n, _, k in disks)
+            )
+            return json.dumps({"blockdevices": [{"name": n, "serial": s} for n, s, _ in disks]})
+        return ask(*args, timeout=timeout)
+
+    monkeypatch.setattr(module, "cmd", cmd)
+    places = {"/proc/diskstats": stats, "/proc/sys/kernel/random/boot_id": tmp_path / "boot_id"}
+    monkeypatch.setattr(module, "Path", lambda p: places.get(p, Path(p)))
+    module.main()
+    io, why = diskio.usage(result()["io"], ("boot", "layer"))
+    assert why is None and result()["ok"]
+    assert io["boot"]["until_compute"]["read_bytes"] == 8 * 512 and io["layer"]["compute"]["read_bytes"] == 2 * 512
+
+
+def test_a_guest_that_cannot_read_counters_still_reports_its_computation(monkeypatch, tmp_path):
+    cfg = {"arm": "golden", "argv": ["python3"], "disks": {"boot": "x"}}
+    module, _, result = guest_module(monkeypatch, tmp_path, cfg)
+    module.main()  # lsblk gives nothing here
+    assert result()["ok"] and "error" in result()["io"]
+
+
+def test_the_artifact_format_changes_with_the_code_that_builds_artifacts():
+    """Measuring code may change freely. If this fails, decide whether old artifacts still fit, then update both."""
+    source = (PACKAGE / "cold_guest.py").read_text()
+    names = ("install", "pack", "build_golden", "fetch_docker_layers", "golden_root")
+    tree = {n.name: ast.get_source_segment(source, n) for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)}
+    found = hashlib.sha256("\n".join(tree[n] for n in names).encode()).hexdigest()
+    assert (cold.ARTIFACT_FORMAT, found[:16]) == (1, "5517516212e67bae")
+
+
 # cleanup, interrupts and the approved time
 
 
@@ -1284,15 +1411,17 @@ def test_ceph_health_accepts_only_known_warnings(monkeypatch):
 
 def test_check_names_every_problem_with_the_prepared_artifacts(monkeypatch):
     c = sdk(monkeypatch, None, None)
-    art = {**PREPARED, "trees": ["t", "t"], "guest_sha256": "g", "base_image_id": SITE["base_image_id"]}
+    art = {**PREPARED, "trees": ["t", "t"], "guest_sha256": "g", "base_image_id": SITE["base_image_id"],
+           "artifact_format": cold.ARTIFACT_FORMAT}  # fmt: skip
     c.c.image = types.SimpleNamespace(get_image=lambda i: types.SimpleNamespace(status="active", size=20 * 2**30))
     c.c.block_storage.get_snapshot = lambda i: types.SimpleNamespace(status="available", volume_id="T")
     c.c.block_storage.get_volume = lambda i: types.SimpleNamespace(size=12, metadata={"readonly": "True"})
-    assert cli.check_prepared(c, art, "g") == []
+    assert cli.check_prepared(c, art) == []
+    assert cli.check_prepared(c, {**art, "guest_sha256": "older"}) == []  # both hashes go into the ledger
     c.c.block_storage.get_snapshot = missing
-    problems = cli.check_prepared(c, {**art, "trees": ["t", "u"], "base_image_id": "x"}, "h")
+    problems = cli.check_prepared(c, {**art, "trees": ["t", "u"], "base_image_id": "x", "artifact_format": 0})
     assert len(problems) == 4 and "snapshot is gone" in problems
-    assert "blob" in cli.check_prepared(c, {k: v for k, v in art.items() if k != "blob"}, "g")[0]
+    assert "blob" in cli.check_prepared(c, {k: v for k, v in art.items() if k != "blob"})[0]
 
 
 def test_authentication_timeout_is_retried_but_other_errors_are_not(monkeypatch):
