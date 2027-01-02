@@ -4951,9 +4951,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7ae0f00d83772944a9d0ca93393c7cdaadea896b1538c4eda5b8a881221f2e49",
-  "reviewed_at": "2027-01-02T14:30:43Z",
-  "summary": "Parallel builds, resume and unmeasured builder-disk deletion in the image-versus-layer benchmark; no product change"
+  "source_sha256": "d77a43784d80f41c38a3b9221e238c55cbd492b895c1e1f3decb822d59655385",
+  "reviewed_at": "2027-01-02T15:18:10Z",
+  "summary": "Deterministic test for waiting builds in the image-versus-layer benchmark; no product change"
 }
 ```
 <!-- architecture-review:end -->
