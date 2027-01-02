@@ -4,6 +4,10 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Benchmarks: `scripts/benchmarks/cost_model.py` predicts golden-image and layer times from measured stage medians, gives
+  the number of common changes after which the layer pays off, and compares a prediction with a new measurement.
+  `reuse_correction.py` takes the deletion of builder boot disks out of the December 2026 change-cost times.
+  Product code is unchanged.
 - Benchmarks: every VM of `image_vs_layer` reports its disk reads and writes up to the end of the computation, and `io`
   writes them as CSV per batch and per VM. Product code is unchanged.
 - Benchmarks: `image_vs_layer run gpu` compares a layer, a golden snapshot and a direct installation on one GPU VM at a

@@ -24,6 +24,20 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-03 golden-image and layer cost model (offline only)
+
+Issue 211. Branch `exp/211-cost-model`, merged with `dev` after pull requests 213, 214 and 216 to 218. See
+[benchmarks.md](benchmarks.md#cost-model-for-golden-images-and-layers). Product code is unchanged.
+
+- Test-passed: the unit tests of the script, which reproduce the numbers of the issue from the December 2026 tables and
+  check the committed prediction against them; lane check and Ruff.
+- Corrected 2027-01-03: the December change-cost times held the deletion of builder boot disks. `reuse_correction.py`
+  removes it with the build times of the ledger, and the prediction now uses the corrected table. The issue quotes
+  the earlier values (737/466 s, 159/533 s) and says so. The `cold` table keeps the wait, because its ledger cannot separate it.
+- Not covered: the GPU experiment has no golden measurement to predict from, and experiment D asks about disk reads, not
+  time. The model has not been compared with a new measurement yet.
+- Pending owner approval: merge.
+
 ## 2027-01-03 disk counters of the consumer VMs (offline tests only)
 
 Issue 210. Branch `exp/210-disk-io` on top of `exp/209-gpu-golden`. See

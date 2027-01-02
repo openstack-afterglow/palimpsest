@@ -1866,6 +1866,9 @@ effects are isolated in `benchmark_scenario_cloud.py`, peer lifecycle in
 `scripts/benchmark_scenario.py`, `scripts/benchmarks/*.py` and the public-HTTP
 functional acceptance harness `scripts/smoke_hub_execution.py`.
 
+`scripts/benchmarks/cost_model.py` is a standalone offline calculator for the golden-image and layer experiments. It
+reads CSV tables, imports nothing from the package and has no provider effects.
+
 `scripts/benchmarks/image_vs_layer` is a separate research harness: it drives OpenStack and Ceph
 directly, uses neither the scenario engine nor the Hub, and takes only the fixed CPU workload from
 `benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
@@ -4951,9 +4954,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "1d7bfbf4dd915f12f1f8af4e797a26f9be54aaf36263d88d8117d71fa2796fc6",
-  "reviewed_at": "2027-01-02T15:18:26Z",
-  "summary": "Merge the deterministic test for waiting builds; no product change"
+  "source_sha256": "7b734d691409ca3258de0efd77f01fef801704b3907d635e1fa2559253ecbae3",
+  "reviewed_at": "2027-01-02T16:10:33Z",
+  "summary": "Merge dev with the image-versus-layer runners into the cost model; no product change"
 }
 ```
 <!-- architecture-review:end -->
