@@ -1,0 +1,910 @@
+"""Offline tests: a fake cloud that tracks volume contents and enforces clone and snapshot dependencies."""
+
+import ast
+import base64
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+import zlib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = ROOT / "scripts/benchmarks/image_vs_layer"
+sys.path.append(str(PACKAGE.parent))
+
+from image_vs_layer import campaign, cli, cloud, cold, reuse, rounds, settings  # noqa: E402
+
+SITE = {
+    "schema": settings.SCHEMA,
+    "project_id": "0" * 31 + "1",
+    "network_id": "00000000-0000-0000-0000-000000000002",
+    "volume_type_id": "00000000-0000-0000-0000-000000000003",
+    "volume_type_name": "fake",
+    "base_image_id": "00000000-0000-0000-0000-000000000004",
+    "consumer_flavor_id": "00000000-0000-0000-0000-000000000005",
+    "builder_flavor_id": "00000000-0000-0000-0000-000000000006",
+    "max_vms": 4,
+    "approved_until": "2027-01-02T00:00:00Z",
+}
+
+
+class Fake:
+    marker = "m"
+
+    def __init__(self, bad=(), stuck=None):
+        self.bad, self.stuck, self.tries = set(bad), stuck or {}, {}
+        self.n, self.lock, self.partial, self.needs = 0, threading.Lock(), set(), []
+        self.v, self.s, self.snap, self.img, self.builders = {}, {}, {}, {}, 0
+        self.stopping, self.immortal, self.peak = False, set(), 0
+
+    def new(self, table, kind, value):
+        with self.lock:
+            self.n += 1
+            table[f"{kind}{self.n:09d}"] = value
+            return f"{kind}{self.n:09d}"
+
+    def preflight(self, **need):
+        self.needs.append(need)
+        return {}
+
+    def volume(self, name, size, image=None, snapshot=None):
+        content = dict(self.v[self.snap[snapshot]]["content"]) if snapshot in self.snap else {}
+        return self.new(
+            self.v, "v", {"name": name, "size": size, "parent": snapshot or image, "content": content, "ro": False}
+        )
+
+    def readonly(self, vid):
+        self.v[vid]["ro"] = True
+
+    def settled(self, vid):
+        assert vid in self.v
+
+    def allocated(self, vid):
+        return self.v[vid]["size"]
+
+    def parent(self, vid):
+        return {"image": self.v[vid]["parent"]}
+
+    def snapshot(self, vid):
+        return self.new(self.snap, "p", vid)
+
+    def upload(self, vid, key, rec, deadline):
+        return self.new(self.img, "i", key), 1
+
+    def server(self, key, user_data, volumes, begin, *, builder=False):
+        body = json.loads(base64.b64decode(user_data).decode().split("\n", 1)[1])
+        cfg = json.loads(body["write_files"][0]["content"])
+        assert builder == cfg["arm"].startswith(("build-", "patch-"))
+        packages = {**cold.Cold.PACKAGES, **reuse.Reuse.PACKAGES} if "model_mib" in cfg else cold.Cold.PACKAGES
+        assert body.get("packages") == packages.get(cfg["arm"])
+        assert all(self.v[v]["ro"] for v in volumes[1:]), "a layer clone was attached writable"
+        self.builders += builder
+        sid = self.new(self.s, "s", (key, cfg, volumes))
+        self.peak = max(self.peak, len(self.s))
+        return sid, "h", 1.0
+
+    def attach(self, server, volume):
+        cfg, content = self.s[server][1], self.v[volume]["content"]
+        assert cfg["target"] == volume and cfg["target_gib"] == self.v[volume]["size"]
+        if "model_mib" not in cfg:
+            return
+        arm = cfg["arm"]
+        assert bool(content) == arm.startswith("patch")
+        if arm in ("build-base", "build-golden", "patch-common"):
+            content["numpy"] = cfg["numpy"].split("==")[1]
+        if arm in ("build-variant", "build-golden", "patch-model"):
+            content["model"] = {"bytes": 1, "sum": cfg["model_seed"], "matmul": 0}
+
+    def console(self, sid):
+        key, cfg, volumes = self.s[sid]
+        row = {"nonce": cfg["nonce"], "arm": cfg["arm"], "ok": key not in self.bad, "error": "X", "phases": {}}
+        if cfg["arm"].startswith("run-"):
+            seen = {}
+            for vid in volumes:
+                seen.update(self.v[vid]["content"])
+            row["proof"] = {"torch": "2.8.0+cpu", "numpy": seen["numpy"], **seen["model"]}
+        elif cfg["arm"].startswith(("build-", "patch-")):
+            row.update(blob="b", blob_bytes=1, tree="t")
+            if cfg["arm"] in ("build-variant", "build-golden", "patch-model") and "model_mib" in cfg:
+                row["expect"] = {"bytes": 1, "sum": cfg["model_seed"], "matmul": 0}
+        else:
+            row["proof"] = {
+                "success": True,
+                "framework_version": "2.8.0+cpu" if cfg["arm"] in ("layer", "golden") else "2.8.0+cu126",
+                "tensor_device": "cpu",
+                "iterations": 10,
+                "checked_elements": 1024**2,
+                "checksum": 2 * 1024**3,
+                "max_abs_error": 0,
+                "elapsed_seconds": 1,
+            }
+        packed = base64.b64encode(zlib.compress(json.dumps(row).encode())).decode()
+        text = f"B1ATTACH {cfg['nonce']}\nB1RESULT {packed}"
+        if sid not in self.partial:  # the first read catches the line half printed
+            self.partial.add(sid)
+            return text[:-21]
+        return text
+
+    def delete_server(self, sid):
+        if self.s[sid][0] in self.immortal:
+            raise TimeoutError("absence not verified")
+        del self.s[sid]
+
+    def owned_snapshots(self):
+        return list(self.snap)
+
+    def owned_images(self, key=None):
+        return [i for i, name in self.img.items() if key in (None, name)]
+
+    def delete_volume(self, vid):
+        assert vid not in self.snap.values(), "a snapshot still depends on it"
+        name = self.v[vid]["name"]
+        self.tries[name] = self.tries.get(name, 0) + 1
+        if self.tries[name] <= self.stuck.get(name, 0):
+            raise TimeoutError("absence not verified")
+        del self.v[vid]
+
+    def _unused(self, ident):
+        assert not any(v["parent"] == ident for v in self.v.values()), "a clone still depends on it"
+
+    def delete_snapshot(self, sid):
+        self._unused(sid)
+        del self.snap[sid]
+
+    def delete_image(self, iid, key):
+        self._unused(iid)
+        del self.img[iid]
+
+    def owned_servers(self, key=None):
+        return [i for i, row in self.s.items() if key is None or (row[0] + "-").startswith(key + "-")]
+
+    def owned_volumes(self, key=None):
+        return [i for i, row in self.v.items() if key is None or (row["name"] + "-").startswith(key + "-")]
+
+
+def go(tmp_path, kind, specs, *, end=1e9, fake=None, **extra):
+    t, fake = [0.0], fake or Fake()
+    run = kind(fake, tmp_path, end=end, guest="", base_image="u", clock=lambda: t[0], monotonic=lambda: t[0],
+               sleep=lambda s: t.__setitem__(0, t[0] + s), **extra)  # fmt: skip
+    status = error = None
+    try:
+        status = run.run(specs)
+    except cloud.Stop as stop:
+        error = stop
+    path = tmp_path / "ledger.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+    return types.SimpleNamespace(fake=fake, run=run, status=status, error=error, rows=rows)
+
+
+def events(outcome, name):
+    return [r for r in outcome.rows if r["event"] == name]
+
+
+# cold
+
+
+def test_cold_completes_every_arm_and_leaves_nothing(tmp_path):
+    out = go(tmp_path, cold.Cold, cold.plan(4, cold.ARMS), consumers=3)
+    results = events(out, "arm_result")
+    assert out.status == "complete" and len(results) == 16
+    assert all(r["ok"] == 3 and "all_computed_s" in r for r in results)
+    assert not (out.fake.s or out.fake.v or out.fake.snap or out.fake.img) and out.fake.builders == 12
+    assert {cold.plan(4, cold.ARMS)[4 * r]["arm"] for r in range(4)} == set(cold.ARMS)
+
+
+def test_cold_keeps_what_a_failed_arm_built_and_skips_a_dead_arm(tmp_path):
+    fake = Fake({f"c{r}-golden-build" for r in range(9)} | {"c0-layer-1"})
+    out = go(tmp_path, cold.Cold, cold.plan(5, cold.ARMS), fake=fake, consumers=3)
+    results = {r["id"]: r for r in events(out, "arm_result")}
+    assert results["c0-layer"]["ok"] == 2 and "all_computed_s" not in results["c0-layer"]
+    assert results["c1-layer"]["ok"] == 3 and len(events(out, "arm_skipped")) == 2 and not fake.s
+    kept = {"-".join(v["name"].split("-")[:2]) for v in fake.v.values()}
+    assert kept == {"c0-layer", "c0-golden", "c1-golden", "c2-golden"}
+
+
+def test_cold_starts_no_arm_without_time_to_finish(tmp_path):
+    assert go(tmp_path, cold.Cold, cold.plan(1, cold.ARMS), end=4000, consumers=1).status == "window_end"
+
+
+def test_cold_resumes_in_the_original_order_and_survives_a_stuck_delete(tmp_path):
+    assert cold.plan(10, cold.ARMS, 4) == cold.plan(10, cold.ARMS)[16:]
+    fake = Fake(stuck={"c0-layer-0-boot": 99})
+    out = go(tmp_path, cold.Cold, cold.plan(4, cold.ARMS), fake=fake, consumers=3)
+    assert out.status == "complete" and len(events(out, "arm_result")) == 16
+    assert [r["id"] for r in events(out, "leaked")] == ["c0-layer"]
+
+
+@pytest.mark.parametrize("names", [cold.ARMS, reuse.ARMS])
+def test_no_arm_name_could_claim_another_arms_resources(names):
+    assert not [(a, b) for a in names for b in names if a != b and b.startswith(a + "-")]
+
+
+# reuse
+
+
+def test_reuse_deploys_the_right_content_and_leaves_nothing(tmp_path):
+    out = go(tmp_path, reuse.Reuse, reuse.plan(3))
+    assert out.status == "complete" and not (out.fake.s or out.fake.v or out.fake.snap)
+    assert [r["failed"] for r in events(out, "arm_result")] == [None] * 9
+    count = {(r["arm"], r["stage"]): len(r["builds"]) for r in events(out, "stage_result")}
+    order = ("initial", "change_model", "change_common")
+    assert [count["layer", s] for s in order] == [5, 1, 1]
+    assert all([count[arm, s] for s in order] == [4, 1, 4] for arm in ("golden-fresh", "golden-patch"))
+    assert len(events(out, "verified")) == 9 * 9
+
+
+def test_reuse_counts_a_stuck_delete_as_a_leak(tmp_path):
+    out = go(tmp_path, reuse.Reuse, reuse.plan(3), fake=Fake(stuck={"u0-layer-initial-run1-boot": 99}))
+    assert out.status == "complete" and len(events(out, "arm_result")) == 9 and events(out, "leaked")
+
+
+def test_reuse_keeps_the_volumes_of_a_failed_build_and_goes_on(tmp_path):
+    out = go(tmp_path, reuse.Reuse, reuse.plan(3), fake=Fake({"u0-golden-patch-v2-0-build"}))
+    assert [r["id"] for r in events(out, "arm_result") if r["failed"]] == ["u0-golden-patch"] and not out.fake.s
+    assert {v["name"].split("-v")[0] for v in out.fake.v.values()} == {"u0-golden-patch"}
+
+
+# rounds
+
+PREPARED = {"image": "g", "snapshot": "S", "store": "T", "blob": "b", "blob_bytes": 1}
+
+
+def deploy(tmp_path, n, sizes, fake=None):
+    return go(tmp_path, rounds.Rounds, rounds.plan(n, sizes), fake=fake, prepared=PREPARED)
+
+
+def test_rounds_records_a_failed_vm_and_continues(tmp_path):
+    out = deploy(tmp_path, 2, [1, 4], Fake({"r0-l4-2"}))
+    results = {r["id"]: r for r in events(out, "batch_result")}
+    assert out.status == "complete" and len(results) == 8 and sum(r["failed"] for r in results.values()) == 1
+    assert results["r0-l4"]["wall_s"] is None and not out.fake.s
+    assert set(out.fake.v) == out.run.keep and len(out.run.keep) == 2
+    assert len(list(tmp_path.glob("console-r0-l4-2-*.txt"))) == 1
+
+
+def test_rounds_stops_after_dead_batches(tmp_path):
+    out = deploy(tmp_path, 9, [1], Fake({f"r{r}-{p}1-0" for r in range(9) for p in "gl"}))
+    assert out.error and len(events(out, "batch_result")) == 3
+
+
+def test_rounds_defers_a_slow_delete_and_does_without_lost_lineage(tmp_path, monkeypatch):
+    def lost(self, vid):
+        raise TimeoutError("ssh")
+
+    monkeypatch.setattr(Fake, "parent", lost)
+    out = deploy(tmp_path, 1, [1, 4], Fake(stuck={"r0-g4-1-boot": 4, "r0-g1-0-boot": 1}))
+    assert out.status == "complete" and len(events(out, "batch_result")) == 4
+    assert [r["key"] for r in events(out, "release_deferred")] == ["r0-g4-1"]
+    assert all("unverified" in r["parent"] for r in events(out, "clone"))
+    assert not out.fake.s and not out.fake.v  # the final cleanup removed the deferred volume
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_rounds_releases_its_vms_soon_when_ceph_is_out_of_reach(tmp_path, monkeypatch, stop):
+    fake, looked, deleted = Fake(), [], []
+    run, t = clocked(tmp_path, rounds.Rounds, fake, prepared=PREPARED)
+    delete = Fake.delete_server
+
+    def lost(self, vid):
+        looked.append(t[0])
+        self.stopping = stop
+        t[0] += 45
+        raise TimeoutError("ssh")
+
+    def timed(self, sid):
+        deleted.append(t[0])
+        delete(self, sid)
+
+    monkeypatch.setattr(Fake, "parent", lost)
+    monkeypatch.setattr(Fake, "delete_server", timed)
+    run.one({"round": 0, "path": "layer", "c": 20})
+    assert deleted[0] - looked[0] <= (45 if stop else 225) and not fake.s
+
+
+def test_prepare_keeps_its_result_when_the_last_listing_fails(tmp_path, monkeypatch):
+    run, _ = clocked(tmp_path, cold.Cold, Fake(), consumers=0)
+    monkeypatch.setattr(Fake, "owned_images", lambda self, key=None: 1 / 0)
+    assert cli.prepare(run)["image"] in run.cloud.img
+
+
+def test_rounds_stops_on_an_ownership_mismatch(tmp_path, monkeypatch):
+    def refuse(self, sid):
+        raise cloud.Stop("server ownership")
+
+    monkeypatch.setattr(Fake, "delete_server", refuse)
+    assert "ownership" in str(deploy(tmp_path, 1, [1]).error)
+
+
+def test_rounds_pairs_are_adjacent_and_alternate():
+    sizes = [1, 2, 4, 10, 20]
+    firsts = []
+    for r in range(10):
+        b = rounds.round_batches(r, sizes)
+        assert all(b[i]["c"] == b[i + 1]["c"] and b[i]["path"] != b[i + 1]["path"] for i in range(0, 10, 2))
+        firsts.append(tuple(x["path"] for x in b[::2]))
+    assert set(firsts) == set(firsts[:2]) and firsts[0] != firsts[1]
+    resumed = rounds.plan(7, sizes, 5, 3)
+    assert resumed == rounds.round_batches(5, sizes)[6:] + rounds.round_batches(6, sizes)
+
+
+def test_prepare_keeps_exactly_what_rounds_deploys(tmp_path):
+    fake = Fake()
+    run = cold.Cold(fake, tmp_path, end=1e9, guest="", base_image="u", consumers=0, clock=lambda: 0.0,
+                    sleep=lambda s: None)  # fmt: skip
+    art = cli.prepare(run)
+    assert set(PREPARED) <= set(art) and not fake.s
+    assert set(fake.v) == {art["store"], art["golden_volume"]} and fake.snap == {art["snapshot"]: art["store"]}
+    assert fake.v[art["store"]]["ro"] and set(fake.img) == {art["image"]}
+
+
+# admission
+
+
+@pytest.mark.parametrize(
+    ("kind", "specs", "extra"),
+    [
+        (cold.Cold, cold.plan(1, cold.ARMS), {"consumers": 3}),
+        (reuse.Reuse, reuse.plan(1), {}),
+        (rounds.Rounds, rounds.plan(1, [1, 4]), {"prepared": PREPARED}),
+    ],
+)
+def test_admission_covers_everything_a_step_creates(tmp_path, monkeypatch, kind, specs, extra):
+    """The peak of volumes, GiB, snapshots and VMs after an admission never exceeds what was asked for."""
+    fake = Fake()
+    base, peak = {}, {}
+
+    def usage():
+        gib = sum(v["size"] for v in fake.v.values()) + sum(fake.v[v]["size"] for v in fake.snap.values())
+        return {"volumes": len(fake.v), "gib": gib, "snapshots": len(fake.snap), "vms": len(fake.s)}
+
+    def check():
+        need = {**fake.needs[-1], "vms": fake.needs[-1]["builders"] + fake.needs[-1]["consumers"]}
+        with fake.lock:
+            for name, value in usage().items():
+                peak[name] = value - base[name]
+                assert peak[name] <= need[name], (name, peak[name], need)
+
+    admit = Fake.preflight
+
+    def preflight(self, **need):
+        base.update(usage())
+        return admit(self, **need)
+
+    monkeypatch.setattr(Fake, "preflight", preflight)
+    for name in ("volume", "snapshot", "server"):
+        original = getattr(Fake, name)
+
+        def checked(self, *a, _original=original, **k):
+            made = _original(self, *a, **k)
+            check()
+            return made
+
+        monkeypatch.setattr(Fake, name, checked)
+    out = go(tmp_path, kind, specs, fake=fake, **extra)
+    assert out.status == "complete" and not events(out, "consumer_failed")
+    assert all(r["failed"] is None for r in events(out, "arm_result"))
+
+
+def quota(usage, **limits):
+    class Quota(dict):
+        pass
+
+    q = Quota(limits)
+    q.usage = usage
+    return q
+
+
+def sdk(monkeypatch, compute, storage):
+    c = cloud.Cloud(settings.parse(SITE), "m")
+    flavors = {SITE["builder_flavor_id"]: (8, 16384), SITE["consumer_flavor_id"]: (1, 2048)}
+    c.local.conn = types.SimpleNamespace(
+        current_project_id=SITE["project_id"],
+        compute=types.SimpleNamespace(
+            get_quota_set=lambda *a, **k: compute,
+            get_flavor=lambda i: types.SimpleNamespace(vcpus=flavors[i][0], ram=flavors[i][1]),
+        ),
+        block_storage=types.SimpleNamespace(get_quota_set=lambda *a, **k: storage),
+    )
+    monkeypatch.setattr(c, "wait_health", lambda: [])
+    return c
+
+
+@pytest.mark.parametrize("short", [None, "instances", "cores", "ram", "volumes", "gigabytes", "snapshots"])
+def test_preflight_reads_every_quota_from_the_real_flavors(monkeypatch, short):
+    need = {"instances": 5, "cores": 12, "ram": 24576, "volumes": 10, "gigabytes": 192, "snapshots": 1}
+    limits = {k: v + 1 - (k == short) for k, v in need.items()}
+    used = dict.fromkeys(need, 1)
+    c = sdk(monkeypatch, quota(used, **limits), quota(used, **limits))
+    ask = {"builders": 1, "consumers": 4, "volumes": 10, "gib": 192, "snapshots": 1}
+    if short:
+        with pytest.raises(cloud.Stop, match=short):
+            c.preflight(**ask)
+    else:
+        assert c.preflight(**ask) == {"ceph_warnings": []}
+
+
+# cleanup, interrupts and the approved time
+
+
+def clocked(tmp_path, kind, fake, *, end=1e9, **extra):
+    t = [0.0]
+    run = kind(fake, tmp_path, end=end, guest="", base_image="u", clock=lambda: t[0], monotonic=lambda: t[0],
+               sleep=lambda s: t.__setitem__(0, t[0] + s), **extra)  # fmt: skip
+    return run, t
+
+
+@pytest.mark.parametrize(
+    ("kind", "specs", "extra", "vm"),
+    [
+        (cold.Cold, cold.plan(2, cold.ARMS), {"consumers": 4}, "c0-layer-1"),
+        (reuse.Reuse, reuse.plan(2), {}, "u0-layer-initial-run1"),
+        (rounds.Rounds, rounds.plan(2, [4]), {"prepared": PREPARED}, "r0-g4-1"),
+    ],
+)
+def test_a_vm_that_cannot_be_deleted_ends_the_campaign_but_not_the_cleanup(tmp_path, kind, specs, extra, vm):
+    fake = Fake()
+    fake.immortal = {vm}
+    out = go(tmp_path, kind, specs, fake=fake, **extra)
+    assert "could not be deleted" in str(out.error) and fake.peak <= 4
+    assert [row[0] for row in fake.s.values()] == [vm]
+    assert out.run.sweep() == list(fake.s) and out.run.drain()
+    fake.immortal = set()
+    assert out.run.sweep() == [] and not fake.s
+
+
+def test_the_sweep_outlasts_an_api_outage_and_names_what_remains(tmp_path, monkeypatch):
+    fake = Fake()
+    run, _ = clocked(tmp_path, cold.Cold, fake, consumers=0)
+    art = cli.prepare(run)
+    fake.s = {"a": ("a", {}, []), "b": ("b", {}, [])}
+    calls = []
+
+    def flaky(self, key=None):
+        calls.append(1)
+        if len(calls) < 6:
+            raise ConnectionError("api down")
+        return list(self.s)
+
+    monkeypatch.setattr(Fake, "owned_servers", flaky)
+    assert run.sweep() == [] and not fake.s
+    last = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+    assert last["event"] == "remaining" and last["servers"] == [] and last["images"] == [art["image"]]
+    assert last["snapshots"] == [art["snapshot"]] and set(last["volumes"]) == {art["store"], art["golden_volume"]}
+    monkeypatch.setattr(Fake, "owned_servers", lambda self, key=None: 1 / 0)
+    assert run.sweep() == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "specs", "extra"),
+    [
+        (cold.Cold, cold.plan(1, cold.ARMS), {"consumers": 2}),
+        (reuse.Reuse, reuse.plan(1), {}),
+        (rounds.Rounds, rounds.plan(1, [1]), {"prepared": PREPARED}),
+    ],
+)
+@pytest.mark.parametrize("refusals", [3, 99])
+def test_nothing_is_created_when_the_wait_for_quota_used_up_the_time(
+    tmp_path, monkeypatch, kind, specs, extra, refusals
+):
+    tries = []
+
+    def busy(self, **need):
+        tries.append(1)
+        if len(tries) <= refusals:
+            raise cloud.Stop("quota not available")
+        return {}
+
+    monkeypatch.setattr(Fake, "preflight", busy)
+    monkeypatch.setattr(campaign, "ADMIT_WAIT_S", 3000)
+    out = go(tmp_path, kind, specs, end=11000, **extra)
+    assert out.status == "window_end" and not out.fake.n and events(out, "window_end")
+
+
+def test_a_slow_health_probe_counts_against_the_time(tmp_path, monkeypatch):
+    fake = Fake()
+    run, t = clocked(tmp_path, cold.Cold, fake, end=10000, consumers=1)
+    monkeypatch.setattr(fake, "preflight", lambda **need: t.__setitem__(0, 9000))
+    with pytest.raises(cloud.WindowEnd):
+        run.admit()
+    with pytest.raises(TimeoutError):
+        run.create("volume", "x", 1)
+    assert not fake.n
+
+
+def outcome_of(tmp_path, run, specs=None):
+    args = types.SimpleNamespace(output=tmp_path)
+    site = types.SimpleNamespace(base_image_id="u")
+    run.run = specs if callable(specs) else run.run
+    try:
+        with cli.stop_signals(run.cloud):
+            cli.finish(run, "cold", args, site, {"guest_sha256": "g"})
+    except BaseException as error:
+        return error, json.loads((tmp_path / "state.json").read_text())
+    return None, json.loads((tmp_path / "state.json").read_text())
+
+
+def test_repeated_signals_leave_no_vm(tmp_path, monkeypatch):
+    """Workers still create resources when the signals arrive; none may outlive the command."""
+    fake = Fake()
+    run = cold.Cold(fake, tmp_path, end=time.time() + 1e6, guest="", base_image="u", consumers=4,
+                    sleep=lambda s: time.sleep(0.01))  # fmt: skip
+    create = Fake.server
+
+    def slow(self, *a, **k):
+        if a[0].endswith("-0"):  # all signals arrive before this worker's VM exists
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGTERM):
+                signal.pthread_kill(threading.main_thread().ident, number)
+                time.sleep(0.05)
+        return create(self, *a, **k)
+
+    monkeypatch.setattr(Fake, "server", slow)
+    monkeypatch.setattr(Fake, "console", lambda self, sid: "")
+
+    def body(specs):
+        run.deploy("c0-golden", "golden", {"image": "g"}, 4)
+
+    monkeypatch.setattr(cli, "specs_of", lambda args: [])
+    error, state = outcome_of(tmp_path, run, body)
+    assert "interrupted" in str(error) and not fake.s
+    assert fake.peak
+    assert state["status"] == "interrupted" and state["servers"] == []
+
+
+def test_a_signal_during_a_builder_create_lets_the_call_finish(tmp_path, monkeypatch):
+    fake = Fake()
+    run, _ = clocked(tmp_path, cold.Cold, fake, consumers=1)
+    create = Fake.server
+
+    def interrupted(self, *a, **k):
+        signal.raise_signal(signal.SIGTERM)  # a shell's background jobs ignore SIGINT
+        return create(self, *a, **k)
+
+    monkeypatch.setattr(Fake, "server", interrupted)
+    specs = cold.plan(2, cold.ARMS)
+    monkeypatch.setattr(cli, "specs_of", lambda args: specs)
+    error, state = outcome_of(tmp_path, run)
+    assert "interrupted" in str(error) and state["servers"] == [] and not fake.s and fake.builders == 1
+
+
+def test_a_create_that_nova_finishes_late_is_still_swept(tmp_path, monkeypatch):
+    fake = Fake()
+    run, t = clocked(tmp_path, cold.Cold, fake, consumers=1)
+
+    def sleep(seconds):
+        t[0] += seconds
+        if not fake.n:
+            fake.new(fake.s, "s", ("late", {}, []))
+
+    run.sleep = sleep
+    assert run.sweep() == [] and fake.n == 1 and not fake.s
+
+
+def test_a_stop_request_survives_a_closed_terminal(monkeypatch):
+    def gone(fd, data):
+        raise OSError("closed")
+
+    site = types.SimpleNamespace(stopping=False)
+    with cli.stop_signals(site):
+        monkeypatch.setattr(cli.os, "write", gone)
+        signal.raise_signal(signal.SIGTERM)
+        assert site.stopping
+
+
+def test_nohup_keeps_protecting_a_run():
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        site = types.SimpleNamespace(stopping=False)
+        with cli.stop_signals(site):
+            signal.raise_signal(signal.SIGHUP)
+            assert not site.stopping
+            signal.raise_signal(signal.SIGTERM)
+            assert site.stopping
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_one_failed_listing_does_not_end_a_cold_campaign(tmp_path, monkeypatch):
+    fake, failed = Fake({"c0-layer-0"}), []
+    listing = Fake.owned_servers
+
+    def once(self, key=None):
+        if not failed:
+            failed.append(key)
+            raise ConnectionError("api down")
+        return listing(self, key)
+
+    monkeypatch.setattr(Fake, "owned_servers", once)
+    out = go(tmp_path, cold.Cold, cold.plan(1, cold.ARMS), fake=fake, consumers=1)
+    assert out.status == "complete" and failed == ["c0-layer"] and len(events(out, "arm_result")) == 4
+
+
+@pytest.mark.parametrize(
+    "command", [["run", "cold", "--reps", "1", "--vms", "2"], ["prepare"], ["run", "reuse", "--reps", "1"]]
+)
+def test_the_command_works_from_start_to_end(tmp_path, monkeypatch, command):
+    class Everything:
+        def __contains__(self, item):
+            return True
+
+    fake = Fake()
+    fake.partial = Everything()  # consoles are complete at once, so nothing sleeps
+    monkeypatch.setattr(cli, "Cloud", lambda site, marker: fake)
+    monkeypatch.setattr(campaign, "DELETE_WAIT_S", 0)
+    config, output = tmp_path / "site.json", tmp_path / "new" / "out"
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 90000))
+    config.write_text(json.dumps({**SITE, "approved_until": until, "lock_file": str(tmp_path / "lock")}))
+    umask = os.umask(0o022)
+    try:
+        assert cli.main([*command, "--config", str(config), "--output", str(output), "--hours", "24"]) == 0
+    finally:
+        os.umask(umask)
+    rows = [json.loads(x) for x in (output / "ledger.jsonl").read_text().splitlines()]
+    begin, last = rows[0], rows[-1]
+    assert begin["event"] == "begin" and len(begin["guest_sha256"]) == len(begin["workload_sha256"]) == 64
+    assert {"commit", "uncommitted", "source_sha256", "settings_sha256", "inputs"} <= set(begin)
+    assert last["event"] == "remaining" and last["servers"] == [] and not fake.s
+    assert json.loads((output / "state.json").read_text())["status"] == "complete"
+    assert output.stat().st_mode & 0o077 == 0
+    if command == ["prepare"]:
+        art = json.loads((output / "prepared.json").read_text())
+        assert cli.PREPARED <= set(art) and last["images"] == [art["image"]]
+    else:
+        assert not (last["volumes"] or last["snapshots"] or last["images"])
+
+
+def test_the_result_says_when_vms_are_left(tmp_path, monkeypatch, capsys):
+    fake = Fake()
+    fake.s, fake.immortal = {"a": ("a", {}, []), "b": ("b", {}, [])}, {"a"}
+    run, _ = clocked(tmp_path, cold.Cold, fake, consumers=1)
+    monkeypatch.setattr(cli, "specs_of", lambda args: [])
+    error, state = outcome_of(tmp_path, run, lambda specs: "complete")
+    assert isinstance(error, SystemExit) and "'a'" in capsys.readouterr().err
+    assert state["status"] == "vms_left" and state["servers"] == ["a"]
+
+
+# cloud adapter and settings
+
+
+def missing(*a, **k):
+    raise type("NotFoundException", (Exception,), {})("gone")
+
+
+def resource(**changes):
+    base = {"id": "1", "project_id": SITE["project_id"], "name": "m-r0-g1-0", "metadata": {"palimpsest_proof": "m"},
+            "attachments": [], "status": "available"}  # fmt: skip
+    return types.SimpleNamespace(**{**base, **changes})
+
+
+@pytest.mark.parametrize(
+    "foreign", [{"project_id": "f" * 32}, {"metadata": {"palimpsest_proof": "other"}}, {"metadata": None}]
+)
+def test_only_resources_of_this_run_are_listed_or_deleted(monkeypatch, foreign):
+    c = sdk(monkeypatch, None, None)
+    monkeypatch.setattr(cloud, "_transient", lambda: ())
+    row, deleted = resource(**foreign), []
+    c.c.compute.get_server = c.c.block_storage.get_volume = c.c.block_storage.get_snapshot = lambda i: row
+    for service, name in ((c.c.compute, "server"), (c.c.block_storage, "volume"), (c.c.block_storage, "snapshot")):
+        setattr(service, "delete_" + name, lambda *a, **k: deleted.append(a))
+    c.c.compute.servers = lambda **k: [row, resource()]
+    assert c.owned_servers() == ["1"] == c.owned_servers("r0-g1") and c.owned_servers("r0-g") == []
+    for delete in (c.delete_server, c.delete_volume, c.delete_snapshot):
+        with pytest.raises(cloud.Stop, match="ownership"):
+            delete("1")
+    assert not deleted
+
+
+def missing_time(seconds):
+    raise TimeoutError("measurement deadline")
+
+
+def test_a_failed_upload_can_be_found_and_deleted(monkeypatch):
+    c, ids, rows = sdk(monkeypatch, None, None), iter(["1" * 32, "2" * 32]), []
+    images = {}
+
+    def start(volume, name, **k):
+        iid = next(ids)
+        location = "file:///x" if iid[0] == "1" else "rbd://x"
+        key = str(cloud.uuid.UUID(iid))
+        images[key] = types.SimpleNamespace(id=key, owner=SITE["project_id"], name=name, visibility="private",
+                                            status="active", disk_format="raw", direct_url=location)  # fmt: skip
+        return {"image_id": iid}
+
+    def listed(**k):
+        return [*images.values(), types.SimpleNamespace(id="x", owner="other", name="m-c0-golden")]
+
+    monkeypatch.setattr(cloud, "_transient", lambda: ())
+    monkeypatch.setattr(cloud, "absence", lambda get, identity: None)
+    c.c.block_storage.get_volume = lambda vid: resource()
+    c.c.block_storage.upload_volume_to_image = start
+    c.c.image = types.SimpleNamespace(
+        images=listed, get_image=images.__getitem__, delete_image=lambda i, **k: images.pop(i)
+    )
+    made = c.upload("v", "c0-golden", lambda event, **k: rows.append(event), lambda s: s)
+    assert made == (str(cloud.uuid.UUID("2" * 32)), 2) and rows == ["upload_failed"]
+    assert c.owned_images() == c.owned_images("c0-golden") == list(images) and c.owned_images("c0") == []
+    for iid in c.owned_images("c0-golden"):
+        c.delete_image(iid, "c0-golden")
+    assert not images
+    with pytest.raises(TimeoutError):  # no upload may start late
+        c.upload("v", "c0-golden", None, missing_time)
+
+
+def test_ceph_health_accepts_only_known_warnings(monkeypatch):
+    state = {
+        "health": {"status": "HEALTH_WARN", "checks": {"PG_NOT_DEEP_SCRUBBED": {}}},
+        "osdmap": {"num_osds": 3, "num_up_osds": 3, "num_in_osds": 3},
+        "pgmap": {"pgs_by_state": [{"state_name": "active+clean"}]},
+    }
+    monkeypatch.setattr(cloud.Cloud, "ceph", lambda self, *a: state)
+    c = cloud.Cloud(settings.parse(SITE), "m")
+    assert c.health() == ["PG_NOT_DEEP_SCRUBBED"]
+    state["health"]["checks"]["OSD_NEARFULL"] = {}
+    with pytest.raises(RuntimeError):
+        c.health()
+    assert cloud.Cloud(settings.parse({**SITE, "allowed_health_warnings": ["OSD_NEARFULL"]}), "m").health()
+    state["osdmap"]["num_up_osds"] = 2
+    with pytest.raises(RuntimeError):
+        cloud.Cloud(settings.parse({**SITE, "allowed_health_warnings": ["OSD_NEARFULL"]}), "m").health()
+
+
+def test_check_names_every_problem_with_the_prepared_artifacts(monkeypatch):
+    c = sdk(monkeypatch, None, None)
+    art = {**PREPARED, "trees": ["t", "t"], "guest_sha256": "g", "base_image_id": SITE["base_image_id"]}
+    c.c.image = types.SimpleNamespace(get_image=lambda i: types.SimpleNamespace(status="active", size=20 * 2**30))
+    c.c.block_storage.get_snapshot = lambda i: types.SimpleNamespace(status="available", volume_id="T")
+    c.c.block_storage.get_volume = lambda i: types.SimpleNamespace(size=12, metadata={"readonly": "True"})
+    assert cli.check_prepared(c, art, "g") == []
+    c.c.block_storage.get_snapshot = missing
+    problems = cli.check_prepared(c, {**art, "trees": ["t", "u"], "base_image_id": "x"}, "h")
+    assert len(problems) == 4 and "snapshot is gone" in problems
+    assert "blob" in cli.check_prepared(c, {k: v for k, v in art.items() if k != "blob"}, "g")[0]
+
+
+def test_authentication_timeout_is_retried_but_other_errors_are_not(monkeypatch):
+    waits, calls = [], []
+
+    def connect(self):
+        calls.append(1)
+        if len(calls) < 4:
+            raise RuntimeError("Request to https://keystone timed out")
+        return "conn"
+
+    monkeypatch.setattr(cloud.time, "sleep", waits.append)
+    monkeypatch.setattr(cloud.Cloud, "connect", connect)
+    assert cloud.Cloud(None, "m").c == "conn" and len(waits) == 3
+
+    def mismatch(self):
+        raise cloud.Stop("project mismatch")
+
+    monkeypatch.setattr(cloud.Cloud, "connect", mismatch)
+    with pytest.raises(cloud.Stop):
+        _ = cloud.Cloud(None, "m").c
+    assert len(waits) == 3
+
+
+def test_a_ceph_query_reaches_the_last_hop_unchanged():
+    site = settings.parse({**SITE, "ceph_hops": ["jump", "controller"], "ceph_exec": ["docker", "exec", "a b"]})
+    args = ["rbd", "info", "volumes/volume-1; rm -rf $HOME 'x'"]
+    argv = cloud.ceph_argv(site, args)
+    assert argv[-2] == "jump"
+    inner = shlex.split(argv[-1])
+    assert inner[:3] == list(cloud.SSH) and inner[-2] == "controller"
+    assert shlex.split(inner[-1]) == ["docker", "exec", "a b", *args]
+    assert cloud.ceph_argv(settings.parse(SITE), args) == args
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"schema": "x"}, "schema"),
+        ({"typo": 1}, "unknown"),
+        ({"network_id": "net"}, "badly formed"),
+        ({"max_vms": True}, "max_vms"),
+        ({"approved_until": "2027-01-02T00:00:00"}, "UTC offset"),
+        ({"ceph_hops": ["-oProxyCommand=x"]}, "host names"),
+        ({"ceph_exec": "docker"}, "list"),
+        ({"reserved_windows": [["2027-01-02T00:00:00Z", "2027-01-01T00:00:00Z"]]}, "ends before"),
+    ],
+)
+def test_bad_settings_are_refused(change, message):
+    with pytest.raises(ValueError, match=message):
+        settings.parse({**SITE, **change})
+    with pytest.raises(ValueError, match="missing"):
+        settings.parse({k: v for k, v in SITE.items() if k != "base_image_id"})
+
+
+def test_a_campaign_must_fit_the_approved_window():
+    window = ["2027-01-01T10:00:00Z", "2027-01-01T12:00:00Z"]
+    site = settings.parse({**SITE, "reserved_windows": [window]})
+    opened, closed = site.reserved_windows[0]
+    site.check_window(opened - 3600, opened)
+    site.check_window(closed, site.approved_until)
+    for start, end in ((opened - 1, opened + 1), (opened - 9, closed + 9), (closed, site.approved_until + 1),
+                       (closed, float("nan")), (closed, closed - 1)):  # fmt: skip
+        with pytest.raises(ValueError):
+            site.check_window(start, end)
+
+
+# command line
+
+
+def run_cli(*args):
+    return subprocess.run([sys.executable, str(PACKAGE), *args], capture_output=True, text=True, timeout=60)
+
+
+def test_plan_needs_no_settings_and_no_cloud():
+    out = json.loads(run_cli("plan", "cold", "--reps", "2").stdout)
+    assert out["steps"] == 6 and out["order"] == cold.plan(2, cold.DEFAULT_ARMS)
+    assert json.loads(run_cli("plan", "rounds", "--reps", "1").stdout)["peak_vms"] == 20
+    for wrong in (["--start", "2"], ["--start", "-1"], ["--arms", "layer", "layer"]):
+        assert run_cli("plan", "cold", "--reps", "2", *wrong).returncode
+
+
+def test_too_many_vms_are_refused_before_anything_is_created(tmp_path):
+    config, output = tmp_path / "site.json", tmp_path / "out"
+    config.write_text(json.dumps(SITE))
+    common = ["--config", str(config), "--output", str(output), "--hours", "1"]
+    refused = run_cli("run", "cold", "--reps", "1", "--vms", "5", *common)
+    assert refused.returncode and "approved 4" in refused.stderr
+    config.write_text(json.dumps({**SITE, "approved_until": "2020-01-01T00:00:00Z"}))
+    late = run_cli("run", "cold", "--reps", "1", *common)
+    assert late.returncode and "approved_until" in late.stderr and not output.exists()
+
+
+def test_only_one_campaign_runs_at_a_time(tmp_path):
+    path = tmp_path / "lock"
+    with cli.campaign_lock(path):
+        with pytest.raises(SystemExit, match="another"), cli.campaign_lock(path):
+            pass
+    with cli.campaign_lock(path):
+        pass
+    path.chmod(0o644)
+    with pytest.raises(SystemExit, match="unsafe"), cli.campaign_lock(path):
+        pass
+
+
+def test_the_source_names_no_site():
+    """Identifiers and routes belong in the private settings file."""
+    for path in PACKAGE.glob("*.py"):
+        text = path.read_text()
+        assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-", text), path.name
+        assert "Path.home" not in text and "/Users/" not in text, path.name
+
+
+# guest
+
+
+@pytest.mark.parametrize("name", ["reuse_guest.py", "cold_guest.py"])
+@pytest.mark.parametrize("late", [0, 1, 5, 99])
+def test_the_guest_waits_until_udev_probed_the_golden_root(name, late):
+    tree = ast.parse((PACKAGE / name).read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "golden_root")
+    calls = []
+
+    def disk(vid, gib):
+        calls.append(vid)
+        if len(calls) == 1 and late:
+            return {"name": "vdb"}
+        root = {"name": "vdb1", "fstype": "ext4" if len(calls) > late else None, "size": 9 * 2**30}
+        return {"name": "vdb", "children": [root, {"name": "vdb15", "fstype": "vfat", "size": 1}]}
+
+    env = {
+        "disk": disk,
+        "time": types.SimpleNamespace(sleep=lambda s: None),
+        "subprocess": types.SimpleNamespace(run=lambda *a, **k: None),
+    }
+    exec(compile(ast.Module([fn], []), name, "exec"), env)
+    if late > 60:
+        with pytest.raises(RuntimeError, match="not found"):
+            env["golden_root"]("v", 20)
+    else:
+        assert env["golden_root"]("v", 20)[1]["name"] == "vdb1"

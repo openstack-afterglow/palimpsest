@@ -4,6 +4,9 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Benchmarks: `scripts/benchmarks/image_vs_layer` compares golden images with SquashFS layers on OpenStack, from build to
+  verified computation. Site values come from a private settings file; `plan` runs offline. Product code is unchanged.
+
 ## [0.3.50] - 2026-12-30
 
 - Tests: the layer-download tests check only the children they forked. They failed in the release job,

@@ -1866,6 +1866,12 @@ effects are isolated in `benchmark_scenario_cloud.py`, peer lifecycle in
 `scripts/benchmark_scenario.py`, `scripts/benchmarks/*.py` and the public-HTTP
 functional acceptance harness `scripts/smoke_hub_execution.py`.
 
+`scripts/benchmarks/image_vs_layer` is a separate research harness: it drives OpenStack and Ceph
+directly, uses neither the scenario engine nor the Hub, and takes only the fixed CPU workload from
+`benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
+`cloud.py` owns provider effects and marker-checked deletion, `campaign.py` the ledger and guest
+protocol, `cold.py`, `reuse.py` and `rounds.py` the measurements, and `*_guest.py` run inside the VMs.
+
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
 station-wide operation lock spanning lifecycle/sample/disk/repair/cleanup.
 `benchmark_station_measurements.py` owns eligible hourly paired-provider cohorts;
@@ -4944,9 +4950,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "24a079471e02ad525d90b584942e0d31704da4a7f84e7179409adef1334623bd",
-  "reviewed_at": "2026-12-30T06:30:44Z",
-  "summary": "Release 0.3.50 versions; layer-download tests check only their own children; no product change"
+  "source_sha256": "334c6ea71090ecb3bfbb5bccae91f743c49fcd6036e87bbf9fa4bde95ea851d4",
+  "reviewed_at": "2026-12-31T21:11:05Z",
+  "summary": "Add image-versus-layer benchmark harness under scripts/benchmarks; no product change"
 }
 ```
 <!-- architecture-review:end -->
