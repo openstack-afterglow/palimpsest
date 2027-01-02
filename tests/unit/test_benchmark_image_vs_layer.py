@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "scripts/benchmarks/image_vs_layer"
 sys.path.append(str(PACKAGE.parent))
 
-from image_vs_layer import campaign, cli, cloud, cold, report, reuse, rounds, settings  # noqa: E402
+from image_vs_layer import campaign, cli, cloud, cold, gpu, report, reuse, rounds, settings  # noqa: E402
 
 SITE = {
     "schema": settings.SCHEMA,
@@ -39,6 +39,10 @@ SITE = {
 
 class Fake:
     marker = "m"
+    packages = cold.Cold.PACKAGES
+
+    def adjust(self, key, cfg, row):
+        """What a special guest reports differently."""
 
     def __init__(self, bad=(), stuck=None):
         self.bad, self.stuck, self.tries = set(bad), stuck or {}, {}
@@ -90,7 +94,7 @@ class Fake:
         body = json.loads(base64.b64decode(user_data).decode().split("\n", 1)[1])
         cfg = json.loads(body["write_files"][0]["content"])
         assert builder == cfg["arm"].startswith(("build-", "patch-"))
-        packages = {**cold.Cold.PACKAGES, **reuse.Reuse.PACKAGES} if "model_mib" in cfg else cold.Cold.PACKAGES
+        packages = {**cold.Cold.PACKAGES, **reuse.Reuse.PACKAGES} if "model_mib" in cfg else self.packages
         assert body.get("packages") == packages.get(cfg["arm"])
         assert all(self.v[v]["ro"] for v in volumes[1:]), "a layer clone was attached writable"
         self.builders += builder
@@ -133,6 +137,7 @@ class Fake:
                 "max_abs_error": 0,
                 "elapsed_seconds": 1,
             }
+        self.adjust(key, cfg, row)
         packed = base64.b64encode(zlib.compress(json.dumps(row).encode())).decode()
         text = f"B1ATTACH {cfg['nonce']}\nB1RESULT {packed}"
         if sid not in self.partial:  # the first read catches the line half printed
@@ -331,7 +336,7 @@ def test_report_replaces_only_repetitions_that_were_cut_off(tmp_path):
         report.collect([first, write_run(tmp_path / "d", [], guest_sha256="y")])
     with pytest.raises(SystemExit, match="arms or number"):
         report.collect([first, write_run(tmp_path / "e", [], arms=("layer",))])
-    with pytest.raises(SystemExit, match="not a `cold` run"):
+    with pytest.raises(SystemExit, match="is not a `cold` or `gpu` run"):
         report.collect([write_run(tmp_path / "f", [], mode="reuse")])
 
 
@@ -606,6 +611,169 @@ def test_the_interface_is_a_setting():
         settings.parse({**SITE, "interface": "admin"})
 
 
+# gpu
+
+
+class GpuFake(Fake):
+    packages = gpu.Gpu.PACKAGES
+
+    def __init__(self, *a, change=None, **k):
+        super().__init__(*a, **k)
+        self.change, self.pins, self.order = change or {}, [], []
+
+    def server(self, key, *a, **k):
+        self.order.append(key)
+        out = super().server(key, *a, **k)
+        cfg = self.s[out[0]][1]
+        if "wheel" in cfg:
+            self.pins.append(cfg["pins"])
+        return out
+
+    def adjust(self, key, cfg, row):
+        if cfg["arm"] == "probe-gpu":
+            row["driver"] = "GPU, 535"
+        if "wheel" in cfg:
+            row["packages"] = ["numpy==2.2.6", "sympy==1.14", "torch==2.8.0+cu126"]
+        if "proof" in row:
+            row["proof"].update(
+                framework_version="2.8.0+cu126", tensor_device="cuda:0", cuda_available=True, device_count=1,
+                cuda_runtime="12.6", cuda_allocated_bytes=4096, device_name="GPU", nvidia_smi={"driver": "535"},
+            )  # fmt: skip
+        for where, values in self.change.get(key, {}).items():
+            (row if where == "row" else row[where]).update(values)
+
+
+def test_gpu_measures_every_arm_with_one_vm_at_a_time_and_leaves_nothing(tmp_path):
+    fake = GpuFake()
+    out = go(tmp_path, gpu.Gpu, cold.plan(3, gpu.ARMS), fake=fake)
+    assert out.status == "complete" and not (fake.s or fake.v or fake.snap or fake.img) and fake.peak == 1
+    assert fake.order[0] == "probe" and events(out, "gpu_probe")[0]["driver"] == "GPU, 535"
+    done = [(r["rep"], r["arm"]) for r in events(out, "arm_result") if r["failed"] is None]
+    assert done == [(s["rep"], s["arm"]) for s in cold.plan(3, gpu.ARMS)] and len(done) == 9
+    assert all(r["gpu"] == "GPU" for r in events(out, "consumer_valid"))
+    assert fake.pins[0] == [] and all(p == ["numpy==2.2.6", "sympy==1.14", "torch==2.8.0+cu126"] for p in fake.pins[1:])
+
+
+def test_gpu_layer_and_golden_use_clones_and_direct_uses_the_plain_image(tmp_path):
+    out = go(tmp_path, gpu.Gpu, cold.plan(1, gpu.ARMS), fake=GpuFake())
+    published, parents = {r["id"]: r["snapshot"] for r in events(out, "published")}, {}
+    for row in events(out, "clone"):
+        parents.setdefault(row["key"], []).append(row["volume"])
+    assert set(published) == {"c0-layer", "c0-snapshot-golden", "c0-direct"} and published["c0-direct"] is None
+    assert published["c0-layer"] and published["c0-snapshot-golden"]
+    assert [len(parents[f"c0-{a}-0"]) for a in gpu.ARMS] == [2, 1, 1]
+
+
+def test_gpu_boot_disks_come_from_the_right_source(tmp_path):
+    fake, seen = GpuFake(), {}
+    make = fake.volume
+
+    def volume(name, size, image=None, snapshot=None):
+        seen[name] = (size, image, bool(snapshot))
+        return make(name, size, image=image, snapshot=snapshot)
+
+    fake.volume = volume
+    go(tmp_path, gpu.Gpu, cold.plan(1, gpu.ARMS), fake=fake)
+    assert seen["c0-layer-0-boot"] == seen["c0-direct-0-boot"] == (40, "u", False)
+    assert seen["c0-snapshot-golden-0-boot"] == (40, None, True) and seen["c0-layer-0-store"][2]
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"tensor_device": "cpu"},
+        {"framework_version": "2.8.0+cpu"},
+        {"cuda_available": False},
+        {"cuda_allocated_bytes": 0},
+        {"device_count": 2},
+        {"cuda_runtime": "12.8"},
+        {"max_abs_error": 1},
+    ],
+)
+def test_gpu_refuses_anything_but_the_right_computation_on_the_gpu(tmp_path, wrong):
+    fake = GpuFake(change={"c0-direct-0": {"proof": wrong}})
+    out = go(tmp_path, gpu.Gpu, cold.plan(1, gpu.ARMS), fake=fake)
+    assert [r["id"] for r in events(out, "arm_result") if r["failed"]] == ["c0-direct"] and not fake.s
+    assert "workload mismatch" in events(out, "consumer_failed")[0]["error"]
+
+
+def test_gpu_stops_before_measuring_without_a_driver(tmp_path):
+    fake = GpuFake({"probe"})
+    out = go(tmp_path, gpu.Gpu, cold.plan(1, gpu.ARMS), fake=fake)
+    assert "no working GPU driver" in str(out.error) and fake.order == ["probe"] and not events(out, "arm_start")
+    out.run.sweep()
+    assert not fake.s
+
+
+def test_gpu_arms_must_install_the_same_versions(tmp_path):
+    fake = GpuFake(change={"c0-direct-0": {"row": {"packages": ["numpy==2.2.6", "sympy==1.15"]}}})
+    out = go(tmp_path, gpu.Gpu, cold.plan(1, gpu.ARMS), fake=fake)
+    assert [r["id"] for r in events(out, "arm_result") if r["failed"]] == ["c0-direct"]
+
+
+def test_gpu_report_has_the_three_arms(tmp_path):
+    (tmp_path / "run").mkdir()
+    go(tmp_path / "run", gpu.Gpu, cold.plan(2, gpu.ARMS), fake=GpuFake())
+    path = tmp_path / "run/ledger.jsonl"
+    head = {"event": "begin", "mode": "gpu", "inputs": {"arms": list(gpu.ARMS)}, **dict.fromkeys(report.SAME, "x")}
+    path.write_text(json.dumps({**head, "source_sha256": "s"}) + "\n" + path.read_text())
+    text = report.render([tmp_path / "run"])
+    assert all(f"| {arm} | 2/2 |" in text for arm in gpu.ARMS) and "| layer - direct | 2 |" in text
+
+
+def guest_module(monkeypatch, tmp_path, cfg):
+    """The guest script with its console, files and commands replaced."""
+    module = types.ModuleType("guest")
+    source = (PACKAGE / "cold_guest.py").read_text()
+    source = source.replace("/opt/b1-input.json", str(tmp_path / "in.json"))
+    source = source.replace("/opt/b1-constraints.txt", str(tmp_path / "pins.txt"))
+    (tmp_path / "in.json").write_text(json.dumps({"nonce": "n", **cfg}))
+    exec(compile(source, "cold_guest.py", "exec"), module.__dict__)
+    calls, lines = [], []
+
+    def cmd(*args, timeout=600):
+        calls.append(args)
+        if args[0] == "nvidia-smi":
+            raise FileNotFoundError("nvidia-smi")
+        return json.dumps({"palimpsest_workload": {"success": True}}) if args[0] == "runuser" else ""
+
+    monkeypatch.setattr(module, "cmd", cmd, raising=False)
+    monkeypatch.setattr(module, "console", lines.append, raising=False)
+    monkeypatch.setattr(module.time, "sleep", lambda s: None)
+    return module, calls, lambda: json.loads(zlib.decompress(base64.b64decode(lines[-1].split()[1])))
+
+
+def test_the_guest_installs_directly_with_pinned_versions_and_hashes_nothing(monkeypatch, tmp_path):
+    cfg = {"arm": "direct", "wheel": "W", "argv": ["python3"], "pins": ["sympy==1.14", "torch==2.8.0+cu126"]}
+    module, calls, result = guest_module(monkeypatch, tmp_path, cfg)
+    monkeypatch.setattr(module, "describe", lambda: pytest.fail("hashing would count as installation time"))
+    module.main()
+    assert result()["ok"] and {"pip_install", "process"} <= set(result()["phases"])
+    assert (tmp_path / "pins.txt").read_text() == "sympy==1.14\n"  # torch comes from the hashed wheel
+    assert any("--constraint" in call for call in calls) and calls[-1][0] == "runuser"
+
+
+def test_the_guest_reports_a_missing_driver(monkeypatch, tmp_path):
+    module, _, result = guest_module(monkeypatch, tmp_path, {"arm": "probe-gpu"})
+    module.main()
+    assert result()["ok"] is False and result()["error"] == "FileNotFoundError"
+
+
+def test_gpu_settings_and_command_line(capsys):
+    with pytest.raises(ValueError, match="gpu_base_image_id"):
+        settings.parse(SITE).for_gpu()
+    ids = {"gpu_base_image_id": SITE["base_image_id"][:-1] + "a", "gpu_flavor_id": SITE["base_image_id"][:-1] + "b"}
+    site = settings.parse({**SITE, **ids}).for_gpu()
+    assert (site.base_image_id, site.consumer_flavor_id) == tuple(ids.values())
+    assert site.builder_flavor_id == SITE["builder_flavor_id"]
+    assert cli.main(["plan", "gpu", "--reps", "10"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["peak_vms"] == 1 and shown["steps"] == 30
+    for mode, scenario in (("gpu", b"scenario='torch-cuda'"), ("cold", b"scenario='torch-cpu'")):
+        packed = re.search(r"b64decode\('([^']+)'", cli.workload(mode)[2])[1]
+        assert zlib.decompress(base64.b64decode(packed)).startswith(scenario)
+
+
 # rounds
 
 PREPARED = {"image": "g", "snapshot": "S", "store": "T", "blob": "b", "blob_bytes": 1}
@@ -706,6 +874,7 @@ def test_prepare_keeps_exactly_what_rounds_deploys(tmp_path):
     ("kind", "specs", "extra"),
     [
         (cold.Cold, cold.plan(1, cold.ARMS), {"consumers": 3}),
+        (gpu.Gpu, cold.plan(1, gpu.ARMS), {}),
         (reuse.Reuse, reuse.plan(1), {}),
         (reuse.Reuse, reuse.plan(1, jobs=(4,)), {}),
         (rounds.Rounds, rounds.plan(1, [1, 4]), {"prepared": PREPARED}),
@@ -713,7 +882,7 @@ def test_prepare_keeps_exactly_what_rounds_deploys(tmp_path):
 )
 def test_admission_covers_everything_a_step_creates(tmp_path, monkeypatch, kind, specs, extra):
     """The peak of volumes, GiB, snapshots and VMs after an admission never exceeds what was asked for."""
-    fake = Fake()
+    fake = GpuFake() if kind is gpu.Gpu else Fake()
     base, peak = {}, {}
 
     def usage():

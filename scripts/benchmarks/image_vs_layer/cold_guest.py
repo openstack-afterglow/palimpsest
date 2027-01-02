@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import importlib.metadata
 import json
 import subprocess
 import time
@@ -73,7 +74,9 @@ def console(line):
 
 
 def install():
-    """Empty-cache install: fresh VM, --no-cache-dir. Same wheel and NumPy for the layer and golden arms."""
+    """Empty-cache install: fresh VM, --no-cache-dir. Same wheel and NumPy for every arm that uses it."""
+    pins = Path("/opt/b1-constraints.txt")  # versions that an earlier installation of the campaign resolved
+    pins.write_text("".join(p + "\n" for p in cfg.get("pins", ()) if not p.startswith("torch==")))
     with phase("pip_install"):
         cmd("python3", "-m", "venv", "/opt/buildenv")
         cmd(
@@ -88,8 +91,16 @@ def install():
             SITE,
             cfg["wheel"],
             "numpy==2.2.6",
+            "--constraint",
+            str(pins),
             timeout=2100,
         )
+    found = importlib.metadata.distributions(path=[SITE])
+    result["packages"] = sorted(f"{d.metadata['Name'].lower()}=={d.version}" for d in found)
+
+
+def describe():
+    """Hash every installed file. Only builders do this: it takes long and is no part of a direct installation."""
     files = [f for f in sorted(Path(SITE).rglob("*")) if f.is_file()]
     result["payload_bytes"] = sum(f.stat().st_size for f in files)
     names = {str(f.relative_to(SITE)): digest(f) for f in files}
@@ -170,7 +181,9 @@ def mount_layer(target):
 def compute():
     arm, argv = cfg["arm"], cfg["argv"]
     with phase("setup"):
-        if arm == "layer":
+        if arm == "direct":
+            install()
+        elif arm == "layer":
             mount_layer(SITE)
         elif arm == "docker-layer":
             mount_layer("/opt/root")
@@ -180,7 +193,7 @@ def compute():
         elif arm == "docker-pull":
             with phase("docker_pull"):
                 cmd("docker", "pull", "--quiet", cfg["ref"], timeout=2400)
-    if arm in ("golden", "layer"):
+    if arm in ("golden", "layer", "direct"):
         run = [
             "runuser",
             "-u",
@@ -211,10 +224,14 @@ def main():
                 pack(fetch_docker_layers())
             else:
                 install()
+                describe()
                 if arm == "build-golden":
                     build_golden()
                 else:
                     pack(SITE)
+        elif arm == "probe-gpu":
+            query = "--query-gpu=name,driver_version,memory.total"
+            result["driver"] = cmd("nvidia-smi", query, "--format=csv,noheader", timeout=120)
         else:
             compute()
         result["ok"] = True

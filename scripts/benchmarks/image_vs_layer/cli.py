@@ -15,12 +15,18 @@ import time
 import uuid
 from pathlib import Path
 
-from . import cold, report, reuse, rounds, settings
+from . import cold, gpu, report, reuse, rounds, settings
 from .campaign import BOOT_GIB, BUILD_GIB, STEP_S, STORE_GIB, brief
 from .cloud import Cloud, Stop
 
 HERE = Path(__file__).resolve().parent
-GUESTS = {"cold": "cold_guest.py", "rounds": "cold_guest.py", "prepare": "cold_guest.py", "reuse": "reuse_guest.py"}
+GUESTS = {
+    "cold": "cold_guest.py",
+    "gpu": "cold_guest.py",
+    "rounds": "cold_guest.py",
+    "prepare": "cold_guest.py",
+    "reuse": "reuse_guest.py",
+}
 PREPARED = {"image", "snapshot", "store", "blob", "blob_bytes", "trees", "guest_sha256", "base_image_id"}
 
 
@@ -87,10 +93,12 @@ def stop_signals(cloud):
             signal.signal(name, old)
 
 
-def workload():
+def workload(mode):
     from palimpsest_local.benchmark_scenario_workloads import _python_argv
 
-    return _python_argv("torch-cpu", {"timeout_seconds": 300, "matrix_size": 1024, "iterations": 10})
+    return _python_argv(
+        "torch-cuda" if mode == "gpu" else "torch-cpu", {"timeout_seconds": 300, "matrix_size": 1024, "iterations": 10}
+    )
 
 
 def check_prepared(cloud, art, guest_sha256):
@@ -137,7 +145,7 @@ def prepare(run):
 
 
 def specs_of(args):
-    if args.campaign == "cold":
+    if args.campaign in ("cold", "gpu"):
         return cold.plan(args.reps, args.arms, args.start)
     if args.campaign == "reuse":
         return reuse.plan(args.reps, args.start, args.arms, args.jobs)
@@ -147,6 +155,7 @@ def specs_of(args):
 def peak(args):
     return {
         "cold": getattr(args, "vms", 0),
+        "gpu": 1,
         "reuse": max(reuse.VARIANTS, *getattr(args, "jobs", [1])),
         "rounds": max(getattr(args, "sizes", [0])),
     }[args.campaign]
@@ -212,6 +221,11 @@ def finish(run, mode, args, site, code):
 def execute(args, site):
     """Run one campaign or `prepare` in a new private output directory."""
     mode = args.campaign if args.command == "run" else "prepare"
+    if mode == "gpu":
+        try:
+            site = site.for_gpu()
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     now = time.time()
     end = now + args.hours * 3600
     try:
@@ -226,7 +240,7 @@ def execute(args, site):
             "end": end,
             "guest": (HERE / GUESTS[mode]).read_text(),
             "base_image": site.base_image_id,
-            "argv": workload(),
+            "argv": workload(mode),
         }
         if mode == "rounds":
             art = json.loads(args.prepared.read_text())
@@ -236,6 +250,8 @@ def execute(args, site):
         args.output.mkdir(mode=0o700)
         if mode == "reuse":
             run = reuse.Reuse(cloud, args.output, **common)
+        elif mode == "gpu":
+            run = gpu.Gpu(cloud, args.output, **common)
         elif mode == "rounds":
             run = rounds.Rounds(cloud, args.output, prepared=art, **common)
         else:
@@ -272,12 +288,14 @@ def parser():
         ("run", "run one campaign"),
     ):
         campaigns = commands.add_parser(command, help=text).add_subparsers(dest="campaign", required=True)
-        for name, module in (("cold", cold), ("reuse", reuse), ("rounds", rounds)):
+        for name, module in (("cold", cold), ("gpu", gpu), ("reuse", reuse), ("rounds", rounds)):
             p = campaigns.add_parser(name, help=module.__doc__.split("\n")[0])
             p.add_argument("--reps", type=positive, required=True, help="repetitions, or rounds for `rounds`")
             if name == "cold":
                 p.add_argument("--vms", type=positive, default=4, help="VMs started together per repetition")
                 p.add_argument("--arms", nargs="+", choices=cold.ARMS, default=list(cold.DEFAULT_ARMS))
+            if name == "gpu":
+                p.add_argument("--arms", nargs="+", choices=gpu.ARMS, default=list(gpu.ARMS))
             if name == "rounds":
                 p.add_argument("--sizes", nargs="+", type=positive, default=[1, 2, 4, 10, 20])
                 p.add_argument("--start-pair", type=index, default=0, help="finished pairs of the first round")
@@ -290,7 +308,7 @@ def parser():
                 if name == "rounds":
                     p.add_argument("--prepared", type=Path, required=True, help="prepared.json written by `prepare`")
     _live(commands.add_parser("prepare", help="build and keep the artifacts that `rounds` deploys"))
-    p = commands.add_parser("report", help="summarize finished `cold` runs; needs no cloud")
+    p = commands.add_parser("report", help="summarize finished `cold` or `gpu` runs; needs no cloud")
     p.add_argument("runs", nargs="+", type=Path, help="output directories of one campaign, in order")
     p = commands.add_parser("check", help="read-only: are the prepared artifacts still there?")
     p.add_argument("--config", type=Path, required=True)

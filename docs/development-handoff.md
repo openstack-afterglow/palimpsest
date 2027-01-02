@@ -24,6 +24,17 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-03 GPU arm comparison (offline tests only)
+
+Issue 209. Branch `exp/209-gpu-golden` on top of `exp/208-parallel-builds`. See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests with a fake cloud: order, one VM at a time, the source of every disk, refusal of a CPU
+  or otherwise wrong computation, a missing driver, equal package versions and the report.
+- Not live-verified: nothing ran on a cloud or a GPU. Open for the first authorized run: whether the CUDA packages fit
+  the 12 GiB layer volume and the 40 GiB boot disk, and whether the GPU image works with a larger boot disk.
+- Pending owner approval: merge, the GPU reservation and any cloud run.
+
 ## 2027-01-03 parallel builds in the change-cost benchmark (offline tests only)
 
 Issue 208. Branch `exp/208-parallel-builds` on top of `exp/207-golden-snapshot` (pull requests 213 and 214). See

@@ -1870,7 +1870,7 @@ functional acceptance harness `scripts/smoke_hub_execution.py`.
 directly, uses neither the scenario engine nor the Hub, and takes only the fixed CPU workload from
 `benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
 `cloud.py` owns provider effects and marker-checked deletion, `campaign.py` the ledger and guest
-protocol, `cold.py`, `reuse.py` and `rounds.py` the measurements, and `*_guest.py` run inside the VMs.
+protocol, `cold.py`, `gpu.py`, `reuse.py` and `rounds.py` the measurements, and `*_guest.py` run inside the VMs.
 `cli.py` also samples the Ceph state during a run; `report.py` summarizes `cold` ledgers offline.
 
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
@@ -4951,9 +4951,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7ae0f00d83772944a9d0ca93393c7cdaadea896b1538c4eda5b8a881221f2e49",
-  "reviewed_at": "2027-01-02T14:30:43Z",
-  "summary": "Parallel builds, resume and unmeasured builder-disk deletion in the image-versus-layer benchmark; no product change"
+  "source_sha256": "b7d2a0aaa39338dcec338fa672a3bd0885b84e23c967eaff3e0cf6e8a91bf381",
+  "reviewed_at": "2027-01-02T15:03:57Z",
+  "summary": "GPU campaign for the image-versus-layer benchmark; no product change"
 }
 ```
 <!-- architecture-review:end -->

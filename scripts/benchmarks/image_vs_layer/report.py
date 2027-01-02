@@ -50,8 +50,8 @@ def proven(arm, events):
 def read(directory):
     """(begin event, {repetition: {arm: row}}, repetitions that were cut off)"""
     samples, events = lines(directory / "storage.jsonl"), lines(directory / "ledger.jsonl")
-    if not events or events[0].get("mode") != "cold":
-        raise SystemExit(f"{directory} is not a `cold` run")
+    if not events or events[0].get("mode") not in ("cold", "gpu"):
+        raise SystemExit(f"{directory} is not a `cold` or `gpu` run")
     arms, reps, begun, of_arm, cut = events[0]["inputs"]["arms"], {}, {}, {}, set()
     for event in events:
         key = event.get("id") or str(event.get("key", "")).rpartition("-")[0]
@@ -87,7 +87,7 @@ def collect(directories):
         for name in SAME:
             if begin[name] != first[name]:
                 raise SystemExit(f"{directory}: {name} differs from the first run")
-        if any(begin["inputs"][k] != first["inputs"][k] for k in ("arms", "vms")):
+        if any(begin["inputs"].get(k) != first["inputs"].get(k) for k in ("arms", "vms")):
             raise SystemExit(f"{directory}: arms or number of VMs differ from the first run")
         if begin["source_sha256"] != first["source_sha256"]:
             notes.append(f"Note: {directory.name} ran a different version of the runner.")
@@ -125,7 +125,7 @@ def tables(names, rows):
         total = [r["all_computed_s"] for r in mine]
         spread = f"{min(total):.1f} to {max(total):.1f}" if total else "-"
         asked, sure = sum(r["arm"] == name for r in rows), sum(r["proven"] for r in mine)
-        clones = "-" if name == "docker-pull" else f"{sure}/{len(mine)}"  # that arm publishes nothing
+        clones = "-" if name in ("docker-pull", "direct") else f"{sure}/{len(mine)}"  # those arms publish nothing
         out.append(f"| {name} | {len(mine)}/{asked} | {clones} | {' | '.join(cells)} | {spread} |")
     out += ["", "| pair (a - b) | repetitions | median difference | range | a faster | sign test p |", "|---" * 6 + "|"]
     for a, b in combinations(names, 2):
