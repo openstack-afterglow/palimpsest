@@ -8,6 +8,17 @@ All notable changes to Palimpsest Local are documented here.
   the number of common changes after which the layer pays off, and compares a prediction with a new measurement.
   `reuse_correction.py` takes the deletion of builder boot disks out of the December 2026 change-cost times.
   Product code is unchanged.
+- Benchmarks: every VM of `image_vs_layer` reports its disk reads and writes up to the end of the computation, and `io`
+  writes them as CSV per batch and per VM. Product code is unchanged.
+- Benchmarks: `image_vs_layer run gpu` compares a layer, a golden snapshot and a direct installation on one GPU VM at a
+  time and refuses a computation on the CPU. Product code is unchanged.
+- Benchmarks: `image_vs_layer run reuse` can run builds together (`--jobs`), choose arms and continue a campaign. Deleting
+  builder disks is no longer part of a measured time, a routine Ceph scrub does not block a step, and the API interface
+  is a setting. Product code is unchanged.
+- Benchmarks: `scripts/benchmarks/image_vs_layer` compares golden images with SquashFS layers on OpenStack, from build to
+  verified computation. Site values come from a private settings file; `plan` runs offline. Product code is unchanged.
+- Benchmarks: `cold` can publish the golden image as a snapshot (`snapshot-golden`), runs note the Ceph state, and `report`
+  summarizes them offline.
 
 ## [0.3.50] - 2026-12-30
 

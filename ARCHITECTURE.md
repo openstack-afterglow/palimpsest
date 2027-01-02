@@ -1869,6 +1869,13 @@ functional acceptance harness `scripts/smoke_hub_execution.py`.
 `scripts/benchmarks/cost_model.py` is a standalone offline calculator for the golden-image and layer experiments. It
 reads CSV tables, imports nothing from the package and has no provider effects.
 
+`scripts/benchmarks/image_vs_layer` is a separate research harness: it drives OpenStack and Ceph
+directly, uses neither the scenario engine nor the Hub, and takes only the fixed CPU workload from
+`benchmark_scenario_workloads.py`. `settings.py` parses the private site file and approval window,
+`cloud.py` owns provider effects and marker-checked deletion, `campaign.py` the ledger and guest
+protocol, `cold.py`, `gpu.py`, `reuse.py` and `rounds.py` the measurements, `diskio.py` the disk counters, and `*_guest.py` run inside the VMs.
+`cli.py` also samples the Ceph state during a run; `report.py` summarizes `cold` ledgers offline.
+
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
 station-wide operation lock spanning lifecycle/sample/disk/repair/cleanup.
 `benchmark_station_measurements.py` owns eligible hourly paired-provider cohorts;
@@ -4947,9 +4954,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "c85547e3ea6e5616fa2e6d27a6cc0b3a2cf4a66bd7b015db19f75a771fc80b4f",
-  "reviewed_at": "2027-01-02T15:50:26Z",
-  "summary": "Benchmarks: the December change-cost table is corrected for the deletion of builder boot disks (reuse_correction.py); product code is unchanged."
+  "source_sha256": "7b734d691409ca3258de0efd77f01fef801704b3907d635e1fa2559253ecbae3",
+  "reviewed_at": "2027-01-02T16:10:33Z",
+  "summary": "Merge dev with the image-versus-layer runners into the cost model; no product change"
 }
 ```
 <!-- architecture-review:end -->

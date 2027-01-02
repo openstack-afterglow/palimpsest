@@ -26,17 +26,73 @@ files_modified:
 
 ## 2027-01-03 golden-image and layer cost model (offline only)
 
-Issue 211. Base: `dev` at 12d0b76, branch `exp/211-cost-model`; independent of pull requests 213 and 214. See
+Issue 211. Branch `exp/211-cost-model`, merged with `dev` after pull requests 213, 214 and 216 to 218. See
 [benchmarks.md](benchmarks.md#cost-model-for-golden-images-and-layers). Product code is unchanged.
 
 - Test-passed: the unit tests of the script, which reproduce the numbers of the issue from the December 2026 tables and
   check the committed prediction against them; lane check and Ruff.
 - Corrected 2027-01-03: the December change-cost times held the deletion of builder boot disks. `reuse_correction.py`
-  removes it with the build times of the ledger, and the prediction now uses the corrected table. The issue still quotes
-  the earlier values (737/466 s, 159/533 s). The `cold` table keeps the wait, because its ledger cannot separate it.
+  removes it with the build times of the ledger, and the prediction now uses the corrected table. The issue quotes
+  the earlier values (737/466 s, 159/533 s) and says so. The `cold` table keeps the wait, because its ledger cannot separate it.
 - Not covered: the GPU experiment has no golden measurement to predict from, and experiment D asks about disk reads, not
   time. The model has not been compared with a new measurement yet.
 - Pending owner approval: merge.
+
+## 2027-01-03 disk counters of the consumer VMs (offline tests only)
+
+Issue 210. Branch `exp/210-disk-io` on top of `exp/209-gpu-golden`. See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests: counters that went backwards, a reboot, a missing disk, damaged values, disks found by
+  volume ID, the CSV tables, and older artifacts with a newer guest. A test fails when the building part of the guest
+  changes without a decision about `ARTIFACT_FORMAT`.
+- Not live-verified: nothing ran on a cloud. Artifacts prepared before this change lack the format field and must be
+  prepared again.
+- Pending owner approval: merge and any cloud run.
+
+## 2027-01-03 GPU arm comparison (offline tests only)
+
+Issue 209. Branch `exp/209-gpu-golden` on top of `exp/208-parallel-builds`. See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests with a fake cloud: order, one VM at a time, the source of every disk, refusal of a CPU
+  or otherwise wrong computation, a missing driver, equal package versions and the report.
+- Not live-verified: nothing ran on a cloud or a GPU. Open for the first authorized run: whether the CUDA packages fit
+  the 12 GiB layer volume and the 40 GiB boot disk, and whether the GPU image works with a larger boot disk.
+- Pending owner approval: merge, the GPU reservation and any cloud run.
+
+## 2027-01-03 parallel builds in the change-cost benchmark (offline tests only)
+
+Issue 208. Branch `exp/208-parallel-builds` on top of `exp/207-golden-snapshot` (pull requests 213 and 214). See
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests of the package with a fake cloud: balanced and resumable order, four builds that really
+  overlap, a parent before its clones, the flavor of every VM under overlapping requests, admission, and what is deleted
+  and kept after a failed build.
+- Not live-verified: nothing ran on a cloud. `report` reads only `cold`; there is no table for `reuse` yet. One failed
+  console read still fails its VM.
+- Pending owner approval: merge and any cloud run.
+
+## 2027-01-01 snapshot-published golden image, experiment A (offline tests only)
+
+Issue 207, branch `exp/207-golden-snapshot` on top of the runners below. `cold` gains the arm `snapshot-golden`, a balanced
+order, a Ceph state log and an offline `report`. The comparison, its expected values and the rules for counting data are
+fixed in [benchmarks.md](benchmarks.md#planned-is-a-golden-image-still-slower-when-it-is-not-uploaded) before any
+measurement. Guest scripts are unchanged. No cloud run yet; pending owner approval: the trial, the campaign and its window.
+
+## 2027-01-01 image-versus-layer benchmark runners (offline tests only)
+
+Issue 206. Base: `dev` at 12d0b76, branch `exp/206-benchmark-runners`. The CPU runners of
+`exp/b4-small-results` now live in `scripts/benchmarks/image_vs_layer` with private site settings; see
+[benchmarks.md](benchmarks.md#golden-image-versus-layer-working-source). Product code is unchanged.
+
+- Test-passed: the offline tests of the package on macOS with Python 3.11 and 3.13, the other benchmark unit
+  tests, lane check and Ruff. The guest scripts are syntactically identical to the originals, and the order of
+  measurement and the build inputs were compared with the original modules.
+- Not live-verified: nothing ran against OpenStack, Ceph or a VM. Open points for the first authorized run: whether two
+  separate installs give equal file-tree hashes (`rounds` refuses otherwise), whether snapshots report their project
+  (deleting them needs it), and whether Glance deletes the image of a failed upload.
+- Pending owner approval: merge and any cloud run.
 
 ## 2026-12-29 OCI-root review follow-up (local only)
 

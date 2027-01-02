@@ -122,6 +122,186 @@ before the deletion. Its `built_s`, `artifact_ready_s` and `all_computed_s` **in
 which is a difference of two of them, does not. The layer of all these tables is the research implementation, not the
 product.
 
+## Golden image versus layer (working source)
+
+`scripts/benchmarks/image_vs_layer` measures on a real OpenStack/Ceph cloud how long it takes from
+building an environment to a verified computation in N new VMs. It compares a complete ("golden")
+OS image with a SquashFS layer that VMs mount over a common base. It drives OpenStack directly and
+does not use the Palimpsest runtime or Hub.
+
+| Campaign | Question |
+| --- | --- |
+| `cold` | Build from nothing, deploy, compute. Every repetition rebuilds everything. `snapshot-golden` publishes the image as a snapshot instead of a Glance upload |
+| `gpu` | Layer, golden snapshot and direct installation on one GPU VM at a time, up to the first verified CUDA computation |
+| `reuse` | Four variants share one environment: cost of the first build, of one changed model, of a changed common package |
+| `rounds` | Deploy one prepared image and one prepared layer to 1–20 VMs at once, many times |
+
+`plan` needs no cloud, settings or SDK:
+
+```sh
+python scripts/benchmarks/image_vs_layer plan cold --reps 10
+python scripts/benchmarks/image_vs_layer plan gpu --reps 10
+python scripts/benchmarks/image_vs_layer plan reuse --reps 5
+python scripts/benchmarks/image_vs_layer plan rounds --reps 30 --sizes 1 2 4 10 20
+```
+
+Site identifiers, routes and approval bounds come from one private JSON file; keep it out of the repository, and the results too: they contain resource IDs.
+All values below are placeholders:
+
+```json
+{
+  "schema": "palimpsest.image-vs-layer.v1",
+  "cloud": "openstack",
+  "project_id": "00000000000000000000000000000001",
+  "network_id": "00000000-0000-0000-0000-000000000002",
+  "volume_type_id": "00000000-0000-0000-0000-000000000003",
+  "volume_type_name": "example-type",
+  "base_image_id": "00000000-0000-0000-0000-000000000004",
+  "consumer_flavor_id": "00000000-0000-0000-0000-000000000005",
+  "builder_flavor_id": "00000000-0000-0000-0000-000000000006",
+  "max_vms": 4,
+  "approved_until": "2030-01-01T00:00:00+00:00",
+  "reserved_windows": [["2029-12-31T18:00:00+00:00", "2029-12-31T20:00:00+00:00"]],
+  "ceph_hops": ["jump.example", "controller.example"],
+  "ceph_exec": ["docker", "exec", "cinder_volume"],
+  "ceph_client": "cinder",
+  "volume_pool": "volumes",
+  "allowed_health_warnings": [],
+  "lock_file": null
+}
+```
+
+`cloud` names an entry in `clouds.yaml`. The base image must be a raw Ubuntu 24.04 cloud image with cloud-init.
+`ceph_hops` are SSH hosts, outermost first; the runner needs read-only `ceph status`, `rbd info` and `rbd du`.
+`max_vms` bounds the consumer VMs that run together, and the builders of `reuse --jobs`. Admission asks for builders and
+consumers at once. `interface` (`public` by default, or `internal`) selects the endpoints of the service catalog.
+
+The commands below create billable resources and need the `cloud` extra and an approved window:
+
+```sh
+python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --config ~/bench/site.json --hours 8 --output ~/bench/cold
+python scripts/benchmarks/image_vs_layer run reuse --reps 5 --config ~/bench/site.json --hours 8 --output ~/bench/reuse
+python scripts/benchmarks/image_vs_layer run reuse --reps 10 --arms layer golden-patch --jobs 1 4 \
+  --config ~/bench/site.json --hours 12 --output ~/bench/parallel
+python scripts/benchmarks/image_vs_layer run gpu --reps 10 --config ~/bench/site.json --hours 8 --output ~/bench/gpu
+python scripts/benchmarks/image_vs_layer prepare --config ~/bench/site.json --hours 3 --output ~/bench/prepared
+python scripts/benchmarks/image_vs_layer check --config ~/bench/site.json --prepared ~/bench/prepared/prepared.json
+python scripts/benchmarks/image_vs_layer run rounds --reps 30 --sizes 1 2 4 --prepared ~/bench/prepared/prepared.json \
+  --config ~/bench/site.json --hours 12 --output ~/bench/rounds
+```
+
+`gpu` needs two more settings: `gpu_base_image_id`, an Ubuntu 24.04 image that already contains the NVIDIA driver, and
+`gpu_flavor_id`. Every arm uses that image, a 40 GiB boot disk and the same CUDA wheel. The first installation resolves
+the other package versions; later ones are pinned to them, and a difference fails the arm. A continued campaign
+(`--start`) resolves them again, so compare `package_versions` in the ledgers. An unmeasured probe VM checks the driver
+first and ends the campaign if it does not work. A computation that is not on exactly one GPU counts as a failure.
+Builds use the builder flavor, while `direct` installs on the vCPUs of the GPU flavor: that is part of the comparison.
+The runner keeps to one GPU VM itself, but cannot see GPU VMs of others; reserve the GPU before the run.
+
+`reuse --jobs 1 4` measures every arm twice per repetition: builds one at a time, and up to four together. A build that
+clones an artifact of the same stage waits for it. All arms use the builder flavor of the settings file; its size is in
+the ledger, so choose a smaller one there if four do not fit the quota. To continue a campaign, pass the first missing
+repetition as `--start` with the same `--arms` and `--jobs`. After a failed build the running ones end, no further one
+starts, and the volumes stay.
+
+`prepare` builds the image and layer that `rounds` deploys and keeps them until their owner deletes them.
+`check` only reads. If an artifact is gone, the base image changed or the
+artifacts have another format, run `prepare` again. A guest script that only measures differently may use older artifacts:
+the ledger names the guest that built them (`artifacts_guest_sha256`) and the one that ran (`guest_sha256`).
+Each run writes `ledger.jsonl` in a new private directory. Its first event records the commit, whether these
+files had uncommitted changes, the SHA-256 of the runner and guest sources and of the settings file, and the inputs.
+It also records the SHA-256 of the workload and, for `rounds`, the prepared artifacts.
+
+Every VM reports the counters of its disks from `/proc/diskstats` right before and right after the computation. They start
+at boot, so they include what the boot read. Disks are found by volume ID. Counters that went backwards, a reboot or a
+missing disk leave the time of the VM valid and its I/O empty, with the reason. For experiment D:
+
+```sh
+python scripts/benchmarks/image_vs_layer run rounds --reps 10 --sizes 10 20 --prepared ~/bench/prepared/prepared.json \
+  --config ~/bench/site.json --hours 8 --output ~/bench/io
+python scripts/benchmarks/image_vs_layer io ~/bench/io --output ~/bench/io-tables
+```
+
+`io` writes `batches.csv` (sum per batch and median per VM, for all disks, the boot disk and the layer disk) and
+`vms.csv`. A batch in which a VM lacks counters has no sum. These are the virtual disks inside the VMs: they show neither
+what the Ceph disks read nor cache effects, and a difference in reads does not prove the cause of a difference in time.
+
+A failed step keeps its volumes, snapshots and images for diagnosis, and nothing deletes them later. VMs are never kept:
+every run ends by deleting all VMs that carry its marker, also after an error, Ctrl-C, SIGTERM or a closed terminal.
+The last ledger event, `remaining`, lists everything of the run that still exists. If VMs could not be deleted, the
+campaign stops, `state.json` says `vms_left` and the command fails and prints their IDs. A killed process or lost host
+cannot clean up; find its resources by the marker in the ledger. A stop request lets API calls already in progress
+finish, so the command usually needs several minutes to end, and over an hour if Nova does not delete a VM. Under
+`nohup`, a closed terminal does not stop it.
+Nothing is created in the last 30 minutes of the approved time, which are kept for deleting.
+
+While a campaign runs, `storage.jsonl` notes the Ceph state every 30 seconds. `report` summarizes `cold` runs
+offline: stage medians, paired differences per repetition with an exact sign test, whether RBD confirms that each VM uses
+a clone of the published artifact, and the same tables without the arms that met a storage problem. That means:
+`SLOW_OPS`, `OSD_DOWN`, a placement group that is not active+clean or is laggy, or two minutes without a sample.
+
+- In a complete repetition a failed or skipped arm is counted and never replaced. That includes an arm that ran into the end
+  of the approved time.
+- Only a repetition that was cut off is dropped as a whole, and a resumed run (`--start`) repeats it. The report names every
+  arm that had failed by itself in it, and those failures are published with the result. If the runner was killed before it
+  wrote the result of an arm, only the `consumer_failed` events in the ledger show the failure.
+- Do not stop a run because an arm looks slow: let it time out, so that it counts as a failure. After any other stop, write
+  down the reason.
+- Before resuming, run `report` and start at the first repetition that it does not count.
+- A resumed run may use a renewed `approved_until`, other `reserved_windows`, `max_vms` or `lock_file`. Every other setting
+  must stay the same, also the allowed Ceph warnings and the route to Ceph, so settle them before the first run.
+- "Clones proven" can also be low because Ceph was out of reach; the `clone` events tell the causes apart.
+
+```sh
+python scripts/benchmarks/image_vs_layer report ~/bench/cold  # a resumed campaign: all its directories
+```
+
+### Planned: is a golden image still slower when it is not uploaded?
+
+Written before the measurement (issue 207). In December 2026 the layer arm published a snapshot (2.3 s) but the golden arm
+uploaded an image (1,576 s), so the effect of layers and of skipping the upload could not be separated.
+
+```sh
+python scripts/benchmarks/image_vs_layer run cold --reps 10 --vms 4 --arms layer snapshot-golden golden \
+  --config ~/bench/site.json --hours 10 --output ~/bench/exp-a
+```
+
+- **Order.** Every order of the three arms is used, each followed by its reverse, so `layer` runs before
+  `snapshot-golden` in 5 of 10 repetitions.
+- **Expected**, from the December medians of each stage: `layer` 160 + 2.3 + 127 = about 289 s, `snapshot-golden`
+  178 + 2.3 + 113 = about 293 s, so nearly equal. The median of the whole `layer` runs was 278.5 s; a sum of stage medians
+  need not equal it.
+- **Main comparison.** `layer` against `snapshot-golden`, paired by repetition, on the time from the first builder
+  request to the last verified computation. All counted repetitions are used; the table without storage problems is
+  shown beside it.
+- **Reading the result.** With 10 pairs the sign test needs at least 9 in one direction for p below 0.05, so it finds only a
+  consistent difference. Otherwise the result is "no difference shown", with the range of differences, not "equal".
+- **Trial.** One repetition with one VM (`--reps 1 --vms 1`) checks the path first. It is reported as a trial and never
+  pooled. If RBD shows that the clones have no parent, the campaign does not start.
+- The expectation is not edited afterwards; deviations are reported.
+
+The results measured in December 2026 came from the original runners on the `exp/b4-small-results` branch,
+which stays unchanged. This version keeps their build inputs and guest scripts, and the order of measurement of `reuse` and `rounds`. It has been tested
+offline only, not yet on a cloud. Known differences from the original:
+
+- Deleting a builder's boot disk is no longer part of any measured time. Ceph took from seconds to 15 minutes for it, and
+  the arms delete different numbers of disks, so the December times favour the layer slightly in a common change. The
+  disks now stay until the stage has been measured, and admission counts them.
+- A routine scrub of a placement group does not keep a step from starting.
+- Site values are settings. Admission uses the real flavors, exact storage GiB and snapshots, and is repeated in time:
+  a step that waited too long for quota does not start.
+- `cold` only rotated its arms before, so `layer` mostly ran just before the same neighbour. Now every second repetition is
+  reversed and each arm runs before each other arm equally often.
+- A VM that cannot be deleted ends the campaign. Before, `cold` and `reuse` went on with the next arm.
+- `rounds` uses the guest script of `cold`. It mounts the layer read-only and checks its hash, but no longer records
+  write counters of the layer disk or kernel details. Its process timeout is 600 instead of 360 seconds.
+- `prepare` installs the packages separately for the image and the layer. `rounds` refuses them unless both file trees
+  have the same hash.
+- In the `rounds` ledger, `valid` and `vm_failed` are now `consumer_valid` and `consumer_failed`, and there are no
+  separate `volume` and `server` events. The original analysis scripts do not read it unchanged.
+
+The k3s and storage-condition runners stay on that branch, and so does the GPU runner that `gpu` replaces.
+
 ## Reproducible scenario scripts (working source)
 
 Do not generate a new benchmark driver for each run. The tracked scenario engine
