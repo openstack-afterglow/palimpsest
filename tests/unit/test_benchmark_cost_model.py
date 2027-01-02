@@ -8,7 +8,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts/benchmarks"
 DATA = SCRIPTS / "cost_model_data"
-OLD_REUSE, OLD_COLD = DATA / "reuse-2026-12.csv", DATA / "cold-2026-12.csv"
+OLD_REUSE, OLD_COLD = DATA / "reuse-2026-12-corrected.csv", DATA / "cold-2026-12.csv"
 spec = importlib.util.spec_from_file_location("benchmark_cost_model", SCRIPTS / "cost_model.py")
 model = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(model)
@@ -23,16 +23,16 @@ def table(tmp_path, text, name="new.csv"):
     return path
 
 
-def test_december_tables_give_the_numbers_of_the_issue():
+def test_december_tables_give_the_corrected_numbers():
     result = model.predict(OLD_REUSE, OLD_COLD)
     seconds = {key: round(row["predicted_s"]) for key, row in result["predictions"].items()}
-    assert (seconds["initial/layer/jobs=1"], seconds["initial/golden-patch/jobs=1"]) == (737, 466)
-    assert (seconds["change_common/layer/jobs=1"], seconds["change_common/golden-patch/jobs=1"]) == (159, 533)
+    assert (seconds["initial/layer/jobs=1"], seconds["initial/golden-patch/jobs=1"]) == (696, 453)
+    assert (seconds["change_common/layer/jobs=1"], seconds["change_common/golden-patch/jobs=1"]) == (156, 520)
     serial = result["break_even"]["layer against golden-patch, change builds 1 at a time"]
-    assert round(serial["layer_extra_first_s"]) == 271 and round(serial["layer_saving_per_change_s"]) == 374
+    assert round(serial["layer_extra_first_s"]) == 243 and round(serial["layer_saving_per_change_s"]) == 364
     assert serial["changes_until_layer_wins"] == 1
     # Four golden builds together take the time of one, so the layer's advantage in time is gone.
-    assert (seconds["change_common/layer/jobs=4"], seconds["change_common/golden-patch/jobs=4"]) == (159, 133)
+    assert (seconds["change_common/layer/jobs=4"], seconds["change_common/golden-patch/jobs=4"]) == (156, 130)
     parallel = result["break_even"]["layer against golden-patch, change builds 4 at a time"]
     assert parallel["changes_until_layer_wins"] is None
     assert (seconds["cold/layer"], seconds["cold/snapshot-golden"]) == (289, 293)
@@ -64,9 +64,9 @@ def test_compare_shows_error_and_keeps_old_and_new_data_apart(tmp_path):
     )
     cold = table(tmp_path, COLD + "0,snapshot-golden,1,100,110,200\n1,snapshot-golden,0,,,\n0,other,1,1,2,3\n", "c.csv")
     text = model.compare(prediction, reuse, cold)
-    assert "Predicted from: reuse-2026-12.csv" in text and "Measured in: new.csv" in text
-    assert "| change_common/layer/jobs=1 | 158.9 | 150.0 | 2 | 100.0 to 200.0 | +8.9 | +5.9 |" in text
-    assert "| change_common/golden-patch/jobs=4 | 133.2 | 266.5 | 1 |" in text and "| -50.0 |" in text
+    assert "Predicted from: reuse-2026-12-corrected.csv" in text and "Measured in: new.csv" in text
+    assert "| change_common/layer/jobs=1 | 155.6 | 150.0 | 2 | 100.0 to 200.0 | +5.6 | +3.7 |" in text
+    assert "| change_common/golden-patch/jobs=4 | 129.9 | 266.5 | 1 |" in text and "| -51.3 |" in text
     assert "| cold/snapshot-golden | 292.7 | 200.0 | 1 |" in text  # the failed run has no time
     assert "| cold/other | not predicted | 3.0 |" in text and "| cold/layer | 289.3 | not measured |" in text
 
@@ -108,4 +108,4 @@ def test_command_line_never_overwrites_a_prediction(tmp_path, capsys):
     with pytest.raises(FileExistsError):
         model.main(command)
     new = table(tmp_path, REUSE + "0,layer,initial,5,700\n")
-    assert model.main(["compare", str(out), "--reuse", str(new)]) == 0 and "+37.0" in capsys.readouterr().out
+    assert model.main(["compare", str(out), "--reuse", str(new)]) == 0 and "-4.4" in capsys.readouterr().out

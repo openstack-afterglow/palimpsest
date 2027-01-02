@@ -6,6 +6,7 @@ All notable changes to Palimpsest Local are documented here.
 
 - Benchmarks: `scripts/benchmarks/cost_model.py` predicts golden-image and layer times from measured stage medians, gives
   the number of common changes after which the layer pays off, and compares a prediction with a new measurement.
+  `reuse_correction.py` takes the deletion of builder boot disks out of the December 2026 change-cost times.
   Product code is unchanged.
 
 ## [0.3.50] - 2026-12-30

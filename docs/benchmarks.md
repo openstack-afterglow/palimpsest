@@ -100,11 +100,27 @@ measurement file that was one of them. `reuse` tables need the columns `rep,path
 `jobs` (builds run together, default 1); `cold` tables need `rep,path,ok,built_s,artifact_ready_s,all_computed_s`.
 A failed run stays in the `cold` table with `ok` 0 and is not part of a median.
 
-`scripts/benchmarks/cost_model_data` holds the December 2026 tables and the prediction made from them. Building four
-variants the first time takes the layer 271 s longer (737 and 466 s) and each common change saves it 374 s (159 and
-533 s), so one change pays off when builds run one at a time. With four builds at a time the prediction is 159 s for the
-layer and 133 s for the golden images: no gain in time. The layer of these tables is the research implementation, not
-the product. Their preparation times also include deleting the builders' boot volumes, which favours the layer slightly.
+`scripts/benchmarks/cost_model_data` holds the December 2026 tables and the prediction made from them. In
+`reuse-2026-12.csv` the stage clock was read after the builders' boot disks had been deleted, so `ready_s` holds one
+deletion wait per build. Deletion was not part of the question. `reuse_correction.py` rebuilds `ready_s` from the build
+times of the ledger, which were read before each deletion (`reuse-builds-2026-12.csv`), and the prediction uses its
+result, `reuse-2026-12-corrected.csv`. The measured table is unchanged. Deleting the builder server stays in the time,
+because its disk can only be handed over after that.
+
+| Ready after (median, range, runs) | Layer | Golden, patched clone | Golden, built anew |
+|---|---|---|---|
+| First four variants | 696 s (609-1,425, n=5) | 453 s (444-1,008, n=5) | 975 s (629-1,367, n=4) |
+| One model changed | 120 s (102-204, n=5) | 100 s (92-147, n=5) | 166 s (156-187, n=4) |
+| Common library changed | 156 s (142-215, n=4) | 520 s (484-573, n=5) | 672 s (634-689, n=4) |
+
+Building four variants the first time takes the layer 243 s longer and each common change saves it 364 s, so one change
+pays off when builds run one at a time. With four builds at a time the prediction is 156 s for the layer and 130 s for
+the patched golden images: no gain in time. Before the correction these numbers were 271, 374, 159 and 133 s.
+
+`cold-2026-12.csv` has the same fault, once per arm with a builder, and cannot be corrected: its ledger has no time
+before the deletion. Its `built_s`, `artifact_ready_s` and `all_computed_s` **include** that wait; the publish time,
+which is a difference of two of them, does not. The layer of all these tables is the research implementation, not the
+product.
 
 ## Reproducible scenario scripts (working source)
 
