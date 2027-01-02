@@ -262,9 +262,12 @@ class Cold(Campaign):
         self.rec("arm_clean", id=key, servers=self.cloud.owned_servers(key), volumes=self.cloud.owned_volumes(key))
 
     def run(self, specs):
-        failures, row, spent = 0, {}, {}
+        failures, row, spent, rep = 0, {}, {}, None
         for spec in specs:
             arm = spec["arm"]
+            if spec["rep"] != rep:
+                rep = spec["rep"]
+                self.hold(next_rep=rep)
             if row.get(arm, 0) >= MAX_ROW:
                 self.rec("arm_skipped", **spec, reason=f"{MAX_ROW} consecutive failures")
                 continue

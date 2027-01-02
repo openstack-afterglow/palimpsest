@@ -184,6 +184,11 @@ python scripts/benchmarks/image_vs_layer io ~/bench/io --output ~/bench/io-table
 `vms.csv`. A batch in which a VM lacks counters has no sum. These are the virtual disks inside the VMs: they show neither
 what the Ceph disks read nor cache effects, and a difference in reads does not prove the cause of a difference in time.
 
+To pause a campaign, create a file named `PAUSE` in its output directory. The repetition that runs is finished first. The
+campaign then waits without VMs and goes on when the file is gone; `paused` and `resumed` in the ledger give the time. A
+pause is not a failure and not part of a measured time, but it uses up approved time: if too little is left afterwards,
+the campaign ends with `window_end` and is continued with `--start`.
+
 A failed step keeps its volumes, snapshots and images for diagnosis, and nothing deletes them later. VMs are never kept:
 every run ends by deleting all VMs that carry its marker, also after an error, Ctrl-C, SIGTERM or a closed terminal.
 The last ledger event, `remaining`, lists everything of the run that still exists. If VMs could not be deleted, the

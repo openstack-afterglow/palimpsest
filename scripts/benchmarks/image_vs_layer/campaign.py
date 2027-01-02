@@ -16,6 +16,7 @@ from .cloud import Stop, WindowEnd
 SENTINEL = re.compile(r"B1RESULT ([A-Za-z0-9+/=]+)")
 BUILD_GIB, BOOT_GIB, STORE_GIB = 40, 20, 12
 ADMIT_TRIES, ADMIT_WAIT_S = 12, 300
+HOLD_S = 15  # how often a paused campaign looks whether it may go on
 DELETE_TRIES, FINAL_TRIES, DELETE_WAIT_S = 4, 20, 30
 CLEANUP_S = 1800  # end of the approved time that is kept free for deleting
 STEP_S = 2700  # least time a step may start with, cleanup included
@@ -57,6 +58,17 @@ class Campaign:
         while seconds > 0 and not self.cloud.stopping:
             self.sleep(min(seconds, 5))
             seconds -= 5
+
+    def hold(self, **at):
+        """Wait between repetitions while a file named PAUSE is in the output directory. A pause is not a failure."""
+        flag = self.out / "PAUSE"
+        if self.cloud.stopping or not flag.exists():
+            return
+        begun = self.monotonic()
+        self.rec("paused", **at)
+        while flag.exists() and not self.cloud.stopping and self.clock() < self.end:
+            self.pause(HOLD_S)
+        self.rec("resumed", **at, seconds=self.monotonic() - begun, released=not flag.exists())
 
     def require(self, seconds):
         if self.cloud.stopping:

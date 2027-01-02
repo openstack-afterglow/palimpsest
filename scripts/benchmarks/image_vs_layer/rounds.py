@@ -95,6 +95,7 @@ class Rounds(Cold):
         """Start a round only when it can finish inside the window; a half round cannot be compared."""
         slowest, status = 0, "complete"
         for rnd in sorted({s["round"] for s in specs}):
+            self.hold(next_round=rnd)
             begin = self.monotonic()
             if self.end - self.clock() < 1.3 * (slowest or 4500) + 2700:
                 self.rec("window_end", next_round=rnd)
