@@ -4951,9 +4951,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "361c74c1a220c95defb36788dd1f35b699fc2f860a910e4902ef126ceb290bb0",
-  "reviewed_at": "2027-01-02T15:13:52Z",
-  "summary": "Disk counters in the image-versus-layer benchmark; no product change"
+  "source_sha256": "1d7bfbf4dd915f12f1f8af4e797a26f9be54aaf36263d88d8117d71fa2796fc6",
+  "reviewed_at": "2027-01-02T15:18:26Z",
+  "summary": "Merge the deterministic test for waiting builds; no product change"
 }
 ```
 <!-- architecture-review:end -->
