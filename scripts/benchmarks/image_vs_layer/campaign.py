@@ -70,10 +70,10 @@ class Campaign:
         self.deadline(0)
         return getattr(self.cloud, kind)(*args, **kwargs)
 
-    def parallel(self, work, items):
-        """Run `work` for all items at once. Whatever happens, the workers have ended when this returns."""
+    def parallel(self, work, items, workers=None):
+        """Run `work` for all items at once, or `workers` at a time. The workers have ended when this returns."""
         self.pending = []
-        with ThreadPoolExecutor(len(items)) as pool:
+        with ThreadPoolExecutor(workers or len(items)) as pool:
             for item in items:
                 self.pending.append(pool.submit(work, item))
             return [future.result() for future in self.pending]

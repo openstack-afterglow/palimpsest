@@ -62,6 +62,9 @@ class Fake:
             self.v, "v", {"name": name, "size": size, "parent": snapshot or image, "content": content, "ro": False}
         )
 
+    def builder_size(self):
+        return {"flavor": "f", "vcpus": 8, "ram_mib": 16384}
+
     def readonly(self, vid):
         self.v[vid]["ro"] = True
 
@@ -430,6 +433,179 @@ def test_reuse_keeps_the_volumes_of_a_failed_build_and_goes_on(tmp_path):
     assert {v["name"].split("-v")[0] for v in out.fake.v.values()} == {"u0-golden-patch"}
 
 
+def test_reuse_order_of_december_stays_and_cells_are_balanced():
+    assert [(s["rep"], s["arm"]) for s in reuse.plan(2)] == [
+        (0, "layer"), (0, "golden-fresh"), (0, "golden-patch"), (1, "golden-fresh"), (1, "golden-patch"), (1, "layer"),
+    ]  # fmt: skip
+    arms, jobs = ("layer", "golden-patch"), (1, 4)
+    whole = reuse.plan(8, 0, arms, jobs)
+    assert reuse.plan(8, 5, arms, jobs) == [s for s in whole if s["rep"] >= 5]  # a resumed campaign keeps its order
+    place = {}
+    for rep in range(8):
+        cells = [(s["arm"], s["jobs"]) for s in whole if s["rep"] == rep]
+        assert len(set(cells)) == 4
+        for n, a in enumerate(cells):
+            for b in cells[n + 1 :]:
+                place[a, b] = place.get((a, b), 0) + 1
+    assert set(place.values()) == {4}  # each cell runs before each other one in half of the repetitions
+    names = [reuse.unit(0, a, j) for a in reuse.ARMS for j in (1, 4)]
+    assert not any(a != b and (a + "-").startswith(b + "-") for a in names for b in names)
+
+
+class Meeting(Fake):
+    """Builders of one wave wait for each other before they get their volume, which proves that they run together."""
+
+    def __init__(self, wave, size, **k):
+        super().__init__(**k)
+        self.wave, self.barrier, self.started = wave, threading.Barrier(size), []
+
+    def server(self, key, *a, **k):
+        self.started.append(key)
+        return super().server(key, *a, **k)
+
+    def attach(self, server, volume):
+        if any(name in self.s[server][0] for name in self.wave):
+            self.barrier.wait(timeout=20)
+        super().attach(server, volume)
+
+
+def test_reuse_builds_run_together_and_wait_for_their_parent(tmp_path):
+    fake = Meeting([f"golden-patch-v{i}-2-build" for i in range(4)], 4)
+    out = go(tmp_path, reuse.Reuse, reuse.plan(1, 0, ("layer", "golden-patch"), (4,)), fake=fake)
+    assert out.status == "complete" and not (fake.s or fake.v or fake.snap)
+    assert [r["failed"] for r in events(out, "arm_result")] == [None] * 2
+    assert {r["jobs"] for r in events(out, "stage_result")} == {4} and events(out, "builder")[0]["vcpus"] == 8
+    initial = [key for key in fake.started if key.startswith("u0j4-golden-patch-v") and key.endswith("-0-build")]
+    assert initial[0] == "u0j4-golden-patch-v0-0-build" and len(initial) == 4
+    need = [n for n in fake.needs if n["builders"] == 4]
+    assert len(need) == 3  # both first stages and the golden common change; a common change of the layer is one build
+    assert fake.peak <= 4
+
+
+def test_reuse_never_runs_more_builders_than_asked(tmp_path):
+    out = go(tmp_path, reuse.Reuse, reuse.plan(1, 0, ("layer",), (2,)))
+    assert out.status == "complete" and out.fake.needs[0]["builders"] == 2
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_reuse_after_a_failed_build_no_vm_stays_and_no_later_build_starts(tmp_path, jobs):
+    bad = f"{reuse.unit(0, 'golden-patch', jobs)}-v0-0-build"
+    fake = Meeting([], 1, bad={bad})
+    out = go(tmp_path, reuse.Reuse, reuse.plan(2, 0, ("golden-patch",), (jobs,)), fake=fake)
+    assert [bool(r["failed"]) for r in events(out, "arm_result")] == [True, False] and not fake.s
+    first = reuse.unit(0, "golden-patch", jobs) + "-"
+    assert [key for key in fake.started if key.startswith(first)] == [bad]
+    assert {v["name"] for v in fake.v.values()} == {bad, bad.replace("-build", "-art")}  # kept for diagnosis
+
+
+def test_reuse_starts_no_waiting_build_after_a_failure(tmp_path):
+    bad = {f"u0j2-golden-patch-v{i}-2-build" for i in (0, 1)}
+    fake = Meeting(list(bad), 2, bad=bad)  # both run before either fails, whatever the thread timing
+    go(tmp_path, reuse.Reuse, reuse.plan(1, 0, ("golden-patch",), (2,)), fake=fake)
+    assert {key for key in fake.started if "-2-build" in key} == bad and not fake.s
+
+
+def test_reuse_one_of_four_parallel_builds_fails(tmp_path):
+    fake = Fake({"u0j4-golden-patch-v2-2-build"})
+    out = go(tmp_path, reuse.Reuse, reuse.plan(2, 0, ("golden-patch",), (4,)), fake=fake)
+    assert [r["id"] for r in events(out, "arm_result") if r["failed"]] == ["u0j4-golden-patch"] and not fake.s
+    assert {v["name"].split("-v")[0] for v in fake.v.values()} == {"u0j4-golden-patch"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "specs", "extra", "event", "times"),
+    [
+        (reuse.Reuse, reuse.plan(1), {}, "stage_result", ("ready_s",)),
+        (cold.Cold, cold.plan(1, cold.ARMS), {"consumers": 1}, "arm_result", ("built_s", "artifact_ready_s")),
+    ],
+)
+def test_a_slow_delete_of_a_builder_disk_is_not_measured(tmp_path, monkeypatch, kind, specs, extra, event, times):
+    """Ceph took about 900 s for one of these on 2027-01-01; that time once counted as part of a build."""
+    seen = []
+    for slow in (0, 900):
+        (tmp_path / str(slow)).mkdir()
+        fake = Fake()
+        run, t = clocked(tmp_path / str(slow), kind, fake, **extra)
+        delete = fake.delete_volume
+
+        def late(vid, delete=delete, fake=fake, t=t, slow=slow):
+            t[0] += slow if fake.v[vid]["name"].endswith("-build") else 0
+            delete(vid)
+
+        fake.delete_volume = late
+        assert run.run(specs) == "complete" and not fake.v
+        rows = [json.loads(x) for x in (tmp_path / str(slow) / "ledger.jsonl").read_text().splitlines()]
+        seen.append([[r.get(name) for name in times] for r in rows if r["event"] == event])
+    assert seen[0] == seen[1] and seen[0]
+
+
+def test_every_builder_gets_the_builder_flavor_when_threads_overlap(monkeypatch):
+    c, gate, asked = cloud.Cloud(settings.parse(SITE), "m"), threading.Barrier(8), {}
+
+    def create_server(name, flavor_id, block_device_mapping, **k):
+        gate.wait(timeout=20)  # all eight requests are open at the same time
+        asked[name] = flavor_id
+        return types.SimpleNamespace(id="00000000-0000-0000-0000-00000000000a")
+
+    def get_server(sid):
+        return types.SimpleNamespace(
+            status="ACTIVE", project_id=SITE["project_id"], attached_volumes=[{"id": "v"}], host_id="h"
+        )
+
+    conn = types.SimpleNamespace(
+        current_project_id=SITE["project_id"],
+        compute=types.SimpleNamespace(create_server=create_server, get_server=get_server),
+    )
+    monkeypatch.setattr(c, "connect", lambda: conn)
+    monkeypatch.setattr(cloud, "_transient", lambda: (ConnectionError,))
+    threads = [
+        threading.Thread(target=c.server, args=(f"{i}", "", ["v"], 0), kwargs={"builder": i % 2 == 0}) for i in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    want = {f"m-{i}": SITE["consumer_flavor_id" if i % 2 else "builder_flavor_id"] for i in range(8)}
+    assert asked == want
+
+
+def test_reuse_command_line(capsys):
+    ask = ["plan", "reuse", "--reps", "3", "--arms", "layer", "golden-patch", "--jobs", "1", "4", "--start", "2"]
+    assert cli.main(ask) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["steps"] == 4 and shown["peak_vms"] == 4 and {s["rep"] for s in shown["order"]} == {2}
+    assert cli.main(["plan", "reuse", "--reps", "1", "--jobs", "6"]) == 0
+    assert json.loads(capsys.readouterr().out)["peak_vms"] == 6  # builders count against the approved VMs
+    with pytest.raises(SystemExit, match="jobs names a value twice"):
+        cli.main(["plan", "reuse", "--reps", "1", "--jobs", "4", "4"])
+
+
+@pytest.mark.parametrize(
+    ("state", "fine"),
+    [("active+clean+scrubbing", True), ("active+clean+scrubbing+deep", True), ("active+undersized+degraded", False)],
+)
+def test_a_routine_scrub_does_not_block_a_campaign(monkeypatch, state, fine):
+    c = cloud.Cloud(settings.parse(SITE), "m")
+    status = {
+        "health": {"status": "HEALTH_OK", "checks": {}},
+        "pgmap": {"pgs_by_state": [{"state_name": "active+clean", "count": 9}, {"state_name": state, "count": 1}]},
+        "osdmap": {"num_osds": 1, "num_up_osds": 1, "num_in_osds": 1},
+    }
+    monkeypatch.setattr(c, "ceph", lambda *a: status)
+    if fine:
+        assert c.health() == []
+    else:
+        with pytest.raises(RuntimeError, match="health changed"):
+            c.health()
+
+
+def test_the_interface_is_a_setting():
+    assert settings.parse(SITE).interface == "public"
+    assert settings.parse({**SITE, "interface": "internal"}).interface == "internal"
+    with pytest.raises(ValueError, match="interface"):
+        settings.parse({**SITE, "interface": "admin"})
+
+
 # rounds
 
 PREPARED = {"image": "g", "snapshot": "S", "store": "T", "blob": "b", "blob_bytes": 1}
@@ -531,6 +707,7 @@ def test_prepare_keeps_exactly_what_rounds_deploys(tmp_path):
     [
         (cold.Cold, cold.plan(1, cold.ARMS), {"consumers": 3}),
         (reuse.Reuse, reuse.plan(1), {}),
+        (reuse.Reuse, reuse.plan(1, jobs=(4,)), {}),
         (rounds.Rounds, rounds.plan(1, [1, 4]), {"prepared": PREPARED}),
     ],
 )

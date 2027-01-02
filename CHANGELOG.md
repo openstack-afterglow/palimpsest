@@ -4,6 +4,9 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Benchmarks: `image_vs_layer run reuse` can run builds together (`--jobs`), choose arms and continue a campaign. Deleting
+  builder disks is no longer part of a measured time, a routine Ceph scrub does not block a step, and the API interface
+  is a setting. Product code is unchanged.
 - Benchmarks: `scripts/benchmarks/image_vs_layer` compares golden images with SquashFS layers on OpenStack, from build to
   verified computation. Site values come from a private settings file; `plan` runs offline. Product code is unchanged.
 - Benchmarks: `cold` can publish the golden image as a snapshot (`snapshot-golden`), runs note the Ceph state, and `report`
