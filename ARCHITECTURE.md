@@ -4947,9 +4947,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "7e351ce6e8dcaf883dd931392a8382010e24581860366e20b759c56da3035814",
-  "reviewed_at": "2027-01-02T14:19:44Z",
-  "summary": "Add an offline cost model for golden-image and layer benchmarks; no product change"
+  "source_sha256": "c85547e3ea6e5616fa2e6d27a6cc0b3a2cf4a66bd7b015db19f75a771fc80b4f",
+  "reviewed_at": "2027-01-02T15:50:26Z",
+  "summary": "Benchmarks: the December change-cost table is corrected for the deletion of builder boot disks (reuse_correction.py); product code is unchanged."
 }
 ```
 <!-- architecture-review:end -->
