@@ -1,0 +1,103 @@
+{
+  "schema": "palimpsest.benchmark-cost-model.v1",
+  "inputs": [
+    {
+      "file": "reuse-2026-12.csv",
+      "sha256": "eb8713abe530b2ebfd8b1790143fdede3d315e90a2da861ad85b822d84e175e6"
+    },
+    {
+      "file": "cold-2026-12.csv",
+      "sha256": "99074c50fcbc1f7acc8f5d4b32104ad0c5bb669ca1981badab288bdf034d4608"
+    }
+  ],
+  "predictions": {
+    "change_common/golden-fresh/jobs=1": {
+      "predicted_s": 686.1,
+      "from_runs": 4
+    },
+    "change_common/golden-fresh/jobs=4": {
+      "predicted_s": 171.5,
+      "from_runs": 4
+    },
+    "change_common/golden-patch/jobs=1": {
+      "predicted_s": 533.0,
+      "from_runs": 5
+    },
+    "change_common/golden-patch/jobs=4": {
+      "predicted_s": 133.2,
+      "from_runs": 5
+    },
+    "change_common/layer/jobs=1": {
+      "predicted_s": 158.9,
+      "from_runs": 4
+    },
+    "change_common/layer/jobs=4": {
+      "predicted_s": 158.9,
+      "from_runs": 4
+    },
+    "change_model/golden-fresh/jobs=1": {
+      "predicted_s": 168.8,
+      "from_runs": 4
+    },
+    "change_model/golden-patch/jobs=1": {
+      "predicted_s": 102.9,
+      "from_runs": 5
+    },
+    "change_model/layer/jobs=1": {
+      "predicted_s": 123.3,
+      "from_runs": 5
+    },
+    "cold/docker-layer": {
+      "predicted_s": 630.0,
+      "from_runs": 9
+    },
+    "cold/golden": {
+      "predicted_s": 1866.6,
+      "from_runs": 8
+    },
+    "cold/layer": {
+      "predicted_s": 289.3,
+      "from_runs": 9
+    },
+    "cold/snapshot-golden": {
+      "predicted_s": 292.7,
+      "from_runs": 8,
+      "assumption": "golden build and deploy, published as quickly as the snapshot of a layer"
+    },
+    "initial/golden-fresh/jobs=1": {
+      "predicted_s": 1321.2,
+      "from_runs": 4
+    },
+    "initial/golden-patch/jobs=1": {
+      "predicted_s": 465.7,
+      "from_runs": 5
+    },
+    "initial/layer/jobs=1": {
+      "predicted_s": 737.0,
+      "from_runs": 5
+    }
+  },
+  "break_even": {
+    "layer against golden-patch, change builds 1 at a time": {
+      "layer_extra_first_s": 271.3,
+      "layer_saving_per_change_s": 374.1,
+      "changes_until_layer_wins": 1
+    },
+    "layer against golden-patch, change builds 4 at a time": {
+      "layer_extra_first_s": 271.3,
+      "layer_saving_per_change_s": -25.7,
+      "changes_until_layer_wins": null
+    },
+    "layer against golden-fresh, change builds 1 at a time": {
+      "layer_extra_first_s": -584.2,
+      "layer_saving_per_change_s": 527.2,
+      "changes_until_layer_wins": 0
+    },
+    "layer against golden-fresh, change builds 4 at a time": {
+      "layer_extra_first_s": -584.2,
+      "layer_saving_per_change_s": 12.6,
+      "changes_until_layer_wins": 0
+    }
+  },
+  "note": "Inputs: reuse.csv and cold.csv of exp/b4-small-results at 33a83ae (December 2026). Their layer is the research implementation, not the Palimpsest product. Their ready_s includes deleting builder boot volumes, so the gain of the layer is somewhat overstated. Parallel builds are assumed not to slow each other down."
+}

@@ -80,6 +80,32 @@ access to controller/compute management endpoints is a product prerequisite.
 The2026-10-28 owner correction withdraws the earlier proposed node-SSH checklist;
 retain its diagnostic evidence, but do not execute it as the next acceptance step.
 
+## Cost model for golden images and layers
+
+`scripts/benchmarks/cost_model.py` uses only the standard library and no cloud. It adds up measured stage medians:
+
+```text
+total = builds waited for x build time + publications x publish time + deploy time for the VMs
+```
+
+Builds that run together count once per wave, assuming that they do not slow each other down.
+
+```sh
+python scripts/benchmarks/cost_model.py predict --reuse reuse.csv --cold cold.csv --jobs 4 --output prediction.json
+python scripts/benchmarks/cost_model.py compare prediction.json --reuse new-reuse.csv --cold new-cold.csv
+```
+
+Commit the prediction before the experiment starts. It holds the SHA-256 of its inputs, and `compare` refuses a
+measurement file that was one of them. `reuse` tables need the columns `rep,path,stage,builds,ready_s` and may have
+`jobs` (builds run together, default 1); `cold` tables need `rep,path,ok,built_s,artifact_ready_s,all_computed_s`.
+A failed run stays in the `cold` table with `ok` 0 and is not part of a median.
+
+`scripts/benchmarks/cost_model_data` holds the December 2026 tables and the prediction made from them. Building four
+variants the first time takes the layer 271 s longer (737 and 466 s) and each common change saves it 374 s (159 and
+533 s), so one change pays off when builds run one at a time. With four builds at a time the prediction is 159 s for the
+layer and 133 s for the golden images: no gain in time. The layer of these tables is the research implementation, not
+the product. Their preparation times also include deleting the builders' boot volumes, which favours the layer slightly.
+
 ## Reproducible scenario scripts (working source)
 
 Do not generate a new benchmark driver for each run. The tracked scenario engine

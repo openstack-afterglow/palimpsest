@@ -1866,6 +1866,9 @@ effects are isolated in `benchmark_scenario_cloud.py`, peer lifecycle in
 `scripts/benchmark_scenario.py`, `scripts/benchmarks/*.py` and the public-HTTP
 functional acceptance harness `scripts/smoke_hub_execution.py`.
 
+`scripts/benchmarks/cost_model.py` is a standalone offline calculator for the golden-image and layer experiments. It
+reads CSV tables, imports nothing from the package and has no provider effects.
+
 `benchmark_station_cloud.py` owns the retained VM/data-volume identity and a
 station-wide operation lock spanning lifecycle/sample/disk/repair/cleanup.
 `benchmark_station_measurements.py` owns eligible hourly paired-provider cohorts;
@@ -4944,9 +4947,9 @@ Reserved names and duplicate listings (2026-11-15, from the commit-path review, 
 ```json
 {
   "schema_version": 1,
-  "source_sha256": "24a079471e02ad525d90b584942e0d31704da4a7f84e7179409adef1334623bd",
-  "reviewed_at": "2026-12-30T06:30:44Z",
-  "summary": "Release 0.3.50 versions; layer-download tests check only their own children; no product change"
+  "source_sha256": "7e351ce6e8dcaf883dd931392a8382010e24581860366e20b759c56da3035814",
+  "reviewed_at": "2027-01-02T14:19:44Z",
+  "summary": "Add an offline cost model for golden-image and layer benchmarks; no product change"
 }
 ```
 <!-- architecture-review:end -->

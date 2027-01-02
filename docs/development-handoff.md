@@ -24,6 +24,17 @@ files_modified:
 [ARCHITECTURE.md](../ARCHITECTURE.md), 실행 경계는 [testing.md](testing.md),
 세부 결과는 아래 링크된 문서와 source다.
 
+## 2027-01-03 golden-image and layer cost model (offline only)
+
+Issue 211. Base: `dev` at 12d0b76, branch `exp/211-cost-model`; independent of pull requests 213 and 214. See
+[benchmarks.md](benchmarks.md#cost-model-for-golden-images-and-layers). Product code is unchanged.
+
+- Test-passed: the unit tests of the script, which reproduce the numbers of the issue from the December 2026 tables and
+  check the committed prediction against them; lane check and Ruff.
+- Not covered: the GPU experiment has no golden measurement to predict from, and experiment D asks about disk reads, not
+  time. The model has not been compared with a new measurement yet.
+- Pending owner approval: merge.
+
 ## 2026-12-29 OCI-root review follow-up (local only)
 
 An independent review of the two changes below led to these corrections, which replace what the
