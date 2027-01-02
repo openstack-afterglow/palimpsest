@@ -153,7 +153,7 @@ def parameters(rows, ceph):
 
 def main():
     summary = json.loads((HERE / "results/summary.json").read_text())
-    c, rows = summary["ceph"], model.read("steps")
+    c, rows = summary["ceph"], model.read("steps-corrected")
     env = (1 / c["mean_ok_s"], 1 / c["mean_stall_s"], c["phi"], 1 - c["availability"])
     step, hazard, evidence = parameters(rows, c)
 
@@ -204,7 +204,7 @@ def main():
 
     # Reuse and change cost. golden + upload: every new image also goes through Glance (scenario, not measured together).
     measured = defaultdict(list)
-    for r in model.read("reuse"):
+    for r in model.read("reuse-corrected"):
         measured[r["stage"], r["arm"]].append(r)
     out["changes"], cost = [], {}
     for change, arms in CHANGES.items():
