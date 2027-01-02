@@ -1082,6 +1082,67 @@ def test_the_artifact_format_changes_with_the_code_that_builds_artifacts():
     assert (cold.ARTIFACT_FORMAT, found[:16]) == (1, "5517516212e67bae")
 
 
+# a pause between repetitions
+
+
+@pytest.mark.parametrize(
+    ("kind", "specs", "extra", "at"),
+    [
+        (cold.Cold, cold.plan(2, cold.ARMS), {"consumers": 4}, {"next_rep": 1}),
+        (reuse.Reuse, reuse.plan(2), {}, {"next_rep": 1}),
+        (rounds.Rounds, rounds.plan(2, [4]), {"prepared": PREPARED}, {"next_round": 1}),
+    ],
+)
+def test_a_pause_waits_for_the_next_repetition_and_is_not_a_failure(tmp_path, kind, specs, extra, at):
+    flag, t, waited = tmp_path / "PAUSE", [0.0], []
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    expected = go(plain, kind, specs, **extra)
+    results = ("arm_result", "batch_result")
+
+    def sleep(seconds):
+        t[0] += seconds
+        last = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+        if last["event"] == "paused":
+            waited.append(dict(vms=len(fake.s)))
+            if len(waited) == 100:
+                flag.unlink()
+
+    fake = Fake()
+    run = kind(
+        fake,
+        tmp_path,
+        end=1e9,
+        guest="",
+        base_image="u",
+        clock=lambda: t[0],
+        monotonic=lambda: t[0],
+        sleep=sleep,
+        **extra,
+    )
+    record = run.rec
+
+    def rec(event, **fields):
+        record(event, **fields)
+        if event in results and not waited:
+            flag.touch()  # asked for in the middle of the first repetition
+
+    run.rec = rec
+    assert run.run(specs) == "complete"
+    rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    (paused,), (resumed,) = ([r for r in rows if r["event"] == e] for e in ("paused", "resumed"))
+    assert at.items() <= paused.items() and at.items() <= resumed.items() and resumed["released"]
+    assert resumed["seconds"] >= 490 and {w["vms"] for w in waited} == {0}
+    now = [(r["id"], r["failed"]) for r in rows if r["event"] in results]
+    assert now == [(r["id"], r["failed"]) for r in expected.rows if r["event"] in results]
+
+
+def test_a_pause_ends_with_the_approved_time(tmp_path):
+    (tmp_path / "PAUSE").touch()
+    out = go(tmp_path, cold.Cold, cold.plan(1, cold.ARMS), end=20000, consumers=4)
+    assert out.status == "window_end" and not events(out, "arm_start") and not events(out, "resumed")[0]["released"]
+
+
 # cleanup, interrupts and the approved time
 
 

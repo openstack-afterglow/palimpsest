@@ -4,6 +4,7 @@ All notable changes to Palimpsest Local are documented here.
 
 ## [Unreleased]
 
+- Benchmarks: an `image_vs_layer` campaign can be paused between repetitions with a `PAUSE` file. Product code is unchanged.
 - Benchmarks: every VM of `image_vs_layer` reports its disk reads and writes up to the end of the computation, and `io`
   writes them as CSV per batch and per VM. Product code is unchanged.
 - Benchmarks: `image_vs_layer run gpu` compares a layer, a golden snapshot and a direct installation on one GPU VM at a

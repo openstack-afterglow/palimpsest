@@ -217,6 +217,7 @@ class Reuse(Campaign):
         failures, slowest = 0, 0
         self.rec("builder", **self.cloud.builder_size())
         for rep in sorted({s["rep"] for s in specs}):
+            self.hold(next_rep=rep)
             begin = self.monotonic()
             if self.end - self.clock() < 1.3 * (slowest or 5400) + 1800:
                 self.rec("window_end", next_rep=rep)
